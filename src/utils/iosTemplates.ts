@@ -831,6 +831,10 @@ static int ComputeEffectiveTargetFps(int userFps, int thermal) {
         return fgOut;
     }
     int eff = (userFps >= 100) ? 120 : 60;
+    // Experimental Unrestricted Thermal override: never cap FPS on thermal state.
+    if (MarathonIOS_GetUnrestrictedThermalEnabled()) {
+        return eff;
+    }
     // Thermal Guardian: NEVER drops below 60 FPS (Sonic '06 enters slow-motion below 60 FPS!).
     // Under Critical heat only, eases 120 -> 60 FPS to prevent sudden OS throttling.
     if (thermal >= 3 && eff > 60) {
@@ -3591,6 +3595,8 @@ void MarathonIOS_SetPerformanceMode(int mode);
 int MarathonIOS_GetPerformanceMode(void);
 void MarathonIOS_SetThermalScalingEnabled(bool enabled);
 bool MarathonIOS_GetThermalScalingEnabled(void);
+void MarathonIOS_SetUnrestrictedThermalEnabled(bool enabled);
+bool MarathonIOS_GetUnrestrictedThermalEnabled(void);
 
 // Active pipeline state & capability queries
 bool MarathonIOS_IsMetalFXActive(void);
@@ -4243,6 +4249,7 @@ static std::atomic<int> g_frameGenMode{MARATHON_IOS_FG_OFF};
 static std::atomic<int> g_baseFpsLimit{60};
 static std::atomic<int> g_perfMode{MARATHON_IOS_PERF_NORMAL};
 static std::atomic<bool> g_thermalScalingEnabled{true};
+static std::atomic<bool> g_unrestrictedThermal{false};
 static std::atomic<float> g_outputResScale{0.75f};
 static std::atomic<float> g_thermalScaleCap{1.00f};
 static std::atomic<double> g_thermalCoolSinceSec{0.0};
@@ -4369,8 +4376,8 @@ static void ComputeEffectiveFGSchedule(int fgMode, int baseLimit, int thermal, i
         return;
     }
     // NEVER drop below 60 base FPS (Sonic '06 enters slow-motion at 30/40 FPS!).
-    // On Critical heat (thermal >= 3), cleanly pause FrameGen to native 60 FPS instead of slow-motion.
-    if (thermal >= 3) {
+    // On Critical heat (thermal >= 3), cleanly pause FrameGen to native 60 FPS unless experimental UnrestrictedThermal is enabled.
+    if (thermal >= 3 && !g_unrestrictedThermal.load(std::memory_order_acquire)) {
         outBaseFps = 0;
         outDisplayFps = 0;
         outMult = 1;
@@ -4658,17 +4665,21 @@ static void RunMetalFXPacerThread() {
             continue;
         }
 
-        // Notification Banner / VBlank Stall Catch-Up:
-        // If iOS stalled [layer nextDrawable] (e.g. notification banner overlay) so >= 2 newer frames
-        // are already queued behind us, skip the interpolated Frame A for this catch-up frame and
-        // present ONLY real Frame B -> halves drawable demand and drains the backlog in 1 frame!
+        // Display 60Hz Lock / Notification Banner Stall Catch-Up:
+        // 1. If iOS Low Power Mode physically caps the ProMotion display to 60Hz (period > 12.5ms, < 80Hz),
+        //    presenting 2 drawables per 16.67ms physically cannot exceed 60 FPS and stalls nextDrawable for 16.6ms!
+        //    Present ONLY real Frame B while 60Hz-locked, and instantly resume 120 FPS the moment ProMotion returns!
+        // 2. If iOS stalled [layer nextDrawable] (e.g. notification banner) so >= 2 newer frames are queued,
+        //    skip Frame A for 1 catch-up frame to halve drawable demand and drain the backlog cleanly.
         if (pair.hasFrameB && pair.frameBTex != nil) {
+            const double vsyncPeriodSec = g_lastVsyncPeriodSec.load(std::memory_order_relaxed);
+            const bool displayLockedTo60Hz = (vsyncPeriodSec > 0.0125 && vsyncPeriodSec < 0.030);
             uint32_t curBacklog = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
                 curBacklog = g_mfx.queueCount;
             }
-            if (curBacklog >= 2u) {
+            if (displayLockedTo60Hz || curBacklog >= 2u) {
                 lastFrameATime = std::chrono::steady_clock::now();
                 PresentSingleFrameToLayer(pair, /*isFrameB=*/true);
                 continue;
@@ -4676,26 +4687,30 @@ static void RunMetalFXPacerThread() {
         }
 
         // Step 4: Immediately present Frame A (zero-write fused interp t-0.5 when 2x FG active, else real frame)
-        const auto tA = std::chrono::steady_clock::now();
+        const auto tAStart = std::chrono::steady_clock::now();
         if (lastFrameATime.time_since_epoch().count() != 0) {
             const double dtUs = static_cast<double>(
-                std::chrono::duration_cast<std::chrono::microseconds>(tA - lastFrameATime).count());
+                std::chrono::duration_cast<std::chrono::microseconds>(tAStart - lastFrameATime).count());
             if (dtUs >= 11000.0 && dtUs <= 45000.0) {
                 emaBasePeriodUs = emaBasePeriodUs * 0.80 + dtUs * 0.20;
             }
         }
-        lastFrameATime = tA;
+        lastFrameATime = tAStart;
 
         PresentSingleFrameToLayer(pair, /*isFrameB=*/false);
 
-        // Step 5: If 2x FrameGen active, pace Frame B (real frame t) at exact half-interval!
-        // Smoothly adapts from ~8.33ms (60->120 FPS) up to ~16.7ms during heavy spikes.
+        // Step 5: If 2x FrameGen active, pace Frame B (real frame t) cleanly onto the NEXT 120Hz VBlank!
+        // CRITICAL FIX: Measure delay from tAfterA (AFTER Frame A's nextDrawable & commit!) so a slow nextDrawable
+        // NEVER collapses the A->B gap to 0ms, and NEVER allow normal 1-frame pipelining (queueCount==1) to wake
+        // Frame B early inside the same 8.33ms VBlank (which caused drawable pool exhaustion & 81-85 FPS oscillation!).
         if (pair.hasFrameB && pair.frameBTex != nil) {
+            const auto tAfterA = std::chrono::steady_clock::now();
             const double targetHalfUs = (pair.targetOutFps >= 100) ? 8333.0 : (1e6 / std::max(60, pair.targetOutFps));
             const double halfUs = std::clamp(emaBasePeriodUs * 0.5, targetHalfUs * 0.85, 19500.0);
-            // Wake ~500us early to cover the ~0.35ms composite pass so scanout lands right on VBlank!
-            const int64_t delayUs = std::max<int64_t>(4500, static_cast<int64_t>(std::llround(halfUs)) - 500);
-            const auto tBDue = tA + std::chrono::microseconds(delayUs);
+            // Wake ~500us early to cover the ~0.35ms composite pass so scanout lands right on the next VBlank!
+            const int64_t delayUs = std::max<int64_t>(5800, static_cast<int64_t>(std::llround(halfUs)) - 500);
+            const auto tMinSep = tAfterA + std::chrono::microseconds(5800);
+            const auto tBDue = tAfterA + std::chrono::microseconds(delayUs);
 
             bool supersededByReadyGpu = false;
             {
@@ -4703,8 +4718,9 @@ static void RunMetalFXPacerThread() {
                 g_mfx.pacerCv.wait_until(lk, tBDue, [&]() {
                     if (g_mfxSuspended.load(std::memory_order_acquire)) return true;
                     if (!g_fgRuntimeActive.load(std::memory_order_acquire)) return true;
-                    // Only interrupt Frame B wait if the NEXT queued frame's GPU is ALREADY finished
-                    if (g_mfx.queueCount > 0) {
+                    // Only wake early if BOTH >= 5.8ms has passed since Frame A (prevent same-VBlank collision!)
+                    // AND genuine multi-frame backlog (queueCount >= 2) has GPU work already completed.
+                    if (g_mfx.queueCount >= 2u && std::chrono::steady_clock::now() >= tMinSep) {
                         const PacerFramePair& nextPair = g_mfx.pairQueue[g_mfx.queueHead];
                         if (nextPair.waitEventValue > 0 &&
                             g_mfx.gpuCompletedEventValue.load(std::memory_order_acquire) >= nextPair.waitEventValue) {
@@ -5271,8 +5287,10 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
     const float curCap = g_thermalScaleCap.load(std::memory_order_acquire);
     const float effectiveNow = std::min(userScale, curCap);
 
-    // Advanced mode with ThermalScaling explicitly disabled -> keep 100% manual resolution
-    if (perfMode == MARATHON_IOS_PERF_ADVANCED && !thermalScalingOn) {
+    // Experimental Unrestricted Thermal override OR Advanced mode with ThermalScaling explicitly disabled
+    // -> bypass ALL app-side thermal/load resolution capping!
+    if (g_unrestrictedThermal.load(std::memory_order_acquire) ||
+        (perfMode == MARATHON_IOS_PERF_ADVANCED && !thermalScalingOn)) {
         if (curCap < 0.995f) {
             g_thermalScaleCap.store(1.00f, std::memory_order_release);
         }
@@ -5480,6 +5498,37 @@ void MarathonIOS_SetThermalScalingEnabled(bool enabled) {
 
 bool MarathonIOS_GetThermalScalingEnabled(void) {
     return g_thermalScalingEnabled.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetUnrestrictedThermalEnabled(bool enabled) {
+    const bool prev = g_unrestrictedThermal.exchange(enabled, std::memory_order_acq_rel);
+    if (enabled) {
+        g_thermalScaleCap.store(1.00f, std::memory_order_release);
+        g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
+        g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
+        const bool wasAutoPaused = g_fgAutoPaused.exchange(false, std::memory_order_acq_rel);
+        g_fgOverloadSec.store(0, std::memory_order_relaxed);
+        g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+        if (wasAutoPaused && g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) {
+            g_fgRuntimeActive.store(true, std::memory_order_release);
+            os_unfair_lock_lock(&g_mfx.lock);
+            g_mfx.forceResetNext = true;
+            g_mfx.hasHistory = false;
+            g_mfx.loggedActiveMode = false;
+            os_unfair_lock_unlock(&g_mfx.lock);
+        }
+    }
+    if (prev != enabled) {
+        MarathonIOS_NotifyFrameGenChanged();
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "UnrestrictedThermal=%s (EXPERIMENTAL)", enabled ? "ON" : "OFF");
+        MarathonIOS_LogLine("THERMAL", buf);
+        MarathonIOS_PerfLogEvent("CONFIG", buf);
+    }
+}
+
+bool MarathonIOS_GetUnrestrictedThermalEnabled(void) {
+    return g_unrestrictedThermal.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_IsMetalFXActive(void) {
@@ -5693,24 +5742,38 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     UpdateThermalResolutionGuardian(curThermal, now, avgPlumeGpuMs, baseFps);
 
     // Coordinated GPU-Headroom Auto-Pause & Auto-Resume for FrameGen:
-    // Priority 1: ThermalGuardian sheds output resolution first (down to 0.45) to keep 120 FPS alive!
-    // Priority 2: In Boost mode (or Advanced with ThermalScaling Off), NEVER kill FG2x on moderate heat —
-    //             pause ONLY on Critical heat (th>=3) or catastrophic overload AFTER hitting floor (<=0.48, >22ms for 4s),
-    //             and auto-resume within 3s once GPU drops <16.2ms at >=52 baseFPS!
+    // Priority 1: If experimental UnrestrictedThermal is enabled, NEVER auto-pause FG2x (user explicitly allowed max heat!).
+    // Priority 2: ThermalGuardian sheds output resolution first (down to 0.45) to keep 120 FPS alive!
+    // Priority 3: Hysteresis-hardened AutoFG (pause after 5s severe overload; resume only once GPU < 13.5ms for 5s -> zero ping-pong!).
     const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
     const int perfModeNow = g_perfMode.load(std::memory_order_acquire);
-    const bool manualNoThrottle = (perfModeNow == MARATHON_IOS_PERF_ADVANCED &&
+    const bool unrestrictedThermalNow = g_unrestrictedThermal.load(std::memory_order_acquire);
+    const bool manualNoThrottle = unrestrictedThermalNow ||
+                                  (perfModeNow == MARATHON_IOS_PERF_ADVANCED &&
                                    !g_thermalScalingEnabled.load(std::memory_order_acquire));
     if (fgWantedNow != MARATHON_IOS_FG_OFF && !g_mfxSuspended.load(std::memory_order_acquire)) {
         const bool isAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire);
         const float effOutScale = MarathonIOS_GetOutputResolutionScale();
-        if (!isAutoPaused) {
+        if (unrestrictedThermalNow) {
+            if (isAutoPaused) {
+                g_fgAutoPaused.store(false, std::memory_order_release);
+                g_fgRuntimeActive.store(true, std::memory_order_release);
+                g_fgOverloadSec.store(0, std::memory_order_relaxed);
+                g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+                os_unfair_lock_lock(&g_mfx.lock);
+                g_mfx.forceResetNext = true;
+                g_mfx.hasHistory = false;
+                g_mfx.loggedActiveMode = false;
+                os_unfair_lock_unlock(&g_mfx.lock);
+                MarathonIOS_NotifyFrameGenChanged();
+            }
+        } else if (!isAutoPaused) {
             const bool criticalThermal = (curThermal >= 3);
             const bool catastrophicOverload = !manualNoThrottle && (baseFps > 5.0) &&
                 ((perfModeNow == MARATHON_IOS_PERF_BOOST)
                     ? (effOutScale <= 0.485f && avgPlumeGpuMs > 22.0)
-                    : (avgPlumeGpuMs > 24.0 || (effOutScale <= 0.555f && (avgPlumeGpuMs > 19.5 || (baseFps < 48.0 && avgPlumeGpuMs > 17.0)))));
-            const int pauseThresholdSec = criticalThermal ? 3 : 4;
+                    : (avgPlumeGpuMs > 24.0 || (effOutScale <= 0.555f && (avgPlumeGpuMs > 19.5 || (baseFps < 48.0 && avgPlumeGpuMs > 17.5)))));
+            const int pauseThresholdSec = criticalThermal ? 3 : 5;
             if (criticalThermal || catastrophicOverload) {
                 const int sec = g_fgOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (sec >= pauseThresholdSec) {
@@ -5735,10 +5798,11 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                 g_fgOverloadSec.store(0, std::memory_order_relaxed);
             }
         } else {
-            const bool hasHeadroom = (curThermal < 3) && (avgPlumeGpuMs > 0.1 && avgPlumeGpuMs < 16.2) && (baseFps >= 52.0);
+            // Require genuine headroom (< 13.5ms GPU at >= 54 baseFPS for 5 consecutive seconds) to prevent ping-pong!
+            const bool hasHeadroom = (curThermal < 3) && (avgPlumeGpuMs > 0.1 && avgPlumeGpuMs < 13.5) && (baseFps >= 54.0);
             if (hasHeadroom) {
                 const int sec = g_fgHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (sec >= 3) {
+                if (sec >= 5) {
                     g_fgHeadroomSec.store(0, std::memory_order_relaxed);
                     g_fgOverloadSec.store(0, std::memory_order_relaxed);
                     g_fgAutoPaused.store(false, std::memory_order_release);
@@ -5763,9 +5827,9 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     }
 
     static const char* kPerfTags[5] = { "Norm", "Eco", "Boost", "Ultra", "Adv" };
-    char line[544];
+    char line[560];
     std::snprintf(line, sizeof(line),
-                  "baseFPS=%5.1f outFPS=%5.1f(plume=%u/pacer=%u) | perf=%s cfgFPS=%d tgtBase=%d vsync=%d mode=%s up=%d fg=%d | vsyncHz=%5.1f th=%d lpm=%d | res:swap=%ux%u vp=%ux%u int=%ux%u sc=%ux%u drw=%ux%u sc=%.2f out=%.2f res=%.2f | cpu=%.1fms(pace=%.1f acq=%.1f wf=%.1f enc=%.1f) gpu=plume:%.1f/pacer:%.1fms | pacer:sub=%u ok=%u ovw=%u early=%u nilL=%u nilD=%u szM=%u nilCb=%u errCb=%u nextDrw=%.1f/%.1fms",
+                  "baseFPS=%5.1f outFPS=%5.1f(plume=%u/pacer=%u) | perf=%s cfgFPS=%d tgtBase=%d vsync=%d mode=%s up=%d fg=%d | vsyncHz=%5.1f th=%d lpm=%d unres=%d | res:swap=%ux%u vp=%ux%u int=%ux%u sc=%ux%u drw=%ux%u sc=%.2f out=%.2f res=%.2f | cpu=%.1fms(pace=%.1f acq=%.1f wf=%.1f enc=%.1f) gpu=plume:%.1f/pacer:%.1fms | pacer:sub=%u ok=%u ovw=%u early=%u nilL=%u nilD=%u szM=%u nilCb=%u errCb=%u nextDrw=%.1f/%.1fms",
                   baseFps, outFps, plumeP, pacerP,
                   kPerfTags[(perfModeNow >= 0 && perfModeNow <= 4) ? perfModeNow : 0],
                   g_perf.cfgFps.load(std::memory_order_relaxed),
@@ -5774,7 +5838,7 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                   MarathonIOS_GetActiveBackendTag(),
                   g_upscaleMode.load(std::memory_order_relaxed),
                   g_frameGenMode.load(std::memory_order_relaxed),
-                  vsyncHz, curThermal, lpm,
+                  vsyncHz, curThermal, lpm, unrestrictedThermalNow ? 1 : 0,
                   g_perf.swapW.load(std::memory_order_relaxed), g_perf.swapH.load(std::memory_order_relaxed),
                   g_perf.vpW.load(std::memory_order_relaxed), g_perf.vpH.load(std::memory_order_relaxed),
                   g_perf.intW.load(std::memory_order_relaxed), g_perf.intH.load(std::memory_order_relaxed),

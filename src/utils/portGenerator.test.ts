@@ -260,9 +260,12 @@ test('ARM64 freeze fixes, ios_debug.log watchdog, and Sonic 06 themed virtual co
   assert.match(patcher, /if \(owningThread\.compare_exchange_strong\(previousOwner, thisThread\) \|\| previousOwner == thisThread\)/);
   assert.match(patcher, /if \(previousOwner != 0\)\s+owningThread\.wait\(previousOwner\);/);
 
-  // Metal iOS stability & Invalid Resource (00000009) root-cause fixes
-  assert.match(patcher, /MARATHON_IOS_DISABLE_RESIDENCY_SET/);
-  assert.match(patcher, /const bool supportsResidencySets = false;/);
+  // Metal iOS stability, Hub World TBDR barrier pass merging, and hardware MTLResidencySet on iOS 18+
+  assert.match(patcher, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/);
+  assert.match(patcher, /isIOSFramebufferAttachment/);
+  assert.match(patcher, /residencySet->requestResidency\(\);/);
+  assert.match(patcher, /resSet=%d/);
+  assert.doesNotMatch(patcher, /const bool supportsResidencySets = false;/);
   assert.match(patcher, /isDepthPixelFormat/);
   assert.match(patcher, /usage &= ~MTL::TextureUsageShaderWrite;/);
   assert.match(patcher, /usage \|= MTL::TextureUsagePixelFormatView;/);
@@ -558,10 +561,19 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(patcher, /MarathonIOS_GetActiveBackendTag\(\)/);
   assert.match(patcher, /"os\/ios\/ios_lossless_scaler\.mm"/);
 
-  // 4. Zero-write fused Pacer Frame A, 6-slot ring buffers, 3-slot FIFO pairQueue + notification stall catch-up, clean FG On->Off cancel, mode-aware ThermalGuardian v3 & coordinated AutoFG recovery
+  // 4. Zero-write fused Pacer Frame A, 6-slot ring buffers, 3-slot FIFO pairQueue + LPM 60Hz/notification stall catch-up, VBlank separation fix, Experimental UnrestrictedThermal & Eco label cleanup
   assert.match(lsHeader, /enum MarathonIOSPerformanceMode/);
   assert.match(lsHeader, /void MarathonIOS_SetPerformanceMode\(int mode\);/);
   assert.match(lsHeader, /void MarathonIOS_SetThermalScalingEnabled\(bool enabled\);/);
+  assert.match(lsHeader, /void MarathonIOS_SetUnrestrictedThermalEnabled\(bool enabled\);/);
+  assert.match(lsHeader, /bool MarathonIOS_GetUnrestrictedThermalEnabled\(void\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("Video", bool, UnrestrictedThermal, false, false\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(UnrestrictedThermal\)/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::UnrestrictedThermal, true\);/);
+  assert.match(patcher, /config == &Config::UnrestrictedThermal \|\|/);
+  assert.match(patcher, /"Eco \(60 FPS\)"/);
+  assert.doesNotMatch(patcher, /freschi/i);
+  assert.match(platformMm, /if \(MarathonIOS_GetUnrestrictedThermalEnabled\(\)\)/);
   assert.match(lsMm, /static constexpr uint32_t kRingSlots = 6;/);
   assert.match(lsMm, /static constexpr uint32_t kPacerQueueCapacity = 3;/);
   assert.match(lsMm, /id<MTLTexture> flow4Ring\[kRingSlots\]/);
@@ -572,7 +584,10 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /static void FlushPacerQueueLocked\(\)/);
   assert.match(lsMm, /g_mfx\.ringWrite = \(currSlot \+ 1u\) % MetalFXPipelineState::kRingSlots;/);
   assert.match(lsMm, /pair = g_mfx\.pairQueue\[g_mfx\.queueHead\];/);
-  assert.match(lsMm, /if \(curBacklog >= 2u\)/);
+  assert.match(lsMm, /if \(displayLockedTo60Hz \|\| curBacklog >= 2u\)/);
+  assert.match(lsMm, /const auto tAfterA = std::chrono::steady_clock::now\(\);/);
+  assert.match(lsMm, /const auto tMinSep = tAfterA \+ std::chrono::microseconds\(5800\);/);
+  assert.match(lsMm, /if \(g_mfx\.queueCount >= 2u && std::chrono::steady_clock::now\(\) >= tMinSep\)/);
   assert.match(lsMm, /if \(pair\.hasFrameB && !g_fgRuntimeActive\.load\(std::memory_order_acquire\)\)/);
   assert.match(lsMm, /auto gpuReadyPred = \[&\]\(\)/);
   assert.match(lsMm, /static void UpdateThermalResolutionGuardian\(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps\)/);
@@ -583,10 +598,11 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /return std::clamp\(std::min\(userScale, cap\), 0\.45f, 1\.00f\);/);
   assert.match(lsMm, /g_thermalScaleCap\.load\(std::memory_order_acquire\)/);
   assert.match(lsMm, /const bool catastrophicOverload = !manualNoThrottle/);
-  assert.match(lsMm, /avgPlumeGpuMs < 16\.2/);
+  assert.match(lsMm, /avgPlumeGpuMs < 13\.5/);
   assert.match(lsMm, /g_fgAutoPaused\.store\(true, std::memory_order_release\)/);
   assert.match(lsMm, /MarathonIOS_PerfLogEvent\("AUTOFG", msg\)/);
   assert.match(lsMm, /perf=%s/);
+  assert.match(lsMm, /unres=%d/);
   assert.match(lsMm, /\(MarathonIOS_GetThermalState\(\) == 0\) && \(outW \* outH <= 1850000u\)/);
 });
 

@@ -176,6 +176,10 @@ static int ComputeEffectiveTargetFps(int userFps, int thermal) {
         return fgOut;
     }
     int eff = (userFps >= 100) ? 120 : 60;
+    // Experimental Unrestricted Thermal override: never cap FPS on thermal state.
+    if (MarathonIOS_GetUnrestrictedThermalEnabled()) {
+        return eff;
+    }
     // Thermal Guardian: NEVER drops below 60 FPS (Sonic '06 enters slow-motion below 60 FPS!).
     // Under Critical heat only, eases 120 -> 60 FPS to prevent sudden OS throttling.
     if (thermal >= 3 && eff > 60) {

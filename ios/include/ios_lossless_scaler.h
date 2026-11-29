@@ -95,6 +95,8 @@ void MarathonIOS_SetPerformanceMode(int mode);
 int MarathonIOS_GetPerformanceMode(void);
 void MarathonIOS_SetThermalScalingEnabled(bool enabled);
 bool MarathonIOS_GetThermalScalingEnabled(void);
+void MarathonIOS_SetUnrestrictedThermalEnabled(bool enabled);
+bool MarathonIOS_GetUnrestrictedThermalEnabled(void);
 
 // Active pipeline state & capability queries
 bool MarathonIOS_IsMetalFXActive(void);

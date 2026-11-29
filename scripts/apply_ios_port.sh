@@ -930,6 +930,7 @@ if opt_c.exists():
                 DrawOption(rowCount++, &Config::OutputResolutionScale, true);
                 DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.50f, 0.85f, 1.00f);
                 DrawOption(rowCount++, &Config::ThermalScaling, true);
+                DrawOption(rowCount++, &Config::UnrestrictedThermal, true);
                 DrawOption(rowCount++, &Config::VSync, true);
                 DrawOption(rowCount++, &Config::AntiAliasing, Config::AntiAliasing.InaccessibleValues.size() != 3, &Localise("Options_Desc_NotAvailableHardware"));
                 DrawOption(rowCount++, &Config::TransparencyAntiAliasing, Config::AntiAliasing != EAntiAliasing::Off, &Localise("Options_Desc_NotAvailableMSAA"));
@@ -1110,6 +1111,7 @@ if cfg_def_h.exists():
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EPerformanceMode, PerformanceMode, EPerformanceMode::Normal, false);\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ShowFPS, false, false);\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ThermalScaling, true, false);\n'
+        'CONFIG_DEFINE_LOCALISED("Video", bool, UnrestrictedThermal, false, false);\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EMetalFXUpscaling, MetalFXUpscaling, EMetalFXUpscaling::Spatial, false);\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EFrameGeneration, FrameGeneration, EFrameGeneration::Off, false);\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EOutputResolutionScale, OutputResolutionScale, EOutputResolutionScale::Scale75, false);'
@@ -1127,12 +1129,12 @@ if cfg_loc_c.exists():
         anchor_brightness = "CONFIG_DEFINE_LOCALE(Brightness)"
         showfps_locale = '''CONFIG_DEFINE_LOCALE(PerformanceMode)
 {
-    { ELanguage::English,  { "Performance Mode", "Normal: real 60 FPS | Eco: ultra-cool 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Advanced: manual expert settings." } },
-    { ELanguage::Japanese, { "パフォーマンスモード", "標準: 実60FPS | エコ: 省発熱60FPS | ブースト: 120FPS (フレーム生成) | ウルトラ: ネイティブ120FPS | 詳細: 手動設定" } },
-    { ELanguage::German,   { "Leistungsmodus", "Normal: echte 60 FPS | Eco: kühle 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Erweitert: Experten-Einstellungen." } },
-    { ELanguage::French,   { "Mode performance", "Normal : 60 IPS réels | Éco : 60 IPS frais | Boost : 120 IPS (FrameGen) | Ultra : 120 IPS natifs | Avancé : réglages experts." } },
-    { ELanguage::Spanish,  { "Modo de rendimiento", "Normal: 60 FPS reales | Eco: 60 FPS fríos | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS nativos | Avanzado: ajustes manuales." } },
-    { ELanguage::Italian,  { "Modalità prestazioni", "Normale: 60 FPS reali | Eco: 60 FPS freschi | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS reali | Avanzate: controlli manuali esperti." } }
+    { ELanguage::English,  { "Performance Mode", "Normal: real 60 FPS | Eco: low-power 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Advanced: manual expert settings." } },
+    { ELanguage::Japanese, { "パフォーマンスモード", "標準: 実60FPS | エコ: 省電力60FPS | ブースト: 120FPS (フレーム生成) | ウルトラ: ネイティブ120FPS | 詳細: 手動設定" } },
+    { ELanguage::German,   { "Leistungsmodus", "Normal: echte 60 FPS | Eco: sparsame 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Erweitert: Experten-Einstellungen." } },
+    { ELanguage::French,   { "Mode performance", "Normal : 60 IPS réels | Éco : 60 IPS économes | Boost : 120 IPS (FrameGen) | Ultra : 120 IPS natifs | Avancé : réglages experts." } },
+    { ELanguage::Spanish,  { "Modo de rendimiento", "Normal: 60 FPS reales | Eco: 60 FPS de bajo consumo | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS nativos | Avanzado: ajustes manuales." } },
+    { ELanguage::Italian,  { "Modalità prestazioni", "Normale: 60 FPS reali | Eco: 60 FPS a basso consumo | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS reali | Avanzate: controlli manuali esperti." } }
 };
 
 CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
@@ -1141,7 +1143,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         ELanguage::English,
         {
             { EPerformanceMode::Normal,   { "Normal (60 FPS)", "Real 60 FPS with balanced crispness. Temperature may rise while holding a locked 60 FPS." } },
-            { EPerformanceMode::Eco,      { "Eco (Cool 60 FPS)", "Aggressive MetalFX scaling to keep the smartphone cool with zero frame drops at 60 FPS." } },
+            { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Aggressive MetalFX scaling to reduce load and heat while holding a locked 60 FPS." } },
             { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS powered by MetalFX scaling and 2x Frame Generation. Prioritizes locked 120 FPS." } },
             { EPerformanceMode::Ultra,    { "Ultra (Native 120)", "True native 120 FPS without Frame Generation. Temperature may rise to hold maximum real FPS." } },
             { EPerformanceMode::Advanced, { "Advanced (Manual)", "Unlocks all expert FPS, MetalFX, Frame Generation, resolution, and graphics controls." } }
@@ -1151,7 +1153,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         ELanguage::Japanese,
         {
             { EPerformanceMode::Normal,   { "標準 (60 FPS)", "実60FPSを安定維持するバランス設定です" } },
-            { EPerformanceMode::Eco,      { "エコ (省発熱 60 FPS)", "MetalFXスケーリングで発熱とフレーム落ちを抑えて60FPSを維持します" } },
+            { EPerformanceMode::Eco,      { "エコ (60 FPS)", "MetalFXスケーリングで発熱とフレーム落ちを抑えて60FPSを維持します" } },
             { EPerformanceMode::Boost,    { "ブースト (120 FPS FG)", "スケーリングと2倍フレーム生成で120FPSを維持します" } },
             { EPerformanceMode::Ultra,    { "ウルトラ (実120 FPS)", "フレーム生成なしのネイティブ120FPSモードです" } },
             { EPerformanceMode::Advanced, { "詳細設定 (手動)", "FPS・MetalFX・フレーム生成・解像度などの上級設定を解放します" } }
@@ -1161,7 +1163,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         ELanguage::German,
         {
             { EPerformanceMode::Normal,   { "Normal (60 FPS)", "Echte 60 FPS mit ausgewogener Grafik. Hält 60 FPS stabil auch bei Erwärmung." } },
-            { EPerformanceMode::Eco,      { "Eco (Kühl 60 FPS)", "Starkes MetalFX-Scaling für kühles Gerät und stabile 60 FPS ohne Einbrüche." } },
+            { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Starkes MetalFX-Scaling für geringere Last und stabile 60 FPS ohne Einbrüche." } },
             { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS mit MetalFX-Scaling und 2x Frame Generation." } },
             { EPerformanceMode::Ultra,    { "Ultra (Nativ 120)", "Echte native 120 FPS ohne Frame Generation." } },
             { EPerformanceMode::Advanced, { "Erweitert (Manuell)", "Schaltet alle Experten-Optionen für FPS, Scaling und Grafik frei." } }
@@ -1171,7 +1173,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         ELanguage::French,
         {
             { EPerformanceMode::Normal,   { "Normal (60 IPS)", "60 IPS réels équilibrés. Maintient 60 IPS constants même si l'appareil chauffe." } },
-            { EPerformanceMode::Eco,      { "Éco (Frais 60 IPS)", "Scaling MetalFX agressif pour garder le téléphone frais sans chutes d'IPS." } },
+            { EPerformanceMode::Eco,      { "Éco (60 IPS)", "Scaling MetalFX agressif pour réduire la charge et la chaleur à 60 IPS." } },
             { EPerformanceMode::Boost,    { "Boost (120 IPS FG)", "120 IPS via scaling MetalFX et Frame Generation 2x." } },
             { EPerformanceMode::Ultra,    { "Ultra (120 natifs)", "120 IPS réels natifs sans Frame Generation." } },
             { EPerformanceMode::Advanced, { "Avancé (Manuel)", "Débloque tous les réglages experts FPS, MetalFX et graphiques." } }
@@ -1181,7 +1183,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         ELanguage::Spanish,
         {
             { EPerformanceMode::Normal,   { "Normal (60 FPS)", "60 FPS reales equilibrados. Mantiene 60 FPS firmes incluso si sube la temperatura." } },
-            { EPerformanceMode::Eco,      { "Eco (Frío 60 FPS)", "Escalado MetalFX agresivo para mantener el teléfono frío a 60 FPS sin caídas." } },
+            { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Escalado MetalFX agresivo para reducir carga y temperatura a 60 FPS sin caídas." } },
             { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS usando escalado MetalFX y Frame Generation 2x." } },
             { EPerformanceMode::Ultra,    { "Ultra (120 nativos)", "120 FPS reales nativos sin Frame Generation." } },
             { EPerformanceMode::Advanced, { "Avanzado (Manual)", "Desbloquea todos los ajustes expertos de FPS, MetalFX y gráficos." } }
@@ -1191,7 +1193,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         ELanguage::Italian,
         {
             { EPerformanceMode::Normal,   { "Normale (60 FPS)", "60 FPS reali e bilanciati. La temperatura può salire mantenendo i 60 FPS stabili." } },
-            { EPerformanceMode::Eco,      { "Eco (60 FPS freschi)", "Scaling MetalFX spinto per tenere lo smartphone fresco a 60 FPS senza cali di frame." } },
+            { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Scaling MetalFX spinto per ridurre il carico e il calore mantenendo i 60 FPS stabili." } },
             { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS tramite Frame Generation 2x e scaling. Priorità ai 120 FPS stabili." } },
             { EPerformanceMode::Ultra,    { "Ultra (120 FPS reali)", "120 FPS reali nativi senza Frame Generation. Massime prestazioni pure." } },
             { EPerformanceMode::Advanced, { "Avanzate (Manuale)", "Sblocca tutti i parametri esperti per FPS, FrameGen, scaling e grafica." } }
@@ -1207,6 +1209,16 @@ CONFIG_DEFINE_LOCALE(ThermalScaling)
     { ELanguage::French,   { "Scaling thermique dynamique", "Ajuste automatiquement la résolution sous forte charge GPU pour maintenir les IPS cibles." } },
     { ELanguage::Spanish,  { "Escalado térmico dinámico", "Ajusta automáticamente la resolución bajo alta carga GPU para mantener los FPS objetivo." } },
     { ELanguage::Italian,  { "Protezione termica", "Scala dinamicamente la risoluzione sotto carico GPU per mantenere gli FPS stabili; disattiva per bloccare la risoluzione manuale." } }
+};
+
+CONFIG_DEFINE_LOCALE(UnrestrictedThermal)
+{
+    { ELanguage::English,  { "Ignore Thermal Limits (Experimental)", "EXPERIMENTAL / NOT RECOMMENDED: Disables all app-side thermal caps (dynamic scaling, AutoFG pauses, FPS limit). Device may overheat." } },
+    { ELanguage::Japanese, { "温度制限を解除 (実験的)", "実験的・非推奨: アプリ側の全サーマル制限（自動スケーリング・AutoFG停止・FPS制限）を無効化します。本体が高温になる恐れがあります" } },
+    { ELanguage::German,   { "Thermische Limits ignorieren (Experimentell)", "EXPERIMENTELL / NICHT EMPFOHLEN: Deaktiviert alle App-Temperaturlimits (Scaling, AutoFG-Pause, FPS-Limit). Gerät kann sehr heiß werden." } },
+    { ELanguage::French,   { "Ignorer limites thermiques (Expérimental)", "EXPÉRIMENTAL / DÉCONSEILLÉ : Désactive toutes les limites thermiques (scaling, pause AutoFG, limite IPS). L'appareil peut beaucoup chauffer." } },
+    { ELanguage::Spanish,  { "Ignorar límites térmicos (Experimental)", "EXPERIMENTAL / NO RECOMENDADO: Desactiva todos los límites térmicos (escalado, pausa AutoFG, tope FPS). El teléfono puede calentarse mucho." } },
+    { ELanguage::Italian,  { "Ignora limiti termici (Sperimentale)", "SPERIMENTALE E SCONSIGLIATO: Disattiva ogni blocco termico dell'app (scaling, pausa AutoFG, taglio FPS). Il telefono può scaldarsi molto." } }
 };
 
 CONFIG_DEFINE_LOCALE(ShowFPS)
@@ -1481,6 +1493,7 @@ if cfg_p.exists():
             '{\n'
             '    MarathonIOS_SetPerformanceMode(static_cast<int>(Config::PerformanceMode.Value));\n'
             '    MarathonIOS_SetThermalScalingEnabled(Config::ThermalScaling.Value);\n'
+            '    MarathonIOS_SetUnrestrictedThermalEnabled(Config::UnrestrictedThermal.Value);\n'
             '    MarathonIOS_SetUpscaleMode(static_cast<int>(Config::MetalFXUpscaling.Value));\n'
             '    MarathonIOS_SetRenderScale(Config::ResolutionScale.Value);\n'
             '    MarathonIOS_SetFrameGenMode(static_cast<int>(Config::FrameGeneration.Value));\n'
@@ -1669,6 +1682,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
     {
         if (!def) return;
         MarathonIOS_SetThermalScalingEnabled(def->Value);
+    };
+    Config::UnrestrictedThermal.Callback = [](ConfigDef<bool>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetUnrestrictedThermalEnabled(def->Value);
     };
     Config::FPS.Callback = [](ConfigDef<int32_t>* def)
     {
@@ -3000,6 +3018,19 @@ if metal_cpp.exists():
             "        flushBatch(s_writeBatch, MTL::ResourceUsageWrite);\n"
             "        flushBatch(s_rwBatch, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);\n"
             "    }\n"
+            "    // Apple TBDR render-pass preservation helper: checks if a barrier texture is bound to the active framebuffer.\n"
+            "    static inline bool isIOSAttachmentMatching(const MetalAttachment &attachment, const RenderTexture *texture) {\n"
+            "        if (texture == nullptr) return false;\n"
+            "        if (attachment.texture == nullptr && attachment.textureView == nullptr) return false;\n"
+            "        return attachment.getTexture() == static_cast<const ExtendedRenderTexture *>(texture)->getTexture();\n"
+            "    }\n"
+            "    static inline bool isIOSFramebufferAttachment(const MetalFramebuffer *framebuffer, const RenderTexture *texture) {\n"
+            "        if (framebuffer == nullptr || texture == nullptr) return false;\n"
+            "        for (const MetalAttachment &attachment : framebuffer->colorAttachments) {\n"
+            "            if (isIOSAttachmentMatching(attachment, texture)) return true;\n"
+            "        }\n"
+            "        return isIOSAttachmentMatching(framebuffer->depthAttachment, texture);\n"
+            "    }\n"
             "#endif",
             1
         )
@@ -3754,6 +3785,39 @@ if metal_cpp.exists():
         assert old_wait_cb in msrc, "Failed to locate MetalCommandQueue::executeCommandLists wait cmdBuffer in plume_metal.cpp"
         msrc = msrc.replace(old_wait_cb, new_wait_cb, 1)
 
+        # 2f2. HUGE HUB WORLD TBDR OPTIMIZATION: Keep active Metal render pass alive across texture barriers
+        #      that do NOT reference the current framebuffer's color/depth attachments (prevents dozens of
+        #      Apple TBDR tile-memory DRAM flush/reload cycles per frame in open-zone Soleanna Hub World!).
+        old_barriers_end = '''        // End passes on all barriers to finish work and update the appropriate barrier fences.
+        endOtherEncoders(EncoderType::None);
+        handlePendingClears();
+
+        setBarrier(srcStageMask, destStageMask);'''
+        new_barriers_end = '''#if !PLUME_MACOS
+        // MARATHON_IOS_TBDR_BARRIER_KEEP_PASS: On Apple TBDR GPUs, splitting a render pass forces tile memory
+        // store+reload to DRAM. If no transitioned texture is an attachment of targetFramebuffer, keep the active
+        // render pass alive and wait on earlier completed passes' fences in-place!
+        if (activeType == EncoderType::Render && activeRenderEncoder != nullptr && targetFramebuffer != nullptr &&
+            bufferBarriersCount == 0 && !pendingClears.active) {
+            bool usesAttachment = false;
+            for (uint32_t i = 0; i < textureBarriersCount && !usesAttachment; i++) {
+                usesAttachment = isIOSFramebufferAttachment(targetFramebuffer, textureBarriers[i].texture);
+            }
+            if (!usesAttachment) {
+                setBarrier(srcStageMask, destStageMask);
+                barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+                return;
+            }
+        }
+#endif
+        // End passes on all barriers to finish work and update the appropriate barrier fences.
+        endOtherEncoders(EncoderType::None);
+        handlePendingClears();
+
+        setBarrier(srcStageMask, destStageMask);'''
+        assert old_barriers_end in msrc, "Failed to locate MetalCommandList::barriers endOtherEncoders in plume_metal.cpp"
+        msrc = msrc.replace(old_barriers_end, new_barriers_end, 1)
+
         # 2g. CRITICAL FIX: Declare useResource() BEFORE draw/dispatch calls (NOT after draws inside endActive*Encoder!)
         #     + Fix deprecated 2-arg renderEncoder->useResource() to 3-arg with RenderStageVertex | RenderStageFragment
         #     + Lock g_iosDescriptorSetMutex around resourceEntries iteration
@@ -4013,30 +4077,48 @@ if metal_cpp.exists():
         assert old_wait_fence in msrc, "Failed to locate MetalCommandQueue::waitForCommandFence in plume_metal.cpp"
         msrc = msrc.replace(old_wait_fence, new_wait_fence, 1)
 
-        # 2i. Disable unguarded cross-thread MTLResidencySet on iOS 18+ so Plume uses retained commandBuffer() + pre-draw useResource()
-        old_ios_residency = "        const bool supportsResidencySets = osVersion.majorVersion >= 18 && mtl->supportsFamily(MTL::GPUFamilyApple6);"
-        new_ios_residency = "        const bool supportsResidencySets = false; // MARATHON_IOS_DISABLE_RESIDENCY_SET: usa commandBuffer() retained + pre-draw useResource() su iOS"
-        assert old_ios_residency in msrc, "Failed to locate iOS supportsResidencySets in plume_metal.cpp"
-        msrc = msrc.replace(old_ios_residency, new_ios_residency, 1)
+        # 2i. Hardware MTLResidencySet on iOS 18+ (Apple6+ / A18 Pro): eliminates per-encoder useResources(Read|Write)
+        #     GPU hazard serialization in high-draw-call open zones like Soleanna Hub World!
+        #     Uses thread-safe resourcesMutex in addResource/removeResource + retained commandBuffer() on iOS,
+        #     while keeping batched pre-draw useResources() fallback automatically on iOS 17.
+        old_res_create = '''        nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
 
-        # Log Metal GPU capabilities once on iOS device creation
-        old_null_buf = "        nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));"
-        new_null_buf = '''        nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
+        if (supportsResidencySets) {
+            MTL::ResidencySetDescriptor* residencySetDescriptor = MTL::ResidencySetDescriptor::alloc()->init();
+            residencySet = mtl->newResidencySet(residencySetDescriptor, nullptr);
+            residencySetDescriptor->release();
+        }'''
+        new_res_create = '''        nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
+
+        if (supportsResidencySets) {
+            MTL::ResidencySetDescriptor* residencySetDescriptor = MTL::ResidencySetDescriptor::alloc()->init();
+            residencySet = mtl->newResidencySet(residencySetDescriptor, nullptr);
+            residencySetDescriptor->release();
+#if !PLUME_MACOS
+            if (residencySet != nullptr) {
+                if (nullBuffer != nullptr) {
+                    addResource(static_cast<MetalBuffer*>(nullBuffer.get())->mtl, false);
+                }
+                residencySet->requestResidency();
+            }
+#endif
+        }
 #if !PLUME_MACOS
         {
             char gpuBuf[256];
             std::snprintf(gpuBuf, sizeof(gpuBuf),
-                "GPU=%s argTier2=%d directAddr=%d bda=%d metal3=%d apple6=%d uma=%d",
+                "GPU=%s argTier2=%d directAddr=%d bda=%d metal3=%d apple6=%d uma=%d resSet=%d",
                 description.name.c_str(), useArgumentBuffersTier2 ? 1 : 0, useDirectBufferAddresses ? 1 : 0,
                 capabilities.bufferDeviceAddress ? 1 : 0,
                 mtl->supportsFamily(MTL::GPUFamilyMetal3) ? 1 : 0,
                 mtl->supportsFamily(MTL::GPUFamilyApple6) ? 1 : 0,
-                capabilities.uma ? 1 : 0);
+                capabilities.uma ? 1 : 0,
+                residencySet != nullptr ? 1 : 0);
             MarathonIOS_LogLine("METAL_INFO", gpuBuf);
         }
 #endif'''
-        assert old_null_buf in msrc, "Failed to locate nullBuffer creation in MetalDevice::MetalDevice"
-        msrc = msrc.replace(old_null_buf, new_null_buf, 1)
+        assert old_res_create in msrc, "Failed to locate nullBuffer/residencySet creation in MetalDevice::MetalDevice"
+        msrc = msrc.replace(old_res_create, new_res_create, 1)
 
         # 2j. Defensive null-guards for MetalQueryPool, timestampCounterSet, and addResource/removeResource (+ addressable generation counter)
         old_qp = '''        MTL::CounterSampleBufferDescriptor *sampleBufferDesc = MTL::CounterSampleBufferDescriptor::alloc()->init();
@@ -4860,6 +4942,7 @@ static void DrawFPS()
         config == &Config::ResolutionScale ||
         config == &Config::PerformanceMode ||
         config == &Config::ThermalScaling ||
+        config == &Config::UnrestrictedThermal ||
         config == &Config::MetalFXUpscaling ||
         config == &Config::OutputResolutionScale ||
         config == &Config::AntiAliasing ||
