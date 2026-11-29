@@ -590,8 +590,15 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /pacer sizeMismatch \(scaled fallback, zero black flash\)/);
   assert.match(lsMm, /g_displaySustained60Hz/);
   assert.match(lsMm, /if \(displayLockedTo60Hz \|\| curBacklog >= 3u\)/);
+  assert.match(lsMm, /id<MTLCommandQueue> pacerQueue = nil;/);
+  assert.match(lsMm, /g_mfx\.pacerQueue = \[dev newCommandQueue\];/);
+  assert.match(lsMm, /pair\.queue = pacerQueue \? pacerQueue : queue;/);
+  assert.match(lsMm, /bool temporalResourcesReady = false;/);
+  assert.match(lsMm, /id<MTLTexture> dummyDepthTex = nil;/);
+  assert.match(lsMm, /DedicatedPacerQ=%d/);
   assert.match(lsMm, /const auto tAfterA = std::chrono::steady_clock::now\(\);/);
-  assert.match(lsMm, /const auto tMinSep = tAfterA \+ std::chrono::microseconds\(3500\);/);
+  assert.match(lsMm, /const int64_t minSepUs = std::clamp<int64_t>\(3600 - \(aElapsedUs \/ 2\), 1200, 3600\);/);
+  assert.match(lsMm, /const auto tMinSep = tAfterA \+ std::chrono::microseconds\(minSepUs\);/);
   assert.match(lsMm, /const auto tHalfDue = tAStart \+ std::chrono::microseconds\(halfFromStartUs\);/);
   assert.match(lsMm, /if \(g_mfx\.queueCount >= 2u && std::chrono::steady_clock::now\(\) >= tMinSep\)/);
   assert.match(lsMm, /if \(pair\.hasFrameB && !g_fgRuntimeActive\.load\(std::memory_order_acquire\)\)/);
@@ -600,6 +607,9 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /case MARATHON_IOS_PERF_ECO:/);
   assert.match(lsMm, /case MARATHON_IOS_PERF_BOOST:/);
   assert.match(lsMm, /case MARATHON_IOS_PERF_ULTRA:/);
+  assert.match(lsMm, /\(avgPlumeGpuMs > 16\.5 && baseFps < 57\.0\)/);
+  assert.match(lsMm, /stepDown = \(effectiveNow > 0\.88f\) \? 0\.15f : 0\.10f;/);
+  assert.match(lsMm, /g_thermalHighLoadSec\.store\(curHotSec - 1, std::memory_order_relaxed\);/);
   assert.match(lsMm, /ThermalGuardian\[m=%d\]: proactive step-down/);
   assert.match(lsMm, /return std::clamp\(std::min\(userScale, cap\), 0\.45f, 1\.00f\);/);
   assert.match(lsMm, /g_thermalScaleCap\.load\(std::memory_order_acquire\)/);

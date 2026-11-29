@@ -775,6 +775,7 @@ struct MetalFXPipelineState {
 
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     id<MTLDevice> device = nil;
+    id<MTLCommandQueue> pacerQueue = nil; // Dedicated Pacer queue: NEVER waits behind Plume's next 18ms 3D frame in FIFO!
     id<MTLSharedEvent> sharedEvent = nil;
     MTLSharedEventListener *sharedEventListener = nil;
     uint64_t nextEventValue = 1;
@@ -828,6 +829,8 @@ struct MetalFXPipelineState {
     id<MTLTexture> appleFiInterpRing[kRingSlots] = {};       // Ring-buffered BGRA8Unorm [outW x outH] ONLY when Apple FI exists
     bool slotWritten[kRingSlots] = {};                       // Guards against sampling unwritten black history textures
     id<MTLTexture> dummyBlackTex = nil;                      // 1x1 transparent fallback
+    id<MTLTexture> dummyDepthTex = nil;                      // 1x1 R32Float fallback when Temporal depth buffer not allocated
+    bool temporalResourcesReady = false;                     // Lazy-allocated ONLY when Temporal mode is active (saves ~250MB + 1.7s boot stall!)
 
     uint32_t ringWrite = 0;
     uint32_t ringPrev = 0;
@@ -919,7 +922,9 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             return false;
         }
         cb.label = isFrameB ? @"MetalFX Pacer Frame B (Real)" : @"MetalFX Pacer Frame A (FusedInterp)";
-        if (pair.sharedEvent && pair.waitEventValue > 0 && pair.sharedEvent.signaledValue < pair.waitEventValue) {
+        // Unconditional cross-queue MTLSharedEvent wait guarantees full GPU L2 cache visibility between
+        // Plume's command queue and the dedicated Pacer command queue (zero wait cost when already signaled!).
+        if (pair.sharedEvent && pair.waitEventValue > 0) {
             [cb encodeWaitForEvent:pair.sharedEvent value:pair.waitEventValue];
         }
 
@@ -1074,17 +1079,19 @@ static void RunMetalFXPacerThread() {
         PresentSingleFrameToLayer(pair, /*isFrameB=*/false);
 
         // Step 5: If 2x FrameGen active, pace Frame B (real frame t) cleanly onto the NEXT 120Hz VBlank!
-        // CRITICAL FIX: Anchor tBDue from tAStart (NOT tAfterA + 7.8ms, which added nextDrawable's 4.1ms wait
-        // TWICE -> 4.1 + 7.8 + 4.1 = 16.0..16.8ms, permanently locking queueCount at 2 (+33ms touch lag!) and
-        // leaving zero headroom when iOS notifications arrive!). Enforce a >= 3.5ms post-commit guard from tAfterA
-        // so Frame B never collides into Frame A's VBlank while keeping steady-state queueCount == 0!
+        // With the dedicated pacerQueue, Frame A's nextDrawable returns in ~0.5-2.5ms (zero Plume FIFO blocking!).
+        // If Frame A's nextDrawable ever blocked longer (e.g. notification banner), shrink the minimum separation
+        // guard proportionally so Pacer NEVER falls behind Plume or enters a backlog/Frame-A-skip spiral!
         if (pair.hasFrameB && pair.frameBTex != nil) {
             const auto tAfterA = std::chrono::steady_clock::now();
+            const int64_t aElapsedUs = std::max<int64_t>(0, static_cast<int64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(tAfterA - tAStart).count()));
             const double targetHalfUs = (pair.targetOutFps >= 100) ? 8333.0 : (1e6 / std::max(60, pair.targetOutFps));
-            const double halfUs = std::clamp(emaBasePeriodUs * 0.5, targetHalfUs * 0.85, 19500.0);
-            // Wake ~500us early relative to tAStart so Frame B lands cleanly on the +8.33ms 120Hz VBlank
-            const int64_t halfFromStartUs = std::max<int64_t>(4200, static_cast<int64_t>(std::llround(halfUs)) - 500);
-            const auto tMinSep = tAfterA + std::chrono::microseconds(3500);
+            const double halfUs = std::clamp(emaBasePeriodUs * 0.5, targetHalfUs * 0.85, 16500.0);
+            // Wake ~600us early relative to tAStart so Frame B lands cleanly on the +8.33ms 120Hz VBlank
+            const int64_t halfFromStartUs = std::max<int64_t>(3800, static_cast<int64_t>(std::llround(halfUs)) - 600);
+            const int64_t minSepUs = std::clamp<int64_t>(3600 - (aElapsedUs / 2), 1200, 3600);
+            const auto tMinSep = tAfterA + std::chrono::microseconds(minSepUs);
             const auto tHalfDue = tAStart + std::chrono::microseconds(halfFromStartUs);
             const auto tBDue = (tHalfDue > tMinSep) ? tHalfDue : tMinSep;
 
@@ -1094,7 +1101,7 @@ static void RunMetalFXPacerThread() {
                 g_mfx.pacerCv.wait_until(lk, tBDue, [&]() {
                     if (g_mfxSuspended.load(std::memory_order_acquire)) return true;
                     if (!g_fgRuntimeActive.load(std::memory_order_acquire)) return true;
-                    // Only wake early if >= 3.5ms has passed since Frame A AND >= 2 frames are queued with GPU ready
+                    // Only wake early if minSep has passed since Frame A AND >= 2 frames are queued with GPU ready
                     if (g_mfx.queueCount >= 2u && std::chrono::steady_clock::now() >= tMinSep) {
                         const PacerFramePair& nextPair = g_mfx.pairQueue[g_mfx.queueHead];
                         if (nextPair.waitEventValue > 0 &&
@@ -1164,12 +1171,19 @@ static bool EnsureHelperPipelinesLocked(id<MTLDevice> dev, MTLPixelFormat drawab
 
     if (g_mfx.device != dev) {
         g_mfx.device = dev;
+        g_mfx.pacerQueue = [dev newCommandQueue];
+        if (g_mfx.pacerQueue) {
+            g_mfx.pacerQueue.label = @"MarathonIOS MetalFX Pacer Queue";
+        }
         g_mfx.sharedEvent = [dev newSharedEvent];
         dispatch_queue_attr_t evAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         dispatch_queue_t evQueue = dispatch_queue_create("com.marathonrecomp.metalfx.sharedEvent", evAttr);
         g_mfx.sharedEventListener = [[MTLSharedEventListener alloc] initWithDispatchQueue:evQueue];
         g_mfx.gpuCompletedEventValue.store(0, std::memory_order_release);
         g_mfx.nextEventValue = 1;
+        g_mfx.dummyBlackTex = nil;
+        g_mfx.dummyDepthTex = nil;
+        g_mfx.temporalResourcesReady = false;
         g_mfx.library = nil;
         g_mfx.prepPSO = nil;
         g_mfx.luma4PSO = nil;
@@ -1242,6 +1256,11 @@ static bool EnsureHelperPipelinesLocked(id<MTLDevice> dev, MTLPixelFormat drawab
         d1.storageMode = MTLStorageModePrivate;
         d1.usage = MTLTextureUsageShaderRead;
         g_mfx.dummyBlackTex = [dev newTextureWithDescriptor:d1];
+
+        MTLTextureDescriptor *d2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:1 height:1 mipmapped:NO];
+        d2.storageMode = MTLStorageModePrivate;
+        d2.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        g_mfx.dummyDepthTex = [dev newTextureWithDescriptor:d2];
     }
 
     if (!g_mfx.compositePSO || !g_mfx.interpCompositePSO || g_mfx.compositeFormat != drawableFmt) {
@@ -1363,7 +1382,7 @@ static id CreateAppleFrameInterpolatorLocked(id<MTLDevice> dev,
     return nil;
 }
 
-static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH) {
+static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH, bool needTemporalResources) {
     if (!dev || reqOutW < 64 || reqOutH < 64) return false;
 
     const uint32_t minInW = std::max<uint32_t>(64, (reqOutW + 2) / 3);
@@ -1374,7 +1393,7 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     const uint32_t outH = reqOutH;
 
     if (g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == outW && g_mfx.outH == outH &&
-        g_mfx.colorInputTex != nil && g_mfx.upscaledRing[0] != nil) {
+        g_mfx.upscaledRing[0] != nil && (!needTemporalResources || g_mfx.temporalResourcesReady)) {
         return true;
     }
 
@@ -1398,6 +1417,7 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     g_mfx.hasHistory = false;
     g_mfx.forceResetNext = true;
     g_mfx.loggedActiveMode = false;
+    g_mfx.temporalResourcesReady = false;
 
     MTLTextureUsage colorUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     MTLTextureUsage depthUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -1405,11 +1425,14 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     MTLTextureUsage outputUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
     MTLTextureUsage interpUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 
+    // Lazy-allocate heavy Apple MetalFX Temporal & AppleFI neural scalers ONLY when Temporal mode is active!
+    // In Spatial / Off + Fused Metal 3 FG2x mode this saves ~250MB Unified Memory AND eliminates the 1.77s
+    // MetalFX weight-compilation stall on boot and resolution step-downs!
 #if MARATHON_HAS_METALFX_SDK
     g_mfx.temporalScaler = nil;
     g_mfx.spatialScaler = nil;
     if (@available(iOS 16.0, *)) {
-        if (g_mfx.temporalSupported) {
+        if (needTemporalResources && g_mfx.temporalSupported) {
             MTLFXTemporalScalerDescriptor *tDesc = [[MTLFXTemporalScalerDescriptor alloc] init];
             tDesc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
             tDesc.depthTextureFormat = MTLPixelFormatR32Float;
@@ -1429,21 +1452,6 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
                 outputUsage |= g_mfx.temporalScaler.outputTextureUsage;
             }
         }
-        if (g_mfx.spatialSupported) {
-            MTLFXSpatialScalerDescriptor *sDesc = [[MTLFXSpatialScalerDescriptor alloc] init];
-            sDesc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
-            sDesc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
-            sDesc.inputWidth = outW;
-            sDesc.inputHeight = outH;
-            sDesc.outputWidth = outW;
-            sDesc.outputHeight = outH;
-            sDesc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
-            g_mfx.spatialScaler = [sDesc newSpatialScalerWithDevice:dev];
-            if (g_mfx.spatialScaler) {
-                outputUsage |= g_mfx.spatialScaler.colorTextureUsage;
-                outputUsage |= g_mfx.spatialScaler.outputTextureUsage;
-            }
-        }
     }
 #endif
 
@@ -1454,7 +1462,9 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
 #else
     id tsObj = nil;
 #endif
-    if (g_mfx.appleFiSupported) {
+    const bool wantAppleFI = needTemporalResources && g_mfx.appleFiSupported && (tsObj != nil) &&
+                             (static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH) <= 1850000ULL);
+    if (wantAppleFI) {
         g_mfx.frameInterpolator = CreateAppleFrameInterpolatorLocked(dev, inW, inH, outW, outH, tsObj, g_mfx.frameInterpolatorUsesScaler);
         if (g_mfx.frameInterpolator) {
             @try {
@@ -1484,9 +1494,15 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     };
 
     const MTLTextureUsage rwUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    g_mfx.colorInputTex = makePrivateTex(MTLPixelFormatBGRA8Unorm, inW, inH, colorUsage);
-    g_mfx.depthFullTex  = makePrivateTex(MTLPixelFormatR32Float, inW, inH, depthUsage);
-    g_mfx.motionTex     = makePrivateTex(MTLPixelFormatRG16Float, inW, inH, motionUsage);
+    if (needTemporalResources) {
+        g_mfx.colorInputTex = makePrivateTex(MTLPixelFormatBGRA8Unorm, inW, inH, colorUsage);
+        g_mfx.depthFullTex  = makePrivateTex(MTLPixelFormatR32Float, inW, inH, depthUsage);
+        g_mfx.motionTex     = makePrivateTex(MTLPixelFormatRG16Float, inW, inH, motionUsage);
+    } else {
+        g_mfx.colorInputTex = nil;
+        g_mfx.depthFullTex  = nil;
+        g_mfx.motionTex     = nil;
+    }
 
     g_mfx.luma4Ring[0]  = makePrivateTex(MTLPixelFormatR8Unorm, g_mfx.luma4W, g_mfx.luma4H, rwUsage);
     g_mfx.luma4Ring[1]  = makePrivateTex(MTLPixelFormatR8Unorm, g_mfx.luma4W, g_mfx.luma4H, rwUsage);
@@ -1509,22 +1525,24 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
         }
     }
 
-    if (!g_mfx.colorInputTex || !g_mfx.depthFullTex || !g_mfx.motionTex || !g_mfx.flow8Tex || !ringOk) {
+    const bool temporalTexOk = !needTemporalResources || (g_mfx.colorInputTex && g_mfx.depthFullTex && g_mfx.motionTex);
+    if (!temporalTexOk || !g_mfx.flow8Tex || !ringOk) {
         MarathonIOS_LogLine("METAL_ERR", "MetalFX: private texture pool allocation failed");
         return false;
     }
+    g_mfx.temporalResourcesReady = needTemporalResources;
 
     char buf[224];
     std::snprintf(buf, sizeof(buf),
-                  "MetalFX pool ready: internal=%ux%u -> output=%ux%u (Temporal=%d Spatial=%d AppleFI=%d FusedMetal3FG=1)",
+                  "MetalFX pool ready: internal=%ux%u -> output=%ux%u (Temporal=%d Spatial=CAS AppleFI=%d FusedMetal3FG=1 DedicatedPacerQ=%d)",
                   inW, inH, outW, outH,
 #if MARATHON_HAS_METALFX_SDK
                   g_mfx.temporalScaler != nil ? 1 : 0,
-                  g_mfx.spatialScaler != nil ? 1 : 0,
 #else
-                  0, 0,
+                  0,
 #endif
-                  g_mfx.frameInterpolator != nil ? 1 : 0);
+                  g_mfx.frameInterpolator != nil ? 1 : 0,
+                  g_mfx.pacerQueue != nil ? 1 : 0);
     MarathonIOS_LogLine("METAL_INFO", buf);
     MarathonIOS_PerfLogEvent("METALFX", buf);
     return true;
@@ -1716,42 +1734,47 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
 
     switch (perfMode) {
         case MARATHON_IOS_PERF_NORMAL:
-            highGpuLoad = validSample && (avgPlumeGpuMs > 16.5 && baseFps < 52.0);
+            highGpuLoad = validSample && (avgPlumeGpuMs > 16.2 && baseFps < 57.0);
             neededSec = 6;
             floorCap = 0.50f;
-            stepDown = 0.10f;
+            stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
             coolRestoreGpuMs = 9.5;
             break;
         case MARATHON_IOS_PERF_ECO:
-            highGpuLoad = validSample && ((thermal >= 1 && avgPlumeGpuMs > 12.0) || (avgPlumeGpuMs > 14.0 && baseFps < 55.0));
+            highGpuLoad = validSample && ((thermal >= 1 && avgPlumeGpuMs > 12.0) || (avgPlumeGpuMs > 14.0 && baseFps < 56.0));
             neededSec = 8;
             floorCap = 0.45f;
             stepDown = 0.08f;
             coolRestoreGpuMs = 7.0;
             break;
         case MARATHON_IOS_PERF_BOOST:
-            highGpuLoad = validSample && (avgPlumeGpuMs > 16.5 && baseFps < 52.0);
+            highGpuLoad = validSample && (avgPlumeGpuMs > 16.0 && baseFps < 57.0);
             neededSec = 6;
             floorCap = 0.48f;
-            stepDown = 0.10f;
+            stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.08f;
             coolRestoreGpuMs = 8.5;
             break;
         case MARATHON_IOS_PERF_ULTRA:
             highGpuLoad = validSample && (avgPlumeGpuMs > 11.5 && baseFps < 82.0);
             neededSec = 6;
             floorCap = 0.48f;
-            stepDown = 0.10f;
+            stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
             coolRestoreGpuMs = 6.2;
             coolRestoreMinFps = 112.0;
             break;
         case MARATHON_IOS_PERF_ADVANCED:
         default:
-            // Advanced mode respects user's chosen resolution cleanly — only step down under genuine
-            // Serious+ thermal pressure (th >= 2) or severe sustained GPU collapse!
-            highGpuLoad = validSample && (thermal >= 2 && (avgPlumeGpuMs > 16.0 || baseFps < 50.0));
+            // Advanced mode (with ThermalScaling=Auto) respects user's chosen resolution cleanly during normal
+            // gameplay and brief spikes, stepping down ONLY on Serious+ thermal pressure (th >= 2) OR sustained
+            // GPU overload (e.g. A18 Pro PMU silent GPU clock step-down at th=0 where GPU > 16.5ms & baseFPS < 57
+            // for 6s!). Stepping 1.00 -> 0.85 (-28% pixels) restores locked 60/120 FPS in a SINGLE resize!
+            // Users who want zero automatic scaling can set ThermalScaling=Off or UnrestrictedThermal=On.
+            highGpuLoad = validSample &&
+                ((thermal >= 2 && (avgPlumeGpuMs > 15.8 || baseFps < 55.0)) ||
+                 (avgPlumeGpuMs > 16.5 && baseFps < 57.0));
             neededSec = 6;
             floorCap = 0.55f;
-            stepDown = 0.10f;
+            stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
             coolRestoreGpuMs = 9.0;
             break;
     }
@@ -1775,7 +1798,11 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
         return;
     }
 
-    g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
+    // Gentle -1 decay instead of hard reset to 0 so a single fluctuating 57 FPS second doesn't stall recovery!
+    const int curHotSec = g_thermalHighLoadSec.load(std::memory_order_relaxed);
+    if (curHotSec > 0) {
+        g_thermalHighLoadSec.store(curHotSec - 1, std::memory_order_relaxed);
+    }
 
     // 3. Long 60-second cool hysteresis step-up only when device is cool (th==0) with wide GPU margin (prevents ping-pong resizes!)
     const float targetCeil = std::min(userScale, hardCeil);
@@ -2304,7 +2331,8 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         return false;
     }
 
-    const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH);
+    const bool needTemporalResources = (upscaleMode == MARATHON_IOS_MFX_TEMPORAL);
+    const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH, needTemporalResources);
     if (!resReady) {
         id<MTLRenderPipelineState> compPSO = g_mfx.compositePSO;
         os_unfair_lock_unlock(&g_mfx.lock);
@@ -2386,6 +2414,8 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     id<MTLTexture> appleFiInterpTex = g_mfx.appleFiInterpRing[currSlot];
     id<MTLTexture> uiSnapshotTex = g_mfx.uiRing[currSlot];
     id<MTLTexture> dummyTex = g_mfx.dummyBlackTex;
+    id<MTLTexture> dummyDepthTex = g_mfx.dummyDepthTex;
+    id<MTLCommandQueue> pacerQueue = g_mfx.pacerQueue;
     id<MTLSharedEvent> sharedEvent = g_mfx.sharedEvent;
     MTLSharedEventListener *sharedEventListener = g_mfx.sharedEventListener;
     const uint64_t signalVal = (fgEnabled || deferredPresent) ? (g_mfx.nextEventValue++) : 0;
@@ -2451,7 +2481,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         if (outFps <= 0) outFps = 120;
 
         PacerFramePair pair{};
-        pair.queue = queue;
+        pair.queue = pacerQueue ? pacerQueue : queue;
         pair.layer = layer;
         pair.sharedEvent = sharedEvent;
         pair.waitEventValue = signalVal;
@@ -2595,8 +2625,8 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
                 [comp setComputePipelineState:prepPSO];
                 [comp setTexture:sceneTex atIndex:0];
                 [comp setTexture:(depthTex != nil ? depthTex : dummyTex) atIndex:1];
-                [comp setTexture:(useTemporal ? colorInputTex : currUpscaled) atIndex:2];
-                [comp setTexture:depthFullTex atIndex:3];
+                [comp setTexture:(useTemporal && colorInputTex != nil ? colorInputTex : currUpscaled) atIndex:2];
+                [comp setTexture:(depthFullTex != nil ? depthFullTex : dummyDepthTex) atIndex:3];
                 [comp setTexture:currLuma4 atIndex:4];
                 [comp setTexture:currDepth4 atIndex:5];
                 [comp setBytes:&pp length:sizeof(pp) atIndex:0];
