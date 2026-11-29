@@ -23,6 +23,15 @@ enum MarathonIOSFrameGenMode {
     MARATHON_IOS_FG_ON_2X = 1       // Native Apple MTLFXFrameInterpolator 2x (baseFpsLimit -> 2x output)
 };
 
+// High-level Performance Mode presets (mirrors Config::PerformanceMode / EPerformanceMode)
+enum MarathonIOSPerformanceMode {
+    MARATHON_IOS_PERF_NORMAL   = 0, // Real 60 FPS (temp can rise freely; dynamic scale protects 60.0 FPS)
+    MARATHON_IOS_PERF_ECO      = 1, // Ultra-cool 60 FPS (aggressive scaling, keeps phone cool with zero drops)
+    MARATHON_IOS_PERF_BOOST    = 2, // 120 FPS via 2x FrameGen + scaling (temp can rise; keeps 120 FPS locked)
+    MARATHON_IOS_PERF_ULTRA    = 3, // Real native 120 FPS (temp can rise; dynamic scale maximizes real FPS)
+    MARATHON_IOS_PERF_ADVANCED = 4  // Full manual expert configuration
+};
+
 // Runtime configuration struct exposed to in-game Video Options & C++ callers
 typedef struct MarathonIOSMetalFXConfig {
     bool upscalingEnabled;          // True when MTLFXTemporalScaler or MTLFXSpatialScaler is active
@@ -30,7 +39,7 @@ typedef struct MarathonIOSMetalFXConfig {
     float renderScale;              // Internal 3D scene scale: 0.50 .. 1.00 (default 0.75)
     bool frameGenEnabled;           // Native Apple MTLFXFrameInterpolator 2x toggle
     int baseFpsLimit;               // Base engine render cap: 60 FPS (output 120 FPS with 2x FrameGen)
-    float outputResolutionScale;    // Output swapchain scale relative to native display: 0.75 .. 1.00
+    float outputResolutionScale;    // Output swapchain scale relative to native display: 0.45 .. 1.00
 } MarathonIOSMetalFXConfig;
 
 // Per-frame input packet passed from MarathonRecomp/gpu/video.cpp (ExecuteCommandList)
@@ -81,6 +90,11 @@ int MarathonIOS_GetBaseFpsLimit(void);
 void MarathonIOS_SetOutputResolutionScale(float scale);
 float MarathonIOS_GetOutputResolutionScale(void);
 double MarathonIOS_GetEffectiveContentScale(double nativeScale);
+
+void MarathonIOS_SetPerformanceMode(int mode);
+int MarathonIOS_GetPerformanceMode(void);
+void MarathonIOS_SetThermalScalingEnabled(bool enabled);
+bool MarathonIOS_GetThermalScalingEnabled(void);
 
 // Active pipeline state & capability queries
 bool MarathonIOS_IsMetalFXActive(void);

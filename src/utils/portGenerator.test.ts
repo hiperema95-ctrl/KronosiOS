@@ -338,8 +338,10 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(vcHeader, /typedef struct MarathonIOSHardwareProfile/);
   assert.match(platformMm, /void MarathonIOS_GetHardwareProfile\(MarathonIOSHardwareProfile\* outProfile\)/);
   assert.match(patcher, /ApplyIOSHardwareDefaults/);
-  assert.match(patcher, /ios_hw_tuned_v7/);
+  assert.match(patcher, /ApplyIOSPerformanceModePreset/);
+  assert.match(patcher, /ios_hw_tuned_v8/);
   assert.match(patcher, /EOutputResolutionScale::Scale75/);
+  assert.match(patcher, /EOutputResolutionScale::Scale50/);
   assert.match(platformMm, /p\.recommendedResScale = 0\.65f;/);
   assert.match(patcher, /s_iosPaceNext/);
   assert.match(patcher, /#if !defined\(MARATHON_IOS_PORT\)/);
@@ -353,7 +355,9 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(patcher, /presentIOSDrawable\(drawableMtl, MarathonIOS_GetEffectiveTargetFPS\(\)\)/);
   assert.doesNotMatch(patcher, /\[drawable presentAfterMinimumDuration:/);
   assert.match(patcher, /if \(Config::FPS >= 100\) Config::FPS = 120;/);
-  assert.match(patcher, /#if !defined\(MARATHON_IOS_PORT\)\s*DrawOption\(rowCount\+\+, &Config::WindowSize/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, true\);/);
+  assert.match(patcher, /if \(Config::PerformanceMode == EPerformanceMode::Advanced\)/);
+  assert.match(patcher, /if \(g_optionCount > 0 && g_optionIndex >= g_optionCount\)/);
 
   // 4. Ultra-responsive direct multi-touch virtual controller (no UIButton lag, ABXY thumb-slide, pre-warmed UIImpactFeedbackGenerator)
   assert.match(vcMm, /struct TrackedTouchSlot/);
@@ -377,6 +381,7 @@ test('iPhone 16 Pro 120 FPS ProMotion driver, Thermal Guardian, Metal useResourc
   assert.match(vcHeader, /void MarathonIOS_ApplyProMotionRefreshRate\(int targetFps\);/);
   assert.match(platformMm, /@interface MarathonProMotionDriver : NSObject/);
   assert.match(platformMm, /CAFrameRateRangeMake\(80\.0f, 120\.0f, 120\.0f\)/);
+  assert.match(platformMm, /CAFrameRateRangeMake\(60\.0f, 120\.0f, 60\.0f\)/);
   assert.match(platformMm, /NSProcessInfoThermalStateDidChangeNotification/);
   assert.match(platformMm, /p\.tier = 3;/);
   assert.match(platformMm, /p\.recommendedFps = 60;/);
@@ -391,7 +396,7 @@ test('iPhone 16 Pro 120 FPS ProMotion driver, Thermal Guardian, Metal useResourc
   assert.match(patcher, /MarathonIOS_GetEffectiveContentScale\(\(double\)native\)/);
   assert.match(patcher, /g_iosMetalLastSyncSec/);
   assert.match(patcher, /if \(scale > 2\.25\)/);
-  assert.match(patcher, /setDef\(Config::TripleBuffering, ETripleBuffering::On\);/);
+  assert.match(patcher, /setVal\(Config::TripleBuffering, ETripleBuffering::On\);/);
   assert.match(patcher, /bufferCount = 3;/);
 
   // 3. Zero-busy-spin audio + 1024-frame CoreAudio buffer + Apple Silicon P-core QoS + autorelease pools + Jetsam MADV_FREE
@@ -516,18 +521,26 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(platformMm, /void MarathonIOS_NotifyFrameGenChanged\(void\)/);
   assert.match(platformMm, /const int fgOut = MarathonIOS_GetFrameGenOutputFPS\(\);/);
 
-  // 3. In-game Video Options (6 languages), clean UI overlay separation, Plume accessors, pre-CheckSwapChain pacing, ShowFPS badge
+  // 3. In-game Video Options (6 languages): PerformanceMode presets (Normal/Eco/Boost/Ultra/Advanced), ThermalScaling, clean UI overlay separation, Plume accessors, pre-CheckSwapChain pacing, ShowFPS badge
+  assert.match(patcher, /enum class EPerformanceMode : uint32_t/);
   assert.match(patcher, /enum class EMetalFXUpscaling : uint32_t/);
   assert.match(patcher, /enum class EFrameGeneration : uint32_t/);
   assert.match(patcher, /enum class EOutputResolutionScale : uint32_t/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Video", EPerformanceMode, PerformanceMode/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("Video", bool, ThermalScaling, true, false\);/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Video", EMetalFXUpscaling, MetalFXUpscaling/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Video", EFrameGeneration, FrameGeneration/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Video", EOutputResolutionScale, OutputResolutionScale/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_TEMPLATE\(EPerformanceMode\)/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_TEMPLATE\(EMetalFXUpscaling\)/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_TEMPLATE\(EFrameGeneration\)/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_TEMPLATE\(EOutputResolutionScale\)/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(PerformanceMode\)/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(ThermalScaling\)/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(MetalFXUpscaling\)/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(OutputResolutionScale\)/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, true\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::ThermalScaling, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::MetalFXUpscaling, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FrameGeneration, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::OutputResolutionScale, true\);/);
@@ -538,12 +551,17 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(patcher, /MarathonIOS_MetalFXEncodeFrame\(&mfxIn\)/);
   assert.doesNotMatch(patcher, /MarathonIOS_LosslessPresentFrame/);
   assert.match(patcher, /const int32_t fgBaseFps = MarathonIOS_GetFrameGenBaseFPS\(\)/);
+  assert.match(patcher, /config == &Config::PerformanceMode \|\|/);
+  assert.match(patcher, /config == &Config::ThermalScaling \|\|/);
   assert.match(patcher, /config == &Config::MetalFXUpscaling \|\|/);
   assert.match(patcher, /config == &Config::OutputResolutionScale \|\|/);
   assert.match(patcher, /MarathonIOS_GetActiveBackendTag\(\)/);
   assert.match(patcher, /"os\/ios\/ios_lossless_scaler\.mm"/);
 
-  // 4. Zero-write fused Pacer Frame A, 6-slot ring buffers, 3-slot FIFO pairQueue + notification stall catch-up, clean FG On->Off cancel, proactive ThermalGuardian v2 & coordinated AutoFG recovery
+  // 4. Zero-write fused Pacer Frame A, 6-slot ring buffers, 3-slot FIFO pairQueue + notification stall catch-up, clean FG On->Off cancel, mode-aware ThermalGuardian v3 & coordinated AutoFG recovery
+  assert.match(lsHeader, /enum MarathonIOSPerformanceMode/);
+  assert.match(lsHeader, /void MarathonIOS_SetPerformanceMode\(int mode\);/);
+  assert.match(lsHeader, /void MarathonIOS_SetThermalScalingEnabled\(bool enabled\);/);
   assert.match(lsMm, /static constexpr uint32_t kRingSlots = 6;/);
   assert.match(lsMm, /static constexpr uint32_t kPacerQueueCapacity = 3;/);
   assert.match(lsMm, /id<MTLTexture> flow4Ring\[kRingSlots\]/);
@@ -558,13 +576,17 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /if \(pair\.hasFrameB && !g_fgRuntimeActive\.load\(std::memory_order_acquire\)\)/);
   assert.match(lsMm, /auto gpuReadyPred = \[&\]\(\)/);
   assert.match(lsMm, /static void UpdateThermalResolutionGuardian\(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps\)/);
-  assert.match(lsMm, /ThermalGuardian: proactive step-down/);
-  assert.match(lsMm, /return std::clamp\(std::min\(userScale, cap\), 0\.50f, 1\.00f\);/);
+  assert.match(lsMm, /case MARATHON_IOS_PERF_ECO:/);
+  assert.match(lsMm, /case MARATHON_IOS_PERF_BOOST:/);
+  assert.match(lsMm, /case MARATHON_IOS_PERF_ULTRA:/);
+  assert.match(lsMm, /ThermalGuardian\[m=%d\]: proactive step-down/);
+  assert.match(lsMm, /return std::clamp\(std::min\(userScale, cap\), 0\.45f, 1\.00f\);/);
   assert.match(lsMm, /g_thermalScaleCap\.load\(std::memory_order_acquire\)/);
-  assert.match(lsMm, /const bool postStepOverload = \(effOutScale <= 0\.605f\)/);
-  assert.match(lsMm, /avgPlumeGpuMs < 15\.8/);
+  assert.match(lsMm, /const bool catastrophicOverload = !manualNoThrottle/);
+  assert.match(lsMm, /avgPlumeGpuMs < 16\.2/);
   assert.match(lsMm, /g_fgAutoPaused\.store\(true, std::memory_order_release\)/);
   assert.match(lsMm, /MarathonIOS_PerfLogEvent\("AUTOFG", msg\)/);
+  assert.match(lsMm, /perf=%s/);
   assert.match(lsMm, /\(MarathonIOS_GetThermalState\(\) == 0\) && \(outW \* outH <= 1850000u\)/);
 });
 

@@ -599,6 +599,8 @@ static std::atomic<int> g_upscaleMode{MARATHON_IOS_MFX_SPATIAL};
 static std::atomic<float> g_renderScale{0.65f};
 static std::atomic<int> g_frameGenMode{MARATHON_IOS_FG_OFF};
 static std::atomic<int> g_baseFpsLimit{60};
+static std::atomic<int> g_perfMode{MARATHON_IOS_PERF_NORMAL};
+static std::atomic<bool> g_thermalScalingEnabled{true};
 static std::atomic<float> g_outputResScale{0.75f};
 static std::atomic<float> g_thermalScaleCap{1.00f};
 static std::atomic<double> g_thermalCoolSinceSec{0.0};
@@ -1613,23 +1615,39 @@ int MarathonIOS_GetBaseFpsLimit(void) {
     return g_baseFpsLimit.load(std::memory_order_acquire);
 }
 
-// Proactive Thermal + GPU-Load Resolution Guardian (v2):
-// Prevents A18 Pro from ever hitting the Thermal=Fair (th=1) 35ms clock-throttling cliff by
-// shedding output swapchain pixels smoothly (0.75 -> 0.65 -> 0.55 -> 0.50) BEFORE GPU saturation,
-// keeping sustained gameplay at 10-13ms GPU = rock-solid 60 base / 120 output FPS!
+// Mode-Aware Proactive Thermal + GPU-Load Resolution Guardian (v3):
+// Tailors dynamic output scaling strictly to the user's selected Performance Mode:
+//   - Normal (0): Real 60 FPS — temperature may rise freely; only steps down if GPU > 14.5ms to lock 60.0 FPS.
+//   - Eco    (1): Ultra-cool 60 FPS — keeps phone cool (steps down early to 0.45 if th>=1 or GPU > 10.0ms).
+//   - Boost  (2): 120 FPS FG2x — temperature may rise freely; sheds output scale (0.60 -> 0.52 -> 0.45) if GPU > 13.5ms so 120 FPS NEVER collapses!
+//   - Ultra  (3): Native 120 FPS — temperature may rise freely; targets 8.33ms budget (steps down if GPU > 8.5ms) to maximize real FPS!
+//   - Advanced (4): Respects manual ThermalScaling toggle (Off = strictly locked to user Output Scale).
 static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps) {
+    const int perfMode = g_perfMode.load(std::memory_order_acquire);
+    const bool thermalScalingOn = g_thermalScalingEnabled.load(std::memory_order_acquire);
     const float userScale = g_outputResScale.load(std::memory_order_acquire);
     const float curCap = g_thermalScaleCap.load(std::memory_order_acquire);
     const float effectiveNow = std::min(userScale, curCap);
 
-    // Hard thermal ceilings by iOS thermalState
+    // Advanced mode with ThermalScaling explicitly disabled -> keep 100% manual resolution
+    if (perfMode == MARATHON_IOS_PERF_ADVANCED && !thermalScalingOn) {
+        if (curCap < 0.995f) {
+            g_thermalScaleCap.store(1.00f, std::memory_order_release);
+        }
+        g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
+        g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
+        return;
+    }
+
+    // Hard thermal ceiling ONLY on Critical heat (th>=3) for performance-first modes (Normal/Boost/Ultra),
+    // or early at th>=1 for Eco mode to keep the smartphone cool!
     float hardCeil = 1.00f;
-    if (thermal >= 3) {
-        hardCeil = 0.50f;
-    } else if (thermal == 2) {
-        hardCeil = 0.58f;
-    } else if (thermal == 1) {
-        hardCeil = 0.75f;
+    if (perfMode == MARATHON_IOS_PERF_ECO) {
+        if (thermal >= 2) hardCeil = 0.45f;
+        else if (thermal == 1) hardCeil = 0.48f;
+    } else {
+        if (thermal >= 3) hardCeil = 0.45f;
+        else if (thermal == 2 && perfMode == MARATHON_IOS_PERF_ADVANCED) hardCeil = 0.55f;
     }
 
     // 1. Immediate step-down if current cap exceeds hard thermal ceiling
@@ -1640,22 +1658,68 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
         if (effectiveNow > hardCeil + 0.005f) {
             char msg[192];
             std::snprintf(msg, sizeof(msg),
-                          "ThermalGuardian: th=%d -> capping outputScale %.2f -> %.2f (gpu=%.1fms) to protect 60/120 FPS",
-                          thermal, effectiveNow, hardCeil, avgPlumeGpuMs);
+                          "ThermalGuardian[m=%d]: th=%d -> capping outputScale %.2f -> %.2f (gpu=%.1fms)",
+                          perfMode, thermal, effectiveNow, hardCeil, avgPlumeGpuMs);
             MarathonIOS_LogLine("THERMAL", msg);
             MarathonIOS_PerfLogEvent("THERMAL", msg);
         }
         return;
     }
 
-    // 2. Proactive GPU-headroom step-down: beat A18 Pro Thermal=Fair (th=1) clock drop BEFORE 20+ms cliff!
+    // 2. Proactive GPU-headroom step-down tailored to each Performance Mode's FPS target
     const bool validSample = (avgPlumeGpuMs > 0.1 && baseFps > 5.0);
-    const bool highGpuLoad = validSample &&
-                             ((thermal >= 1 && (avgPlumeGpuMs > 13.8 || baseFps < 55.0)) ||
-                              (thermal == 0 && avgPlumeGpuMs > 14.8));
-    const int neededSec = (thermal >= 1) ? 3 : 4;
-    const float floorCap = (thermal >= 1) ? 0.50f : 0.58f;
-    const float stepDown = (thermal >= 1) ? 0.10f : 0.08f;
+    bool highGpuLoad = false;
+    int neededSec = 3;
+    float floorCap = 0.45f;
+    float stepDown = 0.08f;
+    double coolRestoreGpuMs = 10.0;
+    double coolRestoreMinFps = 58.0;
+
+    switch (perfMode) {
+        case MARATHON_IOS_PERF_NORMAL:
+            // Temperature can rise freely — step down ONLY when GPU threatens 60.0 FPS!
+            highGpuLoad = validSample && (avgPlumeGpuMs > 14.5 || baseFps < 57.0);
+            neededSec = 2;
+            floorCap = 0.48f;
+            stepDown = 0.10f;
+            coolRestoreGpuMs = 10.5;
+            break;
+        case MARATHON_IOS_PERF_ECO:
+            // Ultra-cool priority — keep GPU under 10ms so phone stays cool with zero drops!
+            highGpuLoad = validSample && (avgPlumeGpuMs > 10.0 || baseFps < 58.0 || thermal >= 1);
+            neededSec = 2;
+            floorCap = 0.45f;
+            stepDown = 0.05f;
+            coolRestoreGpuMs = 7.0;
+            break;
+        case MARATHON_IOS_PERF_BOOST:
+            // 120 FPS FG2x — temperature can rise freely; protect 60 base -> 120 output aggressively!
+            highGpuLoad = validSample && (avgPlumeGpuMs > 13.5 || baseFps < 56.0);
+            neededSec = 2;
+            floorCap = 0.45f;
+            stepDown = 0.08f;
+            coolRestoreGpuMs = 9.5;
+            break;
+        case MARATHON_IOS_PERF_ULTRA:
+            // Native 120 FPS — temperature can rise freely; target 8.33ms budget to maximize real FPS!
+            highGpuLoad = validSample && (avgPlumeGpuMs > 8.5 || baseFps < 95.0);
+            neededSec = 3;
+            floorCap = 0.45f;
+            stepDown = 0.08f;
+            coolRestoreGpuMs = 6.2;
+            coolRestoreMinFps = 112.0;
+            break;
+        case MARATHON_IOS_PERF_ADVANCED:
+        default:
+            highGpuLoad = validSample &&
+                          ((thermal >= 1 && (avgPlumeGpuMs > 13.8 || baseFps < 55.0)) ||
+                           (thermal == 0 && avgPlumeGpuMs > 14.8));
+            neededSec = (thermal >= 1) ? 3 : 4;
+            floorCap = (thermal >= 1) ? 0.45f : 0.55f;
+            stepDown = 0.08f;
+            coolRestoreGpuMs = 10.5;
+            break;
+    }
 
     if (highGpuLoad && effectiveNow > floorCap + 0.005f) {
         g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
@@ -1665,10 +1729,10 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
             const float nextCap = std::max(floorCap, effectiveNow - stepDown);
             if (nextCap < curCap - 0.005f) {
                 g_thermalScaleCap.store(nextCap, std::memory_order_release);
-                char msg[192];
+                char msg[208];
                 std::snprintf(msg, sizeof(msg),
-                              "ThermalGuardian: proactive step-down %.2f -> %.2f (th=%d gpu=%.1fms baseFPS=%.1f) to keep 120 FPS cool",
-                              effectiveNow, nextCap, thermal, avgPlumeGpuMs, baseFps);
+                              "ThermalGuardian[m=%d]: proactive step-down %.2f -> %.2f (th=%d gpu=%.1fms baseFPS=%.1f)",
+                              perfMode, effectiveNow, nextCap, thermal, avgPlumeGpuMs, baseFps);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("THERMAL", msg);
             }
@@ -1678,9 +1742,11 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
 
     g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
 
-    // 3. Smooth 20-second cool hysteresis step-up only when plenty of GPU headroom (<10.5ms) & cool (th<=1)
+    // 3. Smooth 20-second cool hysteresis step-up only when plenty of GPU headroom exists
     const float targetCeil = std::min(userScale, hardCeil);
-    const bool hasCoolHeadroom = validSample && (thermal <= 1) && (avgPlumeGpuMs < 10.5) && (baseFps >= 58.0);
+    const bool allowStepUpThermal = (perfMode == MARATHON_IOS_PERF_ECO) ? (thermal == 0) : (thermal <= 2);
+    const bool hasCoolHeadroom = validSample && allowStepUpThermal &&
+                                 (avgPlumeGpuMs < coolRestoreGpuMs) && (baseFps >= coolRestoreMinFps);
     if (curCap < targetCeil - 0.005f && hasCoolHeadroom) {
         double coolSince = g_thermalCoolSinceSec.load(std::memory_order_relaxed);
         if (coolSince <= 0.0) {
@@ -1689,24 +1755,24 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
             g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
             const float nextCap = std::min(hardCeil, curCap + 0.08f);
             g_thermalScaleCap.store(nextCap, std::memory_order_release);
-            char msg[192];
+            char msg[208];
             std::snprintf(msg, sizeof(msg),
-                          "ThermalGuardian: cool headroom (th=%d gpu=%.1fms) -> stepping outputScale cap %.2f -> %.2f",
-                          thermal, avgPlumeGpuMs, curCap, nextCap);
+                          "ThermalGuardian[m=%d]: headroom restored (th=%d gpu=%.1fms) -> stepping outputScale cap %.2f -> %.2f",
+                          perfMode, thermal, avgPlumeGpuMs, curCap, nextCap);
             MarathonIOS_LogLine("THERMAL", msg);
             MarathonIOS_PerfLogEvent("THERMAL", msg);
         }
-    } else if (!validSample || avgPlumeGpuMs > 12.0 || thermal >= 2) {
+    } else if (!validSample || avgPlumeGpuMs > (coolRestoreGpuMs + 2.0) || thermal >= 3) {
         g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
     }
 }
 
 void MarathonIOS_SetOutputResolutionScale(float scale) {
-    const float clamped = std::clamp(scale, 0.75f, 1.00f);
+    const float clamped = std::clamp(scale, 0.45f, 1.00f);
     const float prev = g_outputResScale.exchange(clamped, std::memory_order_acq_rel);
     if (std::fabs(prev - clamped) > 0.005f) {
         g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
-        if (MarathonIOS_GetThermalState() == 0) {
+        if (MarathonIOS_GetThermalState() == 0 || !g_thermalScalingEnabled.load(std::memory_order_acquire)) {
             g_thermalScaleCap.store(1.00f, std::memory_order_release);
             g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
         }
@@ -1720,14 +1786,58 @@ void MarathonIOS_SetOutputResolutionScale(float scale) {
 float MarathonIOS_GetOutputResolutionScale(void) {
     const float userScale = g_outputResScale.load(std::memory_order_acquire);
     const float cap = g_thermalScaleCap.load(std::memory_order_acquire);
-    return std::clamp(std::min(userScale, cap), 0.50f, 1.00f);
+    return std::clamp(std::min(userScale, cap), 0.45f, 1.00f);
 }
 
 double MarathonIOS_GetEffectiveContentScale(double nativeScale) {
     if (nativeScale <= 0.0) nativeScale = 2.0;
     const double outScale = static_cast<double>(MarathonIOS_GetOutputResolutionScale());
-    const double eff = nativeScale * std::clamp(outScale, 0.50, 1.00);
+    const double eff = nativeScale * std::clamp(outScale, 0.45, 1.00);
     return std::clamp(eff, 1.0, nativeScale);
+}
+
+void MarathonIOS_SetPerformanceMode(int mode) {
+    if (mode < MARATHON_IOS_PERF_NORMAL || mode > MARATHON_IOS_PERF_ADVANCED) {
+        mode = MARATHON_IOS_PERF_NORMAL;
+    }
+    const int prev = g_perfMode.exchange(mode, std::memory_order_acq_rel);
+    // Reset adaptive thermal cap & AutoFG state cleanly whenever switching modes
+    g_thermalScaleCap.store(1.00f, std::memory_order_release);
+    g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
+    g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
+    g_fgAutoPaused.store(false, std::memory_order_release);
+    g_fgOverloadSec.store(0, std::memory_order_relaxed);
+    g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+    if (prev != mode) {
+        static const char* kModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "PerformanceMode=%s (%d)", kModeNames[mode], mode);
+        MarathonIOS_LogLine("METAL_INFO", buf);
+        MarathonIOS_PerfLogEvent("CONFIG", buf);
+    }
+}
+
+int MarathonIOS_GetPerformanceMode(void) {
+    return g_perfMode.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetThermalScalingEnabled(bool enabled) {
+    const bool prev = g_thermalScalingEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (!enabled) {
+        g_thermalScaleCap.store(1.00f, std::memory_order_release);
+        g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
+        g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
+    }
+    if (prev != enabled) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "ThermalScaling=%s", enabled ? "Auto" : "Off");
+        MarathonIOS_LogLine("METAL_INFO", buf);
+        MarathonIOS_PerfLogEvent("CONFIG", buf);
+    }
+}
+
+bool MarathonIOS_GetThermalScalingEnabled(void) {
+    return g_thermalScalingEnabled.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_IsMetalFXActive(void) {
@@ -1941,20 +2051,25 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     UpdateThermalResolutionGuardian(curThermal, now, avgPlumeGpuMs, baseFps);
 
     // Coordinated GPU-Headroom Auto-Pause & Auto-Resume for FrameGen:
-    // Priority 1: ThermalGuardian sheds output resolution first (0.75 -> 0.65 -> 0.55 -> 0.50) to keep 120 FPS alive!
-    // Priority 2: Pause FG2x ONLY on severe GPU saturation (>24ms / th>=3 for 3s) or sustained overload
-    // AFTER ThermalGuardian has already stepped down (effOutScale <= 0.60, >19ms for 4s).
-    // Auto-Resume reliably re-engages FG2x once GPU drops <15.8ms at >=54 baseFPS for 4s!
+    // Priority 1: ThermalGuardian sheds output resolution first (down to 0.45) to keep 120 FPS alive!
+    // Priority 2: In Boost mode (or Advanced with ThermalScaling Off), NEVER kill FG2x on moderate heat —
+    //             pause ONLY on Critical heat (th>=3) or catastrophic overload AFTER hitting floor (<=0.48, >22ms for 4s),
+    //             and auto-resume within 3s once GPU drops <16.2ms at >=52 baseFPS!
     const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
+    const int perfModeNow = g_perfMode.load(std::memory_order_acquire);
+    const bool manualNoThrottle = (perfModeNow == MARATHON_IOS_PERF_ADVANCED &&
+                                   !g_thermalScalingEnabled.load(std::memory_order_acquire));
     if (fgWantedNow != MARATHON_IOS_FG_OFF && !g_mfxSuspended.load(std::memory_order_acquire)) {
         const bool isAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire);
         const float effOutScale = MarathonIOS_GetOutputResolutionScale();
         if (!isAutoPaused) {
-            const bool severeOverload = (curThermal >= 3) || (baseFps > 5.0 && avgPlumeGpuMs > 24.0);
-            const bool postStepOverload = (effOutScale <= 0.605f) && (baseFps > 5.0) &&
-                                          (avgPlumeGpuMs > 19.0 || (baseFps < 48.0 && avgPlumeGpuMs > 16.5));
-            const int pauseThresholdSec = severeOverload ? 3 : 4;
-            if (severeOverload || postStepOverload) {
+            const bool criticalThermal = (curThermal >= 3);
+            const bool catastrophicOverload = !manualNoThrottle && (baseFps > 5.0) &&
+                ((perfModeNow == MARATHON_IOS_PERF_BOOST)
+                    ? (effOutScale <= 0.485f && avgPlumeGpuMs > 22.0)
+                    : (avgPlumeGpuMs > 24.0 || (effOutScale <= 0.555f && (avgPlumeGpuMs > 19.5 || (baseFps < 48.0 && avgPlumeGpuMs > 17.0)))));
+            const int pauseThresholdSec = criticalThermal ? 3 : 4;
+            if (criticalThermal || catastrophicOverload) {
                 const int sec = g_fgOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (sec >= pauseThresholdSec) {
                     g_fgOverloadSec.store(0, std::memory_order_relaxed);
@@ -1969,8 +2084,8 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                     MarathonIOS_NotifyFrameGenChanged();
                     char msg[208];
                     std::snprintf(msg, sizeof(msg),
-                                  "GPU overloaded (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> auto-pausing FG2x to protect 60 FPS",
-                                  avgPlumeGpuMs, baseFps, curThermal, effOutScale);
+                                  "GPU overloaded[m=%d] (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> auto-pausing FG2x to protect 60 FPS",
+                                  perfModeNow, avgPlumeGpuMs, baseFps, curThermal, effOutScale);
                     MarathonIOS_LogLine("THERMAL", msg);
                     MarathonIOS_PerfLogEvent("AUTOFG", msg);
                 }
@@ -1978,10 +2093,10 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                 g_fgOverloadSec.store(0, std::memory_order_relaxed);
             }
         } else {
-            const bool hasHeadroom = (curThermal < 3) && (avgPlumeGpuMs > 0.1 && avgPlumeGpuMs < 15.8) && (baseFps >= 54.0);
+            const bool hasHeadroom = (curThermal < 3) && (avgPlumeGpuMs > 0.1 && avgPlumeGpuMs < 16.2) && (baseFps >= 52.0);
             if (hasHeadroom) {
                 const int sec = g_fgHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (sec >= 4) {
+                if (sec >= 3) {
                     g_fgHeadroomSec.store(0, std::memory_order_relaxed);
                     g_fgOverloadSec.store(0, std::memory_order_relaxed);
                     g_fgAutoPaused.store(false, std::memory_order_release);
@@ -1994,8 +2109,8 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                     MarathonIOS_NotifyFrameGenChanged();
                     char msg[208];
                     std::snprintf(msg, sizeof(msg),
-                                  "GPU headroom restored (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> resuming FG2x",
-                                  avgPlumeGpuMs, baseFps, curThermal, effOutScale);
+                                  "GPU headroom restored[m=%d] (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> resuming FG2x",
+                                  perfModeNow, avgPlumeGpuMs, baseFps, curThermal, effOutScale);
                     MarathonIOS_LogLine("THERMAL", msg);
                     MarathonIOS_PerfLogEvent("AUTOFG", msg);
                 }
@@ -2005,10 +2120,12 @@ void MarathonIOS_PerfLogTick1Hz(void) {
         }
     }
 
-    char line[512];
+    static const char* kPerfTags[5] = { "Norm", "Eco", "Boost", "Ultra", "Adv" };
+    char line[544];
     std::snprintf(line, sizeof(line),
-                  "baseFPS=%5.1f outFPS=%5.1f(plume=%u/pacer=%u) | cfgFPS=%d tgtBase=%d vsync=%d mode=%s up=%d fg=%d | vsyncHz=%5.1f th=%d lpm=%d | res:swap=%ux%u vp=%ux%u int=%ux%u sc=%ux%u drw=%ux%u sc=%.2f out=%.2f res=%.2f | cpu=%.1fms(pace=%.1f acq=%.1f wf=%.1f enc=%.1f) gpu=plume:%.1f/pacer:%.1fms | pacer:sub=%u ok=%u ovw=%u early=%u nilL=%u nilD=%u szM=%u nilCb=%u errCb=%u nextDrw=%.1f/%.1fms",
+                  "baseFPS=%5.1f outFPS=%5.1f(plume=%u/pacer=%u) | perf=%s cfgFPS=%d tgtBase=%d vsync=%d mode=%s up=%d fg=%d | vsyncHz=%5.1f th=%d lpm=%d | res:swap=%ux%u vp=%ux%u int=%ux%u sc=%ux%u drw=%ux%u sc=%.2f out=%.2f res=%.2f | cpu=%.1fms(pace=%.1f acq=%.1f wf=%.1f enc=%.1f) gpu=plume:%.1f/pacer:%.1fms | pacer:sub=%u ok=%u ovw=%u early=%u nilL=%u nilD=%u szM=%u nilCb=%u errCb=%u nextDrw=%.1f/%.1fms",
                   baseFps, outFps, plumeP, pacerP,
+                  kPerfTags[(perfModeNow >= 0 && perfModeNow <= 4) ? perfModeNow : 0],
                   g_perf.cfgFps.load(std::memory_order_relaxed),
                   g_perf.targetBaseFps.load(std::memory_order_relaxed),
                   g_perf.vsync.load(std::memory_order_relaxed),

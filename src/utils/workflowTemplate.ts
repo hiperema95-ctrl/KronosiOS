@@ -1484,7 +1484,7 @@ if imu_c.exists():
         imu_c.write_text(isrc, encoding="utf-8")
         print("Patched ui/imgui_utils.cpp: disabled mouse icons in iOS installer, keyboard icons only on real keyboard input.")
 
-# 5h. ui/options_menu.cpp: abilita selettore framerate 30 / 40 / 60 / 120 FPS + MetalFX Upscaling + Frame Generation + Output Scale nella scheda Video su iOS
+# 5h. ui/options_menu.cpp: Modalità prestazioni (Normale / Eco / Boost / Ultra / Avanzate) + opzioni esperto dinamiche su iOS
 if opt_c.exists():
     osrc = opt_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_FPS_SELECTOR" not in osrc:
@@ -1499,7 +1499,7 @@ if opt_c.exists():
             '#endif',
             1
         )
-        old_vid_top = '''        case OptionsMenuCategory::Video:
+        old_vid_case = '''        case OptionsMenuCategory::Video:
         {
             DrawOption(rowCount++, &Config::WindowSize, !Config::Fullscreen,
                 &Localise("Options_Desc_NotAvailableFullscreen"),
@@ -1514,48 +1514,88 @@ if opt_c.exists():
 
             DrawOption(rowCount++, &Config::Monitor, canChangeMonitor, monitorReason, 0, 0, displayCount - 1, false);
             DrawOption(rowCount++, &Config::AspectRatio, true);
-            DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.25f, 1.0f, 2.0f);
-            DrawOption(rowCount++, &Config::Fullscreen, true);'''
-        new_vid_top = '''        case OptionsMenuCategory::Video:
-        {
-#if !defined(MARATHON_IOS_PORT)
-            DrawOption(rowCount++, &Config::WindowSize, !Config::Fullscreen,
-                &Localise("Options_Desc_NotAvailableFullscreen"),
-                0, 0, (int)GameWindow::s_windowModes.size() - 1, false);
-
-            auto displayCount = GameWindow::GetDisplayCount();
-            auto canChangeMonitor = Config::Fullscreen && displayCount > 1;
-            auto monitorReason = &Localise("Options_Desc_NotAvailableWindowed");
-
-            if (Config::Fullscreen && displayCount <= 1)
-                monitorReason = &Localise("Options_Desc_NotAvailableHardware");
-
-            DrawOption(rowCount++, &Config::Monitor, canChangeMonitor, monitorReason, 0, 0, displayCount - 1, false);
-#endif
-            DrawOption(rowCount++, &Config::AspectRatio, true);
-#if defined(MARATHON_IOS_PORT)
-            DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.50f, 0.85f, 1.00f);
-#else
             DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.25f, 1.0f, 2.0f);
             DrawOption(rowCount++, &Config::Fullscreen, true);
-#endif'''
-        assert old_vid_top in osrc, "Failed to locate Video top DrawOption rows in ui/options_menu.cpp"
-        osrc = osrc.replace(old_vid_top, new_vid_top, 1)
+            DrawOption(rowCount++, &Config::VSync, true);
+            // TODO DrawOption(rowCount++, &Config::FPS, true, nullptr, FPS_MIN, 120, FPS_MAX);
+            DrawOption(rowCount++, &Config::Brightness, true);
+            DrawOption(rowCount++, &Config::AntiAliasing, Config::AntiAliasing.InaccessibleValues.size() != 3, &Localise("Options_Desc_NotAvailableHardware"));
+            DrawOption(rowCount++, &Config::TransparencyAntiAliasing, Config::AntiAliasing != EAntiAliasing::Off, &Localise("Options_Desc_NotAvailableMSAA"));
+            DrawOption(rowCount++, &Config::ShadowResolution, true);
+            DrawOption(rowCount++, &Config::ReflectionResolution, true);
+            DrawOption(rowCount++, &Config::RadialBlur, true);
+            DrawOption(rowCount++, &Config::CutsceneAspectRatio, true);
+            DrawOption(rowCount++, &Config::UIAlignmentMode, true);
 
-        old_fps_row = "            // TODO DrawOption(rowCount++, &Config::FPS, true, nullptr, FPS_MIN, 120, FPS_MAX);"
-        new_fps_row = (
+            break;
+        }'''
+        new_vid_case = '''        case OptionsMenuCategory::Video:
+        {
+#if defined(MARATHON_IOS_PORT)
+            DrawOption(rowCount++, &Config::PerformanceMode, true);
+            DrawOption(rowCount++, &Config::ShowFPS, true);
+            if (Config::PerformanceMode == EPerformanceMode::Advanced)
+            {
+                DrawOption(rowCount++, &Config::FPS, true, nullptr, 60, 60, 120, false);
+                DrawOption(rowCount++, &Config::MetalFXUpscaling, true);
+                DrawOption(rowCount++, &Config::FrameGeneration, true);
+                DrawOption(rowCount++, &Config::OutputResolutionScale, true);
+                DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.50f, 0.85f, 1.00f);
+                DrawOption(rowCount++, &Config::ThermalScaling, true);
+                DrawOption(rowCount++, &Config::VSync, true);
+                DrawOption(rowCount++, &Config::AntiAliasing, Config::AntiAliasing.InaccessibleValues.size() != 3, &Localise("Options_Desc_NotAvailableHardware"));
+                DrawOption(rowCount++, &Config::TransparencyAntiAliasing, Config::AntiAliasing != EAntiAliasing::Off, &Localise("Options_Desc_NotAvailableMSAA"));
+                DrawOption(rowCount++, &Config::ShadowResolution, true);
+                DrawOption(rowCount++, &Config::ReflectionResolution, true);
+                DrawOption(rowCount++, &Config::RadialBlur, true);
+            }
+            DrawOption(rowCount++, &Config::Brightness, true);
+            DrawOption(rowCount++, &Config::AspectRatio, true);
+            DrawOption(rowCount++, &Config::CutsceneAspectRatio, true);
+            DrawOption(rowCount++, &Config::UIAlignmentMode, true);
+#else
+            DrawOption(rowCount++, &Config::WindowSize, !Config::Fullscreen,
+                &Localise("Options_Desc_NotAvailableFullscreen"),
+                0, 0, (int)GameWindow::s_windowModes.size() - 1, false);
+
+            auto displayCount = GameWindow::GetDisplayCount();
+            auto canChangeMonitor = Config::Fullscreen && displayCount > 1;
+            auto monitorReason = &Localise("Options_Desc_NotAvailableWindowed");
+
+            if (Config::Fullscreen && displayCount <= 1)
+                monitorReason = &Localise("Options_Desc_NotAvailableHardware");
+
+            DrawOption(rowCount++, &Config::Monitor, canChangeMonitor, monitorReason, 0, 0, displayCount - 1, false);
+            DrawOption(rowCount++, &Config::AspectRatio, true);
+            DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.25f, 1.0f, 2.0f);
+            DrawOption(rowCount++, &Config::Fullscreen, true);
+            DrawOption(rowCount++, &Config::VSync, true);
+            // TODO DrawOption(rowCount++, &Config::FPS, true, nullptr, FPS_MIN, 120, FPS_MAX);
+            DrawOption(rowCount++, &Config::Brightness, true);
+            DrawOption(rowCount++, &Config::AntiAliasing, Config::AntiAliasing.InaccessibleValues.size() != 3, &Localise("Options_Desc_NotAvailableHardware"));
+            DrawOption(rowCount++, &Config::TransparencyAntiAliasing, Config::AntiAliasing != EAntiAliasing::Off, &Localise("Options_Desc_NotAvailableMSAA"));
+            DrawOption(rowCount++, &Config::ShadowResolution, true);
+            DrawOption(rowCount++, &Config::ReflectionResolution, true);
+            DrawOption(rowCount++, &Config::RadialBlur, true);
+            DrawOption(rowCount++, &Config::CutsceneAspectRatio, true);
+            DrawOption(rowCount++, &Config::UIAlignmentMode, true);
+#endif
+
+            break;
+        }'''
+        assert old_vid_case in osrc, "Failed to locate Video case DrawOption block in ui/options_menu.cpp"
+        osrc = osrc.replace(old_vid_case, new_vid_case, 1)
+
+        old_opt_count = "    g_optionCount = rowCount;"
+        new_opt_count = (
+            "    g_optionCount = rowCount;\\n"
             "#if defined(MARATHON_IOS_PORT)\\n"
-            "            DrawOption(rowCount++, &Config::FPS, true, nullptr, 60, 60, 120, false);\\n"
-            "            DrawOption(rowCount++, &Config::ShowFPS, true);\\n"
-            "            DrawOption(rowCount++, &Config::MetalFXUpscaling, true);\\n"
-            "            DrawOption(rowCount++, &Config::FrameGeneration, true);\\n"
-            "            DrawOption(rowCount++, &Config::OutputResolutionScale, true);\\n"
-            "#else\\n"
-            "            // TODO DrawOption(rowCount++, &Config::FPS, true, nullptr, FPS_MIN, 120, FPS_MAX);\\n"
+            "    if (g_optionCount > 0 && g_optionIndex >= g_optionCount)\\n"
+            "        g_optionIndex = g_optionCount - 1;\\n"
             "#endif"
         )
-        assert old_fps_row in osrc, "Failed to locate commented FPS DrawOption in ui/options_menu.cpp"
-        osrc = osrc.replace(old_fps_row, new_fps_row, 1)
+        assert old_opt_count in osrc, "Failed to locate g_optionCount assignment in ui/options_menu.cpp"
+        osrc = osrc.replace(old_opt_count, new_opt_count, 1)
 
         old_int_step = '''                        if constexpr (std::is_integral_v<T>)
                         {
@@ -1622,12 +1662,12 @@ if opt_c.exists():
         assert old_int_text in osrc, "Failed to locate Monitor/int32 valueText block in ui/options_menu.cpp"
         osrc = osrc.replace(old_int_text, new_int_text, 1)
         opt_c.write_text(osrc, encoding="utf-8")
-        print("Patched ui/options_menu.cpp: enabled 30/40/60/120 FPS + ShowFPS + MetalFX Upscaling + Frame Generation + Output Scale in Video Options.")
+        print("Patched ui/options_menu.cpp: clean PerformanceMode (Normal/Eco/Boost/Ultra/Advanced) + dynamic expert Video Options.")
 
-# 5i. user/config.h: aggiungi enum EMetalFXUpscaling, EFrameGeneration ed EOutputResolutionScale
+# 5i. user/config.h: aggiungi enum EPerformanceMode, EMetalFXUpscaling, EFrameGeneration ed EOutputResolutionScale
 if cfg_h.exists():
     chsrc = cfg_h.read_text(encoding="utf-8")
-    if "enum class EMetalFXUpscaling" not in chsrc:
+    if "enum class EPerformanceMode" not in chsrc:
         old_ui_enum = '''enum class EUIAlignmentMode : uint32_t
 {
     Edge,
@@ -1637,6 +1677,15 @@ if cfg_h.exists():
 {
     Edge,
     Centre
+};
+
+enum class EPerformanceMode : uint32_t
+{
+    Normal,
+    Eco,
+    Boost,
+    Ultra,
+    Advanced
 };
 
 enum class EMetalFXUpscaling : uint32_t
@@ -1654,6 +1703,8 @@ enum class EFrameGeneration : uint32_t
 
 enum class EOutputResolutionScale : uint32_t
 {
+    Scale50,
+    Scale60,
     Scale75,
     Scale85,
     Scale100
@@ -1661,30 +1712,116 @@ enum class EOutputResolutionScale : uint32_t
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
         chsrc = chsrc.replace(old_ui_enum, new_ui_enum, 1)
         cfg_h.write_text(chsrc, encoding="utf-8")
-        print("Patched user/config.h: added EMetalFXUpscaling, EFrameGeneration and EOutputResolutionScale enums.")
+        print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration and 5-step EOutputResolutionScale enums.")
 
-# 5j. user/config_def.h: promuovi Config::ShowFPS a CONFIG_DEFINE_LOCALISED + aggiungi MetalFXUpscaling, FrameGeneration & OutputResolutionScale
+# 5j. user/config_def.h: promuovi Config::ShowFPS + aggiungi PerformanceMode, ThermalScaling, MetalFXUpscaling, FrameGeneration & OutputResolutionScale
 if cfg_def_h.exists():
     dsrc = cfg_def_h.read_text(encoding="utf-8")
     old_showfps_def = 'CONFIG_DEFINE("Video", bool, ShowFPS, false, false);'
     new_showfps_def = (
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EPerformanceMode, PerformanceMode, EPerformanceMode::Normal, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ShowFPS, false, false);\\n'
-        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EMetalFXUpscaling, MetalFXUpscaling, EMetalFXUpscaling::Off, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("Video", bool, ThermalScaling, true, false);\\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EMetalFXUpscaling, MetalFXUpscaling, EMetalFXUpscaling::Spatial, false);\\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EFrameGeneration, FrameGeneration, EFrameGeneration::Off, false);\\n'
-        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EOutputResolutionScale, OutputResolutionScale, EOutputResolutionScale::Scale100, false);'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EOutputResolutionScale, OutputResolutionScale, EOutputResolutionScale::Scale75, false);'
     )
-    if "MetalFXUpscaling" not in dsrc:
+    if "PerformanceMode" not in dsrc:
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
         dsrc = dsrc.replace(old_showfps_def, new_showfps_def, 1)
         cfg_def_h.write_text(dsrc, encoding="utf-8")
-        print("Patched user/config_def.h: promoted ShowFPS + added MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
+        print("Patched user/config_def.h: added PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
 
-# 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
+# 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
 if cfg_loc_c.exists():
     clsrc = cfg_loc_c.read_text(encoding="utf-8")
-    if "CONFIG_DEFINE_LOCALE(MetalFXUpscaling)" not in clsrc:
+    if "CONFIG_DEFINE_LOCALE(PerformanceMode)" not in clsrc:
         anchor_brightness = "CONFIG_DEFINE_LOCALE(Brightness)"
-        showfps_locale = '''CONFIG_DEFINE_LOCALE(ShowFPS)
+        showfps_locale = '''CONFIG_DEFINE_LOCALE(PerformanceMode)
+{
+    { ELanguage::English,  { "Performance Mode", "Normal: real 60 FPS | Eco: ultra-cool 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Advanced: manual expert settings." } },
+    { ELanguage::Japanese, { "パフォーマンスモード", "標準: 実60FPS | エコ: 省発熱60FPS | ブースト: 120FPS (フレーム生成) | ウルトラ: ネイティブ120FPS | 詳細: 手動設定" } },
+    { ELanguage::German,   { "Leistungsmodus", "Normal: echte 60 FPS | Eco: kühle 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Erweitert: Experten-Einstellungen." } },
+    { ELanguage::French,   { "Mode performance", "Normal : 60 IPS réels | Éco : 60 IPS frais | Boost : 120 IPS (FrameGen) | Ultra : 120 IPS natifs | Avancé : réglages experts." } },
+    { ELanguage::Spanish,  { "Modo de rendimiento", "Normal: 60 FPS reales | Eco: 60 FPS fríos | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS nativos | Avanzado: ajustes manuales." } },
+    { ELanguage::Italian,  { "Modalità prestazioni", "Normale: 60 FPS reali | Eco: 60 FPS freschi | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS reali | Avanzate: controlli manuali esperti." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
+{
+    {
+        ELanguage::English,
+        {
+            { EPerformanceMode::Normal,   { "Normal (60 FPS)", "Real 60 FPS with balanced crispness. Temperature may rise while holding a locked 60 FPS." } },
+            { EPerformanceMode::Eco,      { "Eco (Cool 60 FPS)", "Aggressive MetalFX scaling to keep the smartphone cool with zero frame drops at 60 FPS." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS powered by MetalFX scaling and 2x Frame Generation. Prioritizes locked 120 FPS." } },
+            { EPerformanceMode::Ultra,    { "Ultra (Native 120)", "True native 120 FPS without Frame Generation. Temperature may rise to hold maximum real FPS." } },
+            { EPerformanceMode::Advanced, { "Advanced (Manual)", "Unlocks all expert FPS, MetalFX, Frame Generation, resolution, and graphics controls." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EPerformanceMode::Normal,   { "標準 (60 FPS)", "実60FPSを安定維持するバランス設定です" } },
+            { EPerformanceMode::Eco,      { "エコ (省発熱 60 FPS)", "MetalFXスケーリングで発熱とフレーム落ちを抑えて60FPSを維持します" } },
+            { EPerformanceMode::Boost,    { "ブースト (120 FPS FG)", "スケーリングと2倍フレーム生成で120FPSを維持します" } },
+            { EPerformanceMode::Ultra,    { "ウルトラ (実120 FPS)", "フレーム生成なしのネイティブ120FPSモードです" } },
+            { EPerformanceMode::Advanced, { "詳細設定 (手動)", "FPS・MetalFX・フレーム生成・解像度などの上級設定を解放します" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EPerformanceMode::Normal,   { "Normal (60 FPS)", "Echte 60 FPS mit ausgewogener Grafik. Hält 60 FPS stabil auch bei Erwärmung." } },
+            { EPerformanceMode::Eco,      { "Eco (Kühl 60 FPS)", "Starkes MetalFX-Scaling für kühles Gerät und stabile 60 FPS ohne Einbrüche." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS mit MetalFX-Scaling und 2x Frame Generation." } },
+            { EPerformanceMode::Ultra,    { "Ultra (Nativ 120)", "Echte native 120 FPS ohne Frame Generation." } },
+            { EPerformanceMode::Advanced, { "Erweitert (Manuell)", "Schaltet alle Experten-Optionen für FPS, Scaling und Grafik frei." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EPerformanceMode::Normal,   { "Normal (60 IPS)", "60 IPS réels équilibrés. Maintient 60 IPS constants même si l'appareil chauffe." } },
+            { EPerformanceMode::Eco,      { "Éco (Frais 60 IPS)", "Scaling MetalFX agressif pour garder le téléphone frais sans chutes d'IPS." } },
+            { EPerformanceMode::Boost,    { "Boost (120 IPS FG)", "120 IPS via scaling MetalFX et Frame Generation 2x." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 natifs)", "120 IPS réels natifs sans Frame Generation." } },
+            { EPerformanceMode::Advanced, { "Avancé (Manuel)", "Débloque tous les réglages experts FPS, MetalFX et graphiques." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EPerformanceMode::Normal,   { "Normal (60 FPS)", "60 FPS reales equilibrados. Mantiene 60 FPS firmes incluso si sube la temperatura." } },
+            { EPerformanceMode::Eco,      { "Eco (Frío 60 FPS)", "Escalado MetalFX agresivo para mantener el teléfono frío a 60 FPS sin caídas." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS usando escalado MetalFX y Frame Generation 2x." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 nativos)", "120 FPS reales nativos sin Frame Generation." } },
+            { EPerformanceMode::Advanced, { "Avanzado (Manual)", "Desbloquea todos los ajustes expertos de FPS, MetalFX y gráficos." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EPerformanceMode::Normal,   { "Normale (60 FPS)", "60 FPS reali e bilanciati. La temperatura può salire mantenendo i 60 FPS stabili." } },
+            { EPerformanceMode::Eco,      { "Eco (60 FPS freschi)", "Scaling MetalFX spinto per tenere lo smartphone fresco a 60 FPS senza cali di frame." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS tramite Frame Generation 2x e scaling. Priorità ai 120 FPS stabili." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 FPS reali)", "120 FPS reali nativi senza Frame Generation. Massime prestazioni pure." } },
+            { EPerformanceMode::Advanced, { "Avanzate (Manuale)", "Sblocca tutti i parametri esperti per FPS, FrameGen, scaling e grafica." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(ThermalScaling)
+{
+    { ELanguage::English,  { "Dynamic Thermal Scaling", "Automatically scales output resolution under heavy GPU load to hold target FPS; turn Off in Advanced mode to lock manual resolution." } },
+    { ELanguage::Japanese, { "動的サーマルスケーリング", "GPU高負荷時に出力解像度を自動調整して目標FPSを維持します。オフにすると手動解像度に固定します" } },
+    { ELanguage::German,   { "Dynamisches Thermal-Scaling", "Passt die Ausgabeauflösung bei hoher GPU-Last automatisch an, um die Ziel-FPS zu halten." } },
+    { ELanguage::French,   { "Scaling thermique dynamique", "Ajuste automatiquement la résolution sous forte charge GPU pour maintenir les IPS cibles." } },
+    { ELanguage::Spanish,  { "Escalado térmico dinámico", "Ajusta automáticamente la resolución bajo alta carga GPU para mantener los FPS objetivo." } },
+    { ELanguage::Italian,  { "Protezione termica", "Scala dinamicamente la risoluzione sotto carico GPU per mantenere gli FPS stabili; disattiva per bloccare la risoluzione manuale." } }
+};
+
+CONFIG_DEFINE_LOCALE(ShowFPS)
 {
     { ELanguage::English,  { "Show FPS", "Display a real-time frame rate counter in the top-left corner of the screen." } },
     { ELanguage::Japanese, { "FPS表示", "画面の左上に現在のフレームレートを表示します" } },
@@ -1758,12 +1895,12 @@ CONFIG_DEFINE_ENUM_LOCALE(EMetalFXUpscaling)
 
 CONFIG_DEFINE_LOCALE(FrameGeneration)
 {
-    { ELanguage::English,  { "MetalFX Frame Gen", "Native Apple MetalFX Frame Interpolation (2x). Doubles base FPS (e.g. 60->120) with clean HUD compositing; auto-disables if unsupported." } },
-    { ELanguage::Japanese, { "MetalFXフレーム生成", "Apple MetalFXフレーム補間 (2x) で60->120 FPSを実現します。非対応環境では自動で無効になります" } },
-    { ELanguage::German,   { "MetalFX Frame Gen", "Native Apple MetalFX Frame Interpolation (2x) für 60->120 FPS mit sauberem HUD; bei fehlender Unterstützung automatisch aus." } },
-    { ELanguage::French,   { "MetalFX Frame Gen", "Interpolation native Apple MetalFX (2x) doublant les IPS (60->120) avec HUD propre; désactivation auto si non supporté." } },
-    { ELanguage::Spanish,  { "MetalFX Frame Gen", "Interpolación nativa Apple MetalFX (2x) que duplica FPS (60->120) con HUD limpio; se desactiva si no es compatible." } },
-    { ELanguage::Italian,  { "MetalFX Frame Gen", "Interpolazione nativa Apple MetalFX (2x): raddoppia gli FPS base (60->120) con HUD pulito; fallback automatico se non supportata." } }
+    { ELanguage::English,  { "MetalFX Frame Gen", "Native Apple MetalFX Frame Interpolation (2x). Doubles base FPS (60->120) with clean HUD compositing." } },
+    { ELanguage::Japanese, { "MetalFXフレーム生成", "Apple MetalFXフレーム補間 (2x) で60->120 FPSを実現します" } },
+    { ELanguage::German,   { "MetalFX Frame Gen", "Native Apple MetalFX Frame Interpolation (2x) für 60->120 FPS mit sauberem HUD." } },
+    { ELanguage::French,   { "MetalFX Frame Gen", "Interpolation native Apple MetalFX (2x) doublant les IPS (60->120) avec HUD propre." } },
+    { ELanguage::Spanish,  { "MetalFX Frame Gen", "Interpolación nativa Apple MetalFX (2x) que duplica FPS (60->120) con HUD limpio." } },
+    { ELanguage::Italian,  { "MetalFX Frame Gen", "Interpolazione nativa Apple MetalFX (2x): raddoppia gli FPS base (60->120) con HUD pulito." } }
 };
 
 CONFIG_DEFINE_ENUM_LOCALE(EFrameGeneration)
@@ -1814,12 +1951,12 @@ CONFIG_DEFINE_ENUM_LOCALE(EFrameGeneration)
 
 CONFIG_DEFINE_LOCALE(OutputResolutionScale)
 {
-    { ELanguage::English,  { "Output Scale", "Adjusts display output resolution (75%-100% of native Retina) to give the GPU extra thermal headroom at 120Hz." } },
-    { ELanguage::Japanese, { "出力解像度スケール", "ディスプレイ出力解像度をネイティブの75%〜100%で調整し、120Hz時の発熱を抑えます" } },
-    { ELanguage::German,   { "Ausgabe-Skalierung", "Passt die Ausgabeauflösung (75%-100% nativ) für mehr thermische Reserve bei 120Hz an." } },
-    { ELanguage::French,   { "Échelle de sortie", "Ajuste la résolution de sortie (75%-100% native) pour garder une marge thermique à 120Hz." } },
-    { ELanguage::Spanish,  { "Escala de salida", "Ajusta la resolución de salida (75%-100% nativa) para mantener margen térmico a 120Hz." } },
-    { ELanguage::Italian,  { "Scala Output", "Regola la risoluzione di output (75%-100% della nativa Retina) per avere più margine termico a 120Hz." } }
+    { ELanguage::English,  { "Output Scale", "Adjusts display output resolution (50%-100% of native Retina) to balance sharpness, heat, and 120Hz headroom." } },
+    { ELanguage::Japanese, { "出力解像度スケール", "ディスプレイ出力解像度をネイティブの50%〜100%で調整し、発熱と120Hz性能を調整します" } },
+    { ELanguage::German,   { "Ausgabe-Skalierung", "Passt die Ausgabeauflösung (50%-100% nativ) für Schärfe, Temperatur und 120Hz-Reserve an." } },
+    { ELanguage::French,   { "Échelle de sortie", "Ajuste la résolution de sortie (50%-100% native) pour équilibrer netteté, chaleur et 120Hz." } },
+    { ELanguage::Spanish,  { "Escala de salida", "Ajusta la resolución de salida (50%-100% nativa) para equilibrar nitidez, temperatura y 120Hz." } },
+    { ELanguage::Italian,  { "Scala Output", "Regola la risoluzione di output (50%-100% Retina nativa) per bilanciare nitidezza, calore e 120Hz." } }
 };
 
 CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
@@ -1827,6 +1964,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     {
         ELanguage::English,
         {
+            { EOutputResolutionScale::Scale50,  { "50% (Eco)", "" } },
+            { EOutputResolutionScale::Scale60,  { "60% (Boost)", "" } },
             { EOutputResolutionScale::Scale75,  { "75% (Cool)", "" } },
             { EOutputResolutionScale::Scale85,  { "85% (Balanced)", "" } },
             { EOutputResolutionScale::Scale100, { "100% (Native)", "" } }
@@ -1835,6 +1974,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     {
         ELanguage::Japanese,
         {
+            { EOutputResolutionScale::Scale50,  { "50% (エコ)", "" } },
+            { EOutputResolutionScale::Scale60,  { "60% (ブースト)", "" } },
             { EOutputResolutionScale::Scale75,  { "75% (省発熱)", "" } },
             { EOutputResolutionScale::Scale85,  { "85% (バランス)", "" } },
             { EOutputResolutionScale::Scale100, { "100% (ネイティブ)", "" } }
@@ -1843,6 +1984,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     {
         ELanguage::German,
         {
+            { EOutputResolutionScale::Scale50,  { "50% (Eco)", "" } },
+            { EOutputResolutionScale::Scale60,  { "60% (Boost)", "" } },
             { EOutputResolutionScale::Scale75,  { "75% (Kühl)", "" } },
             { EOutputResolutionScale::Scale85,  { "85% (Ausgewogen)", "" } },
             { EOutputResolutionScale::Scale100, { "100% (Nativ)", "" } }
@@ -1851,6 +1994,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     {
         ELanguage::French,
         {
+            { EOutputResolutionScale::Scale50,  { "50% (Éco)", "" } },
+            { EOutputResolutionScale::Scale60,  { "60% (Boost)", "" } },
             { EOutputResolutionScale::Scale75,  { "75% (Frais)", "" } },
             { EOutputResolutionScale::Scale85,  { "85% (Équilibré)", "" } },
             { EOutputResolutionScale::Scale100, { "100% (Natif)", "" } }
@@ -1859,6 +2004,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     {
         ELanguage::Spanish,
         {
+            { EOutputResolutionScale::Scale50,  { "50% (Eco)", "" } },
+            { EOutputResolutionScale::Scale60,  { "60% (Boost)", "" } },
             { EOutputResolutionScale::Scale75,  { "75% (Frío)", "" } },
             { EOutputResolutionScale::Scale85,  { "85% (Equilibrado)", "" } },
             { EOutputResolutionScale::Scale100, { "100% (Nativo)", "" } }
@@ -1867,6 +2014,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     {
         ELanguage::Italian,
         {
+            { EOutputResolutionScale::Scale50,  { "50% (Eco)", "" } },
+            { EOutputResolutionScale::Scale60,  { "60% (Boost)", "" } },
             { EOutputResolutionScale::Scale75,  { "75% (Fresco)", "" } },
             { EOutputResolutionScale::Scale85,  { "85% (Bilanciato)", "" } },
             { EOutputResolutionScale::Scale100, { "100% (Nativa)", "" } }
@@ -1878,7 +2027,7 @@ CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
-        print("Patched locale/config_locale.cpp: added 6-language ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale localization.")
+        print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & 5-step OutputResolutionScale.")
 PY_WIZ
 
 echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
@@ -1933,13 +2082,17 @@ if cfg_p.exists():
             '{\\n'
             '    switch (s)\\n'
             '    {\\n'
-            '        case EOutputResolutionScale::Scale75: return 0.75f;\\n'
-            '        case EOutputResolutionScale::Scale85: return 0.85f;\\n'
+            '        case EOutputResolutionScale::Scale50:  return 0.50f;\\n'
+            '        case EOutputResolutionScale::Scale60:  return 0.60f;\\n'
+            '        case EOutputResolutionScale::Scale75:  return 0.75f;\\n'
+            '        case EOutputResolutionScale::Scale85:  return 0.85f;\\n'
             '        case EOutputResolutionScale::Scale100: default: return 1.00f;\\n'
             '    }\\n'
             '}\\n'
             'static void SyncIOSMetalFXFromConfig()\\n'
             '{\\n'
+            '    MarathonIOS_SetPerformanceMode(static_cast<int>(Config::PerformanceMode.Value));\\n'
+            '    MarathonIOS_SetThermalScalingEnabled(Config::ThermalScaling.Value);\\n'
             '    MarathonIOS_SetUpscaleMode(static_cast<int>(Config::MetalFXUpscaling.Value));\\n'
             '    MarathonIOS_SetRenderScale(Config::ResolutionScale.Value);\\n'
             '    MarathonIOS_SetFrameGenMode(static_cast<int>(Config::FrameGeneration.Value));\\n'
@@ -1948,42 +2101,93 @@ if cfg_p.exists():
             '    MarathonIOS_SetTargetFPS(Config::FPS.Value);\\n'
             '    MarathonIOS_NotifyFrameGenChanged();\\n'
             '}\\n'
-            'static void ApplyIOSHardwareDefaults(bool applyValues)\\n'
+            'static void ApplyIOSPerformanceModePreset(EPerformanceMode mode, bool applyValues)\\n'
             '{\\n'
+            '    if (mode == EPerformanceMode::Advanced) return;\\n'
             '    MarathonIOSHardwareProfile prof{};\\n'
             '    MarathonIOS_GetHardwareProfile(&prof);\\n'
-            '    auto setDef = [applyValues](auto& def, auto val) {\\n'
+            '    auto setVal = [applyValues](auto& def, auto val) {\\n'
             '        def.DefaultValue = val;\\n'
             '        if (applyValues) def.Value = val;\\n'
             '    };\\n'
-            '    setDef(Config::FPS, static_cast<int32_t>(prof.recommendedFps));\\n'
-            '    setDef(Config::VSync, true);\\n'
-            '    setDef(Config::TripleBuffering, ETripleBuffering::On);\\n'
-            '    setDef(Config::ResolutionScale, prof.recommendedResScale);\\n'
-            '    setDef(Config::AntiAliasing, prof.recommendedAA == 1 ? EAntiAliasing::MSAA2x : EAntiAliasing::Off);\\n'
-            '    setDef(Config::TransparencyAntiAliasing, false);\\n'
-            '    setDef(Config::ShadowResolution, prof.recommendedShadowRes == 0 ? EShadowResolution::x512 : EShadowResolution::x1024);\\n'
-            '    setDef(Config::ReflectionResolution, prof.recommendedReflection == 0 ? EReflectionResolution::Eighth : EReflectionResolution::Quarter);\\n'
-            '    setDef(Config::RadialBlur, prof.recommendedRadialBlur == 0 ? ERadialBlur::Off : ERadialBlur::Original);\\n'
-            '    setDef(Config::AnisotropicFiltering, static_cast<uint32_t>(prof.recommendedAF));\\n'
-            '    if (prof.tier >= 3) {\\n'
-            '        // iPhone 15 Pro / 16 Pro (A18 Pro, 120Hz ProMotion): thermal-safe 75% Retina output (1967x905 @ 345 PPI) + 0.65x 3D (1278x588) + Spatial+CAS + single-owner FG 2x (60 -> 120 FPS)!\\n'
-            '        setDef(Config::MetalFXUpscaling, EMetalFXUpscaling::Spatial);\\n'
-            '        setDef(Config::FrameGeneration, EFrameGeneration::On);\\n'
-            '        setDef(Config::OutputResolutionScale, EOutputResolutionScale::Scale75);\\n'
-            '    } else if (prof.tier == 2) {\\n'
-            '        setDef(Config::MetalFXUpscaling, EMetalFXUpscaling::Spatial);\\n'
-            '        setDef(Config::FrameGeneration, EFrameGeneration::Off);\\n'
-            '        setDef(Config::OutputResolutionScale, EOutputResolutionScale::Scale85);\\n'
-            '    } else if (prof.tier == 1) {\\n'
-            '        setDef(Config::MetalFXUpscaling, EMetalFXUpscaling::Spatial);\\n'
-            '        setDef(Config::FrameGeneration, EFrameGeneration::Off);\\n'
-            '        setDef(Config::OutputResolutionScale, EOutputResolutionScale::Scale75);\\n'
-            '    } else {\\n'
-            '        setDef(Config::MetalFXUpscaling, EMetalFXUpscaling::Spatial);\\n'
-            '        setDef(Config::FrameGeneration, EFrameGeneration::Off);\\n'
-            '        setDef(Config::OutputResolutionScale, EOutputResolutionScale::Scale75);\\n'
+            '    // Keep AA/RadialBlur uniform across presets for zero shader-recompilation stutter on live mode switch\\n'
+            '    setVal(Config::VSync, true);\\n'
+            '    setVal(Config::TripleBuffering, ETripleBuffering::On);\\n'
+            '    setVal(Config::AntiAliasing, EAntiAliasing::Off);\\n'
+            '    setVal(Config::TransparencyAntiAliasing, false);\\n'
+            '    setVal(Config::RadialBlur, ERadialBlur::Off);\\n'
+            '    setVal(Config::ThermalScaling, true);\\n'
+            '    setVal(Config::MetalFXUpscaling, EMetalFXUpscaling::Spatial);\\n'
+            '    switch (mode)\\n'
+            '    {\\n'
+            '        case EPerformanceMode::Eco:\\n'
+            '            // Ultra-cool 60 FPS: aggressive scaling keeps GPU at ~25-35% load -> cool phone, zero drops, zero slow-motion\\n'
+            '            setVal(Config::FPS, 60);\\n'
+            '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\\n'
+            '            setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale50);\\n'
+            '            setVal(Config::ResolutionScale, 0.55f);\\n'
+            '            setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '            setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\\n'
+            '            setVal(Config::AnisotropicFiltering, 2u);\\n'
+            '            break;\\n'
+            '        case EPerformanceMode::Boost:\\n'
+            '            // 120 FPS via 2x FrameGen + 60% scaling (temperature may rise freely; keeps 120 FPS locked!)\\n'
+            '            setVal(Config::FPS, 60);\\n'
+            '            setVal(Config::FrameGeneration, EFrameGeneration::On);\\n'
+            '            setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\\n'
+            '            setVal(Config::ResolutionScale, 0.60f);\\n'
+            '            setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '            setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\\n'
+            '            setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            break;\\n'
+            '        case EPerformanceMode::Ultra:\\n'
+            '            // Native real 120 FPS without FrameGen (temperature may rise freely; dynamic scaling maximizes real FPS!)\\n'
+            '            setVal(Config::FPS, 120);\\n'
+            '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\\n'
+            '            setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\\n'
+            '            setVal(Config::ResolutionScale, 0.55f);\\n'
+            '            setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '            setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\\n'
+            '            setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            break;\\n'
+            '        case EPerformanceMode::Normal:\\n'
+            '        default:\\n'
+            '            // First-launch auto-calibrated real 60 FPS tailored to device hardware tier!\\n'
+            '            setVal(Config::FPS, 60);\\n'
+            '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\\n'
+            '            if (prof.tier >= 3) {\\n'
+            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale75);\\n'
+            '                setVal(Config::ResolutionScale, 0.75f);\\n'
+            '                setVal(Config::ShadowResolution, EShadowResolution::x1024);\\n'
+            '                setVal(Config::ReflectionResolution, EReflectionResolution::Quarter);\\n'
+            '                setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            } else if (prof.tier == 2) {\\n'
+            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale75);\\n'
+            '                setVal(Config::ResolutionScale, 0.70f);\\n'
+            '                setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '                setVal(Config::ReflectionResolution, EReflectionResolution::Quarter);\\n'
+            '                setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            } else if (prof.tier == 1) {\\n'
+            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\\n'
+            '                setVal(Config::ResolutionScale, 0.65f);\\n'
+            '                setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '                setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\\n'
+            '                setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            } else {\\n'
+            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale50);\\n'
+            '                setVal(Config::ResolutionScale, 0.55f);\\n'
+            '                setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '                setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\\n'
+            '                setVal(Config::AnisotropicFiltering, 2u);\\n'
+            '            }\\n'
+            '            break;\\n'
             '    }\\n'
+            '}\\n'
+            'static void ApplyIOSHardwareDefaults(bool applyValues)\\n'
+            '{\\n'
+            '    Config::PerformanceMode.DefaultValue = EPerformanceMode::Normal;\\n'
+            '    if (applyValues) Config::PerformanceMode.Value = EPerformanceMode::Normal;\\n'
+            '    ApplyIOSPerformanceModePreset(EPerformanceMode::Normal, applyValues);\\n'
             '}\\n'
             '#endif',
             1
@@ -2001,6 +2205,15 @@ if cfg_p.exists():
     { "Center",  EUIAlignmentMode::Centre }
 };
 
+CONFIG_DEFINE_ENUM_TEMPLATE(EPerformanceMode)
+{
+    { "Normal",   EPerformanceMode::Normal },
+    { "Eco",      EPerformanceMode::Eco },
+    { "Boost",    EPerformanceMode::Boost },
+    { "Ultra",    EPerformanceMode::Ultra },
+    { "Advanced", EPerformanceMode::Advanced }
+};
+
 CONFIG_DEFINE_ENUM_TEMPLATE(EMetalFXUpscaling)
 {
     { "Off",      EMetalFXUpscaling::Off },
@@ -2016,6 +2229,8 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EFrameGeneration)
 
 CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
 {
+    { "50%",  EOutputResolutionScale::Scale50 },
+    { "60%",  EOutputResolutionScale::Scale60 },
     { "75%",  EOutputResolutionScale::Scale75 },
     { "85%",  EOutputResolutionScale::Scale85 },
     { "100%", EOutputResolutionScale::Scale100 }
@@ -2053,6 +2268,20 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
             OptionsMenu::s_isDebugUnlocked = true;
     };
 #if defined(MARATHON_IOS_PORT)
+    Config::PerformanceMode.Callback = [](ConfigDef<EPerformanceMode>* def)
+    {
+        if (!def) return;
+        if (def->Value != EPerformanceMode::Advanced)
+        {
+            ApplyIOSPerformanceModePreset(def->Value, true);
+        }
+        SyncIOSMetalFXFromConfig();
+    };
+    Config::ThermalScaling.Callback = [](ConfigDef<bool>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetThermalScalingEnabled(def->Value);
+    };
     Config::FPS.Callback = [](ConfigDef<int32_t>* def)
     {
         if (!def) return;
@@ -2102,7 +2331,7 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
         SyncIOSMetalFXFromConfig();
         Config::Save();
         std::error_code tuneEc;
-        std::ofstream(GetUserPath() / "ios_hw_tuned_v7") << "7";
+        std::ofstream(GetUserPath() / "ios_hw_tuned_v8") << "8";
 #else
         Config::Save();
 #endif
@@ -2123,31 +2352,21 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
 #if defined(MARATHON_IOS_PORT)
     {
         std::error_code tuneEc;
-        auto markerPath = GetUserPath() / "ios_hw_tuned_v7";
+        auto markerPath = GetUserPath() / "ios_hw_tuned_v8";
         if (!std::filesystem::exists(markerPath, tuneEc))
         {
-            MarathonIOSHardwareProfile prof{};
-            MarathonIOS_GetHardwareProfile(&prof);
-            // One-time v7 upgrade: thermal-safe Tier 3 (75% output / 0.65x 3D / x512 shadows) + zero slow-motion 30/40 FPS
-            const bool isOldHeavyDefault =
-                std::fabs(Config::ResolutionScale.Value - 1.0f) < 0.01f &&
-                Config::AntiAliasing.Value != EAntiAliasing::Off;
-            const bool isLegacySlowFps = (Config::FPS.Value < 60);
-            const bool isTier3Upgrade = (prof.tier >= 3);
-            ApplyIOSHardwareDefaults(isOldHeavyDefault || isTier3Upgrade);
-            if (isLegacySlowFps)
-            {
-                Config::FPS.Value = 60;
-            }
-            if (isOldHeavyDefault || isTier3Upgrade || isLegacySlowFps)
-            {
-                Config::Save();
-            }
-            std::ofstream(markerPath) << "7";
+            // One-time v8 upgrade: clean Normal (real 60 FPS) auto-calibrated preset on launch
+            ApplyIOSHardwareDefaults(true);
+            Config::Save();
+            std::ofstream(markerPath) << "8";
         }
         else
         {
             ApplyIOSHardwareDefaults(false);
+            if (Config::PerformanceMode.Value != EPerformanceMode::Advanced)
+            {
+                ApplyIOSPerformanceModePreset(Config::PerformanceMode.Value, true);
+            }
         }
         if (Config::FPS.Value < 90) Config::FPS.Value = 60;
         else Config::FPS.Value = 120;
@@ -2167,7 +2386,7 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
         assert old_cfg_dir in csrc, "Failed to locate create_directory in user/config.cpp"
         csrc = csrc.replace(old_cfg_dir, new_cfg_dir, 1)
         cfg_p.write_text(csrc, encoding="utf-8")
-        print("Patched user/config.cpp: non-throwing create_directories + MetalFX templates/callbacks + v5 smart auto-config.")
+        print("Patched user/config.cpp: PerformanceMode presets (Normal/Eco/Boost/Ultra/Advanced), ThermalScaling & v8 auto-calibration.")
 
 ph_p = pathlib.Path(sys.argv[4])
 if ph_p.exists():
@@ -5235,15 +5454,50 @@ static void DrawFPS()
         assert old_present_chk in vsrc, "Failed to locate Video::Present CheckSwapChain in gpu/video.cpp"
         vsrc = vsrc.replace(old_present_chk, new_present_chk, 1)
 
-        # Trigger live internal/output resolution resize whenever MetalFXUpscaling or OutputResolutionScale changes in Video Options
+        # Trigger live internal/output resolution resize whenever PerformanceMode, ThermalScaling, MetalFXUpscaling or OutputResolutionScale changes in Video Options
         old_vid_cfg_cb = '''    Video::s_needsResize |=
         config == &Config::AspectRatio ||
-        config == &Config::ResolutionScale ||'''
+        config == &Config::ResolutionScale ||
+        config == &Config::AntiAliasing ||
+        config == &Config::ShadowResolution ||
+        config == &Config::ReflectionResolution;
+
+    // Config options that require pipeline recompilation
+    bool shouldRecompile =
+        config == &Config::AntiAliasing ||
+        config == &Config::TransparencyAntiAliasing ||
+        config == &Config::RadialBlur;'''
         new_vid_cfg_cb = '''    Video::s_needsResize |=
         config == &Config::AspectRatio ||
         config == &Config::ResolutionScale ||
+        config == &Config::PerformanceMode ||
+        config == &Config::ThermalScaling ||
         config == &Config::MetalFXUpscaling ||
-        config == &Config::OutputResolutionScale ||'''
+        config == &Config::OutputResolutionScale ||
+        config == &Config::AntiAliasing ||
+        config == &Config::ShadowResolution ||
+        config == &Config::ReflectionResolution;
+
+    // Config options that require pipeline recompilation
+    bool shouldRecompile =
+        config == &Config::AntiAliasing ||
+        config == &Config::TransparencyAntiAliasing ||
+        config == &Config::RadialBlur;
+#if defined(MARATHON_IOS_PORT)
+    static auto s_iosLastAA = Config::AntiAliasing.Value;
+    static auto s_iosLastTransAA = Config::TransparencyAntiAliasing.Value;
+    static auto s_iosLastBlur = Config::RadialBlur.Value;
+    if (config == &Config::PerformanceMode &&
+        (s_iosLastAA != Config::AntiAliasing.Value ||
+         s_iosLastTransAA != Config::TransparencyAntiAliasing.Value ||
+         s_iosLastBlur != Config::RadialBlur.Value))
+    {
+        shouldRecompile = true;
+    }
+    s_iosLastAA = Config::AntiAliasing.Value;
+    s_iosLastTransAA = Config::TransparencyAntiAliasing.Value;
+    s_iosLastBlur = Config::RadialBlur.Value;
+#endif'''
         assert old_vid_cfg_cb in vsrc, "Failed to locate VideoConfigValueChangedCallback in gpu/video.cpp"
         vsrc = vsrc.replace(old_vid_cfg_cb, new_vid_cfg_cb, 1)
 

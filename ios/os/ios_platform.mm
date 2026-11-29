@@ -76,12 +76,14 @@
         // 120Hz divides evenly into 120 (1x), 60 (2x), 40 (3x), and 30 (4x) FPS.
         // Clamping CADisplayLink to 30-40Hz or 48-60Hz causes any 0.5ms overrun to snap to the next
         // 33ms/16ms VBlank, collapsing 60 FPS -> 33 FPS and 30 FPS -> 22 FPS!
-        (void)fps;
         const NSInteger maxHz = [UIScreen mainScreen] ? [UIScreen mainScreen].maximumFramesPerSecond : 60;
-        // Anchor minimum at 80Hz on 120Hz ProMotion displays so notification banners or 1ms jitter
-        // don't knock CoreAnimation down to 60Hz (16.7ms nextDrawable stalls during 120 FPS FG2x).
+        // 120 FPS modes (Boost / Ultra / Advanced 120): anchor minimum at 80Hz so notification banners
+        // don't knock ProMotion down to 60Hz.
+        // 60 FPS modes (Normal / Eco): prefer 60Hz LTPO for cooler OLED power while keeping 120Hz max
+        // headroom so transient VBlank hiccups never snap down to 30Hz!
         CAFrameRateRange range = (maxHz >= 120)
-            ? CAFrameRateRangeMake(80.0f, 120.0f, 120.0f)
+            ? ((fps >= 100) ? CAFrameRateRangeMake(80.0f, 120.0f, 120.0f)
+                            : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f))
             : CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
         self.displayLink.preferredFrameRateRange = range;
     }
