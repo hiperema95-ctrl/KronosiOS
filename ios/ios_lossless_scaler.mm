@@ -17,7 +17,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
@@ -847,6 +847,14 @@ struct MetalFXPipelineState {
     uint32_t queueHead = 0;
     uint32_t queueCount = 0;
     bool pacerStarted = false;
+
+    // Serializes [layer nextDrawable] & atomic CATransaction resize bridge (zero 1ms black flash on resolution step-down!)
+    std::mutex layerPresentMutex;
+    id<MTLTexture> bridgeSceneTex = nil;
+    id<MTLTexture> bridgeUiTex = nil;
+    id<MTLRenderPipelineState> bridgePSO = nil;
+    id<MTLCommandQueue> bridgeQueue = nil;
+    MfxCompositeParams bridgeCompParams{};
 };
 
 static MetalFXPipelineState g_mfx;
@@ -878,6 +886,10 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
         CAMetalLayer *layer = pair.layer;
         if (!layer || !pair.queue || (!fusedPass && !pair.compositePSO)) {
             g_perf.pacerNoLayer.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
+        if (g_mfxSuspended.load(std::memory_order_acquire)) {
             return false;
         }
         const double tDrw0 = MonotonicNowSec();
@@ -939,6 +951,19 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             drawParams.vpOffsetY = 0.0f;
             drawParams.vpScaleX = 1.0f;
             drawParams.vpScaleY = 1.0f;
+        }
+
+        // Cache latest GPU-completed real scene texture for zero-black-flash atomic CAMetalLayer resize bridge
+        id<MTLTexture> bridgeCandidate = pair.frameBTex ? pair.frameBTex : safeScene;
+        const bool gpuAlreadyDone = (pair.waitEventValue == 0) ||
+                                    (g_mfx.gpuCompletedEventValue.load(std::memory_order_acquire) >= pair.waitEventValue) ||
+                                    (pair.sharedEvent != nil && pair.sharedEvent.signaledValue >= pair.waitEventValue);
+        if (gpuAlreadyDone && bridgeCandidate && pair.compositePSO && pair.queue) {
+            g_mfx.bridgeSceneTex = bridgeCandidate;
+            g_mfx.bridgeUiTex = pair.uiTex;
+            g_mfx.bridgePSO = pair.compositePSO;
+            g_mfx.bridgeQueue = pair.queue;
+            g_mfx.bridgeCompParams = pair.compParams;
         }
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1669,10 +1694,10 @@ int MarathonIOS_GetBaseFpsLimit(void) {
 
 // Mode-Aware Proactive Thermal + GPU-Load Resolution Guardian (v3):
 // Tailors dynamic output scaling strictly to the user's selected Performance Mode:
-//   - Normal (0): Real 60 FPS — temperature may rise freely; only steps down if GPU > 14.5ms to lock 60.0 FPS.
-//   - Eco    (1): Ultra-cool 60 FPS — keeps phone cool (steps down early to 0.45 if th>=1 or GPU > 10.0ms).
-//   - Boost  (2): 120 FPS FG2x — temperature may rise freely; sheds output scale (0.60 -> 0.52 -> 0.45) if GPU > 13.5ms so 120 FPS NEVER collapses!
-//   - Ultra  (3): Native 120 FPS — temperature may rise freely; targets 8.33ms budget (steps down if GPU > 8.5ms) to maximize real FPS!
+//   - Normal (0): Real 60 FPS — temperature may rise freely; only steps down if GPU > 16.2ms to lock 60.0 FPS.
+//   - Eco    (1): Ultra-cool 60 FPS — keeps phone cool (steps down early to 0.45 if th>=1 or GPU > 12.0ms).
+//   - Boost  (2): 120 FPS Cool (60Hz sim + 2x FG @ 60% scale) — sheds output scale if GPU > 16.0ms so 120 FPS NEVER collapses!
+//   - Ultra  (3): 120 FPS HD (60Hz sim + 2x FG @ 85% Retina / 100% internal, true 1x game speed!) — steps down gently on sustained GPU > 16.2ms.
 //   - Advanced (4): Respects manual ThermalScaling toggle (Off = strictly locked to user Output Scale).
 static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps) {
     const int perfMode = g_perfMode.load(std::memory_order_acquire);
@@ -1755,12 +1780,14 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
             coolRestoreGpuMs = 8.5;
             break;
         case MARATHON_IOS_PERF_ULTRA:
-            highGpuLoad = validSample && (avgPlumeGpuMs > 11.5 && baseFps < 82.0);
+            // Ultra (120 FPS HD = 60Hz sim + 2x MetalFX FrameGen @ 85% Retina / 100% internal):
+            // True 1.0x game & cutscene speed; steps down gently (0.85 -> 0.75 -> 0.65 -> 0.55) ONLY on sustained GPU overload!
+            highGpuLoad = validSample && (avgPlumeGpuMs > 16.2 && baseFps < 57.0);
             neededSec = 6;
-            floorCap = 0.48f;
+            floorCap = 0.55f;
             stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
-            coolRestoreGpuMs = 6.2;
-            coolRestoreMinFps = 112.0;
+            coolRestoreGpuMs = 9.0;
+            coolRestoreMinFps = 58.0;
             break;
         case MARATHON_IOS_PERF_ADVANCED:
         default:
@@ -2274,10 +2301,73 @@ void MarathonIOS_LosslessOnSuspendChanged(bool suspended) {
         FlushPacerQueueLocked();
     }
     g_mfx.pacerCv.notify_all();
+    if (suspended) {
+        std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
+        g_mfx.bridgeSceneTex = nil;
+        g_mfx.bridgeUiTex = nil;
+    }
     os_unfair_lock_lock(&g_mfx.lock);
     g_mfx.hasHistory = false;
     g_mfx.forceResetNext = true;
     os_unfair_lock_unlock(&g_mfx.lock);
+}
+
+bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height) {
+    CAMetalLayer *layer = (__bridge CAMetalLayer *)metalLayerPtr;
+    if (!layer || width == 0 || height == 0) return false;
+
+    const CGFloat scale = (contentScale > 0.0) ? static_cast<CGFloat>(contentScale) : 1.0;
+    const CGSize expected = CGSizeMake(static_cast<CGFloat>(width), static_cast<CGFloat>(height));
+
+    std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
+    const bool canBridge = !g_mfxSuspended.load(std::memory_order_acquire) &&
+                           g_mfx.bridgeSceneTex != nil &&
+                           g_mfx.bridgePSO != nil &&
+                           g_mfx.bridgeQueue != nil;
+    bool bridged = false;
+
+    // Atomic CATransaction(disableActions=YES) + temporary presentsWithTransaction=YES guarantees QuartzCore
+    // commits BOTH the new CAMetalLayer drawableSize AND a scaled valid frame in the EXACT same VBlank
+    // (completely eliminates the 1ms black screen flash during ThermalGuardian resolution step-downs!).
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (layer.contentsScale != scale) {
+        layer.contentsScale = scale;
+    }
+    if (!CGSizeEqualToSize(layer.drawableSize, expected)) {
+        layer.drawableSize = expected;
+    }
+    if (canBridge) {
+        @autoreleasepool {
+            const BOOL prevPwt = layer.presentsWithTransaction;
+            layer.presentsWithTransaction = YES;
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            if (drawable && drawable.texture) {
+                id<MTLCommandBuffer> cb = [g_mfx.bridgeQueue commandBuffer];
+                if (cb) {
+                    cb.label = @"MetalFX Atomic Resize Bridge";
+                    MfxCompositeParams bp = g_mfx.bridgeCompParams;
+                    bp.vpOffsetX = 0.0f;
+                    bp.vpOffsetY = 0.0f;
+                    bp.vpScaleX = 1.0f;
+                    bp.vpScaleY = 1.0f;
+                    bp.hasUi = (g_mfx.bridgeUiTex != nil) ? 1u : 0u;
+                    EncodeCompositeToDrawable(cb, drawable.texture, g_mfx.bridgePSO,
+                                              g_mfx.bridgeSceneTex, g_mfx.bridgeUiTex, bp);
+                    [cb commit];
+                    [cb waitUntilScheduled];
+                    [drawable present];
+                    bridged = true;
+                }
+            }
+            [CATransaction commit];
+            [CATransaction flush];
+            layer.presentsWithTransaction = prevPwt;
+        }
+        return bridged;
+    }
+    [CATransaction commit];
+    return false;
 }
 
 bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {

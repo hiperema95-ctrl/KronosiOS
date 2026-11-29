@@ -349,15 +349,17 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(patcher, /s_iosPaceNext/);
   assert.match(patcher, /#if !defined\(MARATHON_IOS_PORT\)/);
 
-  // 3. 60 / 120 FPS selector in Options Menu (no 30/40 slow-motion), hidden desktop WindowSize/Monitor/Fullscreen rows, & ProMotion 120Hz pacing
+  // 3. Locked 60Hz guest simulation (true 1x speed; 120 FPS exclusively via 2x FrameGen), hidden desktop rows, & ProMotion 120Hz pacing
   assert.match(plist, /<key>CADisableMinimumFrameDurationOnPhone<\/key>\s*<true\/>/);
   assert.match(patcher, /MARATHON_IOS_FPS_SELECTOR/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FPS, true, nullptr, 60, 60, 120, false\);/);
-  assert.match(patcher, /kIOSFpsPresets\[2\] = \{ 60, 120 \}/);
-  assert.match(patcher, /valueText = fmt::format\("\{\} FPS", config->Value\);/);
+  assert.doesNotMatch(patcher, /kIOSFpsPresets\[2\] = \{ 60, 120 \}/);
+  assert.match(patcher, /valueText = "60 FPS";/);
   assert.match(patcher, /presentIOSDrawable\(drawableMtl, MarathonIOS_GetEffectiveTargetFPS\(\)\)/);
   assert.doesNotMatch(patcher, /\[drawable presentAfterMinimumDuration:/);
-  assert.match(patcher, /if \(Config::FPS >= 100\) Config::FPS = 120;/);
+  assert.match(patcher, /Config::FPS = 60;\\n"\n\s+"    MarathonIOS_SetTargetFPS\(60\);/);
+  assert.match(patcher, /"Ultra \(120 FPS HD\)"/);
+  assert.doesNotMatch(patcher, /setVal\(Config::FPS, 120\)/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, true\);/);
   assert.match(patcher, /if \(Config::PerformanceMode == EPerformanceMode::Advanced\)/);
   assert.match(patcher, /if \(g_optionCount > 0 && g_optionIndex >= g_optionCount\)/);
@@ -573,7 +575,7 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(patcher, /config == &Config::UnrestrictedThermal \|\|/);
   assert.match(patcher, /"Eco \(60 FPS\)"/);
   assert.doesNotMatch(patcher, /freschi/i);
-  assert.match(platformMm, /if \(MarathonIOS_GetUnrestrictedThermalEnabled\(\)\)/);
+  assert.match(lsMm, /if \(g_unrestrictedThermal\.load\(std::memory_order_acquire\)/);
   assert.match(lsMm, /static constexpr uint32_t kRingSlots = 8;/);
   assert.match(lsMm, /static constexpr uint32_t kPacerQueueCapacity = 4;/);
   assert.match(lsMm, /id<MTLTexture> flow4Ring\[kRingSlots\]/);
@@ -630,6 +632,19 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(vcMm, /hitABXYButtonAtPoint:pt allowDiamondFallback:YES/);
   assert.match(vcMm, /bool MarathonIOS_HasPhysicalController\(void\)/);
   assert.match(patcher, /if \(in_userIndex != 0 \|\| MarathonIOS_HasPhysicalController\(\)\)/);
+
+  // 6. Atomic CATransaction + presentsWithTransaction CAMetalLayer resize bridge (zero 1ms black flash) & locked 1x speed
+  assert.match(lsHeader, /bool MarathonIOS_MetalFXResizeLayerAtomically\(void\* metalLayerPtr, double contentScale, uint32_t width, uint32_t height\);/);
+  assert.match(lsMm, /#import <QuartzCore\/QuartzCore\.h>/);
+  assert.match(lsMm, /std::mutex layerPresentMutex;/);
+  assert.match(lsMm, /id<MTLTexture> bridgeSceneTex = nil;/);
+  assert.match(lsMm, /bool MarathonIOS_MetalFXResizeLayerAtomically\(/);
+  assert.match(lsMm, /\[CATransaction setDisableActions:YES\];/);
+  assert.match(lsMm, /layer\.presentsWithTransaction = YES;/);
+  assert.match(lsMm, /\[CATransaction flush\];/);
+  assert.match(patcher, /MarathonIOS_MetalFXResizeLayerAtomically\(/);
+  assert.match(patcher, /if \(!metalLayer\.opaque\)/);
+  assert.match(platformMm, /const int normalized = 60;/);
 });
 
 test('inspectXisoCandidate validates extensions and detects real MICROSOFT*XBOX*MEDIA magic', () => {

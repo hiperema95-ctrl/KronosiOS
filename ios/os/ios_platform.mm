@@ -117,9 +117,10 @@ static std::mutex g_suspendMutex;
 static std::condition_variable g_suspendCv;
 
 // ProMotion LTPO target FPS & event-driven Thermal Guardian state
-static std::atomic<int> g_targetFps{120};
+// Guest simulation is strictly 60Hz (Sonic '06 speed breaks at != 60Hz); ProMotion pins 120Hz when 2x FrameGen is active!
+static std::atomic<int> g_targetFps{60};
 static std::atomic<int> g_thermalState{0}; // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
-static std::atomic<int> g_effectiveTargetFps{120};
+static std::atomic<int> g_effectiveTargetFps{60};
 static MarathonProMotionDriver *g_proMotionDriver = nil;
 
 static uint64_t MonotonicNowMs() {
@@ -170,22 +171,15 @@ static void WriteRawLogLocked(const char* tag, const char* msg) {
 }
 
 static int ComputeEffectiveTargetFps(int userFps, int thermal) {
-    // When Frame Generation is active, ProMotion refresh rate follows the generated output cadence (120Hz).
+    (void)userFps;
+    (void)thermal;
+    // When 2x Frame Generation is active, ProMotion display cadence pins 120Hz while guest simulation stays at 60Hz (true 1x speed).
     const int fgOut = MarathonIOS_GetFrameGenOutputFPS();
-    if (fgOut > 0) {
-        return fgOut;
+    if (fgOut >= 100) {
+        return 120;
     }
-    int eff = (userFps >= 100) ? 120 : 60;
-    // Experimental Unrestricted Thermal override: never cap FPS on thermal state.
-    if (MarathonIOS_GetUnrestrictedThermalEnabled()) {
-        return eff;
-    }
-    // Thermal Guardian: NEVER drops below 60 FPS (Sonic '06 enters slow-motion below 60 FPS!).
-    // Under Critical heat only, eases 120 -> 60 FPS to prevent sudden OS throttling.
-    if (thermal >= 3 && eff > 60) {
-        eff = 60;
-    }
-    return eff;
+    // Without FrameGen, Sonic '06 guest simulation MUST stay locked at 60Hz (30Hz = slow-motion, 120Hz = 2x fast-forward!).
+    return 60;
 }
 
 static void RefreshThermalAndProMotion(bool logChange) {
@@ -663,8 +657,10 @@ void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {
 }
 
 void MarathonIOS_SetTargetFPS(int fps) {
-    // Strictly 60 FPS or 120 FPS (Sonic '06 runs in slow-motion below 60 FPS!)
-    const int normalized = (fps >= 100) ? 120 : 60;
+    (void)fps;
+    // Strictly lock Sonic '06 guest simulation to 60 FPS (30 FPS = slow-motion, 120 FPS native = 2x fast-forward!).
+    // 120 FPS output is always delivered via 60Hz simulation + 2x MetalFX Frame Generation (true 1x game & cutscene speed).
+    const int normalized = 60;
 
     const int prev = g_targetFps.exchange(normalized, std::memory_order_acq_rel);
     const int eff = ComputeEffectiveTargetFps(normalized, g_thermalState.load(std::memory_order_acquire));

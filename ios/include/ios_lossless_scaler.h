@@ -27,8 +27,8 @@ enum MarathonIOSFrameGenMode {
 enum MarathonIOSPerformanceMode {
     MARATHON_IOS_PERF_NORMAL   = 0, // Real 60 FPS (temp can rise freely; dynamic scale protects 60.0 FPS)
     MARATHON_IOS_PERF_ECO      = 1, // Ultra-cool 60 FPS (aggressive scaling, keeps phone cool with zero drops)
-    MARATHON_IOS_PERF_BOOST    = 2, // 120 FPS via 2x FrameGen + scaling (temp can rise; keeps 120 FPS locked)
-    MARATHON_IOS_PERF_ULTRA    = 3, // Real native 120 FPS (temp can rise; dynamic scale maximizes real FPS)
+    MARATHON_IOS_PERF_BOOST    = 2, // 120 FPS Cool via 60Hz sim + 2x FrameGen (60% scale, locked 120 FPS)
+    MARATHON_IOS_PERF_ULTRA    = 3, // 120 FPS HD via 60Hz sim + 2x FrameGen (85% Retina + 100% internal, true 1x speed)
     MARATHON_IOS_PERF_ADVANCED = 4  // Full manual expert configuration
 };
 
@@ -116,6 +116,10 @@ void MarathonIOS_GetHaltonJitter(uint64_t frameIndex, float* outX, float* outY);
 // Main MetalFX entry point encoded directly into Plume's frame command buffer (zero per-frame allocations!)
 // Returns true if MetalFX encoded the upscale / interpolation / UI composite onto drawableTexMtl.
 bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* input);
+
+// Atomically updates CAMetalLayer contentsScale & drawableSize inside CATransaction(disableActions=YES)
+// and synchronously presents the last GPU-completed frame with presentsWithTransaction=YES (zero 1ms black flash!)
+bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);
 
 // ProMotion VSync timestamp phase notification from CADisplayLink (zero Metal calls on main thread!)
 void MarathonIOS_OnProMotionVSync(double timestampSec, double targetTimestampSec);

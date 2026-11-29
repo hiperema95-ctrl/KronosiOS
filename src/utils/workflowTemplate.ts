@@ -1623,20 +1623,17 @@ if opt_c.exists():
 #if defined(MARATHON_IOS_PORT)
                             if (static_cast<const void*>(config) == static_cast<const void*>(&Config::FPS))
                             {
-                                // Strictly 60 FPS or 120 FPS (30/40 FPS cause Sonic '06 physics slow-motion!)
-                                static constexpr int32_t kIOSFpsPresets[2] = { 60, 120 };
-                                int idx = (config->Value >= 100) ? 1 : 0;
+                                // Sonic '06 guest simulation MUST remain locked at 60 FPS (30 = slow-motion, 120 native = 2x fast-forward!).
+                                // Toggling FPS in Advanced switches between 60 FPS native and 60 -> 120 FPS (2x MetalFX FrameGen)!
+                                config->Value = 60;
                                 if (decrement || increment)
-                                    idx ^= 1;
-                                config->Value = kIOSFpsPresets[idx];
-                                if (config->Value >= 120 && Config::FrameGeneration.Value == EFrameGeneration::On)
                                 {
-                                    // Switching to native 120 FPS turns Frame Generation Off cleanly
-                                    Config::FrameGeneration.Value = EFrameGeneration::Off;
-                                    MarathonIOS_SetFrameGenMode(0);
+                                    const bool enableFg = (Config::FrameGeneration.Value == EFrameGeneration::Off);
+                                    Config::FrameGeneration.Value = enableFg ? EFrameGeneration::On : EFrameGeneration::Off;
+                                    MarathonIOS_SetFrameGenMode(enableFg ? 1 : 0);
                                 }
                                 MarathonIOS_SetBaseFpsLimit(60);
-                                MarathonIOS_SetTargetFPS(config->Value);
+                                MarathonIOS_SetTargetFPS(60);
                                 MarathonIOS_NotifyFrameGenChanged();
                             }
                             else
@@ -1668,7 +1665,7 @@ if opt_c.exists():
             if (fgBase > 0 && fgOut > 0)
                 valueText = fmt::format("{} -> {} FPS", fgBase, fgOut);
             else
-                valueText = fmt::format("{} FPS", config->Value);
+                valueText = "60 FPS";
             isValueCentred = true;
         }
 #endif
@@ -1754,12 +1751,12 @@ if cfg_loc_c.exists():
         anchor_brightness = "CONFIG_DEFINE_LOCALE(Brightness)"
         showfps_locale = '''CONFIG_DEFINE_LOCALE(PerformanceMode)
 {
-    { ELanguage::English,  { "Performance Mode", "Normal: real 60 FPS | Eco: low-power 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Advanced: manual expert settings." } },
-    { ELanguage::Japanese, { "パフォーマンスモード", "標準: 実60FPS | エコ: 省電力60FPS | ブースト: 120FPS (フレーム生成) | ウルトラ: ネイティブ120FPS | 詳細: 手動設定" } },
-    { ELanguage::German,   { "Leistungsmodus", "Normal: echte 60 FPS | Eco: sparsame 60 FPS | Boost: 120 FPS (FrameGen) | Ultra: native 120 FPS | Erweitert: Experten-Einstellungen." } },
-    { ELanguage::French,   { "Mode performance", "Normal : 60 IPS réels | Éco : 60 IPS économes | Boost : 120 IPS (FrameGen) | Ultra : 120 IPS natifs | Avancé : réglages experts." } },
-    { ELanguage::Spanish,  { "Modo de rendimiento", "Normal: 60 FPS reales | Eco: 60 FPS de bajo consumo | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS nativos | Avanzado: ajustes manuales." } },
-    { ELanguage::Italian,  { "Modalità prestazioni", "Normale: 60 FPS reali | Eco: 60 FPS a basso consumo | Boost: 120 FPS (FrameGen) | Ultra: 120 FPS reali | Avanzate: controlli manuali esperti." } }
+    { ELanguage::English,  { "Performance Mode", "Normal: 60 FPS | Eco: low-power 60 FPS | Boost: 120 FPS Cool (FG2x) | Ultra: 120 FPS HD (FG2x) | Advanced: manual expert settings." } },
+    { ELanguage::Japanese, { "パフォーマンスモード", "標準: 実60FPS | エコ: 省電力60FPS | ブースト: 軽量120FPS (FG2x) | ウルトラ: 高解像度120FPS (FG2x) | 詳細: 手動設定" } },
+    { ELanguage::German,   { "Leistungsmodus", "Normal: 60 FPS | Eco: sparsame 60 FPS | Boost: 120 FPS Kühl (FG2x) | Ultra: 120 FPS HD (FG2x) | Erweitert: Experten-Einstellungen." } },
+    { ELanguage::French,   { "Mode performance", "Normal : 60 IPS | Éco : 60 IPS économes | Boost : 120 IPS Fluide (FG2x) | Ultra : 120 IPS HD (FG2x) | Avancé : réglages experts." } },
+    { ELanguage::Spanish,  { "Modo de rendimiento", "Normal: 60 FPS | Eco: 60 FPS de bajo consumo | Boost: 120 FPS Fluido (FG2x) | Ultra: 120 FPS HD (FG2x) | Avanzado: ajustes manuales." } },
+    { ELanguage::Italian,  { "Modalità prestazioni", "Normale: 60 FPS | Eco: 60 FPS a basso consumo | Boost: 120 FPS Fluido (FG2x) | Ultra: 120 FPS HD (FG2x) | Avanzate: controlli manuali." } }
 };
 
 CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
@@ -1769,8 +1766,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         {
             { EPerformanceMode::Normal,   { "Normal (60 FPS)", "Real 60 FPS with balanced crispness. Temperature may rise while holding a locked 60 FPS." } },
             { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Aggressive MetalFX scaling to reduce load and heat while holding a locked 60 FPS." } },
-            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS powered by MetalFX scaling and 2x Frame Generation. Prioritizes locked 120 FPS." } },
-            { EPerformanceMode::Ultra,    { "Ultra (Native 120)", "True native 120 FPS without Frame Generation. Temperature may rise to hold maximum real FPS." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS via 60Hz simulation + 2x FrameGen and 60% scaling. Low heat and locked 120 FPS." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 FPS HD)", "High-resolution 120 FPS via 60Hz simulation + 2x FrameGen (85% Retina, 100% 3D, true 1x game speed)." } },
             { EPerformanceMode::Advanced, { "Advanced (Manual)", "Unlocks all expert FPS, MetalFX, Frame Generation, resolution, and graphics controls." } }
         }
     },
@@ -1779,8 +1776,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         {
             { EPerformanceMode::Normal,   { "標準 (60 FPS)", "実60FPSを安定維持するバランス設定です" } },
             { EPerformanceMode::Eco,      { "エコ (60 FPS)", "MetalFXスケーリングで発熱とフレーム落ちを抑えて60FPSを維持します" } },
-            { EPerformanceMode::Boost,    { "ブースト (120 FPS FG)", "スケーリングと2倍フレーム生成で120FPSを維持します" } },
-            { EPerformanceMode::Ultra,    { "ウルトラ (実120 FPS)", "フレーム生成なしのネイティブ120FPSモードです" } },
+            { EPerformanceMode::Boost,    { "ブースト (120 FPS FG)", "60Hz処理+2倍フレーム生成と軽量スケーリングで120FPSを維持します" } },
+            { EPerformanceMode::Ultra,    { "ウルトラ (120 FPS HD)", "高解像度(85%出力/100%内部)＋2倍フレーム生成で等速120FPSを実現します" } },
             { EPerformanceMode::Advanced, { "詳細設定 (手動)", "FPS・MetalFX・フレーム生成・解像度などの上級設定を解放します" } }
         }
     },
@@ -1789,8 +1786,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         {
             { EPerformanceMode::Normal,   { "Normal (60 FPS)", "Echte 60 FPS mit ausgewogener Grafik. Hält 60 FPS stabil auch bei Erwärmung." } },
             { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Starkes MetalFX-Scaling für geringere Last und stabile 60 FPS ohne Einbrüche." } },
-            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS mit MetalFX-Scaling und 2x Frame Generation." } },
-            { EPerformanceMode::Ultra,    { "Ultra (Nativ 120)", "Echte native 120 FPS ohne Frame Generation." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS via 60Hz-Logik + 2x FrameGen mit 60% Scaling für maximale Stabilität." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 FPS HD)", "Scharfe 120 FPS HD via 60Hz-Logik + 2x FrameGen (85% Retina, 100% 3D, echtes 1x Tempo)." } },
             { EPerformanceMode::Advanced, { "Erweitert (Manuell)", "Schaltet alle Experten-Optionen für FPS, Scaling und Grafik frei." } }
         }
     },
@@ -1799,8 +1796,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         {
             { EPerformanceMode::Normal,   { "Normal (60 IPS)", "60 IPS réels équilibrés. Maintient 60 IPS constants même si l'appareil chauffe." } },
             { EPerformanceMode::Eco,      { "Éco (60 IPS)", "Scaling MetalFX agressif pour réduire la charge et la chaleur à 60 IPS." } },
-            { EPerformanceMode::Boost,    { "Boost (120 IPS FG)", "120 IPS via scaling MetalFX et Frame Generation 2x." } },
-            { EPerformanceMode::Ultra,    { "Ultra (120 natifs)", "120 IPS réels natifs sans Frame Generation." } },
+            { EPerformanceMode::Boost,    { "Boost (120 IPS FG)", "120 IPS via simulation 60Hz + FrameGen 2x et scaling 60% très fluide." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 IPS HD)", "120 IPS haute définition via simulation 60Hz + FrameGen 2x (85% Retina, 100% 3D, vitesse réelle 1x)." } },
             { EPerformanceMode::Advanced, { "Avancé (Manuel)", "Débloque tous les réglages experts FPS, MetalFX et graphiques." } }
         }
     },
@@ -1809,8 +1806,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         {
             { EPerformanceMode::Normal,   { "Normal (60 FPS)", "60 FPS reales equilibrados. Mantiene 60 FPS firmes incluso si sube la temperatura." } },
             { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Escalado MetalFX agresivo para reducir carga y temperatura a 60 FPS sin caídas." } },
-            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS usando escalado MetalFX y Frame Generation 2x." } },
-            { EPerformanceMode::Ultra,    { "Ultra (120 nativos)", "120 FPS reales nativos sin Frame Generation." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS mediante simulación 60Hz + FrameGen 2x y escalado 60%." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 FPS HD)", "120 FPS en alta resolución mediante 60Hz + FrameGen 2x (85% Retina, 100% 3D, velocidad real 1x)." } },
             { EPerformanceMode::Advanced, { "Avanzado (Manual)", "Desbloquea todos los ajustes expertos de FPS, MetalFX y gráficos." } }
         }
     },
@@ -1819,8 +1816,8 @@ CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)
         {
             { EPerformanceMode::Normal,   { "Normale (60 FPS)", "60 FPS reali e bilanciati. La temperatura può salire mantenendo i 60 FPS stabili." } },
             { EPerformanceMode::Eco,      { "Eco (60 FPS)", "Scaling MetalFX spinto per ridurre il carico e il calore mantenendo i 60 FPS stabili." } },
-            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS tramite Frame Generation 2x e scaling. Priorità ai 120 FPS stabili." } },
-            { EPerformanceMode::Ultra,    { "Ultra (120 FPS reali)", "120 FPS reali nativi senza Frame Generation. Massime prestazioni pure." } },
+            { EPerformanceMode::Boost,    { "Boost (120 FPS FG)", "120 FPS fluidi con simulazione 60Hz + FrameGen 2x e scaling 60% a basso calore." } },
+            { EPerformanceMode::Ultra,    { "Ultra (120 FPS HD)", "120 FPS ad alta risoluzione con 60Hz + FrameGen 2x (85% Retina, 100% 3D, velocità gioco reale 1x)." } },
             { EPerformanceMode::Advanced, { "Avanzate (Manuale)", "Sblocca tutti i parametri esperti per FPS, FrameGen, scaling e grafica." } }
         }
     }
@@ -2167,14 +2164,23 @@ if cfg_p.exists():
             '            setVal(Config::AnisotropicFiltering, 4u);\\n'
             '            break;\\n'
             '        case EPerformanceMode::Ultra:\\n'
-            '            // Native real 120 FPS without FrameGen (temperature may rise freely; dynamic scaling maximizes real FPS!)\\n'
-            '            setVal(Config::FPS, 120);\\n'
-            '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\\n'
-            '            setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\\n'
-            '            setVal(Config::ResolutionScale, 0.55f);\\n'
-            '            setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
-            '            setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\\n'
-            '            setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            // High-Res 120 FPS HD: strictly 60Hz guest simulation (true 1x gameplay & cutscene speed!) + 2x MetalFX FrameGen\\n'
+            '            // On Tier 3 (iPhone 16 Pro A18 Pro): 85% Retina (2229x1025) + 100% 3D scale + x1024 shadows + Quarter reflections!\\n'
+            '            setVal(Config::FPS, 60);\\n'
+            '            setVal(Config::FrameGeneration, EFrameGeneration::On);\\n'
+            '            if (prof.tier >= 3) {\\n'
+            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale85);\\n'
+            '                setVal(Config::ResolutionScale, 1.00f);\\n'
+            '                setVal(Config::ShadowResolution, EShadowResolution::x1024);\\n'
+            '                setVal(Config::ReflectionResolution, EReflectionResolution::Quarter);\\n'
+            '                setVal(Config::AnisotropicFiltering, 8u);\\n'
+            '            } else {\\n'
+            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale75);\\n'
+            '                setVal(Config::ResolutionScale, 0.85f);\\n'
+            '                setVal(Config::ShadowResolution, EShadowResolution::x512);\\n'
+            '                setVal(Config::ReflectionResolution, EReflectionResolution::Quarter);\\n'
+            '                setVal(Config::AnisotropicFiltering, 4u);\\n'
+            '            }\\n'
             '            break;\\n'
             '        case EPerformanceMode::Normal:\\n'
             '        default:\\n'
@@ -2316,13 +2322,13 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
     Config::FPS.Callback = [](ConfigDef<int32_t>* def)
     {
         if (!def) return;
-        def->Value = (def->Value >= 100) ? 120 : 60;
+        // Sonic '06 guest simulation MUST remain locked at 60 FPS (true 1x game & cutscene speed);
+        // 120 FPS output is delivered exclusively via 2x MetalFX Frame Generation!
+        def->Value = 60;
         MarathonIOS_SetBaseFpsLimit(60);
-        MarathonIOS_SetTargetFPS(def->Value);
+        MarathonIOS_SetTargetFPS(60);
         MarathonIOS_NotifyFrameGenChanged();
-        char msg[64];
-        std::snprintf(msg, sizeof(msg), "Config::FPS=%d", def->Value);
-        MarathonIOS_PerfLogEvent("CONFIG", msg);
+        MarathonIOS_PerfLogEvent("CONFIG", "Config::FPS=60 (locked 1x simulation)");
     };
     Config::MetalFXUpscaling.Callback = [](ConfigDef<EMetalFXUpscaling>* def)
     {
@@ -2399,8 +2405,8 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
                 ApplyIOSPerformanceModePreset(Config::PerformanceMode.Value, true);
             }
         }
-        if (Config::FPS.Value < 90) Config::FPS.Value = 60;
-        else Config::FPS.Value = 120;
+        // Always lock guest simulation to 60 FPS (auto-fixes any saved config.toml with FPS=120 or FPS=30!)
+        Config::FPS.Value = 60;
         SyncIOSMetalFXFromConfig();
     }
 #endif
@@ -3248,6 +3254,7 @@ if mm.exists():
 extern "C" double MarathonIOS_GetEffectiveContentScale(double nativeScale);
 extern "C" float MarathonIOS_GetOutputResolutionScale(void);
 extern "C" void MarathonIOS_PerfLogEvent(const char* tag, const char* msg);
+extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);
 
 namespace plume {
 
@@ -3348,10 +3355,7 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     CGRect bounds = metalView ? metalView.bounds : metalLayer.bounds;
     CGFloat scale = getIOSScaleFactor(win);
     if (scale <= 0.0) scale = 1.0;
-    if (metalLayer.contentsScale != scale) {
-        metalLayer.contentsScale = scale;
-    }
-    // Apple Silicon 120 FPS swapchain tuning: triple buffering (3 drawables) + ALWAYS framebufferOnly = YES!
+    // Apple Silicon 120 FPS swapchain tuning: triple buffering (3 drawables) + ALWAYS framebufferOnly = YES + opaque = YES!
     // Native MetalFX reads Plume's private intermediary backbuffer & writes to drawable via render pass -> keeps full A18 Pro AFBC compression!
     if (metalLayer.maximumDrawableCount != 3) {
         metalLayer.maximumDrawableCount = 3;
@@ -3359,19 +3363,27 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     if (!metalLayer.framebufferOnly) {
         metalLayer.framebufferOnly = YES;
     }
+    if (!metalLayer.opaque) {
+        metalLayer.opaque = YES;
+    }
 
     uint32_t w = (uint32_t)std::lround(bounds.size.width * scale);
     uint32_t h = (uint32_t)std::lround(bounds.size.height * scale);
     if (w > 0 && h > 0) {
         CGSize expected = CGSizeMake((CGFloat)w, (CGFloat)h);
-        if (!CGSizeEqualToSize(metalLayer.drawableSize, expected)) {
-            metalLayer.drawableSize = expected;
-            char msg[160];
-            std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt scale=%.2f outScale=%.2f maxDrw=%lu)",
-                          w, h, bounds.size.width, bounds.size.height, (double)scale,
-                          (double)MarathonIOS_GetOutputResolutionScale(),
-                          (unsigned long)metalLayer.maximumDrawableCount);
-            MarathonIOS_PerfLogEvent("SWAPCHAIN", msg);
+        const bool scaleChanged = (std::fabs((double)metalLayer.contentsScale - (double)scale) > 0.001);
+        const bool sizeChanged = !CGSizeEqualToSize(metalLayer.drawableSize, expected);
+        if (scaleChanged || sizeChanged) {
+            const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)scale, w, h);
+            if (sizeChanged) {
+                char msg[176];
+                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt scale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
+                              w, h, bounds.size.width, bounds.size.height, (double)scale,
+                              (double)MarathonIOS_GetOutputResolutionScale(),
+                              (unsigned long)metalLayer.maximumDrawableCount,
+                              bridged ? 1 : 0);
+                MarathonIOS_PerfLogEvent("SWAPCHAIN", msg);
+            }
         }
         g_iosMetalCachedW.store(w, std::memory_order_release);
         g_iosMetalCachedH.store(h, std::memory_order_release);
@@ -5459,22 +5471,9 @@ static void DrawFPS()
     {
         using namespace std::chrono_literals;
         const int32_t fgBaseFps = MarathonIOS_GetFrameGenBaseFPS();
-        int32_t targetBaseFps = 0;
-        if (fgBaseFps > 0)
-        {
-            targetBaseFps = fgBaseFps; // 60 base -> 120 out
-        }
-        else if (Config::FPS >= FPS_MIN && Config::FPS < FPS_MAX)
-        {
-            const int32_t userTargetFps = (Config::FPS.Value >= 100) ? 120 : 60;
-            MarathonIOS_SetTargetFPS(userTargetFps);
-            const int32_t eff = MarathonIOS_GetEffectiveTargetFPS();
-            // At 120 FPS (FG Off), do NOT artificially CPU-sleep — let hardware 120Hz ProMotion VSync own cadence!
-            if (eff > 0 && eff < 115)
-            {
-                targetBaseFps = eff;
-            }
-        }
+        // Sonic '06 guest simulation MUST ALWAYS pace at strictly 60 FPS (true 1.0x gameplay & cutscene speed!).
+        // 120 FPS output is delivered via 60Hz base + 2x MetalFX Frame Generation on the dedicated Pacer thread.
+        const int32_t targetBaseFps = (fgBaseFps > 0) ? fgBaseFps : 60;
         iosTargetBaseFps = targetBaseFps;
 
         static std::chrono::steady_clock::time_point s_iosPaceNext{};
@@ -6280,9 +6279,9 @@ if main_cpp.exists():
         msrc = msrc.replace(
             "    // TODO: Remove this when FPS change is supported.\\n    Config::FPS = 60;",
             "#if defined(MARATHON_IOS_PORT)\\n"
-            "    if (Config::FPS >= 100) Config::FPS = 120;\\n"
-            "    else Config::FPS = 60;\\n"
-            "    MarathonIOS_SetTargetFPS(Config::FPS);\\n"
+            "    // Strictly lock Sonic '06 guest simulation to 60 FPS (true 1x speed; 120 FPS uses 2x MetalFX FrameGen!)\\n"
+            "    Config::FPS = 60;\\n"
+            "    MarathonIOS_SetTargetFPS(60);\\n"
             "#else\\n"
             "    // TODO: Remove this when FPS change is supported.\\n"
             "    Config::FPS = 60;\\n"
