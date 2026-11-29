@@ -732,12 +732,12 @@ export function generateIosPlatformMm(): string {
         // Clamping CADisplayLink to 30-40Hz or 48-60Hz causes any 0.5ms overrun to snap to the next
         // 33ms/16ms VBlank, collapsing 60 FPS -> 33 FPS and 30 FPS -> 22 FPS!
         const NSInteger maxHz = [UIScreen mainScreen] ? [UIScreen mainScreen].maximumFramesPerSecond : 60;
-        // 120 FPS modes (Boost / Ultra / Advanced 120): anchor minimum at 80Hz so notification banners
-        // don't knock ProMotion down to 60Hz.
+        // 120 FPS modes (Boost / Ultra / Advanced 120): strictly pin 120Hz so iOS notification banners
+        // never knock ProMotion down to 80Hz/60Hz mid-gameplay (Low Power Mode still falls back to 60Hz automatically).
         // 60 FPS modes (Normal / Eco): prefer 60Hz LTPO for cooler OLED power while keeping 120Hz max
         // headroom so transient VBlank hiccups never snap down to 30Hz!
         CAFrameRateRange range = (maxHz >= 120)
-            ? ((fps >= 100) ? CAFrameRateRangeMake(80.0f, 120.0f, 120.0f)
+            ? ((fps >= 100) ? CAFrameRateRangeMake(120.0f, 120.0f, 120.0f)
                             : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f))
             : CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
         self.displayLink.preferredFrameRateRange = range;
@@ -1637,6 +1637,7 @@ void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState);
 void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMotor);
 void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
+bool MarathonIOS_HasPhysicalController(void);
 
 // On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
@@ -1674,6 +1675,7 @@ export function generateVirtualControllerMm(_p: MarathonIosTemplateParams): stri
 #import <QuartzCore/QuartzCore.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
+#import <objc/runtime.h>
 #include <ios_virtual_controller.h>
 
 #include <atomic>
@@ -1690,6 +1692,14 @@ static std::atomic<int16_t> g_ry{0};
 static std::atomic<int> g_currentTheme{MARATHON_THEME_SONIC};
 static std::atomic<float> g_fpsAnchorWinX{24.0f};
 static std::atomic<float> g_fpsAnchorWinY{18.0f};
+static std::atomic<bool> g_hasPhysicalController{false};
+static std::atomic<uint64_t> g_lastTapHapticMs{0};
+
+static inline uint64_t TouchMonotonicNowMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
 
 // Standard XAMINPUT_GAMEPAD_* bitmask constants (matching MarathonRecomp/hid)
 static constexpr uint32_t kBtnDPadUp    = 0x0001;
@@ -2201,12 +2211,15 @@ struct TrackedTouchSlot {
 }
 
 - (void)triggerFastTapHaptic:(BOOL)isPrimaryFaceButton {
+    const uint64_t nowMs = TouchMonotonicNowMs();
+    uint64_t last = g_lastTapHapticMs.load(std::memory_order_relaxed);
+    if (nowMs - last < 28) return;
+    if (!g_lastTapHapticMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
+
     if (isPrimaryFaceButton) {
-        [self.buttonTapHaptic impactOccurredWithIntensity:0.55];
-        [self.buttonTapHaptic prepare];
+        [self.buttonTapHaptic impactOccurredWithIntensity:0.50];
     } else {
-        [self.lightTapHaptic impactOccurredWithIntensity:0.45];
-        [self.lightTapHaptic prepare];
+        [self.lightTapHaptic impactOccurredWithIntensity:0.40];
     }
 }
 
@@ -2331,10 +2344,10 @@ struct TrackedTouchSlot {
     CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + (isCompact ? 18.0 : 28.0);
     CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
     self.dpadView.frame = CGRectMake(dpadX, dpadY, dpadSize, dpadSize);
-    self.dpadHitZone = CGRectInset(self.dpadView.frame, -10.0, -10.0);
+    self.dpadHitZone = CGRectInset(self.dpadView.frame, -14.0, -14.0);
 
-    // Left stick capture zone stops cleanly before D-Pad hit box
-    CGFloat stickZoneTop = MAX(topPad + shH + 12.0, stickY - 52.0);
+    // Left stick capture zone covers the full left thumb region below LB/LT up to the D-Pad edge
+    CGFloat stickZoneTop = topPad + shH + 4.0;
     self.leftStickZone = CGRectMake(0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), h - stickZoneTop);
 
     // 3. ABXY Diamond Cluster
@@ -2380,10 +2393,10 @@ struct TrackedTouchSlot {
     g_fpsAnchorWinY.store(static_cast<float>(anchorY), std::memory_order_release);
 }
 
-// Find expanded hit on shoulder/menu buttons (+12pt padding)
+// Find expanded hit on shoulder/menu buttons (+16pt padding for effortless top-edge tapping)
 - (Sonic06PadButton *)hitOtherButtonAtPoint:(CGPoint)pt {
     for (Sonic06PadButton *btn in self.otherButtons) {
-        CGRect hitRect = CGRectInset(btn.frame, -12.0, -12.0);
+        CGRect hitRect = CGRectInset(btn.frame, -16.0, -16.0);
         if (CGRectContainsPoint(hitRect, pt)) {
             return btn;
         }
@@ -2395,7 +2408,7 @@ struct TrackedTouchSlot {
 - (Sonic06PadButton *)hitABXYButtonAtPoint:(CGPoint)pt allowDiamondFallback:(BOOL)allowFallback {
     Sonic06PadButton *best = nil;
     CGFloat bestDist = CGFLOAT_MAX;
-    const CGFloat directPad = 14.0;
+    const CGFloat directPad = 16.0;
     for (Sonic06PadButton *btn in self.abxyButtons) {
         CGFloat radius = btn.bounds.size.width * 0.5 + directPad;
         CGFloat d = std::hypot(pt.x - btn.center.x, pt.y - btn.center.y);
@@ -2418,13 +2431,13 @@ struct TrackedTouchSlot {
     return best;
 }
 
-// Pass-through touches outside controls/zones so ImGui menus in the center remain tappable
+// Pass-through center touches outside controls/zones so ImGui menus remain tappable (while HID ignores mouse on touch!)
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
         return nil;
     }
     if ([self hitOtherButtonAtPoint:point] != nil ||
-        [self hitABXYButtonAtPoint:point allowDiamondFallback:NO] != nil ||
+        [self hitABXYButtonAtPoint:point allowDiamondFallback:YES] != nil ||
         CGRectContainsPoint(self.dpadHitZone, point) ||
         CGRectContainsPoint(self.leftStickZone, point) ||
         CGRectContainsPoint(self.rightCameraZone, point)) {
@@ -2437,8 +2450,12 @@ struct TrackedTouchSlot {
     uint32_t btnMask = self.dpadView.activeMask;
     uint8_t lt = 0;
     uint8_t rt = 0;
+    BOOL pressedFlags[10] = {};
+    NSUInteger count = MIN(self.allButtons.count, (NSUInteger)10);
 
-    for (Sonic06PadButton *btn in self.allButtons) {
+    // 1. Compute & commit atomic gamepad state FIRST for zero-latency input registration!
+    for (NSUInteger b = 0; b < count; ++b) {
+        Sonic06PadButton *btn = self.allButtons[b];
         BOOL pressed = NO;
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
             if (_slots[i].touch != nullptr && _slots[i].activeButton == btn) {
@@ -2446,7 +2463,7 @@ struct TrackedTouchSlot {
                 break;
             }
         }
-        [btn setPressedVisual:pressed];
+        pressedFlags[b] = pressed;
         if (pressed) {
             if (btn.padTag == kTagLT) lt = 255;
             else if (btn.padTag == kTagRT) rt = 255;
@@ -2457,11 +2474,16 @@ struct TrackedTouchSlot {
     g_buttons.store(btnMask, std::memory_order_release);
     g_lt.store(lt, std::memory_order_release);
     g_rt.store(rt, std::memory_order_release);
+
+    // 2. Update button visuals AFTER atomic state is already visible to the game thread!
+    for (NSUInteger b = 0; b < count; ++b) {
+        [self.allButtons[b] setPressedVisual:pressedFlags[b]];
+    }
 }
 
 - (void)updateLeftStickForPoint:(CGPoint)pt {
-    // Tighter throw radius (36pt compact / 44pt iPad) + crisp response curve for instantaneous movement
-    const CGFloat maxR = self.isCompactLayout ? 36.0 : 44.0;
+    // Tighter throw radius (34pt compact / 42pt iPad) + crisp response curve for instantaneous movement
+    const CGFloat maxR = self.isCompactLayout ? 34.0 : 42.0;
     CGFloat dx = pt.x - self.leftStickOrigin.x;
     CGFloat dy = -(pt.y - self.leftStickOrigin.y); // Xbox 360 +Y is Up
     CGFloat dist = std::hypot(dx, dy);
@@ -2478,12 +2500,12 @@ struct TrackedTouchSlot {
         visX = dirX * rawMag;
         visY = dirY * rawMag;
 
-        // 7% radial deadzone, saturating to full speed at 90% throw with subtle responsiveness boost
-        constexpr CGFloat kDead = 0.07;
-        constexpr CGFloat kSat  = 0.90;
+        // 4% radial deadzone, saturating to full speed at 85% throw with snappy responsiveness curve
+        constexpr CGFloat kDead = 0.04;
+        constexpr CGFloat kSat  = 0.85;
         if (rawMag > kDead) {
             CGFloat remapped = std::fmin(1.0, (rawMag - kDead) / (kSat - kDead));
-            CGFloat curved = std::pow(remapped, 0.85);
+            CGFloat curved = std::pow(remapped, 0.80);
             nx = dirX * curved;
             ny = dirY * curved;
         }
@@ -2495,7 +2517,7 @@ struct TrackedTouchSlot {
 }
 
 - (void)updateRightCameraForPoint:(CGPoint)pt {
-    constexpr CGFloat kCamRadius = 42.0;
+    constexpr CGFloat kCamRadius = 40.0;
     CGFloat dx = pt.x - self.rightStickOrigin.x;
     CGFloat dy = -(pt.y - self.rightStickOrigin.y);
     CGFloat dist = std::hypot(dx, dy);
@@ -2510,10 +2532,10 @@ struct TrackedTouchSlot {
             clampedDy = (dy / dist) * kCamRadius;
         }
         CGFloat rawMag = std::fmin(1.0, dist / kCamRadius);
-        constexpr CGFloat kCamDead = 0.06;
+        constexpr CGFloat kCamDead = 0.04;
         if (rawMag > kCamDead) {
             CGFloat remapped = (rawMag - kCamDead) / (1.0 - kCamDead);
-            CGFloat curved = std::pow(remapped, 0.85);
+            CGFloat curved = std::pow(remapped, 0.82);
             nx = (dx / dist) * curved;
             ny = (dy / dist) * curved;
         }
@@ -2555,39 +2577,73 @@ struct TrackedTouchSlot {
     return NO;
 }
 
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+// Automatically release any touch slot whose UITouch ended/cancelled or vanished (e.g. interrupted by iOS notification banner)
+- (BOOL)pruneStaleTouchSlotsWithEvent:(UIEvent *)event {
+    NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
     BOOL needButtonRecompute = NO;
+    for (int i = 0; i < kMaxTrackedTouches; ++i) {
+        UITouch *tracked = _slots[i].touch;
+        if (tracked == nullptr) continue;
+        const UITouchPhase phase = tracked.phase;
+        const BOOL stalePhase = (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled);
+        const BOOL missingFromEvent = (allTouches != nil && ![allTouches containsObject:tracked]);
+        if (stalePhase || missingFromEvent) {
+            TouchRole role = _slots[i].role;
+            _slots[i] = { nullptr, kRoleNone, nullptr };
+            if (role == kRoleLeftStick) {
+                g_lx.store(0, std::memory_order_release);
+                g_ly.store(0, std::memory_order_release);
+                [self.leftStickView setStickVectorX:0 y:0 animated:NO];
+            } else if (role == kRoleRightCamera) {
+                g_rx.store(0, std::memory_order_release);
+                g_ry.store(0, std::memory_order_release);
+                self.cameraGhostRing.alpha = 0.0;
+            } else if (role == kRoleDPad) {
+                [self.dpadView setVisualMask:0];
+                needButtonRecompute = YES;
+            } else if (role == kRoleABXY || role == kRoleButton) {
+                needButtonRecompute = YES;
+            }
+        }
+    }
+    return needButtonRecompute;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
+    int pendingHaptic = 0; // 0=none, 1=light, 2=primary ABXY
+
     for (UITouch *t in touches) {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
 
-        // 1. Check shoulders / triggers / BACK / START (expanded +12pt hit rect)
+        // 1. Check shoulders / triggers / BACK / START (expanded +16pt hit rect)
         Sonic06PadButton *otherBtn = [self hitOtherButtonAtPoint:pt];
         if (otherBtn) {
             if ([self allocSlotForTouch:t role:kRoleButton button:otherBtn] >= 0) {
-                [self triggerFastTapHaptic:NO];
+                if (pendingHaptic == 0) pendingHaptic = 1;
                 needButtonRecompute = YES;
             }
             continue;
         }
 
-        // 2. Check ABXY face buttons (expanded +14pt circular radius, supports thumb-sliding!)
-        Sonic06PadButton *abxyBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:NO];
+        // 2. Check ABXY face buttons (zero dead gaps inside diamond + supports thumb-sliding!)
+        Sonic06PadButton *abxyBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:YES];
         if (abxyBtn) {
             if ([self allocSlotForTouch:t role:kRoleABXY button:abxyBtn] >= 0) {
-                [self triggerFastTapHaptic:YES];
+                pendingHaptic = 2;
                 needButtonRecompute = YES;
             }
             continue;
         }
 
-        // 3. Check 8-way D-Pad (expanded +10pt hit zone)
+        // 3. Check 8-way D-Pad (expanded +14pt hit zone)
         if (![self hasActiveRole:kRoleDPad] && CGRectContainsPoint(self.dpadHitZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleDPad button:nil] >= 0) {
                 CGPoint localPt = [self convertPoint:pt toView:self.dpadView];
                 uint32_t newMask = [self.dpadView directionMaskForLocalPoint:localPt];
                 [self.dpadView setVisualMask:newMask];
-                if (newMask != 0) [self triggerFastTapHaptic:NO];
+                if (newMask != 0 && pendingHaptic == 0) pendingHaptic = 1;
                 needButtonRecompute = YES;
             }
             continue;
@@ -2599,12 +2655,12 @@ struct TrackedTouchSlot {
                 CGPoint center = self.leftStickView.center;
                 CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
                 CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
-                if (distFromCenter <= stickRadius * 1.15) {
+                if (distFromCenter <= stickRadius * 1.25) {
                     // Direct tap inside/around stick: anchor to ring center for immediate directional throw!
                     self.leftStickOrigin = center;
                 } else {
                     // Outer floating tap: bias origin slightly toward center so initial press already nudges cleanly
-                    CGFloat pull = MIN(distFromCenter - stickRadius * 0.5, 28.0);
+                    CGFloat pull = MIN(distFromCenter - stickRadius * 0.5, 24.0);
                     self.leftStickOrigin = CGPointMake(
                         pt.x - ((pt.x - center.x) / distFromCenter) * pull,
                         pt.y - ((pt.y - center.y) / distFromCenter) * pull
@@ -2628,13 +2684,19 @@ struct TrackedTouchSlot {
         }
     }
 
+    // Commit atomic button state BEFORE triggering haptics so game thread sees press with zero delay!
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
+    }
+    if (pendingHaptic != 0) {
+        [self triggerFastTapHaptic:(pendingHaptic == 2)];
     }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    BOOL needButtonRecompute = NO;
+    BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
+    int pendingHaptic = 0;
+
     for (UITouch *t in touches) {
         int idx = [self findSlotForTouch:t];
         if (idx < 0) continue;
@@ -2655,7 +2717,7 @@ struct TrackedTouchSlot {
                 uint32_t newMask = [self.dpadView directionMaskForLocalPoint:localPt];
                 if (newMask != prevMask) {
                     [self.dpadView setVisualMask:newMask];
-                    if (newMask != 0) [self triggerFastTapHaptic:NO];
+                    if (newMask != 0 && pendingHaptic == 0) pendingHaptic = 1;
                     needButtonRecompute = YES;
                 }
                 break;
@@ -2666,7 +2728,7 @@ struct TrackedTouchSlot {
                 Sonic06PadButton *nextBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:YES];
                 if (nextBtn != _slots[idx].activeButton) {
                     _slots[idx].activeButton = nextBtn;
-                    if (nextBtn != nil) [self triggerFastTapHaptic:YES];
+                    if (nextBtn != nil) pendingHaptic = 2;
                     needButtonRecompute = YES;
                 }
                 break;
@@ -2681,10 +2743,13 @@ struct TrackedTouchSlot {
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
     }
+    if (pendingHaptic != 0) {
+        [self triggerFastTapHaptic:(pendingHaptic == 2)];
+    }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    BOOL needButtonRecompute = NO;
+    BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
     for (UITouch *t in touches) {
         int idx = [self findSlotForTouch:t];
         if (idx < 0) continue;
@@ -2703,9 +2768,10 @@ struct TrackedTouchSlot {
             case kRoleRightCamera: {
                 g_rx.store(0, std::memory_order_release);
                 g_ry.store(0, std::memory_order_release);
-                [UIView animateWithDuration:0.12 animations:^{
-                    self.cameraGhostRing.alpha = 0.0;
-                }];
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                self.cameraGhostRing.alpha = 0.0;
+                [CATransaction commit];
                 break;
             }
 
@@ -2761,6 +2827,7 @@ struct TrackedTouchSlot {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
         BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (hasPhysical) [self resetAllInputs];
         self.hidden = hasPhysical;
         [self updateFPSOverlayAnchor];
@@ -2769,7 +2836,9 @@ struct TrackedTouchSlot {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
-        self.hidden = ([GCController controllers].count > 0);
+        BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
+        self.hidden = hasPhysical;
         [self updateFPSOverlayAnchor];
     }];
 }
@@ -2778,6 +2847,42 @@ struct TrackedTouchSlot {
 
 static MarathonTouchOverlayView *g_overlayView = nil;
 static std::atomic<uint64_t> g_lastRumbleMs{0};
+static std::atomic<bool> g_edgeDeferralInstalled{false};
+
+// Defer ALL 4 screen edges on SDL's root UIViewController so iOS NEVER delays touches near edges by 150-300ms!
+static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return UIRectEdgeAll;
+}
+
+static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView) {
+    if (!keyWin) return;
+    UIViewController *rootVC = keyWin.rootViewController;
+    if (rootVC) {
+        bool expected = false;
+        if (g_edgeDeferralInstalled.compare_exchange_strong(expected, true)) {
+            Class vcCls = [rootVC class];
+            if (vcCls) {
+                class_replaceMethod(
+                    vcCls,
+                    @selector(preferredScreenEdgesDeferringSystemGestures),
+                    (IMP)MarathonIOSDeferAllEdgesIMP,
+                    "Q@:"
+                );
+            }
+        }
+        [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    }
+    for (UIGestureRecognizer *gr in keyWin.gestureRecognizers) {
+        gr.delaysTouchesBegan = NO;
+    }
+    if (hostView) {
+        for (UIGestureRecognizer *gr in hostView.gestureRecognizers) {
+            gr.delaysTouchesBegan = NO;
+        }
+    }
+}
 
 static UIWindow *FindActiveAppWindow() {
     UIWindow *fallback = nil;
@@ -2806,6 +2911,9 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             return;
         }
         UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
+        ConfigureInstantTouchDelivery(keyWin, hostView);
+        const BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (g_overlayView) {
             if (g_overlayView.superview != hostView) {
                 [g_overlayView removeFromSuperview];
@@ -2813,12 +2921,14 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
                 [hostView addSubview:g_overlayView];
                 [g_overlayView setNeedsLayout];
             }
+            [hostView bringSubviewToFront:g_overlayView];
             return;
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        g_overlayView.hidden = ([GCController controllers].count > 0);
+        g_overlayView.hidden = hasPhysical;
         [hostView addSubview:g_overlayView];
+        [hostView bringSubviewToFront:g_overlayView];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
     });
@@ -2832,9 +2942,11 @@ void MarathonIOS_AttachVirtualController(void*) {
 
 void MarathonIOS_SetVirtualControllerVisible(bool visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        const BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (g_overlayView) {
             if (!visible) [g_overlayView resetAllInputs];
-            g_overlayView.hidden = !visible || ([GCController controllers].count > 0);
+            g_overlayView.hidden = !visible || hasPhysical;
             [g_overlayView updateFPSOverlayAnchor];
         }
     });
@@ -2843,6 +2955,10 @@ void MarathonIOS_SetVirtualControllerVisible(bool visible) {
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY) {
     if (outWinX) *outWinX = g_fpsAnchorWinX.load(std::memory_order_acquire);
     if (outWinY) *outWinY = g_fpsAnchorWinY.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_HasPhysicalController(void) {
+    return g_hasPhysicalController.load(std::memory_order_acquire);
 }
 
 void MarathonIOS_SetCharacterTheme(int theme) {
@@ -4269,6 +4385,8 @@ static std::atomic<bool> g_fgRuntimeActive{false};
 static std::atomic<int> g_activeBackendCode{0};
 
 static std::atomic<double> g_lastVsyncPeriodSec{1.0 / 120.0};
+static std::atomic<uint32_t> g_consecutive60HzTicks{0};
+static std::atomic<bool> g_displaySustained60Hz{false};
 
 static os_unfair_lock g_fpsLock = OS_UNFAIR_LOCK_INIT;
 static double g_presentStamps[256] = {};
@@ -4416,8 +4534,8 @@ struct PacerFramePair {
 };
 
 struct MetalFXPipelineState {
-    static constexpr uint32_t kRingSlots = 6;          // Zero hazard across active pair (curr+prev) + 3 queued + 1 encoding
-    static constexpr uint32_t kPacerQueueCapacity = 3; // FIFO capacity 3 absorbs iOS notification banner VBlank stalls with ovw=0!
+    static constexpr uint32_t kRingSlots = 8;          // Zero hazard across active pair (curr+prev) + 4 queued + 2 Plume in-flight
+    static constexpr uint32_t kPacerQueueCapacity = 4; // 4-slot FIFO absorbs iOS notification banner VBlank stalls with ovw=0!
 
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     id<MTLDevice> device = nil;
@@ -4467,11 +4585,12 @@ struct MetalFXPipelineState {
     id<MTLTexture> luma4Ring[2] = { nil, nil };              // R8Unorm [outW/4 x outH/4]
     id<MTLTexture> luma8Ring[2] = { nil, nil };              // R8Unorm [outW/8 x outH/8]
     id<MTLTexture> flow8Tex = nil;                           // RG16Float [outW/8 x outH/8]
-    id<MTLTexture> flow4Ring[kRingSlots] = {};               // RG16Float [outW/4 x outH/4] (6-slot ring: zero pacer hazard!)
-    id<MTLTexture> depth4Ring[kRingSlots] = {};              // R32Float [outW/4 x outH/4] (6-slot ring: zero pacer hazard!)
-    id<MTLTexture> upscaledRing[kRingSlots] = {};            // BGRA8Unorm [outW x outH] (6-slot ring: zero pacer/plume hazard!)
+    id<MTLTexture> flow4Ring[kRingSlots] = {};               // RG16Float [outW/4 x outH/4] (8-slot ring: zero pacer hazard!)
+    id<MTLTexture> depth4Ring[kRingSlots] = {};              // R32Float [outW/4 x outH/4] (8-slot ring: zero pacer hazard!)
+    id<MTLTexture> upscaledRing[kRingSlots] = {};            // BGRA8Unorm [outW x outH] (8-slot ring: zero pacer/plume hazard!)
     id<MTLTexture> uiRing[kRingSlots] = {};                  // BGRA8Unorm [outW x outH] (clean UI snapshot)
-    id<MTLTexture> appleFiInterpTex = nil;                   // Single BGRA8Unorm [outW x outH] ONLY when Apple FI exists
+    id<MTLTexture> appleFiInterpRing[kRingSlots] = {};       // Ring-buffered BGRA8Unorm [outW x outH] ONLY when Apple FI exists
+    bool slotWritten[kRingSlots] = {};                       // Guards against sampling unwritten black history textures
     id<MTLTexture> dummyBlackTex = nil;                      // 1x1 transparent fallback
 
     uint32_t ringWrite = 0;
@@ -4540,17 +4659,23 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             }
             return false;
         }
-        if (drawable.texture.width != pair.expectedW || drawable.texture.height != pair.expectedH) {
+        const bool sizeMismatch = (drawable.texture.width != pair.expectedW || drawable.texture.height != pair.expectedH);
+        if (sizeMismatch) {
             g_perf.pacerSizeMismatch.fetch_add(1, std::memory_order_relaxed);
             if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
-                char msg[192];
-                std::snprintf(msg, sizeof(msg), "pacer sizeMismatch: drw=%lux%lu vs exp=%ux%u (layerSize=%.0fx%.0f scale=%.2f)",
+                char msg[208];
+                std::snprintf(msg, sizeof(msg), "pacer sizeMismatch (scaled fallback, zero black flash): drw=%lux%lu vs exp=%ux%u (layerSize=%.0fx%.0f scale=%.2f)",
                               (unsigned long)drawable.texture.width, (unsigned long)drawable.texture.height,
                               pair.expectedW, pair.expectedH,
                               layer.drawableSize.width, layer.drawableSize.height, (double)layer.contentsScale);
                 MarathonIOS_PerfLogEvent("PACER_DROP", msg);
             }
-            return false;
+            // CRITICAL: NEVER drop the drawable on sizeMismatch! CoreAnimation clears a newly-resized
+            // CAMetalLayer backing store; dropping it exposes a black frame! Instead, scale-composite
+            // the latest valid scene texture cleanly onto the new-size drawable with normalized UVs.
+            if (!pair.compositePSO) {
+                return false;
+            }
         }
         id<MTLCommandBuffer> cb = [pair.queue commandBuffer];
         if (!cb) {
@@ -4562,35 +4687,50 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             [cb encodeWaitForEvent:pair.sharedEvent value:pair.waitEventValue];
         }
 
+        const bool useFusedNow = fusedPass && !sizeMismatch;
+        id<MTLTexture> safeScene = useFusedNow ? pair.frameBTex : (sizeMismatch ? (pair.frameBTex ? pair.frameBTex : sceneTex) : sceneTex);
+        if (!safeScene) {
+            return false;
+        }
+        MfxCompositeParams drawParams = pair.compParams;
+        if (sizeMismatch) {
+            drawParams.vpOffsetX = 0.0f;
+            drawParams.vpOffsetY = 0.0f;
+            drawParams.vpScaleX = 1.0f;
+            drawParams.vpScaleY = 1.0f;
+        }
+
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = drawable.texture;
         rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-        if (enc) {
-            if (fusedPass) {
-                [enc setRenderPipelineState:pair.interpCompositePSO];
-                [enc setFragmentTexture:pair.frameBTex atIndex:0];
-                [enc setFragmentTexture:pair.prevSceneTex atIndex:1];
-                [enc setFragmentTexture:pair.flow4Tex atIndex:2];
-                [enc setFragmentTexture:pair.currDepth4Tex ? pair.currDepth4Tex : pair.frameBTex atIndex:3];
-                [enc setFragmentTexture:pair.prevDepth4Tex ? pair.prevDepth4Tex : pair.frameBTex atIndex:4];
-                [enc setFragmentTexture:pair.uiTex ? pair.uiTex : pair.frameBTex atIndex:5];
-                [enc setFragmentBytes:&pair.compParams length:sizeof(pair.compParams) atIndex:0];
-            } else {
-                [enc setRenderPipelineState:pair.compositePSO];
-                [enc setFragmentTexture:sceneTex atIndex:0];
-                [enc setFragmentTexture:pair.uiTex ? pair.uiTex : sceneTex atIndex:1];
-                [enc setFragmentBytes:&pair.compParams length:sizeof(pair.compParams) atIndex:0];
-            }
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [enc endEncoding];
+        if (!enc) {
+            return false;
         }
+        if (useFusedNow) {
+            [enc setRenderPipelineState:pair.interpCompositePSO];
+            [enc setFragmentTexture:pair.frameBTex atIndex:0];
+            [enc setFragmentTexture:pair.prevSceneTex atIndex:1];
+            [enc setFragmentTexture:pair.flow4Tex atIndex:2];
+            [enc setFragmentTexture:pair.currDepth4Tex ? pair.currDepth4Tex : pair.frameBTex atIndex:3];
+            [enc setFragmentTexture:pair.prevDepth4Tex ? pair.prevDepth4Tex : pair.frameBTex atIndex:4];
+            [enc setFragmentTexture:pair.uiTex ? pair.uiTex : pair.frameBTex atIndex:5];
+            [enc setFragmentBytes:&drawParams length:sizeof(drawParams) atIndex:0];
+        } else {
+            [enc setRenderPipelineState:pair.compositePSO];
+            [enc setFragmentTexture:safeScene atIndex:0];
+            [enc setFragmentTexture:pair.uiTex ? pair.uiTex : safeScene atIndex:1];
+            [enc setFragmentBytes:&drawParams length:sizeof(drawParams) atIndex:0];
+        }
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
 
-        // Plain [drawable present] — ZERO presentAfterMinimumDuration stalls!
+        // GPU-synchronized presentDrawable guarantees CoreAnimation NEVER scans out a drawable before
+        // encodeWaitForEvent + composite/interp finish on GPU (eliminates 1ms black screen flash on frame drops!).
+        [cb presentDrawable:drawable];
         [cb addScheduledHandler:^(id<MTLCommandBuffer> _Nonnull cmdBuf) {
             (void)cmdBuf;
-            [drawable present];
             if (isFrameB) {
                 g_perf.pacerPresents.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -4631,8 +4771,8 @@ static void RunMetalFXPacerThread() {
             // Step 1: Wait ONLY for a queued frame pair from Plume's render thread
             g_mfx.pacerCv.wait(lk, []() { return g_mfx.queueCount > 0; });
             // Step 2: Pop FIFO front IMMEDIATELY into local immutable pair BEFORE waiting on GPU!
-            // With FIFO capacity 3, transient iOS notification banner stalls wait cleanly in queue
-            // instead of overwriting frames (keeps ovw=0!).
+            // With 4-slot FIFO + zero steady-state queue backlog, transient iOS notification banner stalls
+            // are absorbed cleanly without dropping Frame A or overflowing (ovw=0!).
             pair = g_mfx.pairQueue[g_mfx.queueHead];
             g_mfx.pairQueue[g_mfx.queueHead] = PacerFramePair{};
             g_mfx.queueHead = (g_mfx.queueHead + 1u) % MetalFXPipelineState::kPacerQueueCapacity;
@@ -4665,21 +4805,19 @@ static void RunMetalFXPacerThread() {
             continue;
         }
 
-        // Display 60Hz Lock / Notification Banner Stall Catch-Up:
-        // 1. If iOS Low Power Mode physically caps the ProMotion display to 60Hz (period > 12.5ms, < 80Hz),
-        //    presenting 2 drawables per 16.67ms physically cannot exceed 60 FPS and stalls nextDrawable for 16.6ms!
-        //    Present ONLY real Frame B while 60Hz-locked, and instantly resume 120 FPS the moment ProMotion returns!
-        // 2. If iOS stalled [layer nextDrawable] (e.g. notification banner) so >= 2 newer frames are queued,
-        //    skip Frame A for 1 catch-up frame to halve drawable demand and drain the backlog cleanly.
+        // Sustained 60Hz Lock (Low Power Mode) / Severe Backlog Catch-Up:
+        // 1. Require SUSTAINED 60Hz (>= 20 consecutive CADisplayLink ticks) so a transient 1-3 tick iOS
+        //    notification banner hiccup NEVER kills Frame A or drops 120 FPS -> 60 FPS!
+        // 2. Only skip Frame A for catch-up when backlog reaches >= 3 newer frames (severe stall);
+        //    normal 1-2 frame notification hiccups drain smoothly at full 120 FPS!
         if (pair.hasFrameB && pair.frameBTex != nil) {
-            const double vsyncPeriodSec = g_lastVsyncPeriodSec.load(std::memory_order_relaxed);
-            const bool displayLockedTo60Hz = (vsyncPeriodSec > 0.0125 && vsyncPeriodSec < 0.030);
+            const bool displayLockedTo60Hz = g_displaySustained60Hz.load(std::memory_order_relaxed);
             uint32_t curBacklog = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
                 curBacklog = g_mfx.queueCount;
             }
-            if (displayLockedTo60Hz || curBacklog >= 2u) {
+            if (displayLockedTo60Hz || curBacklog >= 3u) {
                 lastFrameATime = std::chrono::steady_clock::now();
                 PresentSingleFrameToLayer(pair, /*isFrameB=*/true);
                 continue;
@@ -4692,7 +4830,7 @@ static void RunMetalFXPacerThread() {
             const double dtUs = static_cast<double>(
                 std::chrono::duration_cast<std::chrono::microseconds>(tAStart - lastFrameATime).count());
             if (dtUs >= 11000.0 && dtUs <= 45000.0) {
-                emaBasePeriodUs = emaBasePeriodUs * 0.80 + dtUs * 0.20;
+                emaBasePeriodUs = emaBasePeriodUs * 0.85 + dtUs * 0.15;
             }
         }
         lastFrameATime = tAStart;
@@ -4700,17 +4838,19 @@ static void RunMetalFXPacerThread() {
         PresentSingleFrameToLayer(pair, /*isFrameB=*/false);
 
         // Step 5: If 2x FrameGen active, pace Frame B (real frame t) cleanly onto the NEXT 120Hz VBlank!
-        // CRITICAL FIX: Measure delay from tAfterA (AFTER Frame A's nextDrawable & commit!) so a slow nextDrawable
-        // NEVER collapses the A->B gap to 0ms, and NEVER allow normal 1-frame pipelining (queueCount==1) to wake
-        // Frame B early inside the same 8.33ms VBlank (which caused drawable pool exhaustion & 81-85 FPS oscillation!).
+        // CRITICAL FIX: Anchor tBDue from tAStart (NOT tAfterA + 7.8ms, which added nextDrawable's 4.1ms wait
+        // TWICE -> 4.1 + 7.8 + 4.1 = 16.0..16.8ms, permanently locking queueCount at 2 (+33ms touch lag!) and
+        // leaving zero headroom when iOS notifications arrive!). Enforce a >= 3.5ms post-commit guard from tAfterA
+        // so Frame B never collides into Frame A's VBlank while keeping steady-state queueCount == 0!
         if (pair.hasFrameB && pair.frameBTex != nil) {
             const auto tAfterA = std::chrono::steady_clock::now();
             const double targetHalfUs = (pair.targetOutFps >= 100) ? 8333.0 : (1e6 / std::max(60, pair.targetOutFps));
             const double halfUs = std::clamp(emaBasePeriodUs * 0.5, targetHalfUs * 0.85, 19500.0);
-            // Wake ~500us early to cover the ~0.35ms composite pass so scanout lands right on the next VBlank!
-            const int64_t delayUs = std::max<int64_t>(5800, static_cast<int64_t>(std::llround(halfUs)) - 500);
-            const auto tMinSep = tAfterA + std::chrono::microseconds(5800);
-            const auto tBDue = tAfterA + std::chrono::microseconds(delayUs);
+            // Wake ~500us early relative to tAStart so Frame B lands cleanly on the +8.33ms 120Hz VBlank
+            const int64_t halfFromStartUs = std::max<int64_t>(4200, static_cast<int64_t>(std::llround(halfUs)) - 500);
+            const auto tMinSep = tAfterA + std::chrono::microseconds(3500);
+            const auto tHalfDue = tAStart + std::chrono::microseconds(halfFromStartUs);
+            const auto tBDue = (tHalfDue > tMinSep) ? tHalfDue : tMinSep;
 
             bool supersededByReadyGpu = false;
             {
@@ -4718,8 +4858,7 @@ static void RunMetalFXPacerThread() {
                 g_mfx.pacerCv.wait_until(lk, tBDue, [&]() {
                     if (g_mfxSuspended.load(std::memory_order_acquire)) return true;
                     if (!g_fgRuntimeActive.load(std::memory_order_acquire)) return true;
-                    // Only wake early if BOTH >= 5.8ms has passed since Frame A (prevent same-VBlank collision!)
-                    // AND genuine multi-frame backlog (queueCount >= 2) has GPU work already completed.
+                    // Only wake early if >= 3.5ms has passed since Frame A AND >= 2 frames are queued with GPU ready
                     if (g_mfx.queueCount >= 2u && std::chrono::steady_clock::now() >= tMinSep) {
                         const PacerFramePair& nextPair = g_mfx.pairQueue[g_mfx.queueHead];
                         if (nextPair.waitEventValue > 0 &&
@@ -5119,19 +5258,20 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     g_mfx.luma8Ring[1]  = makePrivateTex(MTLPixelFormatR8Unorm, g_mfx.luma8W, g_mfx.luma8H, rwUsage);
     g_mfx.flow8Tex      = makePrivateTex(MTLPixelFormatRG16Float, g_mfx.luma8W, g_mfx.luma8H, rwUsage);
 
-    // Zero-write fused Pacer Frame A eliminates interpRing[4] (-28..50 MiB VRAM!) and replaces it with
-    // tiny 1/4-res flow4Ring[5] + depth4Ring[5] (only ~4.4 MiB total!) + 5-slot upscaled/ui rings.
+    // Zero-write fused Pacer Frame A eliminates interpRing overhead and uses an 8-slot ring
+    // (zero Plume/Pacer hazard even during heavy frame drops or notification banner stalls).
     bool ringOk = true;
     for (uint32_t i = 0; i < MetalFXPipelineState::kRingSlots; ++i) {
-        g_mfx.flow4Ring[i]    = makePrivateTex(MTLPixelFormatRG16Float, g_mfx.luma4W, g_mfx.luma4H, rwUsage);
-        g_mfx.depth4Ring[i]   = makePrivateTex(MTLPixelFormatR32Float, g_mfx.luma4W, g_mfx.luma4H, rwUsage);
-        g_mfx.upscaledRing[i] = makePrivateTex(MTLPixelFormatBGRA8Unorm, outW, outH, outputUsage);
-        g_mfx.uiRing[i]       = makePrivateTex(MTLPixelFormatBGRA8Unorm, outW, outH, MTLTextureUsageShaderRead);
+        g_mfx.flow4Ring[i]         = makePrivateTex(MTLPixelFormatRG16Float, g_mfx.luma4W, g_mfx.luma4H, rwUsage);
+        g_mfx.depth4Ring[i]        = makePrivateTex(MTLPixelFormatR32Float, g_mfx.luma4W, g_mfx.luma4H, rwUsage);
+        g_mfx.upscaledRing[i]      = makePrivateTex(MTLPixelFormatBGRA8Unorm, outW, outH, outputUsage);
+        g_mfx.uiRing[i]            = makePrivateTex(MTLPixelFormatBGRA8Unorm, outW, outH, MTLTextureUsageShaderRead);
+        g_mfx.appleFiInterpRing[i] = g_mfx.frameInterpolator ? makePrivateTex(MTLPixelFormatBGRA8Unorm, outW, outH, interpUsage) : nil;
+        g_mfx.slotWritten[i]       = false;
         if (!g_mfx.flow4Ring[i] || !g_mfx.depth4Ring[i] || !g_mfx.upscaledRing[i] || !g_mfx.uiRing[i]) {
             ringOk = false;
         }
     }
-    g_mfx.appleFiInterpTex = g_mfx.frameInterpolator ? makePrivateTex(MTLPixelFormatBGRA8Unorm, outW, outH, interpUsage) : nil;
 
     if (!g_mfx.colorInputTex || !g_mfx.depthFullTex || !g_mfx.motionTex || !g_mfx.flow8Tex || !ringOk) {
         MarathonIOS_LogLine("METAL_ERR", "MetalFX: private texture pool allocation failed");
@@ -5326,58 +5466,57 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
         return;
     }
 
-    // 2. Proactive GPU-headroom step-down tailored to each Performance Mode's FPS target
+    // 2. Non-thrashing GPU-headroom step-down:
+    // IMPORTANT: Changing CAMetalLayer.drawableSize mid-gameplay triggers Sonic '06's full shader reload
+    // (92 .fx/.fxo files -> ~500-800ms freeze + swapchain recreation). Therefore NEVER step down on brief
+    // 2-4s GPU spikes or notifications at Nominal/Fair thermal — require genuine sustained overload or Serious+ heat!
     const bool validSample = (avgPlumeGpuMs > 0.1 && baseFps > 5.0);
     bool highGpuLoad = false;
-    int neededSec = 3;
-    float floorCap = 0.45f;
-    float stepDown = 0.08f;
-    double coolRestoreGpuMs = 10.0;
+    int neededSec = 8;
+    float floorCap = 0.48f;
+    float stepDown = 0.10f;
+    double coolRestoreGpuMs = 9.0;
     double coolRestoreMinFps = 58.0;
 
     switch (perfMode) {
         case MARATHON_IOS_PERF_NORMAL:
-            // Temperature can rise freely — step down ONLY when GPU threatens 60.0 FPS!
-            highGpuLoad = validSample && (avgPlumeGpuMs > 14.5 || baseFps < 57.0);
-            neededSec = 2;
-            floorCap = 0.48f;
+            highGpuLoad = validSample && (avgPlumeGpuMs > 16.5 && baseFps < 52.0);
+            neededSec = 6;
+            floorCap = 0.50f;
             stepDown = 0.10f;
-            coolRestoreGpuMs = 10.5;
+            coolRestoreGpuMs = 9.5;
             break;
         case MARATHON_IOS_PERF_ECO:
-            // Ultra-cool priority — keep GPU under 10ms so phone stays cool with zero drops!
-            highGpuLoad = validSample && (avgPlumeGpuMs > 10.0 || baseFps < 58.0 || thermal >= 1);
-            neededSec = 2;
+            highGpuLoad = validSample && ((thermal >= 1 && avgPlumeGpuMs > 12.0) || (avgPlumeGpuMs > 14.0 && baseFps < 55.0));
+            neededSec = 8;
             floorCap = 0.45f;
-            stepDown = 0.05f;
+            stepDown = 0.08f;
             coolRestoreGpuMs = 7.0;
             break;
         case MARATHON_IOS_PERF_BOOST:
-            // 120 FPS FG2x — temperature can rise freely; protect 60 base -> 120 output aggressively!
-            highGpuLoad = validSample && (avgPlumeGpuMs > 13.5 || baseFps < 56.0);
-            neededSec = 2;
-            floorCap = 0.45f;
-            stepDown = 0.08f;
-            coolRestoreGpuMs = 9.5;
+            highGpuLoad = validSample && (avgPlumeGpuMs > 16.5 && baseFps < 52.0);
+            neededSec = 6;
+            floorCap = 0.48f;
+            stepDown = 0.10f;
+            coolRestoreGpuMs = 8.5;
             break;
         case MARATHON_IOS_PERF_ULTRA:
-            // Native 120 FPS — temperature can rise freely; target 8.33ms budget to maximize real FPS!
-            highGpuLoad = validSample && (avgPlumeGpuMs > 8.5 || baseFps < 95.0);
-            neededSec = 3;
-            floorCap = 0.45f;
-            stepDown = 0.08f;
+            highGpuLoad = validSample && (avgPlumeGpuMs > 11.5 && baseFps < 82.0);
+            neededSec = 6;
+            floorCap = 0.48f;
+            stepDown = 0.10f;
             coolRestoreGpuMs = 6.2;
             coolRestoreMinFps = 112.0;
             break;
         case MARATHON_IOS_PERF_ADVANCED:
         default:
-            highGpuLoad = validSample &&
-                          ((thermal >= 1 && (avgPlumeGpuMs > 13.8 || baseFps < 55.0)) ||
-                           (thermal == 0 && avgPlumeGpuMs > 14.8));
-            neededSec = (thermal >= 1) ? 3 : 4;
-            floorCap = (thermal >= 1) ? 0.45f : 0.55f;
-            stepDown = 0.08f;
-            coolRestoreGpuMs = 10.5;
+            // Advanced mode respects user's chosen resolution cleanly — only step down under genuine
+            // Serious+ thermal pressure (th >= 2) or severe sustained GPU collapse!
+            highGpuLoad = validSample && (thermal >= 2 && (avgPlumeGpuMs > 16.0 || baseFps < 50.0));
+            neededSec = 6;
+            floorCap = 0.55f;
+            stepDown = 0.10f;
+            coolRestoreGpuMs = 9.0;
             break;
     }
 
@@ -5402,16 +5541,16 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
 
     g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
 
-    // 3. Smooth 20-second cool hysteresis step-up only when plenty of GPU headroom exists
+    // 3. Long 60-second cool hysteresis step-up only when device is cool (th==0) with wide GPU margin (prevents ping-pong resizes!)
     const float targetCeil = std::min(userScale, hardCeil);
-    const bool allowStepUpThermal = (perfMode == MARATHON_IOS_PERF_ECO) ? (thermal == 0) : (thermal <= 2);
+    const bool allowStepUpThermal = (thermal == 0);
     const bool hasCoolHeadroom = validSample && allowStepUpThermal &&
                                  (avgPlumeGpuMs < coolRestoreGpuMs) && (baseFps >= coolRestoreMinFps);
     if (curCap < targetCeil - 0.005f && hasCoolHeadroom) {
         double coolSince = g_thermalCoolSinceSec.load(std::memory_order_relaxed);
         if (coolSince <= 0.0) {
             g_thermalCoolSinceSec.store(nowSec, std::memory_order_relaxed);
-        } else if ((nowSec - coolSince) >= 20.0) {
+        } else if ((nowSec - coolSince) >= 60.0) {
             g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
             const float nextCap = std::min(hardCeil, curCap + 0.08f);
             g_thermalScaleCap.store(nextCap, std::memory_order_release);
@@ -5422,7 +5561,7 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
             MarathonIOS_LogLine("THERMAL", msg);
             MarathonIOS_PerfLogEvent("THERMAL", msg);
         }
-    } else if (!validSample || avgPlumeGpuMs > (coolRestoreGpuMs + 2.0) || thermal >= 3) {
+    } else if (!validSample || avgPlumeGpuMs > (coolRestoreGpuMs + 2.0) || thermal >= 1) {
         g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
     }
 }
@@ -5598,6 +5737,17 @@ void MarathonIOS_OnProMotionVSync(double timestampSec, double targetTimestampSec
     const double dt = targetTimestampSec - timestampSec;
     if (dt >= 0.004 && dt <= 0.040) {
         g_lastVsyncPeriodSec.store(dt, std::memory_order_relaxed);
+        // Require >= 20 consecutive 60Hz ticks (~330ms, e.g. Low Power Mode) before treating display
+        // as 60Hz-locked, so a 1-3 tick iOS notification banner hiccup NEVER kills FrameGen!
+        if (dt > 0.0125 && dt < 0.030) {
+            const uint32_t streak = g_consecutive60HzTicks.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (streak >= 20u) {
+                g_displaySustained60Hz.store(true, std::memory_order_relaxed);
+            }
+        } else {
+            g_consecutive60HzTicks.store(0, std::memory_order_relaxed);
+            g_displaySustained60Hz.store(false, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -5946,7 +6096,8 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     const uint32_t pCurr = g_mfx.pyrWrite;
     const uint32_t pPrev = pCurr ^ 1u;
 
-    const bool shouldReset = g_mfx.forceResetNext || !g_mfx.hasHistory || in->isLoading;
+    const bool prevSlotValid = g_mfx.slotWritten[prevSlot];
+    const bool shouldReset = g_mfx.forceResetNext || !g_mfx.hasHistory || !prevSlotValid || in->isLoading;
     const uint64_t frameIdx = g_mfx.frameCounter++;
 
 #if MARATHON_HAS_METALFX_SDK
@@ -5963,7 +6114,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     const bool fgEnabled = (fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPaused && (layer != nil);
     // Prefer ultra-light zero-write fused Metal 3 Bidir FG2x (<0.4ms Plume overhead!) over stacking
     // Apple's heavy MTLFXFrameInterpolator (+9-11ms) on top of MTLFXTemporalScaler when warm/high-res.
-    const bool tryAppleFI = fgEnabled && (appleFI != nil) && (g_mfx.appleFiInterpTex != nil) && useTemporal &&
+    const bool tryAppleFI = fgEnabled && (appleFI != nil) && (g_mfx.appleFiInterpRing[currSlot] != nil) && useTemporal &&
                             (MarathonIOS_GetThermalState() == 0) && (outW * outH <= 1850000u);
 
     const bool prevFgRuntime = g_fgRuntimeActive.exchange(fgEnabled, std::memory_order_acq_rel);
@@ -5996,7 +6147,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     id<MTLTexture> currFlow4 = g_mfx.flow4Ring[currSlot];
     id<MTLTexture> currUpscaled = g_mfx.upscaledRing[currSlot];
     id<MTLTexture> prevUpscaled = g_mfx.upscaledRing[prevSlot];
-    id<MTLTexture> appleFiInterpTex = g_mfx.appleFiInterpTex;
+    id<MTLTexture> appleFiInterpTex = g_mfx.appleFiInterpRing[currSlot];
     id<MTLTexture> uiSnapshotTex = g_mfx.uiRing[currSlot];
     id<MTLTexture> dummyTex = g_mfx.dummyBlackTex;
     id<MTLSharedEvent> sharedEvent = g_mfx.sharedEvent;
@@ -6018,10 +6169,11 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         MarathonIOS_LogLine("METAL_INFO", buf);
     }
 
+    g_mfx.slotWritten[currSlot] = (useTemporal || fgEnabled || deferredPresent);
     g_mfx.ringPrev = currSlot;
     g_mfx.ringWrite = (currSlot + 1u) % MetalFXPipelineState::kRingSlots;
     g_mfx.pyrWrite = pCurr ^ 1u;
-    g_mfx.hasHistory = !in->isLoading;
+    g_mfx.hasHistory = !in->isLoading && (useTemporal || fgEnabled);
     g_mfx.forceResetNext = false;
     os_unfair_lock_unlock(&g_mfx.lock);
 

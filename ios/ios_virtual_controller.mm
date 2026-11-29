@@ -12,6 +12,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
+#import <objc/runtime.h>
 #include <ios_virtual_controller.h>
 
 #include <atomic>
@@ -28,6 +29,14 @@ static std::atomic<int16_t> g_ry{0};
 static std::atomic<int> g_currentTheme{MARATHON_THEME_SONIC};
 static std::atomic<float> g_fpsAnchorWinX{24.0f};
 static std::atomic<float> g_fpsAnchorWinY{18.0f};
+static std::atomic<bool> g_hasPhysicalController{false};
+static std::atomic<uint64_t> g_lastTapHapticMs{0};
+
+static inline uint64_t TouchMonotonicNowMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
 
 // Standard XAMINPUT_GAMEPAD_* bitmask constants (matching MarathonRecomp/hid)
 static constexpr uint32_t kBtnDPadUp    = 0x0001;
@@ -539,12 +548,15 @@ struct TrackedTouchSlot {
 }
 
 - (void)triggerFastTapHaptic:(BOOL)isPrimaryFaceButton {
+    const uint64_t nowMs = TouchMonotonicNowMs();
+    uint64_t last = g_lastTapHapticMs.load(std::memory_order_relaxed);
+    if (nowMs - last < 28) return;
+    if (!g_lastTapHapticMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
+
     if (isPrimaryFaceButton) {
-        [self.buttonTapHaptic impactOccurredWithIntensity:0.55];
-        [self.buttonTapHaptic prepare];
+        [self.buttonTapHaptic impactOccurredWithIntensity:0.50];
     } else {
-        [self.lightTapHaptic impactOccurredWithIntensity:0.45];
-        [self.lightTapHaptic prepare];
+        [self.lightTapHaptic impactOccurredWithIntensity:0.40];
     }
 }
 
@@ -669,10 +681,10 @@ struct TrackedTouchSlot {
     CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + (isCompact ? 18.0 : 28.0);
     CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
     self.dpadView.frame = CGRectMake(dpadX, dpadY, dpadSize, dpadSize);
-    self.dpadHitZone = CGRectInset(self.dpadView.frame, -10.0, -10.0);
+    self.dpadHitZone = CGRectInset(self.dpadView.frame, -14.0, -14.0);
 
-    // Left stick capture zone stops cleanly before D-Pad hit box
-    CGFloat stickZoneTop = MAX(topPad + shH + 12.0, stickY - 52.0);
+    // Left stick capture zone covers the full left thumb region below LB/LT up to the D-Pad edge
+    CGFloat stickZoneTop = topPad + shH + 4.0;
     self.leftStickZone = CGRectMake(0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), h - stickZoneTop);
 
     // 3. ABXY Diamond Cluster
@@ -718,10 +730,10 @@ struct TrackedTouchSlot {
     g_fpsAnchorWinY.store(static_cast<float>(anchorY), std::memory_order_release);
 }
 
-// Find expanded hit on shoulder/menu buttons (+12pt padding)
+// Find expanded hit on shoulder/menu buttons (+16pt padding for effortless top-edge tapping)
 - (Sonic06PadButton *)hitOtherButtonAtPoint:(CGPoint)pt {
     for (Sonic06PadButton *btn in self.otherButtons) {
-        CGRect hitRect = CGRectInset(btn.frame, -12.0, -12.0);
+        CGRect hitRect = CGRectInset(btn.frame, -16.0, -16.0);
         if (CGRectContainsPoint(hitRect, pt)) {
             return btn;
         }
@@ -733,7 +745,7 @@ struct TrackedTouchSlot {
 - (Sonic06PadButton *)hitABXYButtonAtPoint:(CGPoint)pt allowDiamondFallback:(BOOL)allowFallback {
     Sonic06PadButton *best = nil;
     CGFloat bestDist = CGFLOAT_MAX;
-    const CGFloat directPad = 14.0;
+    const CGFloat directPad = 16.0;
     for (Sonic06PadButton *btn in self.abxyButtons) {
         CGFloat radius = btn.bounds.size.width * 0.5 + directPad;
         CGFloat d = std::hypot(pt.x - btn.center.x, pt.y - btn.center.y);
@@ -756,13 +768,13 @@ struct TrackedTouchSlot {
     return best;
 }
 
-// Pass-through touches outside controls/zones so ImGui menus in the center remain tappable
+// Pass-through center touches outside controls/zones so ImGui menus remain tappable (while HID ignores mouse on touch!)
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
         return nil;
     }
     if ([self hitOtherButtonAtPoint:point] != nil ||
-        [self hitABXYButtonAtPoint:point allowDiamondFallback:NO] != nil ||
+        [self hitABXYButtonAtPoint:point allowDiamondFallback:YES] != nil ||
         CGRectContainsPoint(self.dpadHitZone, point) ||
         CGRectContainsPoint(self.leftStickZone, point) ||
         CGRectContainsPoint(self.rightCameraZone, point)) {
@@ -775,8 +787,12 @@ struct TrackedTouchSlot {
     uint32_t btnMask = self.dpadView.activeMask;
     uint8_t lt = 0;
     uint8_t rt = 0;
+    BOOL pressedFlags[10] = {};
+    NSUInteger count = MIN(self.allButtons.count, (NSUInteger)10);
 
-    for (Sonic06PadButton *btn in self.allButtons) {
+    // 1. Compute & commit atomic gamepad state FIRST for zero-latency input registration!
+    for (NSUInteger b = 0; b < count; ++b) {
+        Sonic06PadButton *btn = self.allButtons[b];
         BOOL pressed = NO;
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
             if (_slots[i].touch != nullptr && _slots[i].activeButton == btn) {
@@ -784,7 +800,7 @@ struct TrackedTouchSlot {
                 break;
             }
         }
-        [btn setPressedVisual:pressed];
+        pressedFlags[b] = pressed;
         if (pressed) {
             if (btn.padTag == kTagLT) lt = 255;
             else if (btn.padTag == kTagRT) rt = 255;
@@ -795,11 +811,16 @@ struct TrackedTouchSlot {
     g_buttons.store(btnMask, std::memory_order_release);
     g_lt.store(lt, std::memory_order_release);
     g_rt.store(rt, std::memory_order_release);
+
+    // 2. Update button visuals AFTER atomic state is already visible to the game thread!
+    for (NSUInteger b = 0; b < count; ++b) {
+        [self.allButtons[b] setPressedVisual:pressedFlags[b]];
+    }
 }
 
 - (void)updateLeftStickForPoint:(CGPoint)pt {
-    // Tighter throw radius (36pt compact / 44pt iPad) + crisp response curve for instantaneous movement
-    const CGFloat maxR = self.isCompactLayout ? 36.0 : 44.0;
+    // Tighter throw radius (34pt compact / 42pt iPad) + crisp response curve for instantaneous movement
+    const CGFloat maxR = self.isCompactLayout ? 34.0 : 42.0;
     CGFloat dx = pt.x - self.leftStickOrigin.x;
     CGFloat dy = -(pt.y - self.leftStickOrigin.y); // Xbox 360 +Y is Up
     CGFloat dist = std::hypot(dx, dy);
@@ -816,12 +837,12 @@ struct TrackedTouchSlot {
         visX = dirX * rawMag;
         visY = dirY * rawMag;
 
-        // 7% radial deadzone, saturating to full speed at 90% throw with subtle responsiveness boost
-        constexpr CGFloat kDead = 0.07;
-        constexpr CGFloat kSat  = 0.90;
+        // 4% radial deadzone, saturating to full speed at 85% throw with snappy responsiveness curve
+        constexpr CGFloat kDead = 0.04;
+        constexpr CGFloat kSat  = 0.85;
         if (rawMag > kDead) {
             CGFloat remapped = std::fmin(1.0, (rawMag - kDead) / (kSat - kDead));
-            CGFloat curved = std::pow(remapped, 0.85);
+            CGFloat curved = std::pow(remapped, 0.80);
             nx = dirX * curved;
             ny = dirY * curved;
         }
@@ -833,7 +854,7 @@ struct TrackedTouchSlot {
 }
 
 - (void)updateRightCameraForPoint:(CGPoint)pt {
-    constexpr CGFloat kCamRadius = 42.0;
+    constexpr CGFloat kCamRadius = 40.0;
     CGFloat dx = pt.x - self.rightStickOrigin.x;
     CGFloat dy = -(pt.y - self.rightStickOrigin.y);
     CGFloat dist = std::hypot(dx, dy);
@@ -848,10 +869,10 @@ struct TrackedTouchSlot {
             clampedDy = (dy / dist) * kCamRadius;
         }
         CGFloat rawMag = std::fmin(1.0, dist / kCamRadius);
-        constexpr CGFloat kCamDead = 0.06;
+        constexpr CGFloat kCamDead = 0.04;
         if (rawMag > kCamDead) {
             CGFloat remapped = (rawMag - kCamDead) / (1.0 - kCamDead);
-            CGFloat curved = std::pow(remapped, 0.85);
+            CGFloat curved = std::pow(remapped, 0.82);
             nx = (dx / dist) * curved;
             ny = (dy / dist) * curved;
         }
@@ -893,39 +914,73 @@ struct TrackedTouchSlot {
     return NO;
 }
 
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+// Automatically release any touch slot whose UITouch ended/cancelled or vanished (e.g. interrupted by iOS notification banner)
+- (BOOL)pruneStaleTouchSlotsWithEvent:(UIEvent *)event {
+    NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
     BOOL needButtonRecompute = NO;
+    for (int i = 0; i < kMaxTrackedTouches; ++i) {
+        UITouch *tracked = _slots[i].touch;
+        if (tracked == nullptr) continue;
+        const UITouchPhase phase = tracked.phase;
+        const BOOL stalePhase = (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled);
+        const BOOL missingFromEvent = (allTouches != nil && ![allTouches containsObject:tracked]);
+        if (stalePhase || missingFromEvent) {
+            TouchRole role = _slots[i].role;
+            _slots[i] = { nullptr, kRoleNone, nullptr };
+            if (role == kRoleLeftStick) {
+                g_lx.store(0, std::memory_order_release);
+                g_ly.store(0, std::memory_order_release);
+                [self.leftStickView setStickVectorX:0 y:0 animated:NO];
+            } else if (role == kRoleRightCamera) {
+                g_rx.store(0, std::memory_order_release);
+                g_ry.store(0, std::memory_order_release);
+                self.cameraGhostRing.alpha = 0.0;
+            } else if (role == kRoleDPad) {
+                [self.dpadView setVisualMask:0];
+                needButtonRecompute = YES;
+            } else if (role == kRoleABXY || role == kRoleButton) {
+                needButtonRecompute = YES;
+            }
+        }
+    }
+    return needButtonRecompute;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
+    int pendingHaptic = 0; // 0=none, 1=light, 2=primary ABXY
+
     for (UITouch *t in touches) {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
 
-        // 1. Check shoulders / triggers / BACK / START (expanded +12pt hit rect)
+        // 1. Check shoulders / triggers / BACK / START (expanded +16pt hit rect)
         Sonic06PadButton *otherBtn = [self hitOtherButtonAtPoint:pt];
         if (otherBtn) {
             if ([self allocSlotForTouch:t role:kRoleButton button:otherBtn] >= 0) {
-                [self triggerFastTapHaptic:NO];
+                if (pendingHaptic == 0) pendingHaptic = 1;
                 needButtonRecompute = YES;
             }
             continue;
         }
 
-        // 2. Check ABXY face buttons (expanded +14pt circular radius, supports thumb-sliding!)
-        Sonic06PadButton *abxyBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:NO];
+        // 2. Check ABXY face buttons (zero dead gaps inside diamond + supports thumb-sliding!)
+        Sonic06PadButton *abxyBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:YES];
         if (abxyBtn) {
             if ([self allocSlotForTouch:t role:kRoleABXY button:abxyBtn] >= 0) {
-                [self triggerFastTapHaptic:YES];
+                pendingHaptic = 2;
                 needButtonRecompute = YES;
             }
             continue;
         }
 
-        // 3. Check 8-way D-Pad (expanded +10pt hit zone)
+        // 3. Check 8-way D-Pad (expanded +14pt hit zone)
         if (![self hasActiveRole:kRoleDPad] && CGRectContainsPoint(self.dpadHitZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleDPad button:nil] >= 0) {
                 CGPoint localPt = [self convertPoint:pt toView:self.dpadView];
                 uint32_t newMask = [self.dpadView directionMaskForLocalPoint:localPt];
                 [self.dpadView setVisualMask:newMask];
-                if (newMask != 0) [self triggerFastTapHaptic:NO];
+                if (newMask != 0 && pendingHaptic == 0) pendingHaptic = 1;
                 needButtonRecompute = YES;
             }
             continue;
@@ -937,12 +992,12 @@ struct TrackedTouchSlot {
                 CGPoint center = self.leftStickView.center;
                 CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
                 CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
-                if (distFromCenter <= stickRadius * 1.15) {
+                if (distFromCenter <= stickRadius * 1.25) {
                     // Direct tap inside/around stick: anchor to ring center for immediate directional throw!
                     self.leftStickOrigin = center;
                 } else {
                     // Outer floating tap: bias origin slightly toward center so initial press already nudges cleanly
-                    CGFloat pull = MIN(distFromCenter - stickRadius * 0.5, 28.0);
+                    CGFloat pull = MIN(distFromCenter - stickRadius * 0.5, 24.0);
                     self.leftStickOrigin = CGPointMake(
                         pt.x - ((pt.x - center.x) / distFromCenter) * pull,
                         pt.y - ((pt.y - center.y) / distFromCenter) * pull
@@ -966,13 +1021,19 @@ struct TrackedTouchSlot {
         }
     }
 
+    // Commit atomic button state BEFORE triggering haptics so game thread sees press with zero delay!
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
+    }
+    if (pendingHaptic != 0) {
+        [self triggerFastTapHaptic:(pendingHaptic == 2)];
     }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    BOOL needButtonRecompute = NO;
+    BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
+    int pendingHaptic = 0;
+
     for (UITouch *t in touches) {
         int idx = [self findSlotForTouch:t];
         if (idx < 0) continue;
@@ -993,7 +1054,7 @@ struct TrackedTouchSlot {
                 uint32_t newMask = [self.dpadView directionMaskForLocalPoint:localPt];
                 if (newMask != prevMask) {
                     [self.dpadView setVisualMask:newMask];
-                    if (newMask != 0) [self triggerFastTapHaptic:NO];
+                    if (newMask != 0 && pendingHaptic == 0) pendingHaptic = 1;
                     needButtonRecompute = YES;
                 }
                 break;
@@ -1004,7 +1065,7 @@ struct TrackedTouchSlot {
                 Sonic06PadButton *nextBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:YES];
                 if (nextBtn != _slots[idx].activeButton) {
                     _slots[idx].activeButton = nextBtn;
-                    if (nextBtn != nil) [self triggerFastTapHaptic:YES];
+                    if (nextBtn != nil) pendingHaptic = 2;
                     needButtonRecompute = YES;
                 }
                 break;
@@ -1019,10 +1080,13 @@ struct TrackedTouchSlot {
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
     }
+    if (pendingHaptic != 0) {
+        [self triggerFastTapHaptic:(pendingHaptic == 2)];
+    }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    BOOL needButtonRecompute = NO;
+    BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
     for (UITouch *t in touches) {
         int idx = [self findSlotForTouch:t];
         if (idx < 0) continue;
@@ -1041,9 +1105,10 @@ struct TrackedTouchSlot {
             case kRoleRightCamera: {
                 g_rx.store(0, std::memory_order_release);
                 g_ry.store(0, std::memory_order_release);
-                [UIView animateWithDuration:0.12 animations:^{
-                    self.cameraGhostRing.alpha = 0.0;
-                }];
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                self.cameraGhostRing.alpha = 0.0;
+                [CATransaction commit];
                 break;
             }
 
@@ -1099,6 +1164,7 @@ struct TrackedTouchSlot {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
         BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (hasPhysical) [self resetAllInputs];
         self.hidden = hasPhysical;
         [self updateFPSOverlayAnchor];
@@ -1107,7 +1173,9 @@ struct TrackedTouchSlot {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
-        self.hidden = ([GCController controllers].count > 0);
+        BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
+        self.hidden = hasPhysical;
         [self updateFPSOverlayAnchor];
     }];
 }
@@ -1116,6 +1184,42 @@ struct TrackedTouchSlot {
 
 static MarathonTouchOverlayView *g_overlayView = nil;
 static std::atomic<uint64_t> g_lastRumbleMs{0};
+static std::atomic<bool> g_edgeDeferralInstalled{false};
+
+// Defer ALL 4 screen edges on SDL's root UIViewController so iOS NEVER delays touches near edges by 150-300ms!
+static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return UIRectEdgeAll;
+}
+
+static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView) {
+    if (!keyWin) return;
+    UIViewController *rootVC = keyWin.rootViewController;
+    if (rootVC) {
+        bool expected = false;
+        if (g_edgeDeferralInstalled.compare_exchange_strong(expected, true)) {
+            Class vcCls = [rootVC class];
+            if (vcCls) {
+                class_replaceMethod(
+                    vcCls,
+                    @selector(preferredScreenEdgesDeferringSystemGestures),
+                    (IMP)MarathonIOSDeferAllEdgesIMP,
+                    "Q@:"
+                );
+            }
+        }
+        [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    }
+    for (UIGestureRecognizer *gr in keyWin.gestureRecognizers) {
+        gr.delaysTouchesBegan = NO;
+    }
+    if (hostView) {
+        for (UIGestureRecognizer *gr in hostView.gestureRecognizers) {
+            gr.delaysTouchesBegan = NO;
+        }
+    }
+}
 
 static UIWindow *FindActiveAppWindow() {
     UIWindow *fallback = nil;
@@ -1144,6 +1248,9 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             return;
         }
         UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
+        ConfigureInstantTouchDelivery(keyWin, hostView);
+        const BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (g_overlayView) {
             if (g_overlayView.superview != hostView) {
                 [g_overlayView removeFromSuperview];
@@ -1151,12 +1258,14 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
                 [hostView addSubview:g_overlayView];
                 [g_overlayView setNeedsLayout];
             }
+            [hostView bringSubviewToFront:g_overlayView];
             return;
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        g_overlayView.hidden = ([GCController controllers].count > 0);
+        g_overlayView.hidden = hasPhysical;
         [hostView addSubview:g_overlayView];
+        [hostView bringSubviewToFront:g_overlayView];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
     });
@@ -1170,9 +1279,11 @@ void MarathonIOS_AttachVirtualController(void*) {
 
 void MarathonIOS_SetVirtualControllerVisible(bool visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        const BOOL hasPhysical = ([GCController controllers].count > 0);
+        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (g_overlayView) {
             if (!visible) [g_overlayView resetAllInputs];
-            g_overlayView.hidden = !visible || ([GCController controllers].count > 0);
+            g_overlayView.hidden = !visible || hasPhysical;
             [g_overlayView updateFPSOverlayAnchor];
         }
     });
@@ -1181,6 +1292,10 @@ void MarathonIOS_SetVirtualControllerVisible(bool visible) {
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY) {
     if (outWinX) *outWinX = g_fpsAnchorWinX.load(std::memory_order_acquire);
     if (outWinY) *outWinY = g_fpsAnchorWinY.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_HasPhysicalController(void) {
+    return g_hasPhysicalController.load(std::memory_order_acquire);
 }
 
 void MarathonIOS_SetCharacterTheme(int theme) {

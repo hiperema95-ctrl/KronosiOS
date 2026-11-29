@@ -1274,12 +1274,19 @@ if hid_c.exists():
         return false;'''
         new_get_state = '''        XAMINPUT_GAMEPAD gamepad{};
         bool hasUser = false;
-        if (const auto pUser = GetManager()->GetUser(in_userIndex))
-        {
-            gamepad = pUser->GetState();
-            hasUser = true;
-        }
 #if defined(MARATHON_IOS_PORT)
+        // Only merge SDL/HID user state when a physical controller is connected (or non-User-1).
+        // When playing on touch without a physical gamepad, User 1 has SDL's desktop Mouse peripheral
+        // attached (where SDL_BUTTON_LEFT maps to Xbox X), so skipping pUser->GetState() completely
+        // eliminates phantom X presses from empty-area screen touches while preserving 1-tap ImGui menus!
+        if (in_userIndex != 0 || MarathonIOS_HasPhysicalController())
+        {
+            if (const auto pUser = GetManager()->GetUser(in_userIndex))
+            {
+                gamepad = pUser->GetState();
+                hasUser = true;
+            }
+        }
         if (in_userIndex == 0)
         {
             MarathonTouchGamepadState vpad{};
@@ -1291,6 +1298,12 @@ if hid_c.exists():
             gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, vpad.thumbLY);
             gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, vpad.thumbRX);
             gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, vpad.thumbRY);
+            hasUser = true;
+        }
+#else
+        if (const auto pUser = GetManager()->GetUser(in_userIndex))
+        {
+            gamepad = pUser->GetState();
             hasUser = true;
         }
 #endif

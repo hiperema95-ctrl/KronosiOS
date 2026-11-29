@@ -383,7 +383,7 @@ test('iPhone 16 Pro 120 FPS ProMotion driver, Thermal Guardian, Metal useResourc
   assert.match(vcHeader, /int MarathonIOS_GetThermalState\(void\);/);
   assert.match(vcHeader, /void MarathonIOS_ApplyProMotionRefreshRate\(int targetFps\);/);
   assert.match(platformMm, /@interface MarathonProMotionDriver : NSObject/);
-  assert.match(platformMm, /CAFrameRateRangeMake\(80\.0f, 120\.0f, 120\.0f\)/);
+  assert.match(platformMm, /CAFrameRateRangeMake\(120\.0f, 120\.0f, 120\.0f\)/);
   assert.match(platformMm, /CAFrameRateRangeMake\(60\.0f, 120\.0f, 60\.0f\)/);
   assert.match(platformMm, /NSProcessInfoThermalStateDidChangeNotification/);
   assert.match(platformMm, /p\.tier = 3;/);
@@ -574,19 +574,25 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(patcher, /"Eco \(60 FPS\)"/);
   assert.doesNotMatch(patcher, /freschi/i);
   assert.match(platformMm, /if \(MarathonIOS_GetUnrestrictedThermalEnabled\(\)\)/);
-  assert.match(lsMm, /static constexpr uint32_t kRingSlots = 6;/);
-  assert.match(lsMm, /static constexpr uint32_t kPacerQueueCapacity = 3;/);
+  assert.match(lsMm, /static constexpr uint32_t kRingSlots = 8;/);
+  assert.match(lsMm, /static constexpr uint32_t kPacerQueueCapacity = 4;/);
   assert.match(lsMm, /id<MTLTexture> flow4Ring\[kRingSlots\]/);
   assert.match(lsMm, /id<MTLTexture> depth4Ring\[kRingSlots\]/);
   assert.match(lsMm, /id<MTLTexture> upscaledRing\[kRingSlots\]/);
   assert.match(lsMm, /id<MTLTexture> uiRing\[kRingSlots\]/);
+  assert.match(lsMm, /id<MTLTexture> appleFiInterpRing\[kRingSlots\]/);
+  assert.match(lsMm, /bool slotWritten\[kRingSlots\]/);
   assert.match(lsMm, /PacerFramePair pairQueue\[kPacerQueueCapacity\];/);
   assert.match(lsMm, /static void FlushPacerQueueLocked\(\)/);
   assert.match(lsMm, /g_mfx\.ringWrite = \(currSlot \+ 1u\) % MetalFXPipelineState::kRingSlots;/);
   assert.match(lsMm, /pair = g_mfx\.pairQueue\[g_mfx\.queueHead\];/);
-  assert.match(lsMm, /if \(displayLockedTo60Hz \|\| curBacklog >= 2u\)/);
+  assert.match(lsMm, /\[cb presentDrawable:drawable\];/);
+  assert.match(lsMm, /pacer sizeMismatch \(scaled fallback, zero black flash\)/);
+  assert.match(lsMm, /g_displaySustained60Hz/);
+  assert.match(lsMm, /if \(displayLockedTo60Hz \|\| curBacklog >= 3u\)/);
   assert.match(lsMm, /const auto tAfterA = std::chrono::steady_clock::now\(\);/);
-  assert.match(lsMm, /const auto tMinSep = tAfterA \+ std::chrono::microseconds\(5800\);/);
+  assert.match(lsMm, /const auto tMinSep = tAfterA \+ std::chrono::microseconds\(3500\);/);
+  assert.match(lsMm, /const auto tHalfDue = tAStart \+ std::chrono::microseconds\(halfFromStartUs\);/);
   assert.match(lsMm, /if \(g_mfx\.queueCount >= 2u && std::chrono::steady_clock::now\(\) >= tMinSep\)/);
   assert.match(lsMm, /if \(pair\.hasFrameB && !g_fgRuntimeActive\.load\(std::memory_order_acquire\)\)/);
   assert.match(lsMm, /auto gpuReadyPred = \[&\]\(\)/);
@@ -604,6 +610,16 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /perf=%s/);
   assert.match(lsMm, /unres=%d/);
   assert.match(lsMm, /\(MarathonIOS_GetThermalState\(\) == 0\) && \(outW \* outH <= 1850000u\)/);
+
+  // 5. Instant touch delivery (edge gesture deferral), stale touch pruning, and phantom X fix on empty touches
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  assert.match(vcHeader, /bool MarathonIOS_HasPhysicalController\(void\);/);
+  assert.match(vcMm, /preferredScreenEdgesDeferringSystemGestures/);
+  assert.match(vcMm, /- \(BOOL\)pruneStaleTouchSlotsWithEvent:\(UIEvent \*\)event/);
+  assert.match(vcMm, /hitABXYButtonAtPoint:pt allowDiamondFallback:YES/);
+  assert.match(vcMm, /bool MarathonIOS_HasPhysicalController\(void\)/);
+  assert.match(patcher, /if \(in_userIndex != 0 \|\| MarathonIOS_HasPhysicalController\(\)\)/);
 });
 
 test('inspectXisoCandidate validates extensions and detects real MICROSOFT*XBOX*MEDIA magic', () => {

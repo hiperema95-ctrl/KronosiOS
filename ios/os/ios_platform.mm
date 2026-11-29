@@ -77,12 +77,12 @@
         // Clamping CADisplayLink to 30-40Hz or 48-60Hz causes any 0.5ms overrun to snap to the next
         // 33ms/16ms VBlank, collapsing 60 FPS -> 33 FPS and 30 FPS -> 22 FPS!
         const NSInteger maxHz = [UIScreen mainScreen] ? [UIScreen mainScreen].maximumFramesPerSecond : 60;
-        // 120 FPS modes (Boost / Ultra / Advanced 120): anchor minimum at 80Hz so notification banners
-        // don't knock ProMotion down to 60Hz.
+        // 120 FPS modes (Boost / Ultra / Advanced 120): strictly pin 120Hz so iOS notification banners
+        // never knock ProMotion down to 80Hz/60Hz mid-gameplay (Low Power Mode still falls back to 60Hz automatically).
         // 60 FPS modes (Normal / Eco): prefer 60Hz LTPO for cooler OLED power while keeping 120Hz max
         // headroom so transient VBlank hiccups never snap down to 30Hz!
         CAFrameRateRange range = (maxHz >= 120)
-            ? ((fps >= 100) ? CAFrameRateRangeMake(80.0f, 120.0f, 120.0f)
+            ? ((fps >= 100) ? CAFrameRateRangeMake(120.0f, 120.0f, 120.0f)
                             : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f))
             : CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
         self.displayLink.preferredFrameRateRange = range;
