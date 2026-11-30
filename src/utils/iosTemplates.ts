@@ -126,6 +126,10 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
             <string>ExtendedGamepad</string>
         </dict>
     </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Used to detect and connect wireless Bluetooth game controllers.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>Used to detect and connect wireless Bluetooth game controllers.</string>
     <key>UTImportedTypeDeclarations</key>
     <array>
         <dict>

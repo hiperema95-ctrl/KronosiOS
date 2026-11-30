@@ -514,7 +514,8 @@ ${secretSection}
             -DMARATHON_IOS_PORT=ON \\
             -DMARATHON_RECOMP_METAL=ON \\
             -DSDL_HIDAPI_LIBUSB=OFF \\
-            -DSDL_HIDAPI_LIBUSB_SHARED=OFF \\${p.rendererBackend === 'metal3-native' ? `
+            -DSDL_HIDAPI_LIBUSB_SHARED=OFF \\
+            -DSDL_HIDAPI_JOYSTICK=OFF \\${p.rendererBackend === 'metal3-native' ? `
             -DSDL_VULKAN=OFF \\
             -DSDL_RENDER_VULKAN=OFF \\` : ''}
             -DMARATHON_HOST_XENON_RECOMP="\${HOST_XENON}" \\
@@ -5013,6 +5014,9 @@ if gw_cpp.exists():
             '    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");\\n'
             '    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");\\n'
             '    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");\\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");\\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");\\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "1");\\n'
             "#endif\\n"
             "    if (!SDL_InitSubSystem(SDL_INIT_VIDEO) && sdlVideoDriver)",
             1

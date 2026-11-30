@@ -4401,6 +4401,9 @@ if gw_cpp.exists():
             '    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");\n'
             '    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");\n'
             '    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "1");\n'
             "#endif\n"
             "    if (!SDL_InitSubSystem(SDL_INIT_VIDEO) && sdlVideoDriver)",
             1

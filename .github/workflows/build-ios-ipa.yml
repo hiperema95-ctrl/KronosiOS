@@ -401,6 +401,7 @@ jobs:
             -DMARATHON_RECOMP_METAL=ON \
             -DSDL_HIDAPI_LIBUSB=OFF \
             -DSDL_HIDAPI_LIBUSB_SHARED=OFF \
+            -DSDL_HIDAPI_JOYSTICK=OFF \
             -DSDL_VULKAN=OFF \
             -DSDL_RENDER_VULKAN=OFF \
             -DMARATHON_HOST_XENON_RECOMP="${HOST_XENON}" \

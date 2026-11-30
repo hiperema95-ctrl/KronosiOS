@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   DEFAULT_BUILD_CONFIG,
   DEFAULT_MOD_PROFILES,
@@ -726,4 +727,27 @@ test('ultrawide fix covers real-time 3D cutscenes, loading/interlude CSDs, and p
   // 3. Pre-rendered WMV/SFD movies (movieYUV420.fx): clean vertical aspect-fill via MOVIE_CROP_WIDE math
   assert.match(patcher, /if \(\(movieModifier\.Flags & MOVIE_CROP_WIDE\) != 0 \|\| IsIosUltrawideActive\(\)\)/);
 });
+
+test('standalone Feather boot avoids CoreBluetooth TCC SIGABRT via Info.plist usage descriptions and SDL HIDAPI disable', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // TCC Bluetooth privacy keys present in both generated and on-disk Info.plist
+  assert.match(plist, /<key>NSBluetoothAlwaysUsageDescription<\/key>/);
+  assert.match(plist, /<key>NSBluetoothPeripheralUsageDescription<\/key>/);
+  assert.equal(plist, fs.readFileSync('ios/Info.plist', 'utf8'));
+
+  // CMake disables SDL3 HIDAPI CoreBluetooth BLE joystick driver (MFi GameController remains active)
+  assert.match(workflow, /-DSDL_HIDAPI_JOYSTICK=OFF/);
+  assert.equal(workflow, fs.readFileSync('.github/workflows/build-ios-ipa.yml', 'utf8'));
+
+  // Runtime hints disable HIDAPI/Steam BLE scan and keep native MFi controllers enabled before SDL_InitSubSystem
+  assert.match(patcher, /SDL_SetHint\(SDL_HINT_JOYSTICK_HIDAPI, "0"\);/);
+  assert.match(patcher, /SDL_SetHint\(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0"\);/);
+  assert.match(patcher, /SDL_SetHint\(SDL_HINT_JOYSTICK_MFI, "1"\);/);
+  assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
+});
+
 
