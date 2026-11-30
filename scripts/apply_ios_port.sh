@@ -5698,4 +5698,426 @@ if main_cpp.exists():
         print("Patched main.cpp: SDL3/SDL_main.h, writable iOS cwd, skip desktop UpdateChecker on first launch, boot diagnostics, and virtual controller attach.")
 PY_CMAKE
 
+echo "==> [8b/8] Ultrawide / Widescreen Fix (Cutscenes Hor+ / EventCamera, Loading & Interlude CSDs, Pre-rendered WMV/SFD Movies)..."
+python3 - \
+  "${UPSTREAM_DIR}/MarathonRecomp/user/config_def.h" \
+  "${UPSTREAM_DIR}/MarathonRecomp/ui/black_bar.cpp" \
+  "${UPSTREAM_DIR}/MarathonRecomp/patches/loading_patches.cpp" \
+  "${UPSTREAM_DIR}/MarathonRecomp/patches/aspect_ratio_patches.cpp" \
+  "${UPSTREAM_DIR}/MarathonRecomp/gpu/video.cpp" << 'PY_ULTRAWIDE'
+import sys, pathlib
+
+cfg_def = pathlib.Path(sys.argv[1])
+black_bar_cpp = pathlib.Path(sys.argv[2])
+loading_cpp = pathlib.Path(sys.argv[3])
+aspect_cpp = pathlib.Path(sys.argv[4])
+video_cpp = pathlib.Path(sys.argv[5])
+
+# 1. user/config_def.h: default CutsceneAspectRatio to Unlocked on iOS so ultrawide cutscenes work out of the box
+if cfg_def.exists():
+    dsrc = cfg_def.read_text(encoding="utf-8")
+    if "MARATHON_IOS_ULTRAWIDE_CUTSCENE_DEFAULT" not in dsrc:
+        old_cut_def = 'CONFIG_DEFINE_ENUM_LOCALISED("Video", ECutsceneAspectRatio, CutsceneAspectRatio, ECutsceneAspectRatio::Original, false);'
+        new_cut_def = (
+            '// MARATHON_IOS_ULTRAWIDE_CUTSCENE_DEFAULT\n'
+            '#if defined(MARATHON_IOS_PORT)\n'
+            'CONFIG_DEFINE_ENUM_LOCALISED("Video", ECutsceneAspectRatio, CutsceneAspectRatio, ECutsceneAspectRatio::Unlocked, false);\n'
+            '#else\n'
+            'CONFIG_DEFINE_ENUM_LOCALISED("Video", ECutsceneAspectRatio, CutsceneAspectRatio, ECutsceneAspectRatio::Original, false);\n'
+            '#endif'
+        )
+        assert old_cut_def in dsrc, "Failed to locate CutsceneAspectRatio definition in user/config_def.h"
+        dsrc = dsrc.replace(old_cut_def, new_cut_def, 1)
+        cfg_def.write_text(dsrc, encoding="utf-8")
+        print("Patched user/config_def.h: CutsceneAspectRatio defaults to Unlocked on iOS.")
+
+# 2. ui/black_bar.cpp: prevent stale black pillarboxes from remaining stuck during App::s_isLoading when ultrawide is active
+if black_bar_cpp.exists():
+    bsrc = black_bar_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_ULTRAWIDE_FIX" not in bsrc:
+        assert '#include <app.h>' in bsrc, "Failed to locate #include <app.h> in ui/black_bar.cpp"
+        bsrc = bsrc.replace(
+            '#include <app.h>',
+            '#include <app.h>\n#if defined(MARATHON_IOS_PORT)\n#include <user/config.h>\n#endif',
+            1
+        )
+        old_bb_vis = '    if (!g_isVisible)\n        return;'
+        new_bb_vis = '''#if defined(MARATHON_IOS_PORT)
+    // MARATHON_IOS_ULTRAWIDE_FIX: Clear stale black pillarboxes during loading/interlude screens when ultrawide is active.
+    if (App::s_isLoading && Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO)
+    {
+        g_isVisible = false;
+        g_isEdgeFade = false;
+        s_margin = 0.0f;
+        return;
+    }
+#endif
+
+    if (!g_isVisible)
+        return;'''
+        assert old_bb_vis in bsrc, "Failed to locate g_isVisible guard in ui/black_bar.cpp"
+        bsrc = bsrc.replace(old_bb_vis, new_bb_vis, 1)
+        black_bar_cpp.write_text(bsrc, encoding="utf-8")
+        print("Patched ui/black_bar.cpp: cleared stale pillarboxes during loading screens in ultrawide mode.")
+
+# 3. patches/loading_patches.cpp: hide stale black bars as soon as loading thread starts when ultrawide is active
+if loading_cpp.exists():
+    lsrc = loading_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_ULTRAWIDE_FIX" not in lsrc:
+        assert '#include <app.h>' in lsrc, "Failed to locate #include <app.h> in patches/loading_patches.cpp"
+        lsrc = lsrc.replace(
+            '#include <app.h>',
+            '#include <app.h>\n#if defined(MARATHON_IOS_PORT)\n#include <patches/aspect_ratio_patches.h>\n#include <ui/black_bar.h>\n#endif',
+            1
+        )
+        old_load_start = '    App::s_isLoading = true;'
+        new_load_start = '''    App::s_isLoading = true;
+#if defined(MARATHON_IOS_PORT)
+    // MARATHON_IOS_ULTRAWIDE_FIX: Ensure loading/interlude screens never inherit stale 16:9 black bars in ultrawide.
+    if (Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO)
+        BlackBar::Hide();
+#endif'''
+        assert old_load_start in lsrc, "Failed to locate App::s_isLoading = true in patches/loading_patches.cpp"
+        lsrc = lsrc.replace(old_load_start, new_load_start, 1)
+        loading_cpp.write_text(lsrc, encoding="utf-8")
+        print("Patched patches/loading_patches.cpp: hid stale black bars on loading start in ultrawide.")
+
+# 4. patches/aspect_ratio_patches.cpp:
+#    - Real-time 3D cutscenes (EventEntityTask::Update): disable 16:9 black bars & sync 16:9 EventCamera aspect ratio for true Hor+
+#    - Loading & interlude CSDs (sprite/loading/*, sprite/interlude/*, sprite/background/*): expand full-width backgrounds/bands edge-to-edge while keeping centered UI/map/text undistorted
+#    - Pre-rendered 1280x720 WMV/SFD movies (MovieObjectWmv::Draw): use clean aspect-fill (MOVIE_CROP_WIDE math) when ultrawide is active
+if aspect_cpp.exists():
+    asrc = aspect_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_ULTRAWIDE_FIX" not in asrc:
+        assert '#include <app.h>' in asrc, "Failed to locate #include <app.h> in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(
+            '#include <app.h>',
+            '#include <app.h>\n#if defined(MARATHON_IOS_PORT)\n#include <cfloat>\n#include <cmath>\n#endif',
+            1
+        )
+
+        old_paths_decl = 'static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};'
+        new_paths_decl = '''static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};
+#if defined(MARATHON_IOS_PORT)
+// MARATHON_IOS_ULTRAWIDE_FIX
+enum class UltrawideCsdCategory : uint8_t
+{
+    None = 0,
+    Loading,
+    InterludeMap,
+    InterludeGeneric,
+    Background
+};
+
+static std::map<const void*, UltrawideCsdCategory> g_ultrawideCsdCategories{};
+static UltrawideCsdCategory g_currentCsdCategory = UltrawideCsdCategory::None;
+
+static inline bool IsIosUltrawideActive()
+{
+    return Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO;
+}
+
+static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_view& value)
+{
+    if (value.starts_with("sprite/loading/"))
+        return UltrawideCsdCategory::Loading;
+    if (value.starts_with("sprite/interlude/map_twn/"))
+        return UltrawideCsdCategory::InterludeMap;
+    if (value.starts_with("sprite/interlude/"))
+        return UltrawideCsdCategory::InterludeGeneric;
+    if (value.starts_with("sprite/background/"))
+        return UltrawideCsdCategory::Background;
+    return UltrawideCsdCategory::None;
+}
+#endif'''
+        assert old_paths_decl in asrc, "Failed to locate g_projects declaration in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_paths_decl, new_paths_decl, 1)
+
+        old_emplace = '    g_paths.emplace(key, hash);'
+        new_emplace = '''    g_paths.emplace(key, hash);
+#if defined(MARATHON_IOS_PORT)
+    if (const auto category = ClassifyUltrawideCsdPath(value); category != UltrawideCsdCategory::None)
+        g_ultrawideCsdCategories[key] = category;
+#endif'''
+        assert old_emplace in asrc, "Failed to locate g_paths.emplace in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_emplace, new_emplace, 1)
+
+        old_erase = '        g_paths.erase(lower, upper);'
+        new_erase = '''        g_paths.erase(lower, upper);
+#if defined(MARATHON_IOS_PORT)
+        g_ultrawideCsdCategories.erase(
+            g_ultrawideCsdCategories.lower_bound(key),
+            g_ultrawideCsdCategories.upper_bound(key + length));
+#endif'''
+        assert old_erase in asrc, "Failed to locate g_paths.erase in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_erase, new_erase, 1)
+
+        old_scene_render_start = '    g_sceneModifier = FindCsdModifier(ctx.r3.u32);'
+        new_scene_render_start = '''    g_sceneModifier = FindCsdModifier(ctx.r3.u32);
+#if defined(MARATHON_IOS_PORT)
+    const auto prevCsdCategory = g_currentCsdCategory;
+    {
+        std::lock_guard lock(g_pathMutex);
+        const auto catIt = g_ultrawideCsdCategories.find(g_memory.Translate(ctx.r3.u32));
+        g_currentCsdCategory = (catIt != g_ultrawideCsdCategories.end()) ? catIt->second : UltrawideCsdCategory::None;
+    }
+#endif'''
+        assert old_scene_render_start in asrc, "Failed to locate g_sceneModifier lookup in sub_828C8F60"
+        asrc = asrc.replace(old_scene_render_start, new_scene_render_start, 1)
+
+        old_scene_render_end = '    __imp__sub_828C8F60(ctx, base);\n}'
+        new_scene_render_end = '''    __imp__sub_828C8F60(ctx, base);
+#if defined(MARATHON_IOS_PORT)
+    g_currentCsdCategory = prevCsdCategory;
+#endif
+}'''
+        assert old_scene_render_end in asrc, "Failed to locate sub_828C8F60 tail call in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_scene_render_end, new_scene_render_end, 1)
+
+        old_draw_scale = '    auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'
+        new_draw_scale = '''#if defined(MARATHON_IOS_PORT)
+    // Expand full-width loading/interlude/background backdrop & band quads edge-to-edge on ultrawide
+    // while keeping centered UI/map/emblem/text quads completely undistorted.
+    if (IsIosUltrawideActive() && g_currentCsdCategory != UltrawideCsdCategory::None && ctx.r5.u32 == 4)
+    {
+        float minX = FLT_MAX, maxX = -FLT_MAX;
+        float minY = FLT_MAX, maxY = -FLT_MAX;
+        for (size_t i = 0; i < 4; i++)
+        {
+            const auto* v = getVertex(i);
+            minX = std::min(minX, float(v->X));
+            maxX = std::max(maxX, float(v->X));
+            minY = std::min(minY, float(v->Y));
+            maxY = std::max(maxY, float(v->Y));
+        }
+        const float quadW = maxX - minX;
+        const float quadH = maxY - minY;
+        const bool isFullWidth = (minX <= 8.0f && maxX >= 1272.0f && quadW >= 1264.0f);
+        const bool isFullHeight = (minY <= 8.0f && maxY >= 712.0f && quadH >= 704.0f);
+        const bool isUntexturedFill = (stride == 0x0C);
+        const bool hasExplicitLayout = (modifier.Flags & (
+            CSD_STRETCH_HORIZONTAL | CSD_CROP | CSD_EXTEND_LEFT | CSD_EXTEND_RIGHT |
+            CSD_CHEVRON | CSD_OFFSET_SCALE_LEFT | CSD_OFFSET_SCALE_RIGHT)) != 0;
+
+        if (isFullWidth && !hasExplicitLayout)
+        {
+            if (isUntexturedFill || !isFullHeight)
+            {
+                // Solid/gradient fills and horizontal backdrop bands/bars expand edge-to-edge.
+                modifier.Flags |= CSD_STRETCH_HORIZONTAL;
+            }
+            else if (g_currentCsdCategory != UltrawideCsdCategory::InterludeMap)
+            {
+                // Full-screen 1280x720 textured backdrops in loading/stagetitle/tips/background:
+                // uniform aspect-fill (zero horizontal stretching). InterludeMap keeps its centered map pin-aligned.
+                modifier.Flags = (modifier.Flags & ~CSD_SCALE) | CSD_CROP;
+            }
+        }
+    }
+#endif
+
+    auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'''
+        assert old_draw_scale in asrc, "Failed to locate needsStretch in Draw() of patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_draw_scale, new_draw_scale, 1)
+
+        old_event_update = '''// Sonicteam::EventEntityTask::Update
+PPC_FUNC_IMPL(__imp__sub_8264AC48);
+PPC_FUNC(sub_8264AC48)
+{
+    if (Config::CutsceneAspectRatio == ECutsceneAspectRatio::Original)
+        BlackBar::Show();
+
+    __imp__sub_8264AC48(ctx, base);
+}'''
+        new_event_update = '''// Sonicteam::EventEntityTask::Update
+PPC_FUNC_IMPL(__imp__sub_8264AC48);
+PPC_FUNC(sub_8264AC48)
+{
+#if defined(MARATHON_IOS_PORT)
+    const bool ultrawideActive = IsIosUltrawideActive();
+    if (ultrawideActive)
+    {
+        BlackBar::Hide();
+    }
+    else if (Config::CutsceneAspectRatio == ECutsceneAspectRatio::Original)
+    {
+        BlackBar::Show();
+    }
+#else
+    if (Config::CutsceneAspectRatio == ECutsceneAspectRatio::Original)
+        BlackBar::Show();
+#endif
+
+    __imp__sub_8264AC48(ctx, base);
+
+#if defined(MARATHON_IOS_PORT)
+    // Pass active ultrawide aspect ratio to any 16:9 event/scene camera for true Hor+ rendering (no stretching).
+    if (ultrawideActive && Video::s_viewportWidth > 0 && Video::s_viewportHeight > 0)
+    {
+        if (const auto pApp = App::s_pApp)
+        {
+            if (const auto pGame = pApp->GetGame(); pGame && !pGame->m_Screens.empty())
+            {
+                const float vpW = static_cast<float>(Video::s_viewportWidth);
+                const float vpH = static_cast<float>(Video::s_viewportHeight);
+                for (const auto& spCamera : pGame->m_Screens[0])
+                {
+                    const auto pCameraImp = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCamera.get());
+                    if (!pCameraImp || pCameraImp->m_AspectRatio.Y <= 0.0f)
+                        continue;
+
+                    const float camRatio = float(pCameraImp->m_AspectRatio.X) / float(pCameraImp->m_AspectRatio.Y);
+                    if (std::fabs(camRatio - WIDE_ASPECT_RATIO) < 0.05f && std::fabs(camRatio - g_aspectRatio) > 0.01f)
+                    {
+                        pCameraImp->SetAspectRatio(vpW, vpH);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}'''
+        assert old_event_update in asrc, "Failed to locate EventEntityTask::Update (sub_8264AC48) in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_event_update, new_event_update, 1)
+
+        old_movie_crop = '''        if (g_aspectRatio > aspectRatioMovie)
+        {
+            if ((movieModifier.Flags & MOVIE_CROP_WIDE) != 0)
+            {
+                // Crop vertically at wide aspect ratios.
+                height = 2.0f * (g_aspectRatio / aspectRatioMovie);
+            }'''
+        new_movie_crop = '''        if (g_aspectRatio > aspectRatioMovie)
+        {
+#if defined(MARATHON_IOS_PORT)
+            if ((movieModifier.Flags & MOVIE_CROP_WIDE) != 0 || IsIosUltrawideActive())
+#else
+            if ((movieModifier.Flags & MOVIE_CROP_WIDE) != 0)
+#endif
+            {
+                // Crop vertically at wide aspect ratios (clean aspect-fill, zero horizontal stretching).
+                height = 2.0f * (g_aspectRatio / aspectRatioMovie);
+            }'''
+        assert old_movie_crop in asrc, "Failed to locate MOVIE_CROP_WIDE branch in MovieObjectWmv::Draw"
+        asrc = asrc.replace(old_movie_crop, new_movie_crop, 1)
+
+        old_loading_mods = '''    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
+    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },'''
+        new_loading_mods = '''#if defined(MARATHON_IOS_PORT)
+    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE } },
+    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE } },
+#else
+    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
+    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
+#endif'''
+        assert old_loading_mods in asrc, "Failed to locate sprite/loading/loading modifiers in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_loading_mods, new_loading_mods, 1)
+
+        aspect_cpp.write_text(asrc, encoding="utf-8")
+        print("Patched patches/aspect_ratio_patches.cpp: ultrawide cutscenes/EventCamera Hor+, loading/interlude CSDs, and WMV/SFD aspect-fill.")
+
+# 5. gpu/video.cpp: unclamp any hardcoded 1280x720 or centered 16:9 pillarbox viewport/scissor on ultrawide render targets
+if video_cpp.exists():
+    vsrc = video_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_ULTRAWIDE_VP_FIX" not in vsrc:
+        old_set_vp = '''static void ProcRenderCommand(const RenderCommands::SetViewport& args)
+{
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.x, args.x);
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.y, args.y);
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.width, args.width);
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.height, args.height);'''
+        new_set_vp = '''static void ProcRenderCommand(const RenderCommands::SetViewport& args)
+{
+    float vpX = args.x;
+    float vpY = args.y;
+    float vpW = args.width;
+    float vpH = args.height;
+#if defined(MARATHON_IOS_PORT)
+    // MARATHON_IOS_ULTRAWIDE_VP_FIX: Remove any hardcoded 1280x720 or centered 16:9 pillarbox
+    // viewport clamp submitted onto an ultrawide target when ultrawide aspect ratio is active.
+    if (Config::AspectRatio != EAspectRatio::Original && g_renderTarget != nullptr &&
+        g_renderTarget->width > g_renderTarget->height && g_renderTarget->height > 0)
+    {
+        const float rtW = static_cast<float>(g_renderTarget->width);
+        const float rtH = static_cast<float>(g_renderTarget->height);
+        const float rtAspect = rtW / rtH;
+        if (rtAspect > WIDE_ASPECT_RATIO + 0.02f && vpH > 0.0f)
+        {
+            const bool isHardcoded720p =
+                (vpX == 0.0f && vpY == 0.0f && vpW == 1280.0f && vpH == 720.0f &&
+                 (g_renderTarget->width != 1280 || g_renderTarget->height != 720));
+            const bool isCentered16x9Pillarbox =
+                (vpY == 0.0f && std::fabs(vpH - rtH) <= 2.0f && vpX > 1.0f && vpW < rtW - 2.0f &&
+                 std::fabs(vpX - (rtW - vpW) * 0.5f) <= 2.5f &&
+                 std::fabs((vpW / vpH) - WIDE_ASPECT_RATIO) < 0.03f);
+            if (isHardcoded720p || isCentered16x9Pillarbox)
+            {
+                vpX = 0.0f;
+                vpY = 0.0f;
+                vpW = rtW;
+                vpH = rtH;
+            }
+        }
+    }
+#endif
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.x, vpX);
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.y, vpY);
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.width, vpW);
+    SetDirtyValue<float>(g_dirtyStates.viewport, g_viewport.height, vpH);'''
+        assert old_set_vp in vsrc, "Failed to locate ProcRenderCommand(SetViewport) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_set_vp, new_set_vp, 1)
+
+        old_set_sc = '''static void ProcRenderCommand(const RenderCommands::SetScissorRect& args)
+{
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.top, args.top);
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.left, args.left);
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.bottom, args.bottom);
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.right, args.right);
+}'''
+        new_set_sc = '''static void ProcRenderCommand(const RenderCommands::SetScissorRect& args)
+{
+    int32_t sTop = args.top;
+    int32_t sLeft = args.left;
+    int32_t sBottom = args.bottom;
+    int32_t sRight = args.right;
+#if defined(MARATHON_IOS_PORT)
+    if (Config::AspectRatio != EAspectRatio::Original && g_renderTarget != nullptr &&
+        g_renderTarget->width > g_renderTarget->height && g_renderTarget->height > 0)
+    {
+        const float rtW = static_cast<float>(g_renderTarget->width);
+        const float rtH = static_cast<float>(g_renderTarget->height);
+        const float rtAspect = rtW / rtH;
+        if (rtAspect > WIDE_ASPECT_RATIO + 0.02f)
+        {
+            const float scW = static_cast<float>(sRight - sLeft);
+            const float scH = static_cast<float>(sBottom - sTop);
+            const bool isHardcoded720p =
+                (sLeft == 0 && sTop == 0 && sRight == 1280 && sBottom == 720 &&
+                 (g_renderTarget->width != 1280 || g_renderTarget->height != 720));
+            const bool isCentered16x9Pillarbox =
+                (sTop == 0 && std::fabs(scH - rtH) <= 2.0f && sLeft > 1 && scW < rtW - 2.0f &&
+                 std::fabs(static_cast<float>(sLeft) - (rtW - scW) * 0.5f) <= 2.5f &&
+                 scH > 0.0f && std::fabs((scW / scH) - WIDE_ASPECT_RATIO) < 0.03f);
+            if (isHardcoded720p || isCentered16x9Pillarbox)
+            {
+                sLeft = 0;
+                sTop = 0;
+                sRight = static_cast<int32_t>(g_renderTarget->width);
+                sBottom = static_cast<int32_t>(g_renderTarget->height);
+            }
+        }
+    }
+#endif
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.top, sTop);
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.left, sLeft);
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.bottom, sBottom);
+    SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.right, sRight);
+}'''
+        assert old_set_sc in vsrc, "Failed to locate ProcRenderCommand(SetScissorRect) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_set_sc, new_set_sc, 1)
+
+        video_cpp.write_text(vsrc, encoding="utf-8")
+        print("Patched gpu/video.cpp: unclamped hardcoded 16:9/720p viewport and scissor rects on ultrawide render targets.")
+PY_ULTRAWIDE
+
 echo "==> Patch iOS Clean-Room applicata con successo!"

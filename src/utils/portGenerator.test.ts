@@ -701,3 +701,29 @@ test('buildZipBytes produces valid PKZIP archive with expected CRC32 and signatu
   const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
   assert.equal(view.getUint16(eocdOffset + 10, true), files.length);
 });
+
+test('ultrawide fix covers real-time 3D cutscenes, loading/interlude CSDs, and pre-rendered WMV/SFD movies only when ultrawide is active', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // Guarded by active ultrawide aspect ratio setting (preserves 16:9 / 4:3 when Original or narrow)
+  assert.match(patcher, /return Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO;/);
+
+  // 1. Real-time 3D cutscenes: Unlocked default, EventEntityTask black bar suppression, Hor+ EventCamera aspect ratio, viewport/scissor unclamp
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Video", ECutsceneAspectRatio, CutsceneAspectRatio, ECutsceneAspectRatio::Unlocked, false\);/);
+  assert.match(patcher, /pCameraImp->SetAspectRatio\(vpW, vpH\);/);
+  assert.match(patcher, /MARATHON_IOS_ULTRAWIDE_VP_FIX/);
+  assert.match(patcher, /isHardcoded720p \|\| isCentered16x9Pillarbox/);
+
+  // 2. Loading & interlude CSDs: stale BlackBar clearing on load, edge-to-edge backdrop/band expansion preserving map_twn & centered UI
+  assert.match(patcher, /if \(App::s_isLoading && Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO\)/);
+  assert.match(patcher, /value\.starts_with\("sprite\/loading\/"\)/);
+  assert.match(patcher, /value\.starts_with\("sprite\/interlude\/map_twn\/"\)/);
+  assert.match(patcher, /value\.starts_with\("sprite\/interlude\/"\)/);
+  assert.match(patcher, /g_currentCsdCategory != UltrawideCsdCategory::InterludeMap/);
+  assert.match(patcher, /modifier\.Flags = \(modifier\.Flags & ~CSD_SCALE\) \| CSD_CROP;/);
+
+  // 3. Pre-rendered WMV/SFD movies (movieYUV420.fx): clean vertical aspect-fill via MOVIE_CROP_WIDE math
+  assert.match(patcher, /if \(\(movieModifier\.Flags & MOVIE_CROP_WIDE\) != 0 \|\| IsIosUltrawideActive\(\)\)/);
+});
+
