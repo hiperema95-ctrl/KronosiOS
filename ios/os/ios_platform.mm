@@ -9,6 +9,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -712,11 +713,45 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
         dispatch_sync(dispatch_get_main_queue(), queryUI);
     }
 
+    static int s_cachedGpuFamily = -1;
+    static bool s_cachedSupportsBC = false;
+    if (s_cachedGpuFamily < 0) {
+        id<MTLDevice> mtlDev = MTLCreateSystemDefaultDevice();
+        int fam = 6;
+        bool bc = false;
+        if (mtlDev) {
+            if (@available(iOS 17.0, *)) {
+                if ([mtlDev supportsFamily:MTLGPUFamilyApple9]) fam = 9;
+                else if ([mtlDev supportsFamily:MTLGPUFamilyApple8]) fam = 8;
+                else if ([mtlDev supportsFamily:MTLGPUFamilyApple7]) fam = 7;
+                else if ([mtlDev supportsFamily:MTLGPUFamilyApple6]) fam = 6;
+                else fam = 5;
+            } else {
+                if ([mtlDev supportsFamily:MTLGPUFamilyApple8]) fam = 8;
+                else if ([mtlDev supportsFamily:MTLGPUFamilyApple7]) fam = 7;
+                else if ([mtlDev supportsFamily:MTLGPUFamilyApple6]) fam = 6;
+                else fam = 5;
+            }
+            if (@available(iOS 16.4, *)) {
+                if ([mtlDev respondsToSelector:@selector(supportsBCTextureCompression)]) {
+                    bc = (mtlDev.supportsBCTextureCompression == YES);
+                }
+            }
+        }
+        s_cachedGpuFamily = fam;
+        s_cachedSupportsBC = bc;
+    }
+
     MarathonIOSHardwareProfile p{};
     p.ramMiB = ramMiB;
     p.maxRefreshHz = maxHz;
     p.screenScale = scale;
     p.isPad = isPad;
+    p.gpuFamily = s_cachedGpuFamily;
+    p.supportsBC = s_cachedSupportsBC;
+    // 120 FPS (Boost / Ultra / FrameGen) is only meaningful on 120Hz ProMotion screens with sufficient GPU/RAM headroom
+    // (iPhone 13 Pro / 14 Pro / 15 Pro / 16 Pro, and M1-M4 iPad Pro). Strictly disabled on all 60Hz & <=4GB devices.
+    p.supports120Hz = (maxHz >= 120) && (ramMiB >= 5500) && (p.gpuFamily >= 8 || ramMiB >= 7500);
 
     // Smart mobile thermal tiering paired with native Apple MetalFX (iPhone 16 Pro A18 Pro):
     // - Tier 3 (ProMotion 120Hz): 60 FPS base render cap + 75% Retina output (1967x905 = 345 PPI on 6.3" OLED)
@@ -733,30 +768,30 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
         p.recommendedRadialBlur = 0; // Off (saves full-screen post-process passes & heat)
         p.recommendedAF = 4;
     } else if (ramMiB >= 7500) {
-        // Tier 2: 60Hz Flagship (iPhone 16 / 16 Plus / 60Hz 8GB iPad)
+        // Tier 2: 60Hz Flagship (iPhone 16 / 16 Plus / 16e / 60Hz 8GB iPad Air M1-M3 / iPad mini A17 Pro)
         p.tier = 2;
         p.recommendedFps = 60;
-        p.recommendedResScale = isPad ? 0.85f : 0.90f;
+        p.recommendedResScale = isPad ? 0.70f : 0.75f;
         p.recommendedAA = 0;
-        p.recommendedShadowRes = 1;  // x1024
+        p.recommendedShadowRes = 0;  // x512
         p.recommendedReflection = 1; // Quarter
-        p.recommendedRadialBlur = 1; // Original
+        p.recommendedRadialBlur = 0; // Off
         p.recommendedAF = 4;
     } else if (ramMiB >= 5500) {
-        // Tier 1: Mid-High (iPhone 13 Pro / 14 / 15 / 6GB iPad)
+        // Tier 1: Mid-High 6GB (iPhone 12 Pro A14, iPhone 13 Pro / 14 / 15 A15-A16, iPad A16) -> locked 60 FPS
         p.tier = 1;
         p.recommendedFps = 60;
-        p.recommendedResScale = 0.75f;
+        p.recommendedResScale = (p.gpuFamily <= 7) ? 0.60f : 0.65f;
         p.recommendedAA = 0;
-        p.recommendedShadowRes = 1;  // x1024
-        p.recommendedReflection = 1; // Quarter
-        p.recommendedRadialBlur = 1; // Original
+        p.recommendedShadowRes = 0;  // x512 (keeps A14/A15/A16 locked at 60 FPS with thermal headroom)
+        p.recommendedReflection = 0; // Eighth
+        p.recommendedRadialBlur = 0; // Off
         p.recommendedAF = 4;
     } else {
-        // Tier 0: Compact / 4GB devices (60 FPS target, scaled resolution to avoid slow-motion!)
+        // Tier 0: Compact / Older 4GB devices (iPhone 11 A13, iPhone 12/13/SE3, iPad Air 4/mini 6/iPad 10) -> locked 60 FPS
         p.tier = 0;
         p.recommendedFps = 60;
-        p.recommendedResScale = 0.60f;
+        p.recommendedResScale = (p.gpuFamily <= 6) ? 0.50f : 0.55f;
         p.recommendedAA = 0;
         p.recommendedShadowRes = 0;  // x512
         p.recommendedReflection = 0; // Eighth
@@ -768,8 +803,9 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
 
     char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "tier=%d ram=%uMiB hz=%d scale=%.1fx pad=%d -> fps=%d resScale=%.2f AA=%d shadow=%d refl=%d blur=%d AF=%d",
+                  "tier=%d ram=%uMiB hz=%d scale=%.1fx pad=%d gpuFam=Apple%d bc=%d hz120=%d -> fps=%d resScale=%.2f AA=%d shadow=%d refl=%d blur=%d AF=%d",
                   p.tier, p.ramMiB, p.maxRefreshHz, p.screenScale, p.isPad ? 1 : 0,
+                  p.gpuFamily, p.supportsBC ? 1 : 0, p.supports120Hz ? 1 : 0,
                   p.recommendedFps, p.recommendedResScale, p.recommendedAA,
                   p.recommendedShadowRes, p.recommendedReflection, p.recommendedRadialBlur, p.recommendedAF);
     MarathonIOS_LogLine("AUTOCFG", buf);

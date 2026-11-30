@@ -38,9 +38,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         MARATHON_IOS_STREAMING_XISO=1
     )
 
-    # Apple Silicon ARMv8.5-A codegen (LSE single-instruction atomics, RCPC2, FRINTTS, FP16, dotprod, P-core scheduling)
-    # Runs cleanly on iPhone 12..16 Pro (A14..A18 Pro) and M-series iPads while slashing atomic/CPU overhead at 120 FPS.
-    add_compile_options(-mcpu=apple-a14 -fno-math-errno)
+    # Apple Silicon ARMv8.4-A codegen (LSE single-instruction atomics, RCPC, FP16, dotprod, P-core scheduling)
+    # Runs cleanly on Apple A13..A18 Pro (iPhone 11..16 Pro, SE 2/3) and A13+/M-series iPads without ARMv8.5 SIGILL.
+    add_compile_options(-mcpu=apple-a13 -fno-math-errno)
 
     # Position-independent executable required for both Feather and LiveContainer
     add_compile_options(-fPIC)

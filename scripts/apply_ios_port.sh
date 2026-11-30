@@ -36,6 +36,10 @@ cp "${PORT_DIR}/ios/include/curl/curl.h" "${UPSTREAM_DIR}/MarathonRecomp/ios_com
 cp "${PORT_DIR}/ios/include/ios_virtual_controller.h" "${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_virtual_controller.h"
 cp "${PORT_DIR}/ios/include/ios_mod_manager.h" "${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_mod_manager.h"
 cp "${PORT_DIR}/ios/include/ios_lossless_scaler.h" "${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_lossless_scaler.h"
+cp "${PORT_DIR}/ios/include/ios_bc_decode.h" "${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_bc_decode.h"
+if [ -d "${UPSTREAM_DIR}/thirdparty/plume" ]; then
+    cp "${PORT_DIR}/ios/include/ios_bc_decode.h" "${UPSTREAM_DIR}/thirdparty/plume/ios_bc_decode.h"
+fi
 
 cp "${PORT_DIR}/ios/Info.plist" "${UPSTREAM_DIR}/ios/Info.plist"
 cp "${PORT_DIR}/ios/Entitlements.plist" "${UPSTREAM_DIR}/ios/Entitlements.plist"
@@ -937,9 +941,10 @@ if opt_c.exists():
             DrawOption(rowCount++, &Config::ShowFPS, true);
             if (Config::PerformanceMode == EPerformanceMode::Advanced)
             {
-                DrawOption(rowCount++, &Config::FPS, true, nullptr, 60, 60, 120, false);
+                const bool iosCan120Hz = (Config::FrameGeneration.InaccessibleValues.find(EFrameGeneration::On) == Config::FrameGeneration.InaccessibleValues.end());
+                DrawOption(rowCount++, &Config::FPS, iosCan120Hz, &Localise("Options_Desc_NotAvailableHardware"), 60, 60, 120, false);
                 DrawOption(rowCount++, &Config::MetalFXUpscaling, true);
-                DrawOption(rowCount++, &Config::FrameGeneration, true);
+                DrawOption(rowCount++, &Config::FrameGeneration, iosCan120Hz, &Localise("Options_Desc_NotAvailableHardware"));
                 DrawOption(rowCount++, &Config::OutputResolutionScale, true);
                 DrawOption(rowCount++, &Config::ResolutionScale, true, nullptr, 0.50f, 0.85f, 1.00f);
                 DrawOption(rowCount++, &Config::ThermalScaling, true);
@@ -1014,11 +1019,17 @@ if opt_c.exists():
                                 // Sonic '06 guest simulation MUST remain locked at 60 FPS (30 = slow-motion, 120 native = 2x fast-forward!).
                                 // Toggling FPS in Advanced switches between 60 FPS native and 60 -> 120 FPS (2x MetalFX FrameGen)!
                                 config->Value = 60;
-                                if (decrement || increment)
+                                const bool iosCan120Hz = (Config::FrameGeneration.InaccessibleValues.find(EFrameGeneration::On) == Config::FrameGeneration.InaccessibleValues.end());
+                                if ((decrement || increment) && iosCan120Hz)
                                 {
                                     const bool enableFg = (Config::FrameGeneration.Value == EFrameGeneration::Off);
                                     Config::FrameGeneration.Value = enableFg ? EFrameGeneration::On : EFrameGeneration::Off;
                                     MarathonIOS_SetFrameGenMode(enableFg ? 1 : 0);
+                                }
+                                else if (!iosCan120Hz)
+                                {
+                                    Config::FrameGeneration.Value = EFrameGeneration::Off;
+                                    MarathonIOS_SetFrameGenMode(0);
                                 }
                                 MarathonIOS_SetBaseFpsLimit(60);
                                 MarathonIOS_SetTargetFPS(60);
@@ -1501,6 +1512,11 @@ if cfg_p.exists():
             '}\n'
             'static void SyncIOSMetalFXFromConfig()\n'
             '{\n'
+            '    if (Config::FrameGeneration.Value == EFrameGeneration::On &&\n'
+            '        Config::FrameGeneration.InaccessibleValues.find(EFrameGeneration::On) != Config::FrameGeneration.InaccessibleValues.end())\n'
+            '    {\n'
+            '        Config::FrameGeneration.Value = EFrameGeneration::Off;\n'
+            '    }\n'
             '    MarathonIOS_SetPerformanceMode(static_cast<int>(Config::PerformanceMode.Value));\n'
             '    MarathonIOS_SetThermalScalingEnabled(Config::ThermalScaling.Value);\n'
             '    MarathonIOS_SetUnrestrictedThermalEnabled(Config::UnrestrictedThermal.Value);\n'
@@ -1517,6 +1533,18 @@ if cfg_p.exists():
             '    if (mode == EPerformanceMode::Advanced) return;\n'
             '    MarathonIOSHardwareProfile prof{};\n'
             '    MarathonIOS_GetHardwareProfile(&prof);\n'
+            '    Config::PerformanceMode.InaccessibleValues.clear();\n'
+            '    Config::FrameGeneration.InaccessibleValues.clear();\n'
+            '    if (!prof.supports120Hz) {\n'
+            '        // 60Hz screens & older GPUs (iPhone 11/12/13/14/15/16 non-Pro, SE, non-Pro iPads): lock to stable 60 FPS!\n'
+            '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Boost);\n'
+            '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Ultra);\n'
+            '        Config::FrameGeneration.InaccessibleValues.insert(EFrameGeneration::On);\n'
+            '        if (mode == EPerformanceMode::Boost || mode == EPerformanceMode::Ultra) {\n'
+            '            mode = EPerformanceMode::Normal;\n'
+            '            if (applyValues) Config::PerformanceMode.Value = EPerformanceMode::Normal;\n'
+            '        }\n'
+            '    }\n'
             '    auto setVal = [applyValues](auto& def, auto val) {\n'
             '        def.DefaultValue = val;\n'
             '        if (applyValues) def.Value = val;\n'
@@ -1536,7 +1564,7 @@ if cfg_p.exists():
             '            setVal(Config::FPS, 60);\n'
             '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\n'
             '            setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale50);\n'
-            '            setVal(Config::ResolutionScale, 0.55f);\n'
+            '            setVal(Config::ResolutionScale, (prof.gpuFamily <= 6) ? 0.50f : 0.55f);\n'
             '            setVal(Config::ShadowResolution, EShadowResolution::x512);\n'
             '            setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\n'
             '            setVal(Config::AnisotropicFiltering, 2u);\n'
@@ -1572,7 +1600,7 @@ if cfg_p.exists():
             '            break;\n'
             '        case EPerformanceMode::Normal:\n'
             '        default:\n'
-            '            // First-launch auto-calibrated real 60 FPS tailored to device hardware tier!\n'
+            '            // First-launch auto-calibrated real 60 FPS tailored to device hardware tier & Apple GPU family!\n'
             '            setVal(Config::FPS, 60);\n'
             '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\n'
             '            if (prof.tier >= 3) {\n'
@@ -1588,14 +1616,17 @@ if cfg_p.exists():
             '                setVal(Config::ReflectionResolution, EReflectionResolution::Quarter);\n'
             '                setVal(Config::AnisotropicFiltering, 4u);\n'
             '            } else if (prof.tier == 1) {\n'
+            '                // 6GB devices (iPhone 12 Pro A14, 13 Pro / 14 / 15 A15-A16, iPad A16): tuned for locked 60 FPS\n'
             '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\n'
-            '                setVal(Config::ResolutionScale, 0.65f);\n'
+            '                setVal(Config::ResolutionScale, (prof.gpuFamily <= 7) ? 0.60f : 0.65f);\n'
             '                setVal(Config::ShadowResolution, EShadowResolution::x512);\n'
             '                setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\n'
             '                setVal(Config::AnisotropicFiltering, 4u);\n'
             '            } else {\n'
-            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale50);\n'
-            '                setVal(Config::ResolutionScale, 0.55f);\n'
+            '                // 4GB / older A13-A15 devices (iPhone 11/12/13/SE3, iPad Air 4/mini 6/iPad 10): locked 60 FPS\n'
+            '                const bool lowDpiPhone = (!prof.isPad && prof.screenScale <= 2.1f);\n'
+            '                setVal(Config::OutputResolutionScale, lowDpiPhone ? EOutputResolutionScale::Scale60 : EOutputResolutionScale::Scale50);\n'
+            '                setVal(Config::ResolutionScale, (prof.gpuFamily <= 6) ? 0.50f : 0.55f);\n'
             '                setVal(Config::ShadowResolution, EShadowResolution::x512);\n'
             '                setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\n'
             '                setVal(Config::AnisotropicFiltering, 2u);\n'
@@ -1726,6 +1757,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
     Config::FrameGeneration.Callback = [](ConfigDef<EFrameGeneration>* def)
     {
         if (!def) return;
+        if (def->Value == EFrameGeneration::On &&
+            def->InaccessibleValues.find(EFrameGeneration::On) != def->InaccessibleValues.end())
+        {
+            def->Value = EFrameGeneration::Off;
+        }
         MarathonIOS_SetFrameGenMode(static_cast<int>(def->Value));
         if (def->Value == EFrameGeneration::On && Config::FPS.Value != 60)
         {
@@ -2664,6 +2700,17 @@ double getIOSCommandBufferGpuMs(void *cmdBufPtr) {
     return (ge > gs) ? ((ge - gs) * 1000.0) : 0.0;
 }
 
+bool getIOSDeviceSupportsBC(void *devicePtr) {
+    if (!devicePtr) return false;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)devicePtr;
+    if (@available(iOS 16.4, *)) {
+        if ([dev respondsToSelector:@selector(supportsBCTextureCompression)]) {
+            return dev.supportsBCTextureCompression ? true : false;
+        }
+    }
+    return false;
+}
+
 RenderDeviceVendor getRenderDeviceVendor(uint64_t) {
     return RenderDeviceVendor::APPLE;
 }
@@ -2948,6 +2995,7 @@ if metal_cpp.exists():
             "#include <chrono>\n"
             "#include <cstdio>\n"
             "#include <vector>\n"
+            "#include \"ios_bc_decode.h\"\n"
             'extern "C" void MarathonIOS_LogLine(const char* tag, const char* msg);\n'
             'extern "C" bool MarathonIOS_IsAppSuspended(void);\n'
             'extern "C" int MarathonIOS_GetTargetFPS(void);\n'
@@ -2962,7 +3010,58 @@ if metal_cpp.exists():
             "    void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeight);\n"
             "    void presentIOSDrawable(void *drawablePtr, int targetFps);\n"
             "    double getIOSCommandBufferGpuMs(void *cmdBufPtr);\n"
+            "    bool getIOSDeviceSupportsBC(void *devicePtr);\n"
             "    MTL::ResourceUsage mapResourceUsage(RenderDescriptorRangeType type);\n"
+            "    MTL::PixelFormat mapPixelFormat(RenderFormat format);\n"
+            "    static std::atomic<bool> g_iosSupportsBC{true};\n"
+            "    static inline marathon_ios::BCFormat mapIOSBCFormat(RenderFormat format) {\n"
+            "        switch (format) {\n"
+            "            case RenderFormat::BC1_TYPELESS:\n"
+            "            case RenderFormat::BC1_UNORM:       return marathon_ios::BCFormat::BC1_UNORM;\n"
+            "            case RenderFormat::BC1_UNORM_SRGB:  return marathon_ios::BCFormat::BC1_SRGB;\n"
+            "            case RenderFormat::BC2_TYPELESS:\n"
+            "            case RenderFormat::BC2_UNORM:       return marathon_ios::BCFormat::BC2_UNORM;\n"
+            "            case RenderFormat::BC2_UNORM_SRGB:  return marathon_ios::BCFormat::BC2_SRGB;\n"
+            "            case RenderFormat::BC3_TYPELESS:\n"
+            "            case RenderFormat::BC3_UNORM:       return marathon_ios::BCFormat::BC3_UNORM;\n"
+            "            case RenderFormat::BC3_UNORM_SRGB:  return marathon_ios::BCFormat::BC3_SRGB;\n"
+            "            case RenderFormat::BC4_TYPELESS:\n"
+            "            case RenderFormat::BC4_UNORM:       return marathon_ios::BCFormat::BC4_UNORM;\n"
+            "            case RenderFormat::BC4_SNORM:       return marathon_ios::BCFormat::BC4_SNORM;\n"
+            "            case RenderFormat::BC5_TYPELESS:\n"
+            "            case RenderFormat::BC5_UNORM:       return marathon_ios::BCFormat::BC5_UNORM;\n"
+            "            case RenderFormat::BC5_SNORM:       return marathon_ios::BCFormat::BC5_SNORM;\n"
+            "            case RenderFormat::BC6H_TYPELESS:\n"
+            "            case RenderFormat::BC6H_SF16:       return marathon_ios::BCFormat::BC6H_SF16;\n"
+            "            case RenderFormat::BC6H_UF16:       return marathon_ios::BCFormat::BC6H_UF16;\n"
+            "            case RenderFormat::BC7_TYPELESS:\n"
+            "            case RenderFormat::BC7_UNORM:       return marathon_ios::BCFormat::BC7_UNORM;\n"
+            "            case RenderFormat::BC7_UNORM_SRGB:  return marathon_ios::BCFormat::BC7_SRGB;\n"
+            "            default:                            return marathon_ios::BCFormat::None;\n"
+            "        }\n"
+            "    }\n"
+            "    static inline MTL::PixelFormat mapIOSPixelFormat(RenderFormat format) {\n"
+            "        if (g_iosSupportsBC.load(std::memory_order_relaxed)) {\n"
+            "            return mapPixelFormat(format);\n"
+            "        }\n"
+            "        switch (mapIOSBCFormat(format)) {\n"
+            "            case marathon_ios::BCFormat::BC1_UNORM:\n"
+            "            case marathon_ios::BCFormat::BC2_UNORM:\n"
+            "            case marathon_ios::BCFormat::BC3_UNORM:\n"
+            "            case marathon_ios::BCFormat::BC7_UNORM: return MTL::PixelFormatRGBA8Unorm;\n"
+            "            case marathon_ios::BCFormat::BC1_SRGB:\n"
+            "            case marathon_ios::BCFormat::BC2_SRGB:\n"
+            "            case marathon_ios::BCFormat::BC3_SRGB:\n"
+            "            case marathon_ios::BCFormat::BC7_SRGB:  return MTL::PixelFormatRGBA8Unorm_sRGB;\n"
+            "            case marathon_ios::BCFormat::BC4_UNORM: return MTL::PixelFormatR8Unorm;\n"
+            "            case marathon_ios::BCFormat::BC4_SNORM: return MTL::PixelFormatR8Snorm;\n"
+            "            case marathon_ios::BCFormat::BC5_UNORM: return MTL::PixelFormatRG8Unorm;\n"
+            "            case marathon_ios::BCFormat::BC5_SNORM: return MTL::PixelFormatRG8Snorm;\n"
+            "            case marathon_ios::BCFormat::BC6H_UF16:\n"
+            "            case marathon_ios::BCFormat::BC6H_SF16: return MTL::PixelFormatRGBA16Float;\n"
+            "            default:                                return mapPixelFormat(format);\n"
+            "        }\n"
+            "    }\n"
             "    static std::mutex g_iosDescriptorSetMutex;\n"
             "    static std::atomic<uint64_t> g_iosAddressableGen{1};\n"
             "    static std::atomic<uint64_t> g_iosDescriptorGen{1};\n"
@@ -3220,7 +3319,11 @@ if metal_cpp.exists():
         device->removeResource(mtl);
         mtl->release();
     }'''
-        new_tex_ctor = '''        const MTL::PixelFormat pixelFormat = mapPixelFormat(desc.format);
+        new_tex_ctor = '''#if !PLUME_MACOS
+        const MTL::PixelFormat pixelFormat = mapIOSPixelFormat(desc.format);
+#else
+        const MTL::PixelFormat pixelFormat = mapPixelFormat(desc.format);
+#endif
         descriptor->setTextureType(textureType);
         descriptor->setStorageMode(MTL::StorageModePrivate);
         descriptor->setPixelFormat(pixelFormat);
@@ -3296,8 +3399,13 @@ if metal_cpp.exists():
         MetalAutoreleasePool releasePool;
         texture->release();
     }'''
-        new_tex_view = '''        this->texture = (texture->mtl != nullptr) ? texture->mtl->newTextureView(
-            mapPixelFormat(desc.format),
+        new_tex_view = '''#if !PLUME_MACOS
+        const MTL::PixelFormat viewPixelFormat = mapIOSPixelFormat(desc.format);
+#else
+        const MTL::PixelFormat viewPixelFormat = mapPixelFormat(desc.format);
+#endif
+        this->texture = (texture->mtl != nullptr) ? texture->mtl->newTextureView(
+            viewPixelFormat,
             mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize),
             { desc.mipSlice, mipLevels },
             { desc.arrayIndex, arraySize },
@@ -3323,6 +3431,79 @@ if metal_cpp.exists():
     }'''
         assert old_tex_view in msrc, "Failed to locate MetalTextureView ctor/dtor in plume_metal.cpp"
         msrc = msrc.replace(old_tex_view, new_tex_view, 1)
+
+        # 2a-bc. MetalCommandList::copyTextureRegion: software BC1-BC7 decode on Apple A13-A16 GPUs (zero cost when supportsBCTextureCompression == YES)
+        old_copy_tex = '''            activeBlitEncoder->pushDebugGroup(MTLSTR("CopyTextureRegion"));
+            activeBlitEncoder->copyFromBuffer(
+                srcBuffer->mtl,
+                srcLocation.placedFootprint.offset,
+                bytesPerRow,
+                bytesPerImage,
+                size,
+                dstTexture->mtl,
+                dstLocation.subresource.arrayIndex,
+                dstLocation.subresource.mipLevel,
+                dstOrigin
+            );
+            activeBlitEncoder->popDebugGroup();'''
+        new_copy_tex = '''            activeBlitEncoder->pushDebugGroup(MTLSTR("CopyTextureRegion"));
+#if !PLUME_MACOS
+            const marathon_ios::BCFormat iosBcFmt = g_iosSupportsBC.load(std::memory_order_relaxed)
+                ? marathon_ios::BCFormat::None
+                : mapIOSBCFormat(dstTexture->desc.format);
+            if (iosBcFmt != marathon_ios::BCFormat::None && dstTexture->mtl != nullptr && srcBuffer->mtl != nullptr) {
+                const uint32_t dstBpp = marathon_ios::GetBCDecodedBytesPerPixel(iosBcFmt);
+                const uint32_t dstBytesPerRow = static_cast<uint32_t>(size.width) * dstBpp;
+                const uint32_t dstBytesPerImage = dstBytesPerRow * static_cast<uint32_t>(size.height);
+                const size_t totalDecodedBytes = static_cast<size_t>(dstBytesPerImage) * static_cast<size_t>(size.depth);
+                const uint8_t *srcBase = static_cast<const uint8_t *>(srcBuffer->mtl->contents());
+                MTL::Buffer *decodedBuf = (srcBase != nullptr && totalDecodedBytes > 0)
+                    ? dstTexture->device->mtl->newBuffer(totalDecodedBytes, MTL::ResourceStorageModeShared)
+                    : nullptr;
+                if (decodedBuf != nullptr) {
+                    marathon_ios::DecodeBCImage(
+                        iosBcFmt,
+                        srcBase + srcLocation.placedFootprint.offset,
+                        bytesPerRow,
+                        bytesPerImage,
+                        static_cast<uint8_t *>(decodedBuf->contents()),
+                        dstBytesPerRow,
+                        dstBytesPerImage,
+                        static_cast<uint32_t>(size.width),
+                        static_cast<uint32_t>(size.height),
+                        static_cast<uint32_t>(size.depth)
+                    );
+                    activeBlitEncoder->copyFromBuffer(
+                        decodedBuf,
+                        0,
+                        dstBytesPerRow,
+                        dstBytesPerImage,
+                        size,
+                        dstTexture->mtl,
+                        dstLocation.subresource.arrayIndex,
+                        dstLocation.subresource.mipLevel,
+                        dstOrigin
+                    );
+                    mtl->addCompletedHandler([decodedBuf](MTL::CommandBuffer *) {
+                        decodedBuf->release();
+                    });
+                }
+            } else
+#endif
+            activeBlitEncoder->copyFromBuffer(
+                srcBuffer->mtl,
+                srcLocation.placedFootprint.offset,
+                bytesPerRow,
+                bytesPerImage,
+                size,
+                dstTexture->mtl,
+                dstLocation.subresource.arrayIndex,
+                dstLocation.subresource.mipLevel,
+                dstOrigin
+            );
+            activeBlitEncoder->popDebugGroup();'''
+        assert old_copy_tex in msrc, "Failed to locate copyFromBuffer in MetalCommandList::copyTextureRegion"
+        msrc = msrc.replace(old_copy_tex, new_copy_tex, 1)
 
         # 2b. MetalShader / MetalComputePipeline / MetalGraphicsPipeline: avoid dispatch_get_main_queue() leak & log shader/PSO errors to ios_debug.log
         old_shader_dispatch = '''        NS::Error *error = nullptr;
@@ -4130,15 +4311,18 @@ if metal_cpp.exists():
         }
 #if !PLUME_MACOS
         {
+            const bool bcSupported = getIOSDeviceSupportsBC(mtl);
+            g_iosSupportsBC.store(bcSupported, std::memory_order_relaxed);
             char gpuBuf[256];
             std::snprintf(gpuBuf, sizeof(gpuBuf),
-                "GPU=%s argTier2=%d directAddr=%d bda=%d metal3=%d apple6=%d uma=%d resSet=%d",
+                "GPU=%s argTier2=%d directAddr=%d bda=%d metal3=%d apple6=%d uma=%d resSet=%d bc=%d",
                 description.name.c_str(), useArgumentBuffersTier2 ? 1 : 0, useDirectBufferAddresses ? 1 : 0,
                 capabilities.bufferDeviceAddress ? 1 : 0,
                 mtl->supportsFamily(MTL::GPUFamilyMetal3) ? 1 : 0,
                 mtl->supportsFamily(MTL::GPUFamilyApple6) ? 1 : 0,
                 capabilities.uma ? 1 : 0,
-                residencySet != nullptr ? 1 : 0);
+                residencySet != nullptr ? 1 : 0,
+                bcSupported ? 1 : 0);
             MarathonIOS_LogLine("METAL_INFO", gpuBuf);
         }
 #endif'''

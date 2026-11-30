@@ -1,4 +1,5 @@
 import {
+  generateBcDecodeHeader,
   generateCMakeFiles,
   generateCurlStubFiles,
   generateEntitlementsPlist,
@@ -510,6 +511,15 @@ export function generatePortRepository(config: PortBuildConfig): GeneratedReposi
       description:
         'API C per Lossless Upscaling (Quality/Balanced/Performance), Optical-Flow Frame Generation (2x/3x/2x Eco) e telemetria FPS effettivi.',
       content: generateLosslessScalerHeader(),
+    },
+    {
+      path: 'ios/include/ios_bc_decode.h',
+      title: 'Decoder Software BC1-BC7 (A13-A16)',
+      category: 'ios-native',
+      language: 'cpp',
+      description:
+        'Decoder clean-room BC1/BC2/BC3/BC4/BC5/BC6H/BC7 per GPU Apple senza compressione BC hardware (iPhone 11-15, SE 2/3, iPad A13-A16).',
+      content: generateBcDecodeHeader(),
     },
     {
       path: 'ios/Info.plist',

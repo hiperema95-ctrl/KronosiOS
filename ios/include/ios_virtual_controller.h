@@ -24,11 +24,11 @@ typedef struct MarathonTouchGamepadState {
 } MarathonTouchGamepadState;
 
 typedef struct MarathonIOSHardwareProfile {
-    int tier;                  // 0 = Compact (<=4GB), 1 = Mid (6GB), 2 = 60Hz Flagship (>=8GB), 3 = ProMotion 120Hz Flagship (iPhone 15 Pro/16 Pro)
+    int tier;                  // 0 = Compact (<=4GB), 1 = Mid (6GB), 2 = 60Hz Flagship (>=8GB), 3 = ProMotion 120Hz Flagship (iPhone 15 Pro/16 Pro, M-series iPad Pro)
     int maxRefreshHz;          // 60 or 120 (ProMotion)
-    int recommendedFps;        // 30, 60, or 120 (auto-tuned for device tier & thermals)
+    int recommendedFps;        // 60 (base simulation locked 1x speed)
     float screenScale;         // Native Retina scale (e.g. 2.0 or 3.0)
-    float recommendedResScale; // Optimal mobile ResolutionScale for crisp visuals + low heat
+    float recommendedResScale; // Optimal mobile ResolutionScale for crisp visuals + locked 60 FPS
     int recommendedAA;         // 0 = Off, 1 = MSAA2x
     int recommendedShadowRes;  // 0 = x512, 1 = x1024
     int recommendedReflection; // 0 = Eighth, 1 = Quarter
@@ -36,6 +36,9 @@ typedef struct MarathonIOSHardwareProfile {
     int recommendedAF;         // 2 or 4
     uint32_t ramMiB;           // Total physical RAM in MiB
     bool isPad;                // True on iPad
+    int gpuFamily;             // Apple GPU family (6=A13, 7=A14/M1, 8=A15/A16/M2, 9=A17/A18/M3/M4)
+    bool supports120Hz;        // True only when screen is 120Hz ProMotion AND GPU/RAM can sustain 120 FPS FG
+    bool supportsBC;           // True when MTLDevice supports hardware BC1-BC7 texture decompression
 } MarathonIOSHardwareProfile;
 
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);

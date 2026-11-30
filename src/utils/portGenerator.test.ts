@@ -353,7 +353,7 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   // 3. Locked 60Hz guest simulation (true 1x speed; 120 FPS exclusively via 2x FrameGen), hidden desktop rows, & ProMotion 120Hz pacing
   assert.match(plist, /<key>CADisableMinimumFrameDurationOnPhone<\/key>\s*<true\/>/);
   assert.match(patcher, /MARATHON_IOS_FPS_SELECTOR/);
-  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FPS, true, nullptr, 60, 60, 120, false\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FPS, iosCan120Hz, &Localise\("Options_Desc_NotAvailableHardware"\), 60, 60, 120, false\);/);
   assert.doesNotMatch(patcher, /kIOSFpsPresets\[2\] = \{ 60, 120 \}/);
   assert.match(patcher, /valueText = "60 FPS";/);
   assert.match(patcher, /presentIOSDrawable\(drawableMtl, MarathonIOS_GetEffectiveTargetFPS\(\)\)/);
@@ -417,9 +417,9 @@ test('iPhone 16 Pro 120 FPS ProMotion driver, Thermal Guardian, Metal useResourc
   assert.match(patcher, /objc_autoreleasePoolPush\(\)/);
   assert.match(patcher, /objc_autoreleasePoolPop\(/);
 
-  // 4. Apple Silicon ARMv8.5-A codegen (LSE atomics) & host -ffp-model=precise (keeping strict FP in MarathonRecompLib)
+  // 4. Apple Silicon ARMv8.4-A codegen (LSE atomics, A13..A18 Pro compatible) & host -ffp-model=precise
   assert.match(iosCmake, /MARATHON_IOS_PROMOTION_120HZ=1/);
-  assert.match(iosCmake, /-mcpu=apple-a14/);
+  assert.match(iosCmake, /-mcpu=apple-a13/);
   assert.match(iosCmake, /-fno-math-errno/);
   assert.match(patcher, /add_compile_options\(-ffp-model=precise\)/);
 });
@@ -548,7 +548,7 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::ThermalScaling, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::MetalFXUpscaling, true\);/);
-  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FrameGeneration, true\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FrameGeneration, iosCan120Hz, &Localise\("Options_Desc_NotAvailableHardware"\)\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::OutputResolutionScale, true\);/);
   assert.match(patcher, /g_iosUiOverlayTexture/);
   assert.match(patcher, /g_iosUiOverlayFramebuffer/);
@@ -748,6 +748,50 @@ test('standalone Feather boot avoids CoreBluetooth TCC SIGABRT via Info.plist us
   assert.match(patcher, /SDL_SetHint\(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0"\);/);
   assert.match(patcher, /SDL_SetHint\(SDL_HINT_JOYSTICK_MFI, "1"\);/);
   assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
+});
+
+test('legacy iOS/iPadOS compatibility: software BC1-BC7 fallback on Apple A13-A16, ARMv8.4 codegen, and 60Hz 120FPS lockout', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const bcDecode = files.find((f) => f.path === 'ios/include/ios_bc_decode.h')!.content;
+  const iosCmake = files.find((f) => f.path === 'cmake/MarathonRecompIOS.cmake')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Clean-room software BC1-BC7 decoder exists and matches on-disk file
+  assert.match(bcDecode, /DecodeBC1Block/);
+  assert.match(bcDecode, /DecodeBC2Block/);
+  assert.match(bcDecode, /DecodeBC3Block/);
+  assert.match(bcDecode, /DecodeBC4UnormBlock/);
+  assert.match(bcDecode, /DecodeBC5Block/);
+  assert.match(bcDecode, /DecodeBC6HBlock/);
+  assert.match(bcDecode, /DecodeBC7Block/);
+  assert.match(bcDecode, /DecodeBCImage/);
+  assert.equal(bcDecode, fs.readFileSync('ios/include/ios_bc_decode.h', 'utf8'));
+
+  // 2. Plume Metal runtime BC detection + software decode fallback when supportsBCTextureCompression == NO
+  assert.match(patcher, /bool getIOSDeviceSupportsBC\(void \*devicePtr\)/);
+  assert.match(patcher, /supportsBCTextureCompression/);
+  assert.match(patcher, /mapIOSPixelFormat\(desc\.format\)/);
+  assert.match(patcher, /marathon_ios::DecodeBCImage/);
+  assert.match(patcher, /cp "\$\{PORT_DIR\}\/ios\/include\/ios_bc_decode\.h" "\$\{UPSTREAM_DIR\}\/thirdparty\/plume\/ios_bc_decode\.h"/);
+  assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
+
+  // 3. ARMv8.4-A codegen (-mcpu=apple-a13) avoids SIGILL on Apple A13 (iPhone 11 / SE 2 / iPad 9)
+  assert.match(iosCmake, /-mcpu=apple-a13/);
+  assert.equal(iosCmake, fs.readFileSync('cmake/MarathonRecompIOS.cmake', 'utf8'));
+
+  // 4. GPU family + 120Hz eligibility detection & 60Hz lockout of Boost/Ultra/FrameGen
+  assert.match(vcHeader, /int gpuFamily;/);
+  assert.match(vcHeader, /bool supports120Hz;/);
+  assert.match(vcHeader, /bool supportsBC;/);
+  assert.equal(vcHeader, fs.readFileSync('ios/include/ios_virtual_controller.h', 'utf8'));
+  assert.match(platformMm, /MTLGPUFamilyApple9/);
+  assert.match(platformMm, /p\.supports120Hz =/);
+  assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
+  assert.match(patcher, /Config::PerformanceMode\.InaccessibleValues\.insert\(EPerformanceMode::Boost\)/);
+  assert.match(patcher, /Config::PerformanceMode\.InaccessibleValues\.insert\(EPerformanceMode::Ultra\)/);
+  assert.match(patcher, /Config::FrameGeneration\.InaccessibleValues\.insert\(EFrameGeneration::On\)/);
 });
 
 
