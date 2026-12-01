@@ -454,9 +454,9 @@ ${secretSection}
             --disable-programs --disable-doc --disable-network --disable-everything \\
             --disable-avdevice --disable-avfilter \\
             --enable-avformat --enable-avcodec --enable-swscale --enable-avutil --enable-swresample \\
-            --enable-decoder=xmaframes,xma1,xma2,wmv3,wmav2,wmapro,theora,vorbis,h264,aac,flac,opus,mp3float,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,adpcm_ms,mpeg4,vc1 \\
+            --enable-decoder=xmaframes,xma1,xma2,wmv1,wmv2,wmv3,wmav2,wmapro,theora,vorbis,h264,aac,flac,opus,mp3float,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,adpcm_ms,adpcm_adx,mpeg1video,mpeg2video,mpeg4,vc1 \\
             --enable-demuxer=asf,ogg,mov,wav,flac,mp3,xmv,mpegps \\
-            --enable-parser=vorbis,h264,aac,flac,opus,mpegaudio \\
+            --enable-parser=vorbis,h264,aac,flac,opus,mpegaudio,vc1,mpegvideo,mpeg4video \\
             --enable-protocol=file \\
             --enable-static --disable-shared
           make -j"\$(sysctl -n hw.ncpu)"
@@ -6505,7 +6505,9 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/ui/black_bar.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/patches/loading_patches.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/patches/aspect_ratio_patches.cpp" \\
-  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/video.cpp" << 'PY_ULTRAWIDE'
+  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/video.cpp" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/patches/csd_modifier_manager.h" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/patches/csd_modifier_manager.cpp" << 'PY_ULTRAWIDE'
 import sys, pathlib
 
 cfg_def = pathlib.Path(sys.argv[1])
@@ -6513,6 +6515,8 @@ black_bar_cpp = pathlib.Path(sys.argv[2])
 loading_cpp = pathlib.Path(sys.argv[3])
 aspect_cpp = pathlib.Path(sys.argv[4])
 video_cpp = pathlib.Path(sys.argv[5])
+csd_mgr_h = pathlib.Path(sys.argv[6])
+csd_mgr_cpp = pathlib.Path(sys.argv[7])
 
 # 1. user/config_def.h: default CutsceneAspectRatio to Unlocked on iOS so ultrawide cutscenes work out of the box
 if cfg_def.exists():
@@ -6583,6 +6587,73 @@ if loading_cpp.exists():
         loading_cpp.write_text(lsrc, encoding="utf-8")
         print("Patched patches/loading_patches.cpp: hid stale black bars on loading start in ultrawide.")
 
+# 3b. patches/csd_modifier_manager.{h,cpp} (upstream PR #509/#511+): track ultrawide CSD category per project node
+if csd_mgr_h.exists() and csd_mgr_cpp.exists():
+    mhsrc = csd_mgr_h.read_text(encoding="utf-8")
+    if "FindNodeUltrawideCategory" not in mhsrc:
+        old_decl = '    static CsdModifier* FindNodeModifier(uint32_t in_data);'
+        new_decl = '''    static CsdModifier* FindNodeModifier(uint32_t in_data);
+#if defined(MARATHON_IOS_PORT)
+    static uint8_t FindNodeUltrawideCategory(uint32_t in_data);
+#endif'''
+        assert old_decl in mhsrc, "Failed to locate FindNodeModifier declaration in patches/csd_modifier_manager.h"
+        mhsrc = mhsrc.replace(old_decl, new_decl, 1)
+        csd_mgr_h.write_text(mhsrc, encoding="utf-8")
+        print("Patched patches/csd_modifier_manager.h: exposed FindNodeUltrawideCategory.")
+
+    mcsrc = csd_mgr_cpp.read_text(encoding="utf-8")
+    if "FindNodeUltrawideCategory" not in mcsrc:
+        old_info = '    std::map<const void*, XXH64_hash_t> Paths{};'
+        new_info = '''    std::map<const void*, XXH64_hash_t> Paths{};
+#if defined(MARATHON_IOS_PORT)
+    std::map<const void*, uint8_t> UltrawideCategories{};
+#endif'''
+        assert old_info in mcsrc, "Failed to locate CsdProjectInfo::Paths in patches/csd_modifier_manager.cpp"
+        mcsrc = mcsrc.replace(old_info, new_info, 1)
+
+        old_emp = '    rProject.Paths[in_pKey] = hash;'
+        new_emp = '''    rProject.Paths[in_pKey] = hash;
+#if defined(MARATHON_IOS_PORT)
+    uint8_t uwCategory = 0;
+    if (in_value.starts_with("sprite/loading/"))
+        uwCategory = 1;
+    else if (in_value.starts_with("sprite/interlude/map_twn/"))
+        uwCategory = 2;
+    else if (in_value.starts_with("sprite/interlude/"))
+        uwCategory = 3;
+    else if (in_value.starts_with("sprite/background/"))
+        uwCategory = 4;
+    if (uwCategory != 0)
+        rProject.UltrawideCategories[in_pKey] = uwCategory;
+#endif'''
+        assert old_emp in mcsrc, "Failed to locate rProject.Paths[in_pKey] in patches/csd_modifier_manager.cpp"
+        mcsrc = mcsrc.replace(old_emp, new_emp, 1)
+
+        old_after_find = 'static size_t _GetTotalModifierCount('
+        new_after_find = '''#if defined(MARATHON_IOS_PORT)
+uint8_t CsdModifierManager::FindNodeUltrawideCategory(const uint32_t in_data)
+{
+    std::lock_guard lock(g_Mutex);
+    const auto* pTranslated = g_memory.Translate(in_data);
+
+    for (const auto& [pProject, rProjectInfo] : g_Projects)
+    {
+        const auto it = rProjectInfo.UltrawideCategories.find(pTranslated);
+        if (it != rProjectInfo.UltrawideCategories.end())
+            return it->second;
+    }
+
+    return 0;
+}
+#endif
+
+static size_t _GetTotalModifierCount('''
+        assert old_after_find in mcsrc, "Failed to locate _GetTotalModifierCount in patches/csd_modifier_manager.cpp"
+        mcsrc = mcsrc.replace(old_after_find, new_after_find, 1)
+
+        csd_mgr_cpp.write_text(mcsrc, encoding="utf-8")
+        print("Patched patches/csd_modifier_manager.cpp: tracked loading/interlude/background CSD categories for ultrawide.")
+
 # 4. patches/aspect_ratio_patches.cpp:
 #    - Real-time 3D cutscenes (EventEntityTask::Update): disable 16:9 black bars & sync 16:9 EventCamera aspect ratio for true Hor+
 #    - Loading & interlude CSDs (sprite/loading/*, sprite/interlude/*, sprite/background/*): expand full-width backgrounds/bands edge-to-edge while keeping centered UI/map/text undistorted
@@ -6597,8 +6668,92 @@ if aspect_cpp.exists():
             1
         )
 
-        old_paths_decl = 'static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};'
-        new_paths_decl = '''static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};
+        # Support new upstream CsdModifierManager overhaul (PR #509/#511+) AND legacy g_projects layout
+        if 'static CsdModifier* g_pSceneModifier{};' in asrc:
+            old_scene_decl = 'static CsdModifier* g_pSceneModifier{};'
+            new_scene_decl = '''static CsdModifier* g_pSceneModifier{};
+#if defined(MARATHON_IOS_PORT)
+// MARATHON_IOS_ULTRAWIDE_FIX
+static uint8_t g_currentCsdCategory = 0;
+
+static inline bool IsIosUltrawideActive()
+{
+    return Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO;
+}
+#endif'''
+            asrc = asrc.replace(old_scene_decl, new_scene_decl, 1)
+
+            old_scene_start = '    g_pSceneModifier = CsdModifierManager::FindNodeModifier(ctx.r3.u32);'
+            new_scene_start = '''    g_pSceneModifier = CsdModifierManager::FindNodeModifier(ctx.r3.u32);
+#if defined(MARATHON_IOS_PORT)
+    const auto prevCsdCategory = g_currentCsdCategory;
+    g_currentCsdCategory = CsdModifierManager::FindNodeUltrawideCategory(ctx.r3.u32);
+#endif'''
+            assert old_scene_start in asrc, "Failed to locate g_pSceneModifier lookup in sub_828C8F60"
+            asrc = asrc.replace(old_scene_start, new_scene_start, 1)
+
+            old_scene_end = '    __imp__sub_828C8F60(ctx, base);\\n}'
+            new_scene_end = '''    __imp__sub_828C8F60(ctx, base);
+#if defined(MARATHON_IOS_PORT)
+    g_currentCsdCategory = prevCsdCategory;
+#endif
+}'''
+            assert old_scene_end in asrc, "Failed to locate sub_828C8F60 tail call in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_scene_end, new_scene_end, 1)
+
+            old_flags_const = '    const auto flags = pModifier->GetFlags();'
+            assert old_flags_const in asrc, "Failed to locate pModifier->GetFlags() in Draw() of patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_flags_const, '    auto flags = pModifier->GetFlags();', 1)
+
+            old_get_transform = '    const auto transform = GetTransform(pModifier, flags);'
+            new_get_transform = '''#if defined(MARATHON_IOS_PORT)
+    // Expand full-width loading/interlude/background backdrop & band quads edge-to-edge on ultrawide
+    // while keeping centered UI/map/emblem/text quads completely undistorted.
+    if (IsIosUltrawideActive() && g_currentCsdCategory != 0 && ctx.r5.u32 == 4)
+    {
+        float minX = FLT_MAX, maxX = -FLT_MAX;
+        float minY = FLT_MAX, maxY = -FLT_MAX;
+        for (size_t i = 0; i < 4; i++)
+        {
+            const auto* v = reinterpret_cast<const Chao::CSD::Vertex*>(stack + (i * stride));
+            minX = std::min(minX, float(v->X));
+            maxX = std::max(maxX, float(v->X));
+            minY = std::min(minY, float(v->Y));
+            maxY = std::max(maxY, float(v->Y));
+        }
+        const float quadW = maxX - minX;
+        const float quadH = maxY - minY;
+        const bool isFullWidth = (minX <= 8.0f && maxX >= 1272.0f && quadW >= 1264.0f);
+        const bool isFullHeight = (minY <= 8.0f && maxY >= 712.0f && quadH >= 704.0f);
+        const bool isUntexturedFill = (stride == 0x0C);
+        const bool hasExplicitLayout = (flags & (
+            CSD_STRETCH_H | CSD_CROP_TO_FIT | CSD_CROP_TO_WIDESCREEN |
+            CSD_EXTEND_LEFT | CSD_EXTEND_RIGHT | CSD_REPEAT_LEFT | CSD_REPEAT_RIGHT |
+            CSD_CHEVRON | CSD_OFFSET_SCALE_TOP_LEFT | CSD_OFFSET_SCALE_BOTTOM_RIGHT)) != 0;
+
+        if (isFullWidth && !hasExplicitLayout)
+        {
+            if (isUntexturedFill || !isFullHeight)
+            {
+                // Solid/gradient fills and horizontal backdrop bands/bars expand edge-to-edge.
+                flags |= CSD_STRETCH_H;
+            }
+            else if (g_currentCsdCategory != 2)
+            {
+                // Full-screen 1280x720 textured backdrops in loading/stagetitle/tips/background:
+                // uniform aspect-fill (zero horizontal stretching). InterludeMap (2) keeps its centered map pin-aligned.
+                flags |= CSD_CROP_TO_FIT;
+            }
+        }
+    }
+#endif
+
+    const auto transform = GetTransform(pModifier, flags);'''
+            assert old_get_transform in asrc, "Failed to locate GetTransform(pModifier, flags) in Draw() of patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_get_transform, new_get_transform, 1)
+        else:
+            old_paths_decl = 'static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};'
+            new_paths_decl = '''static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};
 #if defined(MARATHON_IOS_PORT)
 // MARATHON_IOS_ULTRAWIDE_FIX
 enum class UltrawideCsdCategory : uint8_t
@@ -6631,30 +6786,30 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
     return UltrawideCsdCategory::None;
 }
 #endif'''
-        assert old_paths_decl in asrc, "Failed to locate g_projects declaration in patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_paths_decl, new_paths_decl, 1)
+            assert old_paths_decl in asrc, "Failed to locate g_pSceneModifier or g_projects declaration in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_paths_decl, new_paths_decl, 1)
 
-        old_emplace = '    g_paths.emplace(key, hash);'
-        new_emplace = '''    g_paths.emplace(key, hash);
+            old_emplace = '    g_paths.emplace(key, hash);'
+            new_emplace = '''    g_paths.emplace(key, hash);
 #if defined(MARATHON_IOS_PORT)
     if (const auto category = ClassifyUltrawideCsdPath(value); category != UltrawideCsdCategory::None)
         g_ultrawideCsdCategories[key] = category;
 #endif'''
-        assert old_emplace in asrc, "Failed to locate g_paths.emplace in patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_emplace, new_emplace, 1)
+            assert old_emplace in asrc, "Failed to locate g_paths.emplace in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_emplace, new_emplace, 1)
 
-        old_erase = '        g_paths.erase(lower, upper);'
-        new_erase = '''        g_paths.erase(lower, upper);
+            old_erase = '        g_paths.erase(lower, upper);'
+            new_erase = '''        g_paths.erase(lower, upper);
 #if defined(MARATHON_IOS_PORT)
         g_ultrawideCsdCategories.erase(
             g_ultrawideCsdCategories.lower_bound(key),
             g_ultrawideCsdCategories.upper_bound(key + length));
 #endif'''
-        assert old_erase in asrc, "Failed to locate g_paths.erase in patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_erase, new_erase, 1)
+            assert old_erase in asrc, "Failed to locate g_paths.erase in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_erase, new_erase, 1)
 
-        old_scene_render_start = '    g_sceneModifier = FindCsdModifier(ctx.r3.u32);'
-        new_scene_render_start = '''    g_sceneModifier = FindCsdModifier(ctx.r3.u32);
+            old_scene_render_start = '    g_sceneModifier = FindCsdModifier(ctx.r3.u32);'
+            new_scene_render_start = '''    g_sceneModifier = FindCsdModifier(ctx.r3.u32);
 #if defined(MARATHON_IOS_PORT)
     const auto prevCsdCategory = g_currentCsdCategory;
     {
@@ -6663,20 +6818,20 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
         g_currentCsdCategory = (catIt != g_ultrawideCsdCategories.end()) ? catIt->second : UltrawideCsdCategory::None;
     }
 #endif'''
-        assert old_scene_render_start in asrc, "Failed to locate g_sceneModifier lookup in sub_828C8F60"
-        asrc = asrc.replace(old_scene_render_start, new_scene_render_start, 1)
+            assert old_scene_render_start in asrc, "Failed to locate g_sceneModifier lookup in sub_828C8F60"
+            asrc = asrc.replace(old_scene_render_start, new_scene_render_start, 1)
 
-        old_scene_render_end = '    __imp__sub_828C8F60(ctx, base);\\n}'
-        new_scene_render_end = '''    __imp__sub_828C8F60(ctx, base);
+            old_scene_render_end = '    __imp__sub_828C8F60(ctx, base);\\n}'
+            new_scene_render_end = '''    __imp__sub_828C8F60(ctx, base);
 #if defined(MARATHON_IOS_PORT)
     g_currentCsdCategory = prevCsdCategory;
 #endif
 }'''
-        assert old_scene_render_end in asrc, "Failed to locate sub_828C8F60 tail call in patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_scene_render_end, new_scene_render_end, 1)
+            assert old_scene_render_end in asrc, "Failed to locate sub_828C8F60 tail call in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_scene_render_end, new_scene_render_end, 1)
 
-        old_draw_scale = '    auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'
-        new_draw_scale = '''#if defined(MARATHON_IOS_PORT)
+            old_draw_scale = '    auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'
+            new_draw_scale = '''#if defined(MARATHON_IOS_PORT)
     // Expand full-width loading/interlude/background backdrop & band quads edge-to-edge on ultrawide
     // while keeping centered UI/map/emblem/text quads completely undistorted.
     if (IsIosUltrawideActive() && g_currentCsdCategory != UltrawideCsdCategory::None && ctx.r5.u32 == 4)
@@ -6718,8 +6873,20 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
 #endif
 
     auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'''
-        assert old_draw_scale in asrc, "Failed to locate needsStretch in Draw() of patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_draw_scale, new_draw_scale, 1)
+            assert old_draw_scale in asrc, "Failed to locate needsStretch in Draw() of patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_draw_scale, new_draw_scale, 1)
+
+            old_loading_mods = '''    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
+    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },'''
+            new_loading_mods = '''#if defined(MARATHON_IOS_PORT)
+    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE } },
+    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE } },
+#else
+    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
+    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
+#endif'''
+            if old_loading_mods in asrc:
+                asrc = asrc.replace(old_loading_mods, new_loading_mods, 1)
 
         old_event_update = '''// Sonicteam::EventEntityTask::Update
 PPC_FUNC_IMPL(__imp__sub_8264AC48);
@@ -6801,18 +6968,6 @@ PPC_FUNC(sub_8264AC48)
             }'''
         assert old_movie_crop in asrc, "Failed to locate MOVIE_CROP_WIDE branch in MovieObjectWmv::Draw"
         asrc = asrc.replace(old_movie_crop, new_movie_crop, 1)
-
-        old_loading_mods = '''    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
-    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },'''
-        new_loading_mods = '''#if defined(MARATHON_IOS_PORT)
-    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE } },
-    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE } },
-#else
-    { HashStr("sprite/loading/loading/Scene_0000/Loading"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
-    { HashStr("sprite/loading/loading/Scene_0000/Loading_02"), { CSD_ALIGN_BOTTOM_RIGHT | CSD_SCALE | CSD_MODIFIER_NARROW_ONLY } },
-#endif'''
-        assert old_loading_mods in asrc, "Failed to locate sprite/loading/loading modifiers in patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_loading_mods, new_loading_mods, 1)
 
         aspect_cpp.write_text(asrc, encoding="utf-8")
         print("Patched patches/aspect_ratio_patches.cpp: ultrawide cutscenes/EventCamera Hor+, loading/interlude CSDs, and WMV/SFD aspect-fill.")

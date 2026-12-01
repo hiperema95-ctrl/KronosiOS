@@ -362,6 +362,17 @@ nfdresult_t NFD_PickFolderMultipleN(const nfdpathset_t** outPaths, const nfdncha
     return res;
 }
 
+nfdresult_t NFD_SaveDialogU8_With(
+    nfdu8char_t** outPath,
+    const nfdsavedialogu8args_t* args
+) {
+    (void)args;
+    if (outPath) {
+        *outPath = nullptr;
+    }
+    return NFD_CANCEL;
+}
+
 nfdresult_t NFD_PathSet_GetCount(const nfdpathset_t* pathSet, nfdpathsetsize_t* count) {
     if (!pathSet || !count) return NFD_ERROR;
     auto* set = static_cast<const MarathonPathSet*>(pathSet);

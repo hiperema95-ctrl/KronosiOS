@@ -243,6 +243,24 @@ nfdresult_t NFD_PickFolderMultipleN(
     const nfdnchar_t* defaultPath
 );
 
+typedef struct {
+    size_t type;
+    void* handle;
+} nfdwindowhandle_t;
+
+typedef struct {
+    const nfdu8filteritem_t* filterList;
+    nfdfiltersize_t filterCount;
+    const nfdu8char_t* defaultPath;
+    const nfdu8char_t* defaultName;
+    nfdwindowhandle_t parentWindow;
+} nfdsavedialogu8args_t;
+
+nfdresult_t NFD_SaveDialogU8_With(
+    nfdu8char_t** outPath,
+    const nfdsavedialogu8args_t* args
+);
+
 nfdresult_t NFD_PathSet_GetCount(const nfdpathset_t* pathSet, nfdpathsetsize_t* count);
 nfdresult_t NFD_PathSet_GetPathN(const nfdpathset_t* pathSet, nfdpathsetsize_t index, nfdnchar_t** outPath);
 void NFD_PathSet_FreePathN(nfdnchar_t* filePath);
@@ -627,6 +645,17 @@ nfdresult_t NFD_PickFolderMultipleN(const nfdpathset_t** outPaths, const nfdncha
     }
     delete set;
     return res;
+}
+
+nfdresult_t NFD_SaveDialogU8_With(
+    nfdu8char_t** outPath,
+    const nfdsavedialogu8args_t* args
+) {
+    (void)args;
+    if (outPath) {
+        *outPath = nullptr;
+    }
+    return NFD_CANCEL;
 }
 
 nfdresult_t NFD_PathSet_GetCount(const nfdpathset_t* pathSet, nfdpathsetsize_t* count) {

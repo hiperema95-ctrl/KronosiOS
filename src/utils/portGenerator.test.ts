@@ -716,16 +716,29 @@ test('ultrawide fix covers real-time 3D cutscenes, loading/interlude CSDs, and p
   assert.match(patcher, /MARATHON_IOS_ULTRAWIDE_VP_FIX/);
   assert.match(patcher, /isHardcoded720p \|\| isCentered16x9Pillarbox/);
 
-  // 2. Loading & interlude CSDs: stale BlackBar clearing on load, edge-to-edge backdrop/band expansion preserving map_twn & centered UI
+  // 2. Loading & interlude CSDs: stale BlackBar clearing on load, CsdModifierManager + legacy fallback, edge-to-edge backdrop/band expansion preserving map_twn & centered UI
   assert.match(patcher, /if \(App::s_isLoading && Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO\)/);
+  assert.match(patcher, /FindNodeUltrawideCategory/);
+  assert.match(patcher, /flags \|= CSD_STRETCH_H;/);
+  assert.match(patcher, /flags \|= CSD_CROP_TO_FIT;/);
   assert.match(patcher, /value\.starts_with\("sprite\/loading\/"\)/);
   assert.match(patcher, /value\.starts_with\("sprite\/interlude\/map_twn\/"\)/);
   assert.match(patcher, /value\.starts_with\("sprite\/interlude\/"\)/);
   assert.match(patcher, /g_currentCsdCategory != UltrawideCsdCategory::InterludeMap/);
   assert.match(patcher, /modifier\.Flags = \(modifier\.Flags & ~CSD_SCALE\) \| CSD_CROP;/);
 
-  // 3. Pre-rendered WMV/SFD movies (movieYUV420.fx): clean vertical aspect-fill via MOVIE_CROP_WIDE math
+  // 3. Pre-rendered WMV/SFD movies (movieYUV420.fx + FFmpeg #486) & CsdModifierManager NFD_SaveDialogU8_With
   assert.match(patcher, /if \(\(movieModifier\.Flags & MOVIE_CROP_WIDE\) != 0 \|\| IsIosUltrawideActive\(\)\)/);
+  const nfdH = files.find((f) => f.path === 'ios/include/nfd.h')!.content;
+  const nfdMm = files.find((f) => f.path === 'ios/nfd_ios.mm')!.content;
+  const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  assert.match(nfdH, /nfdsavedialogu8args_t/);
+  assert.match(nfdH, /NFD_SaveDialogU8_With/);
+  assert.equal(nfdH, fs.readFileSync('ios/include/nfd.h', 'utf8'));
+  assert.match(nfdMm, /nfdresult_t NFD_SaveDialogU8_With\(/);
+  assert.equal(nfdMm, fs.readFileSync('ios/nfd_ios.mm', 'utf8'));
+  assert.match(workflow, /--enable-decoder=xmaframes,xma1,xma2,wmv1,wmv2,wmv3,/);
+  assert.match(workflow, /--enable-parser=vorbis,h264,aac,flac,opus,mpegaudio,vc1,mpegvideo,mpeg4video/);
 });
 
 test('standalone Feather boot avoids CoreBluetooth TCC SIGABRT via Info.plist usage descriptions and SDL HIDAPI disable', () => {
