@@ -180,7 +180,8 @@ ${driveHelper}
       : `
           # Native Metal 3 backend tramite Plume (nessun layer MoltenVK necessario)`;
 
-  return `name: Build ${p.appName} iOS IPA (MarathonRecomp v1.0.0)
+  return `name: Build ${p.appName} v${p.appVersion} iOS IPA
+run-name: ${p.appName} v${p.appVersion} (build #\${{ github.run_number }})
 
 on:
   push:

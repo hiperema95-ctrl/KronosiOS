@@ -450,6 +450,8 @@ static void EnsureDiagnosticsInitialized() {
     id cadObj = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CADisableMinimumFrameDurationOnPhone"];
     const BOOL cadPlist = [cadObj respondsToSelector:@selector(boolValue)] ? [cadObj boolValue] : NO;
     NSString *bundleIdStr = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.0";
+    NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
 
     {
         std::lock_guard<std::mutex> lock(g_logFileMutex);
@@ -458,9 +460,13 @@ static void EnsureDiagnosticsInitialized() {
             g_logFd = fileno(g_logFile);
             std::fprintf(g_logFile,
                          "=== MarathonRecomp iOS Debug Log ===\n"
+                         "App: v%s (build %s) | BundleID: %s\n"
                          "Device: %s | iOS %ld.%ld.%ld | RAM: %llu MiB\n"
                          "LogPath: %s\n"
                          "====================================\n",
+                         appVerStr.UTF8String,
+                         buildNumStr.UTF8String,
+                         bundleIdStr.UTF8String,
                          hwModel,
                          static_cast<long>(osVer.majorVersion),
                          static_cast<long>(osVer.minorVersion),
@@ -481,11 +487,13 @@ static void EnsureDiagnosticsInitialized() {
             const CGRect scrBounds = scr ? scr.bounds : CGRectZero;
             std::fprintf(g_perfLogFile,
                          "=== MarathonRecomp iOS Performance & FrameGen Telemetry Log ===\n"
-                         "Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB | BundleID=%s\n"
+                         "App=v%s (build %s) | Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB | BundleID=%s\n"
                          "Screen=%.0fx%.0fpt nativeScale=%.2fx (%.0fx%.0fpx) maxFPS=%dHz | Plist120Hz=%d | LowPowerMode=%d\n"
                          "PerfLogPath=%s\n"
                          "Columns: [t] baseFPS outFPS(plume/pacer) | cfgFPS tgtBase mode up fg | vsyncHz thermal lpm | res(swap/vp/int/scene/drw scale outScale resScale) | cpuMs(pace/acq/waitF/enc) gpuMs(plume/pacer) | pacer(sub/ok/ovw/early/nilL/nilD/szM/nilCb/errCb nextDrwMs=avg/max)\n"
                          "===============================================================\n",
+                         appVerStr.UTF8String,
+                         buildNumStr.UTF8String,
                          hwModel,
                          static_cast<long>(osVer.majorVersion),
                          static_cast<long>(osVer.minorVersion),

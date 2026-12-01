@@ -91,7 +91,7 @@ export const DEFAULT_BUILD_CONFIG: PortBuildConfig = {
   upstreamRef: 'main',
   appName: 'Marathon06iOS',
   bundleId: 'com.hiperema.kronos06.ios',
-  appVersion: '1.0.0',
+  appVersion: '0.8.0',
   deploymentTarget: '17.0',
   rendererBackend: 'metal3-native',
   secretMode: 'single-archive',

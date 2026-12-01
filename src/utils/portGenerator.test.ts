@@ -794,4 +794,37 @@ test('legacy iOS/iPadOS compatibility: software BC1-BC7 fallback on Apple A13-A1
   assert.match(patcher, /Config::FrameGeneration\.InaccessibleValues\.insert\(EFrameGeneration::On\)/);
 });
 
+test('v0.8.0 build versioning and AppIcon asset parity are configured consistently', () => {
+  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '0.8.0');
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  const readme = files.find((f) => f.path === 'README.md')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.8\.0<\/string>/);
+  assert.equal(plist, fs.readFileSync('ios/Info.plist', 'utf8'));
+
+  assert.match(workflow, /name: Build Marathon06iOS v0\.8\.0 iOS IPA/);
+  assert.match(workflow, /run-name: Marathon06iOS v0\.8\.0 \(build #\$\{\{ github\.run_number \}\}\)/);
+  assert.match(workflow, /APP_VERSION: "0\.8\.0"/);
+  assert.match(workflow, /Marathon06iOS-v0\.8\.0-iOS-arm64\.ipa/);
+  assert.equal(workflow, fs.readFileSync('.github/workflows/build-ios-ipa.yml', 'utf8'));
+
+  assert.match(readme, /Marathon06iOS-v0\.8\.0-iOS-arm64\.ipa/);
+  assert.equal(readme, fs.readFileSync('README.md', 'utf8'));
+
+  assert.match(platformMm, /App: v%s \(build %s\) \| BundleID: %s/);
+  assert.match(platformMm, /App=v%s \(build %s\) \| Device=%s/);
+  assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
+
+  const iosIcon = fs.readFileSync('ios/AppIcon.jpg');
+  const webIcon = fs.readFileSync('src/assets/images/marathon_ios_icon_1795382084846.jpg');
+  assert.ok(iosIcon.length > 50_000, 'ios/AppIcon.jpg should be a high-res JPEG');
+  assert.equal(iosIcon[0], 0xff);
+  assert.equal(iosIcon[1], 0xd8);
+  assert.ok(iosIcon.equals(webIcon), 'ios/AppIcon.jpg and web preview icon must match byte-for-byte');
+});
+
+
 
