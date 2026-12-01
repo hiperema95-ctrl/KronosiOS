@@ -62,6 +62,7 @@ void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);
 int MarathonIOS_GetThermalState(void);
+bool MarathonIOS_IsLowPowerModeEnabled(void);
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps);
 void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile);
 

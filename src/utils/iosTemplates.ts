@@ -790,6 +790,7 @@ static std::mutex g_perfLogMutex;
 static FILE* g_perfLogFile = nullptr;
 static std::atomic<uint64_t> g_bootMonotonicMs{0};
 static std::atomic<bool> g_diagInitialized{false};
+static std::atomic<bool> g_lowPowerMode{false};
 
 static std::atomic<bool> g_watchdogArmed{false};
 static std::atomic<uint64_t> g_lastMainHbMs{0};
@@ -1056,6 +1057,21 @@ static void RegisterIOSLifecycleObservers() {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
             RefreshThermalAndProMotion(true);
+        }];
+        g_lowPowerMode.store([[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false, std::memory_order_release);
+        [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            const bool lpmNow = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false;
+            const bool prev = g_lowPowerMode.exchange(lpmNow, std::memory_order_acq_rel);
+            if (prev != lpmNow) {
+                const char* msg = lpmNow
+                    ? "Low Power Mode ON — iOS caps CPU/GPU clocks & frame rate (~40 FPS on 60Hz devices)"
+                    : "Low Power Mode OFF — full iOS CPU/GPU clocks restored";
+                MarathonIOS_LogLine("POWER", msg);
+                MarathonIOS_PerfLogEvent("POWER", msg);
+            }
         }];
         RefreshThermalAndProMotion(false);
     };
@@ -1379,6 +1395,10 @@ int MarathonIOS_GetThermalState(void) {
     return g_thermalState.load(std::memory_order_acquire);
 }
 
+bool MarathonIOS_IsLowPowerModeEnabled(void) {
+    return g_lowPowerMode.load(std::memory_order_acquire);
+}
+
 void MarathonIOS_NotifyFrameGenChanged(void) {
     RefreshThermalAndProMotion(true);
 }
@@ -1477,7 +1497,7 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
         // Tier 1: Mid-High 6GB (iPhone 12 Pro A14, iPhone 13 Pro / 14 / 15 A15-A16, iPad A16) -> locked 60 FPS
         p.tier = 1;
         p.recommendedFps = 60;
-        p.recommendedResScale = (p.gpuFamily <= 7) ? 0.60f : 0.65f;
+        p.recommendedResScale = (p.gpuFamily <= 7) ? 0.85f : 0.75f;
         p.recommendedAA = 0;
         p.recommendedShadowRes = 0;  // x512 (keeps A14/A15/A16 locked at 60 FPS with thermal headroom)
         p.recommendedReflection = 0; // Eighth
@@ -1487,7 +1507,7 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
         // Tier 0: Compact / Older 4GB devices (iPhone 11 A13, iPhone 12/13/SE3, iPad Air 4/mini 6/iPad 10) -> locked 60 FPS
         p.tier = 0;
         p.recommendedFps = 60;
-        p.recommendedResScale = (p.gpuFamily <= 6) ? 0.50f : 0.55f;
+        p.recommendedResScale = (p.gpuFamily <= 6) ? 0.70f : 0.75f;
         p.recommendedAA = 0;
         p.recommendedShadowRes = 0;  // x512
         p.recommendedReflection = 0; // Eighth
@@ -1727,6 +1747,7 @@ void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);
 int MarathonIOS_GetThermalState(void);
+bool MarathonIOS_IsLowPowerModeEnabled(void);
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps);
 void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile);
 
@@ -3792,6 +3813,8 @@ bool MarathonIOS_GetUnrestrictedThermalEnabled(void);
 
 // Active pipeline state & capability queries
 bool MarathonIOS_IsMetalFXActive(void);
+bool MarathonIOS_NeedsSeparateUiOverlay(void);
+bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled);
 bool MarathonIOS_MetalFXOwnsPresentation(void);
 bool MarathonIOS_IsFrameGenSupported(void);
 bool MarathonIOS_IsFrameGenRuntimeActive(void);
@@ -4675,6 +4698,7 @@ struct MetalFXPipelineState {
     id<MTLTexture> dummyBlackTex = nil;                      // 1x1 transparent fallback
     id<MTLTexture> dummyDepthTex = nil;                      // 1x1 R32Float fallback when Temporal depth buffer not allocated
     bool temporalResourcesReady = false;                     // Lazy-allocated ONLY when Temporal mode is active (saves ~250MB + 1.7s boot stall!)
+    bool ringResourcesReady = false;                         // Lazy-allocated ONLY when Temporal / FG2x / deferredPresent needs ring/flow pool (saves ~180-220MB on 60Hz devices!)
 
     uint32_t ringWrite = 0;
     uint32_t ringPrev = 0;
@@ -5251,7 +5275,7 @@ static id CreateAppleFrameInterpolatorLocked(id<MTLDevice> dev,
     return nil;
 }
 
-static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH, bool needTemporalResources) {
+static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH, bool needTemporalResources, bool needRingResources) {
     if (!dev || reqOutW < 64 || reqOutH < 64) return false;
 
     const uint32_t minInW = std::max<uint32_t>(64, (reqOutW + 2) / 3);
@@ -5262,7 +5286,8 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     const uint32_t outH = reqOutH;
 
     if (g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == outW && g_mfx.outH == outH &&
-        g_mfx.upscaledRing[0] != nil && (!needTemporalResources || g_mfx.temporalResourcesReady)) {
+        (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
+        (!needTemporalResources || g_mfx.temporalResourcesReady)) {
         return true;
     }
 
@@ -5287,6 +5312,41 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     g_mfx.forceResetNext = true;
     g_mfx.loggedActiveMode = false;
     g_mfx.temporalResourcesReady = false;
+    g_mfx.ringResourcesReady = false;
+
+    // Zero-VRAM-waste fast path for 60Hz / Spatial-only (FG=Off, Temporal=Off, PlumeDirect):
+    // Skip allocating all 37 private ring/flow/luma/uiRing textures (~180-220 MB Unified Memory saved on 4GB-6GB iPhones!).
+    if (!needRingResources && !needTemporalResources) {
+#if MARATHON_HAS_METALFX_SDK
+        g_mfx.temporalScaler = nil;
+        g_mfx.spatialScaler = nil;
+#endif
+        g_mfx.frameInterpolator = nil;
+        g_mfx.frameInterpolatorUsesScaler = false;
+        g_mfx.colorInputTex = nil;
+        g_mfx.depthFullTex = nil;
+        g_mfx.motionTex = nil;
+        g_mfx.luma4Ring[0] = nil;
+        g_mfx.luma4Ring[1] = nil;
+        g_mfx.luma8Ring[0] = nil;
+        g_mfx.luma8Ring[1] = nil;
+        g_mfx.flow8Tex = nil;
+        for (uint32_t i = 0; i < MetalFXPipelineState::kRingSlots; ++i) {
+            g_mfx.flow4Ring[i] = nil;
+            g_mfx.depth4Ring[i] = nil;
+            g_mfx.upscaledRing[i] = nil;
+            g_mfx.uiRing[i] = nil;
+            g_mfx.appleFiInterpRing[i] = nil;
+            g_mfx.slotWritten[i] = false;
+        }
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "MetalFX lean direct path ready: internal=%ux%u -> output=%ux%u (0MB ring pool, Spatial=CAS, FG=Off)",
+                      inW, inH, outW, outH);
+        MarathonIOS_LogLine("METAL_INFO", buf);
+        MarathonIOS_PerfLogEvent("METALFX", buf);
+        return true;
+    }
 
     MTLTextureUsage colorUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     MTLTextureUsage depthUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -5400,6 +5460,7 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
         return false;
     }
     g_mfx.temporalResourcesReady = needTemporalResources;
+    g_mfx.ringResourcesReady = true;
 
     char buf[224];
     std::snprintf(buf, sizeof(buf),
@@ -5562,7 +5623,17 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
         return;
     }
 
-    // Hard thermal ceiling ONLY on Critical heat (th>=3) for performance-first modes (Normal/Boost/Ultra),
+    static bool s_hwQueried = false;
+    static bool s_is60HzLegacy = false;
+    if (!s_hwQueried) {
+        MarathonIOSHardwareProfile hp{};
+        MarathonIOS_GetHardwareProfile(&hp);
+        s_is60HzLegacy = !hp.supports120Hz;
+        s_hwQueried = true;
+    }
+
+    // Hard thermal ceiling ONLY on Critical heat (th>=3) for 120Hz ProMotion performance modes (Normal/Boost/Ultra),
+    // early at th>=2 on 60Hz legacy GPUs (prevents A13-A16 from hitting th=3 Critical where iOS locks the phone to 40 FPS!),
     // or early at th>=1 for Eco mode to keep the smartphone cool!
     float hardCeil = 1.00f;
     if (perfMode == MARATHON_IOS_PERF_ECO) {
@@ -5570,6 +5641,7 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
         else if (thermal == 1) hardCeil = 0.48f;
     } else {
         if (thermal >= 3) hardCeil = 0.45f;
+        else if (thermal == 2 && s_is60HzLegacy && perfMode == MARATHON_IOS_PERF_NORMAL) hardCeil = 0.50f;
         else if (thermal == 2 && perfMode == MARATHON_IOS_PERF_ADVANCED) hardCeil = 0.55f;
     }
 
@@ -5603,15 +5675,25 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
 
     switch (perfMode) {
         case MARATHON_IOS_PERF_NORMAL:
-            highGpuLoad = validSample && (avgPlumeGpuMs > 16.2 && baseFps < 57.0);
-            neededSec = 6;
-            floorCap = 0.50f;
-            stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
-            coolRestoreGpuMs = 9.5;
+            if (s_is60HzLegacy) {
+                // On 60Hz A13-A16 devices (16.67ms frame budget): step down proactively at >14.5ms before VBlank misses!
+                highGpuLoad = validSample && (avgPlumeGpuMs > 14.5 && baseFps < 57.5);
+                neededSec = 4;
+                floorCap = 0.45f;
+                stepDown = (effectiveNow > 0.85f) ? 0.15f : 0.10f;
+                coolRestoreGpuMs = 8.5;
+            } else {
+                highGpuLoad = validSample && (avgPlumeGpuMs > 16.2 && baseFps < 57.0);
+                neededSec = 6;
+                floorCap = 0.50f;
+                stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
+                coolRestoreGpuMs = 9.5;
+            }
             break;
         case MARATHON_IOS_PERF_ECO:
-            highGpuLoad = validSample && ((thermal >= 1 && avgPlumeGpuMs > 12.0) || (avgPlumeGpuMs > 14.0 && baseFps < 56.0));
-            neededSec = 8;
+            highGpuLoad = validSample && ((thermal >= 1 && avgPlumeGpuMs > 12.0) ||
+                          (avgPlumeGpuMs > (s_is60HzLegacy ? 13.0 : 14.0) && baseFps < 57.0));
+            neededSec = s_is60HzLegacy ? 5 : 8;
             floorCap = 0.45f;
             stepDown = 0.08f;
             coolRestoreGpuMs = 7.0;
@@ -5808,6 +5890,31 @@ bool MarathonIOS_IsMetalFXActive(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
     return g_upscaleMode.load(std::memory_order_acquire) != MARATHON_IOS_MFX_OFF ||
            g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF;
+}
+
+bool MarathonIOS_NeedsSeparateUiOverlay(void) {
+    if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
+    // Separate premultiplied UI render pass is ONLY needed when Temporal upscaling or 2x FrameGen is active
+    // (to prevent motion-vector warping/ghosting on HUD/text). In Spatial/Native + FG=Off (all 60Hz devices),
+    // drawing ImGui directly onto g_backBuffer saves 1 full-res render pass + ~24 MB/frame DRAM bandwidth!
+    return g_upscaleMode.load(std::memory_order_acquire) == MARATHON_IOS_MFX_TEMPORAL ||
+           g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF;
+}
+
+bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled) {
+    // Always pace CPU strictly at 60 FPS when VSync is off OR when FrameGen is active!
+    if (!vsyncEnabled || MarathonIOS_GetFrameGenBaseFPS() > 0) {
+        return true;
+    }
+    static int s_cachedMaxHz = 0;
+    if (s_cachedMaxHz == 0) {
+        MarathonIOSHardwareProfile hp{};
+        MarathonIOS_GetHardwareProfile(&hp);
+        s_cachedMaxHz = (hp.maxRefreshHz > 0) ? hp.maxRefreshHz : 60;
+    }
+    // On 120Hz ProMotion displays, ALWAYS pace guest simulation at 60Hz (prevents 2x fast-forward!).
+    // On native 60Hz displays with VSync ON & FG=Off, hardware 60Hz VSync already paces cleanly with zero phase beat!
+    return s_cachedMaxHz > 65;
 }
 
 bool MarathonIOS_MetalFXOwnsPresentation(void) {
@@ -6266,7 +6373,10 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     }
 
     const bool needTemporalResources = (upscaleMode == MARATHON_IOS_MFX_TEMPORAL);
-    const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH, needTemporalResources);
+    const bool fgAutoPausedEarly = g_fgAutoPaused.load(std::memory_order_acquire);
+    const bool needRingResources = needTemporalResources || deferredPresent ||
+                                   ((fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPausedEarly && (layer != nil));
+    const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH, needTemporalResources, needRingResources);
     if (!resReady) {
         id<MTLRenderPipelineState> compPSO = g_mfx.compositePSO;
         os_unfair_lock_unlock(&g_mfx.lock);

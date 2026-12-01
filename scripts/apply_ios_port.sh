@@ -1560,11 +1560,11 @@ if cfg_p.exists():
             '    switch (mode)\n'
             '    {\n'
             '        case EPerformanceMode::Eco:\n'
-            '            // Ultra-cool 60 FPS: aggressive scaling keeps GPU at ~25-35% load -> cool phone, zero drops, zero slow-motion\n'
+            '            // Ultra-cool 60 FPS: 50% output scale + crisp 0.65-0.70 internal avoids double-downscale blur while keeping GPU cool!\n'
             '            setVal(Config::FPS, 60);\n'
             '            setVal(Config::FrameGeneration, EFrameGeneration::Off);\n'
             '            setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale50);\n'
-            '            setVal(Config::ResolutionScale, (prof.gpuFamily <= 6) ? 0.50f : 0.55f);\n'
+            '            setVal(Config::ResolutionScale, (prof.gpuFamily <= 6) ? 0.65f : 0.70f);\n'
             '            setVal(Config::ShadowResolution, EShadowResolution::x512);\n'
             '            setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\n'
             '            setVal(Config::AnisotropicFiltering, 2u);\n'
@@ -1616,17 +1616,24 @@ if cfg_p.exists():
             '                setVal(Config::ReflectionResolution, EReflectionResolution::Quarter);\n'
             '                setVal(Config::AnisotropicFiltering, 4u);\n'
             '            } else if (prof.tier == 1) {\n'
-            '                // 6GB devices (iPhone 12 Pro A14, 13 Pro / 14 / 15 A15-A16, iPad A16): tuned for locked 60 FPS\n'
-            '                setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\n'
-            '                setVal(Config::ResolutionScale, (prof.gpuFamily <= 7) ? 0.60f : 0.65f);\n'
+            '                // 6GB devices: iPhone 12 Pro (A14 Apple7, 3x 2532x1170) uses Scale50 (1266x585 = 4x less fillrate!)\n'
+            '                // + 0.85 internal (1076x497 crisp 3D, zero double-downscale blur) -> locked 60 FPS with huge thermal margin!\n'
+            '                // iPhone 13 Pro / 14 / 15 (A15-A16 Apple8) uses Scale60 (1519x702) + 0.75 internal (1139x527).\n'
+            '                if (prof.gpuFamily <= 7) {\n'
+            '                    setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale50);\n'
+            '                    setVal(Config::ResolutionScale, 0.85f);\n'
+            '                } else {\n'
+            '                    setVal(Config::OutputResolutionScale, EOutputResolutionScale::Scale60);\n'
+            '                    setVal(Config::ResolutionScale, 0.75f);\n'
+            '                }\n'
             '                setVal(Config::ShadowResolution, EShadowResolution::x512);\n'
             '                setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\n'
             '                setVal(Config::AnisotropicFiltering, 4u);\n'
             '            } else {\n'
-            '                // 4GB / older A13-A15 devices (iPhone 11/12/13/SE3, iPad Air 4/mini 6/iPad 10): locked 60 FPS\n'
+            '                // 4GB / older A13-A15 devices (iPhone 11/12/13/SE3, iPad Air 4/mini 6/iPad 10): sharp locked 60 FPS\n'
             '                const bool lowDpiPhone = (!prof.isPad && prof.screenScale <= 2.1f);\n'
             '                setVal(Config::OutputResolutionScale, lowDpiPhone ? EOutputResolutionScale::Scale60 : EOutputResolutionScale::Scale50);\n'
-            '                setVal(Config::ResolutionScale, (prof.gpuFamily <= 6) ? 0.50f : 0.55f);\n'
+            '                setVal(Config::ResolutionScale, lowDpiPhone ? ((prof.gpuFamily <= 6) ? 0.75f : 0.80f) : ((prof.gpuFamily <= 6) ? 0.70f : 0.75f));\n'
             '                setVal(Config::ShadowResolution, EShadowResolution::x512);\n'
             '                setVal(Config::ReflectionResolution, EReflectionResolution::Eighth);\n'
             '                setVal(Config::AnisotropicFiltering, 2u);\n'
@@ -1637,7 +1644,11 @@ if cfg_p.exists():
             'static void ApplyIOSHardwareDefaults(bool applyValues)\n'
             '{\n'
             '    Config::PerformanceMode.DefaultValue = EPerformanceMode::Normal;\n'
-            '    if (applyValues) Config::PerformanceMode.Value = EPerformanceMode::Normal;\n'
+            '    Config::UnrestrictedThermal.DefaultValue = false;\n'
+            '    if (applyValues) {\n'
+            '        Config::PerformanceMode.Value = EPerformanceMode::Normal;\n'
+            '        Config::UnrestrictedThermal.Value = false;\n'
+            '    }\n'
             '    ApplyIOSPerformanceModePreset(EPerformanceMode::Normal, applyValues);\n'
             '}\n'
             '#endif',
@@ -1813,13 +1824,13 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
 #if defined(MARATHON_IOS_PORT)
     {
         std::error_code tuneEc;
-        auto markerPath = GetUserPath() / "ios_hw_tuned_v8";
+        auto markerPath = GetUserPath() / "ios_hw_tuned_v9";
         if (!std::filesystem::exists(markerPath, tuneEc))
         {
-            // One-time v8 upgrade: clean Normal (real 60 FPS) auto-calibrated preset on launch
+            // One-time v9 upgrade: clean Normal (locked 60 FPS) auto-calibrated preset + UnrestrictedThermal=OFF on launch
             ApplyIOSHardwareDefaults(true);
             Config::Save();
-            std::ofstream(markerPath) << "8";
+            std::ofstream(markerPath) << "9";
         }
         else
         {
@@ -2692,6 +2703,15 @@ void presentIOSDrawable(void *drawablePtr, int targetFps) {
     [drawable present];
 }
 
+void presentIOSDrawableOnCommandBuffer(void *cmdBufPtr, void *drawablePtr) {
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmdBufPtr;
+    id<MTLDrawable> drawable = (__bridge id<MTLDrawable>)drawablePtr;
+    if (!cb || !drawable) return;
+    // Native kernel-scheduled Metal presentation: eliminates userspace GCD scheduled-handler thread hop
+    // and links IOAccelerator GPU completion directly into CoreAnimation's display queue!
+    [cb presentDrawable:drawable];
+}
+
 double getIOSCommandBufferGpuMs(void *cmdBufPtr) {
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmdBufPtr;
     if (!cb) return 0.0;
@@ -3009,6 +3029,7 @@ if metal_cpp.exists():
             "#if !PLUME_MACOS\n"
             "    void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeight);\n"
             "    void presentIOSDrawable(void *drawablePtr, int targetFps);\n"
+            "    void presentIOSDrawableOnCommandBuffer(void *cmdBufPtr, void *drawablePtr);\n"
             "    double getIOSCommandBufferGpuMs(void *cmdBufPtr);\n"
             "    bool getIOSDeviceSupportsBC(void *devicePtr);\n"
             "    MTL::ResourceUsage mapResourceUsage(RenderDescriptorRangeType type);\n"
@@ -3836,14 +3857,17 @@ if metal_cpp.exists():
         old_present_sched = '''        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
             drawableMtl->present();
         });'''
-        new_present_sched = '''        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
-#if !PLUME_MACOS
-            presentIOSDrawable(drawableMtl, MarathonIOS_GetEffectiveTargetFPS());
+        new_present_sched = '''#if !PLUME_MACOS
+        presentIOSDrawableOnCommandBuffer(presentBuffer, drawableMtl);
+        presentBuffer->addScheduledHandler([](MTL::CommandBuffer* cmdBuffer) {
+            (void)cmdBuffer;
             MarathonIOS_PerfRecordPlumePresent();
+        });
 #else
+        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
             drawableMtl->present();
-#endif
-        });'''
+        });
+#endif'''
         assert old_present_sched in msrc, "Failed to locate presentBuffer scheduled handler in plume_metal.cpp"
         msrc = msrc.replace(old_present_sched, new_present_sched, 1)
 
@@ -4869,6 +4893,11 @@ static void DrawFPS()
         targetFps = static_cast<double>(effectiveTarget > 0 ? effectiveTarget : (Config::FPS.Value > 0 ? Config::FPS.Value : 60));
     }
 
+    if (MarathonIOS_IsLowPowerModeEnabled())
+    {
+        label += " LPM";
+    }
+
     const float fontSize = Scale(18.0f, true);
     const ImVec2 textSize = g_pFntRodin->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label.c_str());
 
@@ -5050,11 +5079,15 @@ static void DrawFPS()
         // 120 FPS output is delivered via 60Hz base + 2x MetalFX Frame Generation on the dedicated Pacer thread.
         const int32_t targetBaseFps = (fgBaseFps > 0) ? fgBaseFps : 60;
         iosTargetBaseFps = targetBaseFps;
+        // On native 60Hz displays with VSync ON and FG=Off, hardware VSync already paces strictly to 60Hz;
+        // bypassing the redundant CPU sleep_until eliminates phase beats against 59.8Hz VBlanks!
+        // On 120Hz ProMotion displays (or VSync=Off / FG=On), CPU pacing stays strictly active at 60Hz (true 1x speed!).
+        const bool useCpuBasePacer = MarathonIOS_ShouldUseCpuBasePacer(Config::VSync.Value);
 
         static std::chrono::steady_clock::time_point s_iosPaceNext{};
         static int32_t s_iosLastTargetFps = 0;
 
-        if (targetBaseFps > 0)
+        if (targetBaseFps > 0 && useCpuBasePacer)
         {
             const auto period = std::chrono::nanoseconds(1000000000LL / targetBaseFps);
             const auto tPace0 = std::chrono::steady_clock::now();
@@ -5206,20 +5239,31 @@ static void BeginCommandList()
         new_intermed_alloc = '''            g_intermediaryBackBufferTextureWidth = width;
             g_intermediaryBackBufferTextureHeight = height;
 #if defined(MARATHON_IOS_PORT)
-            if (width > 0 && height > 0 && (g_iosUiOverlayWidth != width || g_iosUiOverlayHeight != height || !g_iosUiOverlayTexture))
+            if (MarathonIOS_NeedsSeparateUiOverlay())
             {
-                g_iosUiOverlayFramebuffer.reset();
-                g_iosUiOverlayTexture = g_device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
-                if (g_iosUiOverlayTexture)
+                if (width > 0 && height > 0 && (g_iosUiOverlayWidth != width || g_iosUiOverlayHeight != height || !g_iosUiOverlayTexture))
                 {
-                    const RenderTexture* uiAtt = g_iosUiOverlayTexture.get();
-                    RenderFramebufferDesc uiFbDesc{};
-                    uiFbDesc.colorAttachments = &uiAtt;
-                    uiFbDesc.colorAttachmentsCount = 1;
-                    g_iosUiOverlayFramebuffer = g_device->createFramebuffer(uiFbDesc);
-                    g_iosUiOverlayWidth = width;
-                    g_iosUiOverlayHeight = height;
+                    g_iosUiOverlayFramebuffer.reset();
+                    g_iosUiOverlayTexture = g_device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
+                    if (g_iosUiOverlayTexture)
+                    {
+                        const RenderTexture* uiAtt = g_iosUiOverlayTexture.get();
+                        RenderFramebufferDesc uiFbDesc{};
+                        uiFbDesc.colorAttachments = &uiAtt;
+                        uiFbDesc.colorAttachmentsCount = 1;
+                        g_iosUiOverlayFramebuffer = g_device->createFramebuffer(uiFbDesc);
+                        g_iosUiOverlayWidth = width;
+                        g_iosUiOverlayHeight = height;
+                    }
                 }
+            }
+            else if (g_iosUiOverlayTexture || g_iosUiOverlayFramebuffer)
+            {
+                // Free ~8-12 MB full-res UI overlay when running Spatial/Native + FG=Off (all 60Hz devices)
+                g_iosUiOverlayFramebuffer.reset();
+                g_iosUiOverlayTexture.reset();
+                g_iosUiOverlayWidth = 0;
+                g_iosUiOverlayHeight = 0;
             }
             g_iosFrameDepthTexture = nullptr;
 #endif
@@ -5253,12 +5297,34 @@ static void BeginCommandList()
         new_draw_imgui_cmd = '''static void ProcRenderCommand(const RenderCommands::DrawImGui& args)
 {
 #if defined(MARATHON_IOS_PORT)
-    // Clean UI/HUD separation for MetalFX: render ImGui (HUD, FPS, Options, Menus) into a dedicated transparent
-    // premultiplied RGBA overlay texture so MTLFXTemporalScaler & MTLFXFrameInterpolator NEVER warp or ghost text!
-    const bool iosSeparateUi =
-        MarathonIOS_IsMetalFXActive() &&
+    // Clean UI/HUD separation ONLY when MTLFXTemporalScaler or 2x FrameGen is active (prevents HUD warping/ghosting).
+    // When FG=Off & Temporal=Off (Spatial/Native on all 60Hz devices), draw ImGui directly onto g_backBuffer:
+    // eliminates 1 full-screen render pass + ~24 MB/frame DRAM bandwidth (clear + write + composite sample)!
+    const bool iosWantSeparateUi =
+        MarathonIOS_NeedsSeparateUiOverlay() &&
         g_backBuffer != nullptr &&
-        g_backBuffer->texture == g_intermediaryBackBufferTexture.get() &&
+        g_backBuffer->texture == g_intermediaryBackBufferTexture.get();
+    if (iosWantSeparateUi && (!g_iosUiOverlayTexture || !g_iosUiOverlayFramebuffer ||
+                              g_iosUiOverlayWidth != g_intermediaryBackBufferTextureWidth ||
+                              g_iosUiOverlayHeight != g_intermediaryBackBufferTextureHeight) &&
+        g_intermediaryBackBufferTextureWidth > 0 && g_intermediaryBackBufferTextureHeight > 0)
+    {
+        g_iosUiOverlayFramebuffer.reset();
+        g_iosUiOverlayTexture = g_device->createTexture(RenderTextureDesc::Texture2D(
+            g_intermediaryBackBufferTextureWidth, g_intermediaryBackBufferTextureHeight, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
+        if (g_iosUiOverlayTexture)
+        {
+            const RenderTexture* uiAtt = g_iosUiOverlayTexture.get();
+            RenderFramebufferDesc uiFbDesc{};
+            uiFbDesc.colorAttachments = &uiAtt;
+            uiFbDesc.colorAttachmentsCount = 1;
+            g_iosUiOverlayFramebuffer = g_device->createFramebuffer(uiFbDesc);
+            g_iosUiOverlayWidth = g_intermediaryBackBufferTextureWidth;
+            g_iosUiOverlayHeight = g_intermediaryBackBufferTextureHeight;
+        }
+    }
+    const bool iosSeparateUi =
+        iosWantSeparateUi &&
         g_iosUiOverlayTexture != nullptr &&
         g_iosUiOverlayFramebuffer != nullptr;
     if (iosSeparateUi)

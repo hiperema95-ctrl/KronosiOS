@@ -100,6 +100,8 @@ bool MarathonIOS_GetUnrestrictedThermalEnabled(void);
 
 // Active pipeline state & capability queries
 bool MarathonIOS_IsMetalFXActive(void);
+bool MarathonIOS_NeedsSeparateUiOverlay(void);
+bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled);
 bool MarathonIOS_MetalFXOwnsPresentation(void);
 bool MarathonIOS_IsFrameGenSupported(void);
 bool MarathonIOS_IsFrameGenRuntimeActive(void);

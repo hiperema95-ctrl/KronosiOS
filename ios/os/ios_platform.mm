@@ -102,6 +102,7 @@ static std::mutex g_perfLogMutex;
 static FILE* g_perfLogFile = nullptr;
 static std::atomic<uint64_t> g_bootMonotonicMs{0};
 static std::atomic<bool> g_diagInitialized{false};
+static std::atomic<bool> g_lowPowerMode{false};
 
 static std::atomic<bool> g_watchdogArmed{false};
 static std::atomic<uint64_t> g_lastMainHbMs{0};
@@ -368,6 +369,21 @@ static void RegisterIOSLifecycleObservers() {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
             RefreshThermalAndProMotion(true);
+        }];
+        g_lowPowerMode.store([[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false, std::memory_order_release);
+        [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            const bool lpmNow = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false;
+            const bool prev = g_lowPowerMode.exchange(lpmNow, std::memory_order_acq_rel);
+            if (prev != lpmNow) {
+                const char* msg = lpmNow
+                    ? "Low Power Mode ON — iOS caps CPU/GPU clocks & frame rate (~40 FPS on 60Hz devices)"
+                    : "Low Power Mode OFF — full iOS CPU/GPU clocks restored";
+                MarathonIOS_LogLine("POWER", msg);
+                MarathonIOS_PerfLogEvent("POWER", msg);
+            }
         }];
         RefreshThermalAndProMotion(false);
     };
@@ -691,6 +707,10 @@ int MarathonIOS_GetThermalState(void) {
     return g_thermalState.load(std::memory_order_acquire);
 }
 
+bool MarathonIOS_IsLowPowerModeEnabled(void) {
+    return g_lowPowerMode.load(std::memory_order_acquire);
+}
+
 void MarathonIOS_NotifyFrameGenChanged(void) {
     RefreshThermalAndProMotion(true);
 }
@@ -789,7 +809,7 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
         // Tier 1: Mid-High 6GB (iPhone 12 Pro A14, iPhone 13 Pro / 14 / 15 A15-A16, iPad A16) -> locked 60 FPS
         p.tier = 1;
         p.recommendedFps = 60;
-        p.recommendedResScale = (p.gpuFamily <= 7) ? 0.60f : 0.65f;
+        p.recommendedResScale = (p.gpuFamily <= 7) ? 0.85f : 0.75f;
         p.recommendedAA = 0;
         p.recommendedShadowRes = 0;  // x512 (keeps A14/A15/A16 locked at 60 FPS with thermal headroom)
         p.recommendedReflection = 0; // Eighth
@@ -799,7 +819,7 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
         // Tier 0: Compact / Older 4GB devices (iPhone 11 A13, iPhone 12/13/SE3, iPad Air 4/mini 6/iPad 10) -> locked 60 FPS
         p.tier = 0;
         p.recommendedFps = 60;
-        p.recommendedResScale = (p.gpuFamily <= 6) ? 0.50f : 0.55f;
+        p.recommendedResScale = (p.gpuFamily <= 6) ? 0.70f : 0.75f;
         p.recommendedAA = 0;
         p.recommendedShadowRes = 0;  // x512
         p.recommendedReflection = 0; // Eighth

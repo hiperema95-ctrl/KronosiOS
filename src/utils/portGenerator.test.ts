@@ -343,7 +343,7 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(platformMm, /void MarathonIOS_GetHardwareProfile\(MarathonIOSHardwareProfile\* outProfile\)/);
   assert.match(patcher, /ApplyIOSHardwareDefaults/);
   assert.match(patcher, /ApplyIOSPerformanceModePreset/);
-  assert.match(patcher, /ios_hw_tuned_v8/);
+  assert.match(patcher, /ios_hw_tuned_v9/);
   assert.match(patcher, /EOutputResolutionScale::Scale75/);
   assert.match(patcher, /EOutputResolutionScale::Scale50/);
   assert.match(platformMm, /p\.recommendedResScale = 0\.65f;/);
@@ -356,7 +356,7 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FPS, iosCan120Hz, &Localise\("Options_Desc_NotAvailableHardware"\), 60, 60, 120, false\);/);
   assert.doesNotMatch(patcher, /kIOSFpsPresets\[2\] = \{ 60, 120 \}/);
   assert.match(patcher, /valueText = "60 FPS";/);
-  assert.match(patcher, /presentIOSDrawable\(drawableMtl, MarathonIOS_GetEffectiveTargetFPS\(\)\)/);
+  assert.match(patcher, /presentIOSDrawableOnCommandBuffer\(presentBuffer, drawableMtl\);/);
   assert.doesNotMatch(patcher, /\[drawable presentAfterMinimumDuration:/);
   assert.match(patcher, /Config::FPS = 60;\\n"\n\s+"    MarathonIOS_SetTargetFPS\(60\);/);
   assert.match(patcher, /"Ultra \(120 FPS HD\)"/);
@@ -837,6 +837,47 @@ test('v0.8.0 build versioning and AppIcon asset parity are configured consistent
   assert.equal(iosIcon[0], 0xff);
   assert.equal(iosIcon[1], 0xd8);
   assert.ok(iosIcon.equals(webIcon), 'ios/AppIcon.jpg and web preview icon must match byte-for-byte');
+});
+
+test('60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: lean MetalFX pool, zero wasted UI pass, native presentDrawable, 60Hz VSync pacing, proactive thermal guardian, and LPM HUD badge', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+
+  // 1. Lean 0MB MetalFX direct path (skips 37 private ring/flow/luma textures when FG=Off & Temporal=Off)
+  assert.match(lsMm, /bool ringResourcesReady = false;/);
+  assert.match(lsMm, /if \(!needRingResources && !needTemporalResources\)/);
+  assert.match(lsMm, /MetalFX lean direct path ready/);
+
+  // 2. Separate UI overlay pass gated strictly on Temporal or FrameGen (saves 1 full-res render pass + ~24MB/frame on 60Hz devices)
+  assert.match(lsHeader, /bool MarathonIOS_NeedsSeparateUiOverlay\(void\);/);
+  assert.match(lsMm, /bool MarathonIOS_NeedsSeparateUiOverlay\(void\)/);
+  assert.match(patcher, /if \(MarathonIOS_NeedsSeparateUiOverlay\(\)\)/);
+  assert.match(patcher, /const bool iosWantSeparateUi =\s+MarathonIOS_NeedsSeparateUiOverlay\(\)/);
+
+  // 3. Native kernel-scheduled [cb presentDrawable:drawable] & zero phase-beat 60Hz VSync pacing
+  assert.match(patcher, /void presentIOSDrawableOnCommandBuffer\(void \*cmdBufPtr, void \*drawablePtr\)/);
+  assert.match(patcher, /\[cb presentDrawable:drawable\];/);
+  assert.match(lsHeader, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\);/);
+  assert.match(lsMm, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\)/);
+  assert.match(patcher, /const bool useCpuBasePacer = MarathonIOS_ShouldUseCpuBasePacer\(Config::VSync\.Value\);/);
+
+  // 4. Low Power Mode notification observer & ShowFPS LPM HUD indicator
+  assert.match(vcHeader, /bool MarathonIOS_IsLowPowerModeEnabled\(void\);/);
+  assert.match(platformMm, /NSProcessInfoPowerStateDidChangeNotification/);
+  assert.match(platformMm, /bool MarathonIOS_IsLowPowerModeEnabled\(void\)/);
+  assert.match(patcher, /if \(MarathonIOS_IsLowPowerModeEnabled\(\)\)/);
+  assert.match(patcher, /label \+= " LPM";/);
+
+  // 5. Proactive 60Hz Thermal Guardian (prevents A13-A16 from hitting th=3 Critical 40 FPS OS throttle) & Tier 1 A14 preset + v9 reset
+  assert.match(lsMm, /else if \(thermal == 2 && s_is60HzLegacy && perfMode == MARATHON_IOS_PERF_NORMAL\) hardCeil = 0\.50f;/);
+  assert.match(lsMm, /avgPlumeGpuMs > 14\.5 && baseFps < 57\.5/);
+  assert.match(patcher, /if \(prof\.gpuFamily <= 7\) \{\\n'\n\s+'                    setVal\(Config::OutputResolutionScale, EOutputResolutionScale::Scale50\);\\n'\n\s+'                    setVal\(Config::ResolutionScale, 0\.85f\);/);
+  assert.match(patcher, /Config::UnrestrictedThermal\.Value = false;/);
+  assert.match(patcher, /ios_hw_tuned_v9/);
 });
 
 
