@@ -282,8 +282,27 @@ ${secretSection}
       - name: 8. Cross-Compila FreeType e FFmpeg (XMA Decoder) statici per iOS arm64
         run: |
           IOS_SDK="\$(xcrun --sdk iphoneos --show-sdk-path)"
+          download_with_mirrors() {
+            local dest="\$1"
+            shift
+            for url in "\$@"; do
+              echo "==> Downloading \${url}..."
+              if curl -fSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 180 "\${url}" -o "\${dest}"; then
+                return 0
+              fi
+              echo "WARN: mirror failed (\${url}), trying next..."
+              rm -f "\${dest}"
+            done
+            echo "::error::All download mirrors failed for \${dest}"
+            return 1
+          }
+
           mkdir -p "\${GITHUB_WORKSPACE}/ios-deps/freetype-src" "\${GITHUB_WORKSPACE}/ios-deps/freetype-install"
-          curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-\${FREETYPE_VERSION}.tar.gz" -o /tmp/freetype.tar.gz
+          FT_TAG="VER-\${FREETYPE_VERSION//./-}"
+          download_with_mirrors /tmp/freetype.tar.gz \\
+            "https://github.com/freetype/freetype/archive/refs/tags/\${FT_TAG}.tar.gz" \\
+            "https://downloads.sourceforge.net/project/freetype/freetype2/\${FREETYPE_VERSION}/freetype-\${FREETYPE_VERSION}.tar.gz" \\
+            "https://download.savannah.gnu.org/releases/freetype/freetype-\${FREETYPE_VERSION}.tar.gz"
           tar -xzf /tmp/freetype.tar.gz -C "\${GITHUB_WORKSPACE}/ios-deps/freetype-src" --strip-components=1
 
           cmake -S "\${GITHUB_WORKSPACE}/ios-deps/freetype-src" -B "\${GITHUB_WORKSPACE}/ios-deps/freetype-build" -G Ninja \\
@@ -300,8 +319,10 @@ ${secretSection}
 
           # Compila FFmpeg statico iOS arm64 (avformat, avcodec, swscale, avutil, swresample + patch XMAFRAMES di sonicnext-dev/ffmpeg-core)
           mkdir -p "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-src" "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install"
-          curl -fSL "https://ffmpeg.org/releases/ffmpeg-\${FFMPEG_VERSION}.tar.xz" -o /tmp/ffmpeg.tar.xz
-          tar -xf /tmp/ffmpeg.tar.xz -C "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-src" --strip-components=1
+          download_with_mirrors /tmp/ffmpeg.archive \\
+            "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n\${FFMPEG_VERSION}.tar.gz" \\
+            "https://ffmpeg.org/releases/ffmpeg-\${FFMPEG_VERSION}.tar.xz"
+          tar -xf /tmp/ffmpeg.archive -C "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-src" --strip-components=1
           cd "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-src"
 
           # Applica la patch 0008-xmaframes (AV_CODEC_ID_XMAFRAMES / ff_xmaframes_decoder) usata da MarathonRecomp/apu/xma_decoder.cpp
