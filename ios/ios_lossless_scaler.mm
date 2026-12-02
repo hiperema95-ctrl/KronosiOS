@@ -1474,7 +1474,7 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
         }
         char buf[192];
         std::snprintf(buf, sizeof(buf),
-                      "MetalFX lean direct path ready: internal=%ux%u -> output=%ux%u (0MB ring pool, Spatial=CAS, FG=Off)",
+                      "MetalFX lean late-acquire path ready: internal=%ux%u -> output=%ux%u (0MB ring pool, Spatial=CAS, FG=Off)",
                       inW, inH, outW, outH);
         MarathonIOS_LogLine("METAL_INFO", buf);
         MarathonIOS_PerfLogEvent("METALFX", buf);
@@ -2052,8 +2052,10 @@ bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled) {
 
 bool MarathonIOS_MetalFXOwnsPresentation(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
-    if (g_fgAutoPaused.load(std::memory_order_acquire)) return false;
-    return g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF;
+    const bool fgActive = (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
+                          !g_fgAutoPaused.load(std::memory_order_acquire);
+    const bool mfxActive = (g_upscaleMode.load(std::memory_order_acquire) != MARATHON_IOS_MFX_OFF);
+    return fgActive || mfxActive;
 }
 
 bool MarathonIOS_IsFrameGenSupported(void) {
@@ -2507,25 +2509,56 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 
     const bool needTemporalResources = (upscaleMode == MARATHON_IOS_MFX_TEMPORAL);
     const bool fgAutoPausedEarly = g_fgAutoPaused.load(std::memory_order_acquire);
-    const bool needRingResources = needTemporalResources || deferredPresent ||
-                                   ((fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPausedEarly && (layer != nil));
+    const bool fgActiveEarly = (fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPausedEarly && (layer != nil);
+    const bool needRingResources = needTemporalResources || fgActiveEarly;
     const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH, needTemporalResources, needRingResources);
     if (!resReady) {
         id<MTLRenderPipelineState> compPSO = g_mfx.compositePSO;
         os_unfair_lock_unlock(&g_mfx.lock);
+        MfxCompositeParams cp{};
+        cp.vpOffsetX = static_cast<float>(in->viewportOffsetX) / static_cast<float>(drwW);
+        cp.vpOffsetY = static_cast<float>(in->viewportOffsetY) / static_cast<float>(drwH);
+        cp.vpScaleX = static_cast<float>(drwW) / static_cast<float>(std::max<uint32_t>(1, outW));
+        cp.vpScaleY = static_cast<float>(drwH) / static_cast<float>(std::max<uint32_t>(1, outH));
+        cp.gamma = in->gamma;
+        cp.sharpenStrength = 0.0f;
+        cp.applyGamma = 1u;
+        cp.hasUi = (uiTex != nil) ? 1u : 0u;
         if (drawableTex) {
-            MfxCompositeParams cp{};
-            cp.vpOffsetX = static_cast<float>(in->viewportOffsetX) / static_cast<float>(drwW);
-            cp.vpOffsetY = static_cast<float>(in->viewportOffsetY) / static_cast<float>(drwH);
-            cp.vpScaleX = static_cast<float>(drwW) / static_cast<float>(std::max<uint32_t>(1, outW));
-            cp.vpScaleY = static_cast<float>(drwH) / static_cast<float>(std::max<uint32_t>(1, outH));
-            cp.gamma = in->gamma;
-            cp.sharpenStrength = 0.0f;
-            cp.applyGamma = 1u;
-            cp.hasUi = (uiTex != nil) ? 1u : 0u;
             EncodeCompositeToDrawable(cmdBuf, drawableTex, compPSO, sceneTex, uiTex, cp);
             g_activeBackendCode.store(0, std::memory_order_relaxed);
             return true;
+        }
+        if (layer && compPSO) {
+            @autoreleasepool {
+                std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
+                if (!g_mfxSuspended.load(std::memory_order_acquire)) {
+                    const double tDrw0 = MonotonicNowSec();
+                    id<CAMetalDrawable> lateDrawable = [layer nextDrawable];
+                    const uint64_t drwUs = static_cast<uint64_t>(std::max(0.0, (MonotonicNowSec() - tDrw0) * 1e6));
+                    g_perf.pacerNextDrwSumUs.fetch_add(drwUs, std::memory_order_relaxed);
+                    g_perf.pacerNextDrwCount.fetch_add(1, std::memory_order_relaxed);
+                    uint64_t curMax = g_perf.pacerNextDrwMaxUs.load(std::memory_order_relaxed);
+                    while (drwUs > curMax && !g_perf.pacerNextDrwMaxUs.compare_exchange_weak(curMax, drwUs, std::memory_order_relaxed)) {}
+                    if (lateDrawable && lateDrawable.texture) {
+                        if (lateDrawable.texture.width != drwW || lateDrawable.texture.height != drwH) {
+                            cp.vpOffsetX = 0.0f;
+                            cp.vpOffsetY = 0.0f;
+                            cp.vpScaleX = 1.0f;
+                            cp.vpScaleY = 1.0f;
+                        }
+                        EncodeCompositeToDrawable(cmdBuf, lateDrawable.texture, compPSO, sceneTex, uiTex, cp);
+                        [cmdBuf presentDrawable:lateDrawable];
+                        [cmdBuf addScheduledHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+                            (void)cb;
+                            MarathonIOS_PerfRecordPlumePresent();
+                        }];
+                        g_activeBackendCode.store(0, std::memory_order_relaxed);
+                        return true;
+                    }
+                    g_perf.pacerNoDrawable.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
         return false;
     }
@@ -2562,7 +2595,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     if (prevFgRuntime != fgEnabled) {
         MarathonIOS_NotifyFrameGenChanged();
     }
-    if (fgEnabled || deferredPresent) {
+    if (fgEnabled) {
         EnsurePacerThreadStarted();
     }
 
@@ -2595,7 +2628,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     id<MTLCommandQueue> pacerQueue = g_mfx.pacerQueue;
     id<MTLSharedEvent> sharedEvent = g_mfx.sharedEvent;
     MTLSharedEventListener *sharedEventListener = g_mfx.sharedEventListener;
-    const uint64_t signalVal = (fgEnabled || deferredPresent) ? (g_mfx.nextEventValue++) : 0;
+    const uint64_t signalVal = fgEnabled ? (g_mfx.nextEventValue++) : 0;
 
     const uint32_t l4W = g_mfx.luma4W, l4H = g_mfx.luma4H;
     const uint32_t l8W = g_mfx.luma8W, l8H = g_mfx.luma8H;
@@ -2608,11 +2641,11 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
                       useTemporal ? "MTLFXTemporalScaler" : (useSpatial ? "Spatial+CAS(BGRA8)" : "Native(BGRA8)"),
                       outW, outH, inW, inH,
                       tryAppleFI ? "AppleMTLFXFrameInterpolator(2x)" : (fgEnabled ? "FusedMetal3BidirFG(2x-ZeroWrite)" : (fgAutoPaused ? "AutoPaused" : "Off")),
-                      deferredPresent ? "SingleOwnerDeferredFIFO" : "PlumeDirect");
+                      deferredPresent ? (fgEnabled ? "SingleOwnerDeferredFIFO" : "LateAcquireDirect") : "PlumeDirect");
         MarathonIOS_LogLine("METAL_INFO", buf);
     }
 
-    g_mfx.slotWritten[currSlot] = (useTemporal || fgEnabled || deferredPresent);
+    g_mfx.slotWritten[currSlot] = (useTemporal || fgEnabled);
     g_mfx.ringPrev = currSlot;
     g_mfx.ringWrite = (currSlot + 1u) % MetalFXPipelineState::kRingSlots;
     g_mfx.pyrWrite = pCurr ^ 1u;
@@ -2695,6 +2728,62 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         g_mfx.pacerCv.notify_all();
     };
 
+    auto encodeLateDirectPresent = [&](id<MTLTexture> outScene, id<MTLTexture> outUi) -> bool {
+        if (!layer || !compositePSO || !outScene) {
+            if (!layer) g_perf.pacerNoLayer.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        @autoreleasepool {
+            std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
+            if (g_mfxSuspended.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const double tDrw0 = MonotonicNowSec();
+            id<CAMetalDrawable> lateDrawable = [layer nextDrawable];
+            const uint64_t drwUs = static_cast<uint64_t>(std::max(0.0, (MonotonicNowSec() - tDrw0) * 1e6));
+            g_perf.pacerNextDrwSumUs.fetch_add(drwUs, std::memory_order_relaxed);
+            g_perf.pacerNextDrwCount.fetch_add(1, std::memory_order_relaxed);
+            uint64_t curMax = g_perf.pacerNextDrwMaxUs.load(std::memory_order_relaxed);
+            while (drwUs > curMax && !g_perf.pacerNextDrwMaxUs.compare_exchange_weak(curMax, drwUs, std::memory_order_relaxed)) {}
+
+            if (!lateDrawable || !lateDrawable.texture) {
+                g_perf.pacerNoDrawable.fetch_add(1, std::memory_order_relaxed);
+                if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), "late-acquire nextDrawable returned nil after %.2fms (layerMaxDrw=%lu)",
+                                  drwUs / 1000.0, (unsigned long)layer.maximumDrawableCount);
+                    MarathonIOS_PerfLogEvent("LATE_DRW", msg);
+                }
+                return false;
+            }
+
+            MfxCompositeParams localCp = cp;
+            localCp.hasUi = (outUi != nil) ? 1u : 0u;
+            const bool sizeMismatch = (lateDrawable.texture.width != drwW || lateDrawable.texture.height != drwH);
+            if (sizeMismatch) {
+                g_perf.pacerSizeMismatch.fetch_add(1, std::memory_order_relaxed);
+                localCp.vpOffsetX = 0.0f;
+                localCp.vpOffsetY = 0.0f;
+                localCp.vpScaleX = 1.0f;
+                localCp.vpScaleY = 1.0f;
+            }
+
+            g_mfx.bridgeSceneTex = outScene;
+            g_mfx.bridgeUiTex = outUi;
+            g_mfx.bridgePSO = compositePSO;
+            g_mfx.bridgeQueue = queue;
+            g_mfx.bridgeCompParams = localCp;
+
+            EncodeCompositeToDrawable(cmdBuf, lateDrawable.texture, compositePSO, outScene, outUi, localCp);
+            [cmdBuf presentDrawable:lateDrawable];
+            [cmdBuf addScheduledHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+                (void)cb;
+                MarathonIOS_PerfRecordPlumePresent();
+            }];
+            return true;
+        }
+    };
+
     // -------------------------------------------------------------------------
     // FAST PATH: Spatial/Native with FrameGen OFF (or AutoPaused) -> ZERO compute passes, ZERO motion pyramid!
     // -------------------------------------------------------------------------
@@ -2703,33 +2792,9 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         if (!deferredPresent && drawableTex) {
             EncodeCompositeToDrawable(cmdBuf, drawableTex, compositePSO, sceneTex, uiTex, cp);
         } else if (layer) {
-            // Mid-frame FG On->Off transition where acquireTexture deferred drawable: blit & present cleanly on pacer!
-            id<MTLTexture> outScene = sceneTex;
-            bool pacerHasUi = false;
-            id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-            if (blit) {
-                if (sceneTex.width == currUpscaled.width && sceneTex.height == currUpscaled.height &&
-                    sceneTex.pixelFormat == currUpscaled.pixelFormat) {
-                    [blit copyFromTexture:sceneTex sourceSlice:0 sourceLevel:0
-                             sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(sceneTex.width, sceneTex.height, 1)
-                                toTexture:currUpscaled destinationSlice:0 destinationLevel:0
-                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    outScene = currUpscaled;
-                }
-                if (uiTex != nil && uiSnapshotTex != nil &&
-                    uiTex.width == uiSnapshotTex.width && uiTex.height == uiSnapshotTex.height &&
-                    uiTex.pixelFormat == uiSnapshotTex.pixelFormat) {
-                    [blit copyFromTexture:uiTex sourceSlice:0 sourceLevel:0
-                             sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(uiTex.width, uiTex.height, 1)
-                                toTexture:uiSnapshotTex destinationSlice:0 destinationLevel:0
-                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    pacerHasUi = true;
-                }
-                [blit endEncoding];
-            }
-            registerSignalAndEnqueue(outScene, nil, false, false, pacerHasUi ? uiSnapshotTex : nil);
+            // Late-Acquire Single-CB Direct Present: acquires CAMetalDrawable right before final composite
+            // (<0.5ms drawable hold time vs full frame), eliminates separate presentBuffer hop & keeps 0MB ring pool!
+            encodeLateDirectPresent(sceneTex, uiTex);
         }
         (void)frameIdx;
         return true;
@@ -2747,7 +2812,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     bool pacerHasUi = false;
     {
         // Combine sceneTex -> currUpscaled blit AND uiTex -> uiSnapshotTex blit into ONE zero-overhead blit encoder!
-        const bool needUiBlit = (fgEnabled || deferredPresent) && uiTex != nil && uiSnapshotTex != nil &&
+        const bool needUiBlit = fgEnabled && uiTex != nil && uiSnapshotTex != nil &&
                                 uiTex.width == uiSnapshotTex.width && uiTex.height == uiSnapshotTex.height &&
                                 uiTex.pixelFormat == uiSnapshotTex.pixelFormat;
         if (canDirectBlit || needUiBlit) {
@@ -2988,14 +3053,17 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     g_activeBackendCode.store(backendCode, std::memory_order_relaxed);
 
     // -------------------------------------------------------------------------
-    // PASS 6: Single-Owner Deferred FIFO Presentation (ZERO drawable contention!) or Direct Composite
+    // PASS 6: Single-Owner Deferred FIFO (FG2x), Late-Acquire Direct (60Hz MetalFX), or Plume Direct
     // -------------------------------------------------------------------------
-    if (deferredPresent) {
+    if (deferredPresent && fgEnabled) {
         // Plume holds ZERO CAMetalDrawables! Pacer thread waits on sharedEvent, then presents:
         //   Frame A (zero-write fused interp or appleFiInterpTex) immediately + Frame B (currUpscaled) at +8.33ms!
         registerSignalAndEnqueue(immediateScene, currUpscaled, didInterpolate, useFusedPacerInterp, pacerHasUi ? uiSnapshotTex : nil);
-    } else {
-        // Direct Plume drawable path (FG Off, or first transition frame before acquireTexture switched)
+    } else if (deferredPresent && layer) {
+        // Late-Acquire Single-CB Direct Present (e.g. 60Hz Temporal upscaling or AutoPaused FG):
+        encodeLateDirectPresent(immediateScene, uiTex);
+    } else if (drawableTex) {
+        // Direct Plume drawable path (transition frame before acquireTexture switched)
         EncodeCompositeToDrawable(cmdBuf, drawableTex, compositePSO, immediateScene, uiTex, cp);
         if (didInterpolate) {
             registerSignalAndEnqueue(currUpscaled, nil, false, false, pacerHasUi ? uiSnapshotTex : nil);

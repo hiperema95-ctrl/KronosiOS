@@ -2402,7 +2402,7 @@ public:
         sa.write_text(sa_src + polyfill, encoding="utf-8")
         print("Patched stdafx.h with deadlock-free C++20 Apple libc++ std::atomic_ref polyfill (256 buckets, notify_all).")
 
-# 8. apu/driver/sdl3_driver.cpp + apu/audio.cpp: 1024-frame CoreAudio buffer, eliminate 187.5 Hz audio busy-spin, QoS, suspend pause & guard macOS AVFoundationDriver on iOS
+# 8. apu/driver/sdl3_driver.cpp + apu/audio.cpp: 512-frame CoreAudio buffer (2x XAudio2 frame), USER_INTERACTIVE QoS + 400us early-wake precision pacing (fixes title screen music glitches), suspend pause & guard macOS AVFoundationDriver on iOS
 aud_p = pathlib.Path(sys.argv[8])
 if aud_p.exists():
     asrc = aud_p.read_text(encoding="utf-8")
@@ -2411,8 +2411,9 @@ if aud_p.exists():
         new_audio_init = (
             '    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");\n'
             '#if defined(MARATHON_IOS_PORT)\n'
-            '    // MARATHON_IOS_AUDIO_OPT: 1024-frame CoreAudio buffer (~21.3ms at 48kHz) cuts audio DSP wakeups & battery drain\n'
-            '    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");\n'
+            '    // MARATHON_IOS_AUDIO_OPT: 512-frame CoreAudio buffer (~10.67ms at 48kHz = exact 2x Xbox 360 256-sample XAudio2 frame)\n'
+            '    // Prevents 1024-frame burst underruns/glitches on title screen BGM while keeping DSP wakeups low.\n'
+            '    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");\n'
             '#endif'
         )
         assert old_audio_init in asrc, "Failed to locate SDL_HINT_AUDIO_CATEGORY in apu/driver/sdl3_driver.cpp"
@@ -2438,7 +2439,7 @@ if aud_p.exists():
     {'''
             new_audio_loop = '''    GuestThreadContext ctx(0);
 #if defined(MARATHON_IOS_PORT)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
     size_t channels = g_downMixToStereo ? 2 : XAUDIO_NUM_CHANNELS;
@@ -2460,8 +2461,14 @@ if aud_p.exists():
         while (std::chrono::steady_clock::now() < next)
             std::this_thread::yield();'''
             new_audio_spin = '''#if defined(MARATHON_IOS_PORT)
-        // Zero busy-spin on iOS: sleep_until avoids burning an A18 Pro core 187.5 times/sec
-        std::this_thread::sleep_until(next);
+        // Precision low-jitter audio pacing on iOS: wake 400us early to defeat XNU timer coalescing
+        // slack (1-6ms) that starves the 187.5 Hz XAudio2 mixer on title/loading screens.
+        const auto wake = next - std::chrono::microseconds(400);
+        if (std::chrono::steady_clock::now() < wake)
+            std::this_thread::sleep_until(wake);
+
+        while (std::chrono::steady_clock::now() < next)
+            std::this_thread::yield();
 #else
         std::this_thread::sleep_for(std::chrono::floor<std::chrono::milliseconds>(next - now));
 
@@ -2472,9 +2479,9 @@ if aud_p.exists():
             asrc = asrc.replace(old_audio_spin, new_audio_spin, 1)
 
         aud_p.write_text(asrc, encoding="utf-8")
-        print("Patched apu/driver/sdl3_driver.cpp: 1024-frame CoreAudio buffer.")
+        print("Patched apu/driver/sdl3_driver.cpp: 512-frame CoreAudio buffer + low-jitter pacing.")
 
-# 8b. apu/audio.cpp (upstream PR #504+): eliminate 187.5 Hz audio busy-spin, QoS, suspend pause & keep iOS on SDL3 CoreAudio (skip macOS AVFoundationDriver)
+# 8b. apu/audio.cpp (upstream PR #504+): USER_INTERACTIVE QoS + 400us early-wake precision pacing, suspend pause & keep iOS on SDL3 CoreAudio (skip macOS AVFoundationDriver)
 aud_main_p = pathlib.Path(sys.argv[11]) if len(sys.argv) > 11 else pathlib.Path()
 if aud_main_p.exists():
     amsrc = aud_main_p.read_text(encoding="utf-8")
@@ -2507,7 +2514,7 @@ if aud_main_p.exists():
     {'''
         new_main_loop = '''    GuestThreadContext ctx(0);
 #if defined(MARATHON_IOS_PORT)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
     while (!g_audioThreadShouldExit)
@@ -2527,8 +2534,14 @@ if aud_main_p.exists():
         while (std::chrono::steady_clock::now() < next)
             std::this_thread::yield();'''
         new_main_spin = '''#if defined(MARATHON_IOS_PORT)
-        // Zero busy-spin on iOS: sleep_until avoids burning an A18 Pro core 187.5 times/sec
-        std::this_thread::sleep_until(next);
+        // Precision low-jitter audio pacing on iOS: wake 400us early to defeat XNU timer coalescing
+        // slack (1-6ms) that starves the 187.5 Hz XAudio2 mixer on title/loading screens.
+        const auto wake = next - std::chrono::microseconds(400);
+        if (std::chrono::steady_clock::now() < wake)
+            std::this_thread::sleep_until(wake);
+
+        while (std::chrono::steady_clock::now() < next)
+            std::this_thread::yield();
 #else
         std::this_thread::sleep_for(std::chrono::floor<std::chrono::milliseconds>(next - now));
 
@@ -2539,7 +2552,7 @@ if aud_main_p.exists():
         amsrc = amsrc.replace(old_main_spin, new_main_spin, 1)
 
         aud_main_p.write_text(amsrc, encoding="utf-8")
-        print("Patched apu/audio.cpp: eliminated 187.5Hz busy-spin + QoS + suspend pause + iOS SDL3 audio guard.")
+        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard.")
 
 # 9. kernel/heap.cpp: return freed >=64KB interior pages back to iOS Jetsam via madvise(MADV_FREE) without touching o1heap headers
 heap_p = pathlib.Path(sys.argv[9])
