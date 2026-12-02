@@ -6,8 +6,22 @@ on:
     branches:
       - main
       - master
+    paths:
+      - "ios/**"
+      - "scripts/**"
+      - "cmake/**"
+      - ".github/workflows/build-ios-ipa.yml"
   workflow_dispatch:
     inputs:
+      runner:
+        description: "macOS Runner GitHub (cambia pool se uno è in coda)"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-26
       build_configuration:
         description: "CMake build configuration"
         required: false
@@ -21,6 +35,11 @@ on:
         required: false
         default: "main"
         type: string
+      clean_cache:
+        description: "Forza rebuild pulito senza usare cache (FreeType/FFmpeg/HostTools/ccache)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -33,12 +52,20 @@ env:
   APP_DISPLAY_NAME: "Marathon06iOS"
   APP_BUNDLE_ID: "com.hiperema.kronos06.ios"
   APP_VERSION: "0.8.0"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: "2G"
+  CCACHE_COMPRESS: "1"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_SLOPPINESS: "pch_defines,time_macros,include_file_mtime"
 
 jobs:
   build-ios-ipa:
     name: Cross-Compile iOS arm64 (.ipa)
-    runs-on: macos-15
-    timeout-minutes: 90
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 60
 
     steps:
       - name: 1. Checkout Clean-Room iOS Port Overlay
@@ -58,11 +85,28 @@ jobs:
           echo "OK: Repository 100% pulito (zero file binari protetti)."
 
       - name: 3. Clone Upstream sonicnext-dev/MarathonRecomp (v1.0.0 + Submodules)
+        id: upstream
         run: |
           REF="${{ inputs.upstream_ref || 'main' }}"
-          git clone --depth 1 --branch "${REF}" --recurse-submodules --shallow-submodules \
-            "https://github.com/sonicnext-dev/MarathonRecomp.git" MarathonRecomp-Upstream
+          CLONED=0
+          for ATTEMPT in 1 2 3; do
+            echo "==> Clone upstream (tentativo ${ATTEMPT}/3, ref=${REF})..."
+            rm -rf MarathonRecomp-Upstream
+            if git clone --depth 1 --branch "${REF}" --recurse-submodules --shallow-submodules \
+              "https://github.com/sonicnext-dev/MarathonRecomp.git" MarathonRecomp-Upstream; then
+              CLONED=1
+              break
+            fi
+            echo "WARN: git clone fallito (tentativo ${ATTEMPT}/3), riprovo tra 5s..."
+            sleep 5
+          done
+          if [ "${CLONED}" -ne 1 ]; then
+            echo "::error::Impossibile clonare sonicnext-dev/MarathonRecomp dopo 3 tentativi."
+            exit 1
+          fi
           cd MarathonRecomp-Upstream
+          UPSTREAM_SHA="$(git rev-parse --short=12 HEAD)"
+          echo "sha=${UPSTREAM_SHA}" >> "${GITHUB_OUTPUT}"
           git log -1 --oneline
 
       - name: 4. Fetch Effimero Private Build Inputs (da GitHub Secrets, mai committati)
@@ -89,7 +133,7 @@ jobs:
                 echo "==> Rilevato link Google Drive: normalizzato a download diretto (confirm=t)."
               fi
             fi
-            curl -fSL -A "Mozilla/5.0" "${DL_URL}" -o "${OUT_FILE}"
+            curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 240 -A "Mozilla/5.0" "${DL_URL}" -o "${OUT_FILE}"
             if file "${OUT_FILE}" | grep -qi "HTML"; then
               echo "::error::Il link ha restituito una pagina HTML invece del file! Su Google Drive imposta Condividi -> 'Chiunque abbia il link' (Visualizzatore)."
               exit 1
@@ -135,16 +179,35 @@ jobs:
           fi
           ls -lh "${PRIVATE_DIR}/default.xex" "${PRIVATE_DIR}/shader.arc" "${PRIVATE_DIR}/shader_lt.arc"
 
-      - name: 5. Configura Xcode 16.2, Dipendenze macOS & Toolchain iOS
+      - name: 5. Configura Xcode, Dipendenze macOS (Fast Brew) & ccache
+        id: xcode
         run: |
           if [ -d "/Applications/Xcode_16.2.app/Contents/Developer" ]; then
             sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
           fi
           xcodebuild -version
-          brew install cmake ninja ldid pkg-config zstd nasm
+          XCODE_VER="$(xcodebuild -version | head -n 1 | tr ' ' '_')"
+          echo "version=${XCODE_VER}" >> "${GITHUB_OUTPUT}"
+
+          # Installa solo i tool mancanti senza auto-update (risparmia 2-4 min ad ogni build)
+          BREW_PKGS=()
+          command -v cmake >/dev/null 2>&1 || BREW_PKGS+=(cmake)
+          command -v ninja >/dev/null 2>&1 || BREW_PKGS+=(ninja)
+          command -v ldid >/dev/null 2>&1 || BREW_PKGS+=(ldid)
+          command -v pkg-config >/dev/null 2>&1 || BREW_PKGS+=(pkg-config)
+          command -v zstd >/dev/null 2>&1 || BREW_PKGS+=(zstd)
+          command -v nasm >/dev/null 2>&1 || BREW_PKGS+=(nasm)
+          command -v ccache >/dev/null 2>&1 || BREW_PKGS+=(ccache)
+          if [ "${#BREW_PKGS[@]}" -gt 0 ]; then
+            echo "==> Installing missing brew packages: ${BREW_PKGS[*]}"
+            brew install "${BREW_PKGS[@]}"
+          else
+            echo "OK: Tutte le dipendenze build sono già installate."
+          fi
           # Native Metal 3 backend tramite Plume (nessun layer MoltenVK necessario)
 
       - name: 6. Applica Patch Clean-Room iOS su MarathonRecomp v1.0.0
+        id: apply_patch
         run: |
           chmod +x ios-port/scripts/apply_ios_port.sh
           ./ios-port/scripts/apply_ios_port.sh \
@@ -152,7 +215,26 @@ jobs:
             "${GITHUB_WORKSPACE}/ios-port" \
             "${GITHUB_WORKSPACE}/ios-deps"
 
-      - name: 7. Compila Host Tools nativi macOS arm64 (XenonRecomp, XenosRecomp iOS Metal, u8extract, file_to_c)
+          # Hash deterministico dei soli host tool (upstream SHA + diff in tools/ e CMakeLists.txt)
+          # Così la cache degli host tool rimane 100% valida quando modifichiamo solo ios/* o runtime C++!
+          TOOLS_HASH="$({
+            echo "${{ steps.upstream.outputs.sha }}"
+            echo "${{ steps.xcode.outputs.version }}"
+            git -C MarathonRecomp-Upstream diff -- tools/ CMakeLists.txt
+          } | shasum -a 256 | awk '{print substr($1,1,16)}')"
+          echo "tools_hash=${TOOLS_HASH}" >> "${GITHUB_OUTPUT}"
+          echo "==> Host tools cache hash: ${TOOLS_HASH}"
+
+      - name: 7a. Cache Host Tools nativi macOS arm64
+        if: ${{ !inputs.clean_cache }}
+        id: cache_host_tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/ios-deps/host-tools-bin
+          key: host-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.apply_patch.outputs.tools_hash }}
+
+      - name: 7b. Compila Host Tools nativi macOS arm64 (se non in cache)
+        if: ${{ steps.cache_host_tools.outputs.cache-hit != 'true' }}
         working-directory: MarathonRecomp-Upstream
         env:
           VCPKG_ROOT: ${{ github.workspace }}/ios-deps/vcpkg-ios-stub
@@ -163,9 +245,32 @@ jobs:
             -DXENOS_RECOMP_METAL_IOS=ON
           cmake --build "${GITHUB_WORKSPACE}/build-host" \
             --target XenonRecomp XenosRecomp u8extract file_to_c --parallel
-          ls -lh "${GITHUB_WORKSPACE}/build-host/tools/"*/* || true
 
-      - name: 8. Cross-Compila FreeType e FFmpeg (XMA Decoder) statici per iOS arm64
+          BIN_DIR="${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
+          mkdir -p "${BIN_DIR}"
+          for TOOL in XenonRecomp XenosRecomp u8extract file_to_c; do
+            FOUND="$(find "${GITHUB_WORKSPACE}/build-host" -type f -name "${TOOL}" -perm +111 | head -n 1)"
+            if [ -z "${FOUND}" ]; then
+              echo "::error::Host tool ${TOOL} non trovato in build-host!"
+              exit 1
+            fi
+            cp "${FOUND}" "${BIN_DIR}/${TOOL}"
+            chmod +x "${BIN_DIR}/${TOOL}"
+          done
+          ls -lh "${BIN_DIR}"
+
+      - name: 8a. Cache FreeType + FFmpeg (XMA Decoder) statici iOS arm64
+        if: ${{ !inputs.clean_cache }}
+        id: cache_ios_deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/ios-deps/freetype-install
+            ${{ github.workspace }}/ios-deps/ffmpeg-install
+          key: ios-deps-v1-${{ runner.os }}-${{ runner.arch }}-ios${{ env.IOS_DEPLOYMENT_TARGET }}-ft${{ env.FREETYPE_VERSION }}-ff${{ env.FFMPEG_VERSION }}
+
+      - name: 8b. Cross-Compila FreeType e FFmpeg (XMA Decoder) statici per iOS arm64 (se non in cache)
+        if: ${{ steps.cache_ios_deps.outputs.cache-hit != 'true' }}
         run: |
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           download_with_mirrors() {
@@ -369,15 +474,26 @@ jobs:
           make -j"$(sysctl -n hw.ncpu)"
           make install
 
-          # Verifica archivi statici FreeType, FFmpeg e decoder XMAFRAMES pronti per Step 9
+      - name: 8c. Verifica FreeType + FFmpeg (XMAFRAMES) pronti
+        run: |
           ls -lh "${GITHUB_WORKSPACE}/ios-deps/freetype-install/lib/libfreetype.a"
           ls -lh "${GITHUB_WORKSPACE}/ios-deps/freetype-install/include/freetype2/ft2build.h"
           ls -lh "${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install/lib/"lib*.a
           grep -q "AV_CODEC_ID_XMAFRAMES" "${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install/include/libavcodec/codec_id.h"
           nm "${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install/lib/libavcodec.a" | grep -q "ff_xmaframes_decoder"
-          echo "OK: AV_CODEC_ID_XMAFRAMES e ff_xmaframes_decoder verificati in libavcodec.a!"
+          echo "OK: AV_CODEC_ID_XMAFRAMES e ff_xmaframes_decoder verificati in libavcodec.a (cache-hit=${{ steps.cache_ios_deps.outputs.cache-hit || 'false' }})!"
 
-      - name: 9. Cross-Compila MarathonRecomp v1.0.0 per iOS arm64 (Metal 3 Nativo)
+      - name: 9a. Cache ccache per compilazione incrementale iOS arm64
+        if: ${{ !inputs.clean_cache }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ inputs.build_configuration || 'Release' }}-${{ steps.upstream.outputs.sha }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ inputs.build_configuration || 'Release' }}-${{ steps.upstream.outputs.sha }}-
+            ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ inputs.build_configuration || 'Release' }}-
+
+      - name: 9b. Cross-Compila MarathonRecomp v1.0.0 per iOS arm64 (Metal 3 Nativo + ccache)
         working-directory: MarathonRecomp-Upstream
         env:
           VCPKG_ROOT: ${{ github.workspace }}/ios-deps/vcpkg-ios-stub
@@ -386,23 +502,27 @@ jobs:
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           FREETYPE_ROOT="${GITHUB_WORKSPACE}/ios-deps/freetype-install"
           FFMPEG_ROOT="${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install"
+          BIN_DIR="${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
 
-          # Localizza dinamicamente i 4 host tool nativi macOS compilati allo Step 7
-          HOST_XENON="$(find "${GITHUB_WORKSPACE}/build-host" -type f -name "XenonRecomp" -perm +111 | head -n 1)"
-          HOST_XENOS="$(find "${GITHUB_WORKSPACE}/build-host" -type f -name "XenosRecomp" -perm +111 | head -n 1)"
-          HOST_U8="$(find "${GITHUB_WORKSPACE}/build-host" -type f -name "u8extract" -perm +111 | head -n 1)"
-          HOST_F2C="$(find "${GITHUB_WORKSPACE}/build-host" -type f -name "file_to_c" -perm +111 | head -n 1)"
+          # Localizza i 4 host tool nativi macOS (dalla cache o appena compilati allo Step 7b)
+          HOST_XENON="${BIN_DIR}/XenonRecomp"
+          HOST_XENOS="${BIN_DIR}/XenosRecomp"
+          HOST_U8="${BIN_DIR}/u8extract"
+          HOST_F2C="${BIN_DIR}/file_to_c"
           for BIN in "${HOST_XENON}" "${HOST_XENOS}" "${HOST_U8}" "${HOST_F2C}"; do
-            if [ -z "${BIN}" ] || [ ! -x "${BIN}" ]; then
-              echo "::error::Host tool macOS mancante in build-host! Verifica lo Step 7."
+            if [ ! -x "${BIN}" ]; then
+              echo "::error::Host tool macOS mancante (${BIN})! Verifica lo Step 7."
               exit 1
             fi
           done
-          echo "==> Host tools rilevati:"
+          echo "==> Host tools pronti (cache-hit=${{ steps.cache_host_tools.outputs.cache-hit || 'false' }}):"
           echo "    XenonRecomp: ${HOST_XENON}"
           echo "    XenosRecomp: ${HOST_XENOS}"
           echo "    u8extract:   ${HOST_U8}"
           echo "    file_to_c:   ${HOST_F2C}"
+
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats || true
 
           cmake -S . -B "${GITHUB_WORKSPACE}/build-ios" -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
@@ -410,6 +530,10 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
             -DCMAKE_BUILD_TYPE="${CONFIG}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_FIND_ROOT_PATH="${IOS_SDK};${FREETYPE_ROOT};${FFMPEG_ROOT}" \
             -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
@@ -435,6 +559,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="${FREETYPE_ROOT};${FFMPEG_ROOT}"
 
           cmake --build "${GITHUB_WORKSPACE}/build-ios" --target MarathonRecomp --parallel
+          ccache --show-stats || true
 
       - name: 10. Impacchetta .ipa (Feather + LiveContainer) & Firma Ad-Hoc (ldid)
         run: |

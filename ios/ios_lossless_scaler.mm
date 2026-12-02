@@ -32,12 +32,9 @@
 #define MARATHON_HAS_METALFX_SDK 0
 #endif
 
-#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
-#define MARATHON_HAS_METALFX_FI_HEADERS 1
-#import <MetalFX/MTLFXFrameInterpolator.h>
-#else
+// Always probe/invoke iOS 26+ MTLFXFrameInterpolator dynamically via objc_msgSend so the file
+// compiles cleanly across Xcode 16, Xcode 26, and Xcode 27 SDK header revisions.
 #define MARATHON_HAS_METALFX_FI_HEADERS 0
-#endif
 
 #include <algorithm>
 #include <atomic>

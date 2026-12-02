@@ -2250,9 +2250,10 @@ if sa.exists():
     sa_src = sa.read_text(encoding="utf-8")
     if "MARATHON_IOS_ATOMIC_REF_POLYFILL" not in sa_src:
         polyfill = '''
-#if defined(__APPLE__) && defined(__cplusplus) && !defined(__cpp_lib_atomic_ref) && !defined(MARATHON_IOS_ATOMIC_REF_POLYFILL)
-#define MARATHON_IOS_ATOMIC_REF_POLYFILL 1
+#if defined(__APPLE__) && defined(__cplusplus)
 #include <atomic>
+#if !defined(__cpp_lib_atomic_ref) && !defined(MARATHON_IOS_ATOMIC_REF_POLYFILL)
+#define MARATHON_IOS_ATOMIC_REF_POLYFILL 1
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -2397,6 +2398,7 @@ public:
     T operator--(int) const noexcept requires (std::is_integral_v<T> && !std::is_same_v<T, bool>) { return fetch_sub(1); }
 };
 } // namespace std
+#endif
 #endif
 '''
         sa.write_text(sa_src + polyfill, encoding="utf-8")
