@@ -1,4 +1,4 @@
-# Legal & Copyright Notice — Marathon06iOS
+# Legal & Copyright Notice — KronosiOS
 
 ## Zero Copyrighted Assets Policy
 
@@ -12,7 +12,7 @@ This repository contains **only** original clean-room iOS platform integration c
 
 ## User Responsibility
 
-To compile or run **Marathon06iOS**, you must supply files extracted exclusively from **your own legally acquired copy** of *Sonic the Hedgehog (2006)* for Xbox 360.
+To compile or run **KronosiOS**, you must supply files extracted exclusively from **your own legally acquired copy** of *Sonic the Hedgehog (2006)* for Xbox 360.
 
 During cloud compilation via GitHub Actions:
 1. Build inputs are fetched transiently inside an ephemeral runner VM via private user-configured GitHub Secrets.

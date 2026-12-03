@@ -1,4 +1,4 @@
-# Marathon06iOS — MarathonRecomp v1.0.0 for iOS & iPadOS
+# KronosiOS — MarathonRecomp v1.0.0 for iOS & iPadOS
 
 Porting nativo **clean-room** per iOS / iPadOS (`arm64` · Metal 3 Nativo (Plume) · 120Hz ProMotion) di [sonicnext-dev/MarathonRecomp](https://github.com/sonicnext-dev/MarathonRecomp.git) **v1.0.0** (*Sonic the Hedgehog 2006* Xbox 360 Static Recompilation).
 
@@ -23,17 +23,17 @@ Progettato da zero con architettura **overlay pulita** ispirata a [hiperema95-ct
      `https://drive.usercontent.google.com/download?id=ID_DEL_FILE&export=download&confirm=t`
      *(Il workflow normalizza comunque in automatico anche il link standard `https://drive.google.com/file/d/ID_DEL_FILE/view?usp=sharing`)*.
    - *(In alternativa supporta anche i 3 secret separati: `DEFAULT_XEX_URL`, `SHADER_ARC_URL`, `SHADER_LT_ARC_URL`)*
-4. Apri il tab **Actions -> Build Marathon06iOS iOS IPA -> Run workflow**.
-5. Scarica l'artefatto **`Marathon06iOS-v0.8.1-iOS-arm64.ipa`** e installalo su iPhone/iPad tramite **Feather** o **LiveContainer**.
+4. Apri il tab **Actions -> Build KronosiOS iOS IPA -> Run workflow**.
+5. Scarica l'artefatto **`KronosiOS-v0.9.0-iOS-arm64.ipa`** e installalo su iPhone/iPad tramite **Feather** o **LiveContainer**.
 
 ---
 
 ## Installazione Dati di Gioco su iPhone / iPad
 
-1. Avvia **Marathon06iOS** su iPhone o iPad (iOS 17.0+).
-2. **Gioco Base (XISO Diretto)**: nello step iniziale del launcher, seleziona direttamente il tuo file **`.xiso` / `.iso`** dall'app File di iOS (oppure copialo prima in `Su questo iPhone -> Marathon06iOS -> MarathonRecomp/` per la rilevazione istantanea zero-copy).
+1. Avvia **KronosiOS** su iPhone o iPad (iOS 17.0+).
+2. **Gioco Base (XISO Diretto)**: nello step iniziale del launcher, seleziona direttamente il tuo file **`.xiso` / `.iso`** dall'app File di iOS (oppure copialo prima in `Su questo iPhone -> KronosiOS -> MarathonRecomp/` per la rilevazione istantanea zero-copy).
 3. **DLC (Separati)**: nello step **Select DLC** del launcher, aggiungi separatamente i file STFS/XContent o le cartelle dei DLC Xbox 360 desiderati.
-4. **Mod Manager**: copia eventuali mod in `App File -> Marathon06iOS -> MarathonRecomp/mods/` e attivale dal pannello Quick-HUD (`06 -> Mods`).
+4. **Mod Manager**: copia eventuali mod in `App File -> KronosiOS -> MarathonRecomp/mods/` e attivale dal pannello Quick-HUD (`06 -> Mods`).
 
 ---
 

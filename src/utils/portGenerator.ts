@@ -89,9 +89,9 @@ export interface XisoInspectionResult {
 export const DEFAULT_BUILD_CONFIG: PortBuildConfig = {
   upstreamRepoUrl: 'https://github.com/sonicnext-dev/MarathonRecomp.git',
   upstreamRef: 'main',
-  appName: 'Marathon06iOS',
+  appName: 'KronosiOS',
   bundleId: 'com.hiperema.kronos06.ios',
-  appVersion: '0.8.1',
+  appVersion: '0.9.0',
   deploymentTarget: '17.0',
   rendererBackend: 'metal3-native',
   secretMode: 'single-archive',

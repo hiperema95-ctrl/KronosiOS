@@ -1173,7 +1173,7 @@ static void EnsureDiagnosticsInitialized() {
     id cadObj = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CADisableMinimumFrameDurationOnPhone"];
     const BOOL cadPlist = [cadObj respondsToSelector:@selector(boolValue)] ? [cadObj boolValue] : NO;
     NSString *bundleIdStr = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.1";
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
     NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
 
     {
@@ -2306,8 +2306,8 @@ static void GetPaletteForTheme(int theme,
     self.innerRingLayer.path = [UIBezierPath bezierPathWithRoundedRect:inset cornerRadius:MAX(2.0, corner - 4.0)].CGPath;
 
     if (self.xboxDotColor) {
-        CGFloat dotR = 3.2;
-        CGRect dotRect = CGRectMake(self.bounds.size.width * 0.5 - dotR, self.bounds.size.height - 10.5, dotR * 2, dotR * 2);
+        CGFloat dotR = MAX(3.2, self.bounds.size.height * 0.054);
+        CGRect dotRect = CGRectMake(self.bounds.size.width * 0.5 - dotR, self.bounds.size.height - dotR * 3.1, dotR * 2, dotR * 2);
         self.accentDotLayer.frame = self.bounds;
         self.accentDotLayer.path = [UIBezierPath bezierPathWithOvalInRect:dotRect].CGPath;
         self.accentDotLayer.fillColor = self.xboxDotColor.CGColor;
@@ -2980,7 +2980,6 @@ static void GetPaletteForTheme(int theme,
 // ============================================================================
 @interface Sonic06TVGamepadBackdropView : UIView
 @property (nonatomic, assign) int themeMode;
-@property (nonatomic, strong) UILabel *statusBadgeLabel;
 - (void)applyTheme:(int)theme;
 @end
 
@@ -2993,16 +2992,6 @@ static void GetPaletteForTheme(int theme,
         self.opaque = YES;
         self.userInteractionEnabled = NO;
         _themeMode = MARATHON_THEME_SONIC;
-
-        _statusBadgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _statusBadgeLabel.textAlignment = NSTextAlignmentCenter;
-        _statusBadgeLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
-        _statusBadgeLabel.textColor = [UIColor colorWithWhite:0.88 alpha:0.62];
-        _statusBadgeLabel.text = MarathonIOSUseItalianLabels()
-            ? @"MODALITÀ TV ATTIVA  •  CONTROLLER SU SCHERMO"
-            : @"TV MODE ACTIVE  •  ON-SCREEN CONTROLLER";
-        _statusBadgeLabel.userInteractionEnabled = NO;
-        [self addSubview:_statusBadgeLabel];
     }
     return self;
 }
@@ -3016,9 +3005,6 @@ static void GetPaletteForTheme(int theme,
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
-    self.statusBadgeLabel.frame = CGRectMake(24.0, h * 0.5 - 11.0, MAX(120.0, w - 48.0), 22.0);
     [self setNeedsDisplay];
 }
 
@@ -3032,61 +3018,37 @@ static void GetPaletteForTheme(int theme,
 
     UIColor *baseCol = nil;
     UIColor *glowCol = nil;
-    UIColor *accentCol = nil;
     switch (self.themeMode) {
         case MARATHON_THEME_SHADOW:
-            baseCol   = [UIColor colorWithRed:0.032 green:0.022 blue:0.028 alpha:1.0];
-            glowCol   = [UIColor colorWithRed:0.24 green:0.03 blue:0.06 alpha:0.42];
-            accentCol = [UIColor colorWithRed:0.92 green:0.14 blue:0.20 alpha:0.24];
+            baseCol = [UIColor colorWithRed:0.032 green:0.020 blue:0.026 alpha:1.0];
+            glowCol = [UIColor colorWithRed:0.24 green:0.03 blue:0.06 alpha:0.38];
             break;
         case MARATHON_THEME_SILVER:
-            baseCol   = [UIColor colorWithRed:0.022 green:0.044 blue:0.060 alpha:1.0];
-            glowCol   = [UIColor colorWithRed:0.06 green:0.24 blue:0.32 alpha:0.40];
-            accentCol = [UIColor colorWithRed:0.24 green:0.86 blue:1.00 alpha:0.24];
+            baseCol = [UIColor colorWithRed:0.020 green:0.042 blue:0.058 alpha:1.0];
+            glowCol = [UIColor colorWithRed:0.06 green:0.22 blue:0.30 alpha:0.36];
             break;
         case MARATHON_THEME_SONIC:
         default:
-            baseCol   = [UIColor colorWithRed:0.020 green:0.032 blue:0.062 alpha:1.0];
-            glowCol   = [UIColor colorWithRed:0.04 green:0.14 blue:0.34 alpha:0.42];
-            accentCol = [UIColor colorWithRed:0.16 green:0.56 blue:1.00 alpha:0.24];
+            baseCol = [UIColor colorWithRed:0.018 green:0.030 blue:0.060 alpha:1.0];
+            glowCol = [UIColor colorWithRed:0.04 green:0.13 blue:0.32 alpha:0.38];
             break;
     }
 
     [baseCol setFill];
     CGContextFillRect(ctx, rect);
 
-    // Subtle console-grade radial spotlight centered on the controller pad
+    // Clean OLED-friendly radial spotlight centered on the controller pad (zero distracting text/lines)
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     NSArray *colors = @[
         (__bridge id)glowCol.CGColor,
-        (__bridge id)[UIColor colorWithRed:0.04 green:0.05 blue:0.08 alpha:0.16].CGColor,
-        (__bridge id)[UIColor colorWithRed:0.02 green:0.025 blue:0.04 alpha:0.0].CGColor
+        (__bridge id)[UIColor colorWithRed:0.03 green:0.04 blue:0.07 alpha:0.14].CGColor,
+        (__bridge id)[UIColor colorWithRed:0.015 green:0.020 blue:0.035 alpha:0.0].CGColor
     ];
     CGFloat locs[] = { 0.0, 0.48, 1.0 };
     CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
     CGContextDrawRadialGradient(ctx, grad, center, 10.0, center, MAX(W, H) * 0.56, 0);
     CGGradientRelease(grad);
     CGColorSpaceRelease(cs);
-
-    // Subtle ergonomic grip guide lines top & bottom for blind thumb orientation
-    UIBezierPath *frameLines = [UIBezierPath bezierPath];
-    [frameLines moveToPoint:CGPointMake(W * 0.34, 16.0)];
-    [frameLines addLineToPoint:CGPointMake(W * 0.66, 16.0)];
-    [frameLines moveToPoint:CGPointMake(W * 0.36, H - 14.0)];
-    [frameLines addLineToPoint:CGPointMake(W * 0.64, H - 14.0)];
-    [accentCol setStroke];
-    frameLines.lineWidth = 1.0;
-    [frameLines stroke];
-
-    // Faint centered character crest watermark
-    CGContextSaveGState(ctx);
-    CGContextSetAlpha(ctx, 0.075);
-    CGFloat emblemR = MIN(W, H) * 0.24;
-    UIBezierPath *outerRing = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(center.x - emblemR, center.y - emblemR, emblemR * 2.0, emblemR * 2.0)];
-    [accentCol setStroke];
-    outerRing.lineWidth = 1.6;
-    [outerRing stroke];
-    CGContextRestoreGState(ctx);
 }
 
 @end
@@ -3188,6 +3150,9 @@ struct TrackedTouchSlot {
 }
 @property (nonatomic, strong) UIImpactFeedbackGenerator *lightTapHaptic;
 @property (nonatomic, strong) UIImpactFeedbackGenerator *buttonTapHaptic;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *tvHeavyTapHaptic;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *tvRigidTapHaptic;
+@property (nonatomic, assign) BOOL leftStickAtOuterRim;
 @property (nonatomic, strong) CHHapticEngine *rumbleEngine;
 @property (nonatomic, assign) BOOL rumbleReady;
 
@@ -3335,11 +3300,15 @@ struct TrackedTouchSlot {
 }
 
 - (void)setupHaptics {
-    // Ultra-fast pre-warmed UIImpactFeedbackGenerator (0-allocation, zero XPC stall on button taps!)
+    // Ultra-fast pre-warmed UIImpactFeedbackGenerators (0-allocation, zero XPC stall on button taps!)
     self.lightTapHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     self.buttonTapHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    self.tvHeavyTapHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+    self.tvRigidTapHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid];
     [self.lightTapHaptic prepare];
     [self.buttonTapHaptic prepare];
+    [self.tvHeavyTapHaptic prepare];
+    [self.tvRigidTapHaptic prepare];
 
     // CoreHaptics engine reserved asynchronously ONLY for Xbox 360 rumble forwarding
     if (![CHHapticEngine capabilitiesForHardware].supportsHaptics) return;
@@ -3368,9 +3337,22 @@ struct TrackedTouchSlot {
 - (void)triggerFastTapHaptic:(BOOL)isPrimaryFaceButton {
     if (!self.hapticsEnabled) return;
     const uint64_t nowMs = TouchMonotonicNowMs();
+    const uint64_t minIntervalMs = self.tvGamepadMode ? 16 : 28;
     uint64_t last = g_lastTapHapticMs.load(std::memory_order_relaxed);
-    if (nowMs - last < 28) return;
+    if (nowMs - last < minIntervalMs) return;
     if (!g_lastTapHapticMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
+
+    if (self.tvGamepadMode) {
+        // Eyes-free TV Mode: unmistakable Heavy/Rigid Taptic feedback so thumbs feel every button without looking
+        if (isPrimaryFaceButton) {
+            [self.tvHeavyTapHaptic impactOccurredWithIntensity:1.0];
+            [self.tvHeavyTapHaptic prepare];
+        } else {
+            [self.tvRigidTapHaptic impactOccurredWithIntensity:0.95];
+            [self.tvRigidTapHaptic prepare];
+        }
+        return;
+    }
 
     if (isPrimaryFaceButton) {
         [self.buttonTapHaptic impactOccurredWithIntensity:0.54];
@@ -3379,9 +3361,20 @@ struct TrackedTouchSlot {
     }
 }
 
+- (void)triggerTVTactileDetentWithIntensity:(CGFloat)intensity {
+    if (!self.hapticsEnabled || !self.tvGamepadMode) return;
+    const uint64_t nowMs = TouchMonotonicNowMs();
+    uint64_t last = g_lastTapHapticMs.load(std::memory_order_relaxed);
+    if (nowMs - last < 16) return;
+    if (!g_lastTapHapticMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
+    [self.tvRigidTapHaptic impactOccurredWithIntensity:intensity];
+    [self.tvRigidTapHaptic prepare];
+}
+
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness {
     if (!self.hapticsEnabled || !self.rumbleEngine || !self.rumbleReady) return;
-    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:intensity];
+    float finalIntensity = self.tvGamepadMode ? std::fmin(1.0f, intensity * 1.25f) : intensity;
+    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:finalIntensity];
     CHHapticEventParameter *pSharp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
     CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient parameters:@[pInt, pSharp] relativeTime:0];
     NSError *err = nil;
@@ -3553,23 +3546,20 @@ struct TrackedTouchSlot {
 - (void)refreshQuickBarLabels {
     const BOOL it = MarathonIOSUseItalianLabels();
     int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
-    if (self.tvGamepadMode) {
-        self.pillOpacity.titleLabel.text = @"TV 100%";
-        self.pillOpacity.activeHighlight = YES;
-    } else {
-        self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
-        self.pillOpacity.activeHighlight = (pct >= 75);
-    }
+
+    // In TV Mode hide Opacity & Auto-Fade pills completely (controller is always 100% visible & fixed)
+    self.pillOpacity.hidden  = self.tvGamepadMode;
+    self.pillAutoFade.hidden = self.tvGamepadMode;
+
+    self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
+    self.pillOpacity.activeHighlight = (pct >= 75);
 
     self.pillHaptics.titleLabel.text = self.hapticsEnabled
         ? (it ? @"Aptica Sì" : @"Haptics ON")
         : (it ? @"Aptica No" : @"Haptics OFF");
     self.pillHaptics.activeHighlight = self.hapticsEnabled;
 
-    if (self.tvGamepadMode) {
-        self.pillAutoFade.titleLabel.text = it ? @"Fisso" : @"Fixed";
-        self.pillAutoFade.activeHighlight = NO;
-    } else if (self.autoFadeSeconds > 0) {
+    if (self.autoFadeSeconds > 0) {
         self.pillAutoFade.titleLabel.text = [NSString stringWithFormat:(it ? @"Sfuma %lds" : @"Fade %lds"), (long)self.autoFadeSeconds];
         self.pillAutoFade.activeHighlight = YES;
     } else {
@@ -3702,6 +3692,8 @@ struct TrackedTouchSlot {
         self.idleFadeTimer = nil;
         [self refreshExternalDisplayAvailabilitySilent:YES];
         [self refreshQuickBarLabels];
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
         self.quickBarView.hidden = NO;
         if (animated) {
             self.quickBarView.alpha = 0.0;
@@ -3770,6 +3762,8 @@ struct TrackedTouchSlot {
         if (self.hapticsEnabled) {
             [self.lightTapHaptic prepare];
             [self.buttonTapHaptic prepare];
+            [self.tvHeavyTapHaptic prepare];
+            [self.tvRigidTapHaptic prepare];
             [self triggerFastTapHaptic:YES];
         }
     } else if (pillId == kQuickPillAutoFade) {
@@ -4104,10 +4098,12 @@ struct TrackedTouchSlot {
     self.tvResumeGeneration += 1;
     uint64_t gen = self.tvResumeGeneration;
 
-    // 5. Transform iPhone into a sleek dedicated full-screen controller pad (no auto-fade, 100% crisp)
+    // 5. Transform iPhone into a sleek dedicated full-screen controller pad (no auto-fade, 100% crisp, strong haptics primed)
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
     self.isIdleFaded = NO;
+    [self.tvHeavyTapHaptic prepare];
+    [self.tvRigidTapHaptic prepare];
     self.tvBackdropView.hidden = NO;
     self.tvBackdropView.alpha = 1.0;
     self.controlsContainer.hidden = NO;
@@ -4348,52 +4344,91 @@ struct TrackedTouchSlot {
 
     BOOL isCompact = (MIN(w, h) < 420.0);
     self.isCompactLayout = isCompact;
-    // Slightly larger ergonomic controls when iPhone acts as a dedicated TV Mode gamepad!
-    CGFloat tvBoost   = self.tvGamepadMode ? 1.08 : 1.0;
-    CGFloat stickSize = std::round((isCompact ? 132.0 : 158.0) * tvBoost);
-    CGFloat dpadSize  = std::round((isCompact ? 86.0  : 102.0) * tvBoost);
-    CGFloat abxyBtn   = std::round((isCompact ? 56.0  : 64.0)  * tvBoost);
-    CGFloat abxyStep  = std::round((isCompact ? 55.0  : 64.0)  * tvBoost);
-    CGFloat shW       = isCompact ? 66.0  : 78.0;
-    CGFloat shH       = isCompact ? 36.0  : 42.0;
-    CGFloat menuW     = isCompact ? 64.0  : 74.0;
-    CGFloat menuH     = isCompact ? 30.0  : 34.0;
+    BOOL tvMode = self.tvGamepadMode;
+
+    CGFloat usableW = MAX(320.0, w - leftPad - rightPad);
+    CGFloat usableH = MAX(240.0, h - topPad - bottomPad);
+
+    // Dedicated full-screen TV Mode scales every control generously for comfortable eyes-free play!
+    CGFloat stickSize = tvMode
+        ? std::round(MIN(usableH * 0.52, MIN(usableW * 0.25, isCompact ? 178.0 : 216.0)))
+        : (isCompact ? 132.0 : 158.0);
+    CGFloat dpadSize  = tvMode
+        ? std::round(MIN(usableH * 0.36, MIN(usableW * 0.175, isCompact ? 124.0 : 148.0)))
+        : (isCompact ? 86.0  : 102.0);
+    CGFloat abxyBtn   = tvMode
+        ? std::round(MIN(usableH * 0.23, MIN(usableW * 0.11, isCompact ? 76.0 : 90.0)))
+        : (isCompact ? 56.0  : 64.0);
+    CGFloat abxyStep  = tvMode
+        ? std::round(abxyBtn * 0.98)
+        : (isCompact ? 55.0  : 64.0);
+    CGFloat shW       = tvMode
+        ? std::round(MIN(usableW * 0.132, isCompact ? 94.0 : 114.0))
+        : (isCompact ? 66.0  : 78.0);
+    CGFloat shH       = tvMode
+        ? std::round(MIN(usableH * 0.145, isCompact ? 48.0 : 56.0))
+        : (isCompact ? 36.0  : 42.0);
+    CGFloat menuW     = tvMode
+        ? std::round(MIN(usableW * 0.11, isCompact ? 78.0 : 90.0))
+        : (isCompact ? 64.0  : 74.0);
+    CGFloat menuH     = tvMode
+        ? (isCompact ? 38.0 : 42.0)
+        : (isCompact ? 30.0 : 34.0);
+    CGFloat gearSize  = tvMode
+        ? (isCompact ? 48.0 : 54.0)
+        : (isCompact ? 42.0 : 48.0);
+
+    // Scale button typography cleanly between handheld and dedicated TV Mode controller
+    CGFloat abxyFont = tvMode ? (isCompact ? 24.0 : 28.0) : 18.0;
+    CGFloat shFont   = tvMode ? (isCompact ? 16.0 : 18.0) : 13.0;
+    CGFloat menuFont = tvMode ? (isCompact ? 13.0 : 14.0) : 11.0;
+    for (Sonic06PadButton *btn in self.abxyButtons) {
+        btn.titleLabel.font = [UIFont systemFontOfSize:abxyFont weight:UIFontWeightHeavy];
+    }
+    self.btnLB.titleLabel.font    = [UIFont systemFontOfSize:shFont weight:UIFontWeightHeavy];
+    self.btnLT.titleLabel.font    = [UIFont systemFontOfSize:shFont weight:UIFontWeightHeavy];
+    self.btnRB.titleLabel.font    = [UIFont systemFontOfSize:shFont weight:UIFontWeightHeavy];
+    self.btnRT.titleLabel.font    = [UIFont systemFontOfSize:shFont weight:UIFontWeightHeavy];
+    self.btnBack.titleLabel.font  = [UIFont systemFontOfSize:menuFont weight:UIFontWeightHeavy];
+    self.btnStart.titleLabel.font = [UIFont systemFontOfSize:menuFont weight:UIFontWeightHeavy];
 
     // 1. Left Analog Stick
-    CGFloat stickX = leftPad + 12.0;
-    CGFloat stickY = h - bottomPad - stickSize - 8.0;
+    CGFloat stickX = leftPad + (tvMode ? 6.0 : 12.0);
+    CGFloat stickY = h - bottomPad - stickSize - (tvMode ? 4.0 : 8.0);
     self.leftStickView.frame = CGRectMake(stickX, stickY, stickSize, stickSize);
 
     // 2. 8-Way D-Pad (cleanly positioned to inner-right of left stick)
-    CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + (isCompact ? 18.0 : 28.0);
+    CGFloat dpadGap = tvMode ? (isCompact ? 18.0 : 26.0) : (isCompact ? 18.0 : 28.0);
+    CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + dpadGap;
     CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
     self.dpadView.frame = CGRectMake(dpadX, dpadY, dpadSize, dpadSize);
-    self.dpadHitZone = CGRectInset(self.dpadView.frame, -14.0, -14.0);
+    CGFloat dpadHitPad = tvMode ? -18.0 : -14.0;
+    self.dpadHitZone = CGRectInset(self.dpadView.frame, dpadHitPad, dpadHitPad);
 
     // Left stick capture zone covers the full left thumb region below LB/LT up to the D-Pad edge
     CGFloat stickZoneTop = topPad + shH + 4.0;
     self.leftStickZone = CGRectMake(0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), h - stickZoneTop);
 
     // 3. ABXY Diamond Cluster
-    CGFloat clusterCX = w - rightPad - abxyStep - abxyBtn * 0.5 - 8.0;
-    CGFloat clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - 10.0;
+    CGFloat clusterCX = w - rightPad - abxyStep - abxyBtn * 0.5 - (tvMode ? 4.0 : 8.0);
+    CGFloat clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - (tvMode ? 6.0 : 10.0);
     self.btnA.frame = CGRectMake(clusterCX - abxyBtn * 0.5, clusterCY + abxyStep - abxyBtn * 0.5, abxyBtn, abxyBtn);
     self.btnB.frame = CGRectMake(clusterCX + abxyStep - abxyBtn * 0.5, clusterCY - abxyBtn * 0.5, abxyBtn, abxyBtn);
     self.btnX.frame = CGRectMake(clusterCX - abxyStep - abxyBtn * 0.5, clusterCY - abxyBtn * 0.5, abxyBtn, abxyBtn);
     self.btnY.frame = CGRectMake(clusterCX - abxyBtn * 0.5, clusterCY - abxyStep - abxyBtn * 0.5, abxyBtn, abxyBtn);
 
-    CGFloat abxyExtent = abxyStep + abxyBtn * 0.5 + 14.0;
+    CGFloat abxyExtent = abxyStep + abxyBtn * 0.5 + (tvMode ? 18.0 : 14.0);
     self.abxyClusterZone = CGRectMake(clusterCX - abxyExtent, clusterCY - abxyExtent, abxyExtent * 2.0, abxyExtent * 2.0);
 
     // 4. Top-Left & Top-Right Shoulders/Triggers
+    CGFloat shGap = 10.0;
     self.btnLB.frame = CGRectMake(leftPad, topPad, shW, shH);
-    self.btnLT.frame = CGRectMake(leftPad + shW + 10.0, topPad, shW, shH);
+    self.btnLT.frame = CGRectMake(leftPad + shW + shGap, topPad, shW, shH);
     self.btnRB.frame = CGRectMake(w - rightPad - shW, topPad, shW, shH);
-    self.btnRT.frame = CGRectMake(w - rightPad - shW * 2.0 - 10.0, topPad, shW, shH);
+    self.btnRT.frame = CGRectMake(w - rightPad - shW * 2.0 - shGap, topPad, shW, shH);
 
     // 5. Top-Center Cluster: [ BACK ]   ( GEAR )   [ START ]
     CGFloat centerX  = w * 0.5;
-    CGFloat gearSize = isCompact ? 42.0 : 48.0;
     CGFloat gearGap  = isCompact ? 10.0 : 14.0;
     CGFloat gearX    = centerX - gearSize * 0.5;
     CGFloat gearY    = MAX(topPad - 2.0, topPad + 2.0 + (menuH - gearSize) * 0.5);
@@ -4407,13 +4442,22 @@ struct TrackedTouchSlot {
     self.btnBack.frame  = CGRectMake(gearX - gearGap - menuW, topPad + 2.0, menuW, menuH);
     self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
 
-    // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button (3 text pills + 4th TV/AirPlay icon)
+    // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button
+    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ]  |  TV Mode: [ Aptica ] [ TV ]
     CGFloat qbH    = isCompact ? 40.0 : 44.0;
     CGFloat qbPad  = 5.0;
     CGFloat itemH  = qbH - qbPad * 2.0;
-    CGFloat tvBtnW = isCompact ? 42.0 : 48.0;
-    NSUInteger pillCount = MAX((NSUInteger)1, self.quickPills.count);
-    CGFloat desiredW = isCompact ? 358.0 : 416.0;
+    CGFloat tvBtnW = isCompact ? 44.0 : 50.0;
+    NSMutableArray<Sonic06QuickBarPill *> *visiblePills = [NSMutableArray arrayWithCapacity:self.quickPills.count];
+    for (Sonic06QuickBarPill *pill in self.quickPills) {
+        if (!pill.hidden) {
+            [visiblePills addObject:pill];
+        }
+    }
+    NSUInteger pillCount = visiblePills.count;
+    CGFloat desiredW = tvMode
+        ? (isCompact ? 176.0 : 196.0)
+        : (isCompact ? 358.0 : 416.0);
     CGFloat qbW    = MIN(w - 28.0, desiredW);
     CGFloat qbX    = centerX - qbW * 0.5;
     CGFloat qbY    = CGRectGetMaxY(self.gearButton.frame) + 8.0;
@@ -4425,10 +4469,9 @@ struct TrackedTouchSlot {
     self.quickBarView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.quickBarView.bounds cornerRadius:qbH * 0.5].CGPath;
 
     CGFloat totalPillSpace = qbW - qbPad * (pillCount + 2) - tvBtnW;
-    CGFloat itemW = MAX(52.0, totalPillSpace / static_cast<CGFloat>(pillCount));
+    CGFloat itemW = (pillCount > 0) ? MAX(52.0, totalPillSpace / static_cast<CGFloat>(pillCount)) : 0.0;
     CGFloat cursorX = qbPad;
-    for (NSUInteger i = 0; i < self.quickPills.count; ++i) {
-        Sonic06QuickBarPill *pill = self.quickPills[i];
+    for (Sonic06QuickBarPill *pill in visiblePills) {
         pill.frame = CGRectMake(cursorX, qbPad, itemW, itemH);
         cursorX += itemW + qbPad;
     }
@@ -4479,6 +4522,7 @@ struct TrackedTouchSlot {
         return kQuickPillTVMode;
     }
     for (Sonic06QuickBarPill *pill in self.quickPills) {
+        if (pill.hidden) continue;
         if (CGRectContainsPoint(CGRectInset(pill.frame, -3.0, -5.0), localPt)) {
             return pill.pillId;
         }
@@ -4490,7 +4534,7 @@ struct TrackedTouchSlot {
 - (Sonic06PadButton *)hitABXYButtonAtPoint:(CGPoint)pt allowDiamondFallback:(BOOL)allowFallback {
     Sonic06PadButton *best = nil;
     CGFloat bestDist = CGFLOAT_MAX;
-    const CGFloat directPad = 16.0;
+    const CGFloat directPad = self.tvGamepadMode ? 20.0 : 16.0;
     for (Sonic06PadButton *btn in self.abxyButtons) {
         CGFloat radius = btn.bounds.size.width * 0.5 + directPad;
         CGFloat d = std::hypot(pt.x - btn.center.x, pt.y - btn.center.y);
@@ -4580,8 +4624,10 @@ struct TrackedTouchSlot {
 }
 
 - (void)updateLeftStickForPoint:(CGPoint)pt {
-    // Tighter throw radius (34pt compact / 42pt iPad) + crisp response curve for instantaneous movement
-    const CGFloat maxR = self.isCompactLayout ? 34.0 : 42.0;
+    // Tighter throw radius in handheld mode, proportionally wider ergonomic throw in TV Mode
+    const CGFloat maxR = self.tvGamepadMode
+        ? (self.isCompactLayout ? 46.0 : 56.0)
+        : (self.isCompactLayout ? 34.0 : 42.0);
     CGFloat dx = pt.x - self.leftStickOrigin.x;
     CGFloat dy = -(pt.y - self.leftStickOrigin.y); // Xbox 360 +Y is Up
     CGFloat dist = std::hypot(dx, dy);
@@ -4598,6 +4644,16 @@ struct TrackedTouchSlot {
         visX = dirX * rawMag;
         visY = dirY * rawMag;
 
+        // Eyes-free TV Mode haptic gate detent when thumb reaches the outer analog rim
+        if (self.tvGamepadMode) {
+            if (rawMag >= 0.85 && !self.leftStickAtOuterRim) {
+                self.leftStickAtOuterRim = YES;
+                [self triggerTVTactileDetentWithIntensity:0.74];
+            } else if (rawMag < 0.70 && self.leftStickAtOuterRim) {
+                self.leftStickAtOuterRim = NO;
+            }
+        }
+
         // 4% radial deadzone, saturating to full speed at 85% throw with snappy responsiveness curve
         constexpr CGFloat kDead = 0.04;
         constexpr CGFloat kSat  = 0.85;
@@ -4607,6 +4663,8 @@ struct TrackedTouchSlot {
             nx = dirX * curved;
             ny = dirY * curved;
         }
+    } else {
+        self.leftStickAtOuterRim = NO;
     }
 
     g_lx.store(static_cast<int16_t>(std::lround(nx * 32767.0)), std::memory_order_release);
@@ -4759,7 +4817,11 @@ struct TrackedTouchSlot {
         Sonic06PadButton *otherBtn = [self hitOtherButtonAtPoint:pt];
         if (otherBtn) {
             if ([self allocSlotForTouch:t role:kRoleButton button:otherBtn] >= 0) {
-                if (pendingHaptic == 0) pendingHaptic = 1;
+                if (self.tvGamepadMode) {
+                    pendingHaptic = 2;
+                } else if (pendingHaptic == 0) {
+                    pendingHaptic = 1;
+                }
                 needButtonRecompute = YES;
             }
             continue;
@@ -4889,6 +4951,7 @@ struct TrackedTouchSlot {
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
+    BOOL releasedPrimaryButton = NO;
     for (UITouch *t in touches) {
         int idx = [self findSlotForTouch:t];
         if (idx < 0) continue;
@@ -4899,6 +4962,7 @@ struct TrackedTouchSlot {
 
         switch (role) {
             case kRoleLeftStick: {
+                self.leftStickAtOuterRim = NO;
                 g_lx.store(0, std::memory_order_release);
                 g_ly.store(0, std::memory_order_release);
                 [self.leftStickView setStickVectorX:0 y:0 animated:YES];
@@ -4923,6 +4987,7 @@ struct TrackedTouchSlot {
 
             case kRoleABXY:
             case kRoleButton:
+                releasedPrimaryButton = YES;
                 needButtonRecompute = YES;
                 break;
 
@@ -4949,6 +5014,10 @@ struct TrackedTouchSlot {
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
     }
+    // Crisp tactile microswitch release click in TV Mode so eyes-free fingers confirm button lift
+    if (releasedPrimaryButton && self.tvGamepadMode) {
+        [self triggerTVTactileDetentWithIntensity:0.55];
+    }
     if (![self hasAnyActiveTouch]) {
         [self scheduleIdleFadeTimer];
     }
@@ -4962,6 +5031,7 @@ struct TrackedTouchSlot {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
     }
+    self.leftStickAtOuterRim = NO;
     g_buttons.store(0, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
     g_rt.store(0, std::memory_order_release);

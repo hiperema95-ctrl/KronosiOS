@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Marathon06iOS</string>
+    <string>KronosiOS</string>
     <key>CFBundleExecutable</key>
     <string>MarathonRecomp</string>
     <key>CFBundleIdentifier</key>
@@ -13,11 +13,11 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Marathon06iOS</string>
+    <string>KronosiOS</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.8.1</string>
+    <string>0.9.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleIconName</key>

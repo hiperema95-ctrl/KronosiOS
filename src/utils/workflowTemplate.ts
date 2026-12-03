@@ -680,7 +680,7 @@ ${secretSection}
       - name: 10. Impacchetta .ipa (Feather + LiveContainer) & Firma Ad-Hoc (ldid)
         run: |
           OUT_DIR="\${GITHUB_WORKSPACE}/dist-ipa"
-          APP_DIR="\${OUT_DIR}/Payload/MarathonRecomp.app"
+          APP_DIR="\${OUT_DIR}/Payload/\${APP_DISPLAY_NAME}.app"
           mkdir -p "\${APP_DIR}"
 
           BIN_PATH="$(find "\${GITHUB_WORKSPACE}/build-ios" -type f -name "MarathonRecomp" -perm +111 | head -n 1)"
@@ -692,6 +692,8 @@ ${secretSection}
           cp "\${BIN_PATH}" "\${APP_DIR}/MarathonRecomp"
           chmod +x "\${APP_DIR}/MarathonRecomp"
           cp "\${GITHUB_WORKSPACE}/ios-port/ios/Info.plist" "\${APP_DIR}/Info.plist"
+          plutil -replace CFBundleDisplayName -string "\${APP_DISPLAY_NAME}" "\${APP_DIR}/Info.plist"
+          plutil -replace CFBundleName -string "\${APP_DISPLAY_NAME}" "\${APP_DIR}/Info.plist"
           plutil -replace CFBundleShortVersionString -string "\${APP_VERSION}" "\${APP_DIR}/Info.plist"
           plutil -replace CFBundleVersion -string "\${GITHUB_RUN_NUMBER:-1}" "\${APP_DIR}/Info.plist"
 

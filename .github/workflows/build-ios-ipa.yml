@@ -1,5 +1,5 @@
-name: Build Marathon06iOS v0.8.1 iOS IPA
-run-name: Marathon06iOS v0.8.1 (build #${{ github.run_number }})
+name: Build KronosiOS v0.9.0 iOS IPA
+run-name: KronosiOS v0.9.0 (build #${{ github.run_number }})
 
 on:
   push:
@@ -51,9 +51,9 @@ env:
   IOS_DEPLOYMENT_TARGET: "17.0"
   FREETYPE_VERSION: "2.13.3"
   FFMPEG_VERSION: "7.1"
-  APP_DISPLAY_NAME: "Marathon06iOS"
+  APP_DISPLAY_NAME: "KronosiOS"
   APP_BUNDLE_ID: "com.hiperema.kronos06.ios"
-  APP_VERSION: "0.8.1"
+  APP_VERSION: "0.9.0"
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
   HOMEBREW_NO_ENV_HINTS: "1"
@@ -566,7 +566,7 @@ jobs:
       - name: 10. Impacchetta .ipa (Feather + LiveContainer) & Firma Ad-Hoc (ldid)
         run: |
           OUT_DIR="${GITHUB_WORKSPACE}/dist-ipa"
-          APP_DIR="${OUT_DIR}/Payload/MarathonRecomp.app"
+          APP_DIR="${OUT_DIR}/Payload/${APP_DISPLAY_NAME}.app"
           mkdir -p "${APP_DIR}"
 
           BIN_PATH="$(find "${GITHUB_WORKSPACE}/build-ios" -type f -name "MarathonRecomp" -perm +111 | head -n 1)"
@@ -578,6 +578,8 @@ jobs:
           cp "${BIN_PATH}" "${APP_DIR}/MarathonRecomp"
           chmod +x "${APP_DIR}/MarathonRecomp"
           cp "${GITHUB_WORKSPACE}/ios-port/ios/Info.plist" "${APP_DIR}/Info.plist"
+          plutil -replace CFBundleDisplayName -string "${APP_DISPLAY_NAME}" "${APP_DIR}/Info.plist"
+          plutil -replace CFBundleName -string "${APP_DISPLAY_NAME}" "${APP_DIR}/Info.plist"
           plutil -replace CFBundleShortVersionString -string "${APP_VERSION}" "${APP_DIR}/Info.plist"
           plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "${APP_DIR}/Info.plist"
 
@@ -632,13 +634,13 @@ jobs:
           ldid -S"${GITHUB_WORKSPACE}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
 
           cd "${OUT_DIR}"
-          IPA_NAME="Marathon06iOS-v0.8.1-iOS-arm64.ipa"
+          IPA_NAME="KronosiOS-v0.9.0-iOS-arm64.ipa"
           zip -qry "${IPA_NAME}" Payload
           ls -lh "${IPA_NAME}"
 
       - name: 11. Carica Artefatto .ipa
         uses: actions/upload-artifact@v4
         with:
-          name: Marathon06iOS-v0.8.1-iOS-arm64
+          name: KronosiOS-v0.9.0-iOS-arm64
           path: dist-ipa/*.ipa
           retention-days: 30

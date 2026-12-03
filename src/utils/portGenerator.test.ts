@@ -808,29 +808,36 @@ test('legacy iOS/iPadOS compatibility: software BC1-BC7 fallback on Apple A13-A1
   assert.match(patcher, /Config::FrameGeneration\.InaccessibleValues\.insert\(EFrameGeneration::On\)/);
 });
 
-test('v0.8.1 build versioning and AppIcon asset parity are configured consistently', () => {
-  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '0.8.1');
+test('KronosiOS v0.9.0 app naming, build versioning, and AppIcon asset parity are configured consistently', () => {
+  assert.equal(DEFAULT_BUILD_CONFIG.appName, 'KronosiOS');
+  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '0.9.0');
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
   const readme = files.find((f) => f.path === 'README.md')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
 
-  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.8\.1<\/string>/);
+  assert.match(plist, /<key>CFBundleDisplayName<\/key>\s*<string>KronosiOS<\/string>/);
+  assert.match(plist, /<key>CFBundleName<\/key>\s*<string>KronosiOS<\/string>/);
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.9\.0<\/string>/);
   assert.equal(plist, fs.readFileSync('ios/Info.plist', 'utf8'));
 
-  assert.match(workflow, /name: Build Marathon06iOS v0\.8\.1 iOS IPA/);
-  assert.match(workflow, /run-name: Marathon06iOS v0\.8\.1 \(build #\$\{\{ github\.run_number \}\}\)/);
-  assert.match(workflow, /APP_VERSION: "0\.8\.1"/);
-  assert.match(workflow, /Marathon06iOS-v0\.8\.1-iOS-arm64\.ipa/);
+  assert.match(workflow, /name: Build KronosiOS v0\.9\.0 iOS IPA/);
+  assert.match(workflow, /run-name: KronosiOS v0\.9\.0 \(build #\$\{\{ github\.run_number \}\}\)/);
+  assert.match(workflow, /APP_DISPLAY_NAME: "KronosiOS"/);
+  assert.match(workflow, /APP_VERSION: "0\.9\.0"/);
+  assert.match(workflow, /APP_DIR="\$\{OUT_DIR\}\/Payload\/\$\{APP_DISPLAY_NAME\}\.app"/);
+  assert.match(workflow, /plutil -replace CFBundleDisplayName -string "\$\{APP_DISPLAY_NAME\}"/);
+  assert.match(workflow, /plutil -replace CFBundleName -string "\$\{APP_DISPLAY_NAME\}"/);
+  assert.match(workflow, /KronosiOS-v0\.9\.0-iOS-arm64\.ipa/);
   assert.equal(workflow, fs.readFileSync('.github/workflows/build-ios-ipa.yml', 'utf8'));
 
-  assert.match(readme, /Marathon06iOS-v0\.8\.1-iOS-arm64\.ipa/);
+  assert.match(readme, /KronosiOS-v0\.9\.0-iOS-arm64\.ipa/);
   assert.equal(readme, fs.readFileSync('README.md', 'utf8'));
 
   assert.match(platformMm, /App: v%s \(build %s\) \| BundleID: %s/);
   assert.match(platformMm, /App=v%s \(build %s\) \| Device=%s/);
-  assert.match(platformMm, /\?: @"0\.8\.1"/);
+  assert.match(platformMm, /\?: @"0\.9\.0"/);
   assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
 
   const iosIcon = fs.readFileSync('ios/AppIcon.jpg');
@@ -913,14 +920,33 @@ test('Top-center clockwork gear button between BACK and START + crash-safe AirPl
   assert.match(vcMm, /CGFloat qbY\s*=\s*CGRectGetMaxY\(self\.gearButton\.frame\) \+ 8\.0;/);
   assert.match(vcMm, /CGAffineTransformMakeTranslation\(0\.0, -8\.0\)/);
 
-  // 2. 4th Quick-HUD AirPlay/HDMI TV Mode button + themed toast banner + dedicated TV controller backdrop
+  // 2. 4th Quick-HUD AirPlay/HDMI TV Mode button + themed toast banner + clean TV backdrop (no ugly text, no TV 100%/Fisso pills)
   assert.match(vcMm, /kQuickPillTVMode\s*=\s*4;/);
   assert.match(vcMm, /@interface Sonic06TVModeButton : UIView/);
   assert.match(vcMm, /@interface Sonic06TVGamepadBackdropView : UIView/);
+  assert.doesNotMatch(vcMm, /MODALITÀ TV ATTIVA\s*•\s*CONTROLLER SU SCHERMO/);
+  assert.doesNotMatch(vcMm, /TV MODE ACTIVE\s*•\s*ON-SCREEN CONTROLLER/);
+  assert.doesNotMatch(vcMm, /@"TV 100%"/);
+  assert.doesNotMatch(vcMm, /@"Fisso"/);
+  assert.match(vcMm, /self\.pillOpacity\.hidden\s*=\s*self\.tvGamepadMode;/);
+  assert.match(vcMm, /self\.pillAutoFade\.hidden\s*=\s*self\.tvGamepadMode;/);
+  assert.match(vcMm, /if \(pill\.hidden\) continue;/);
   assert.match(vcMm, /Collega AirPlay o HDMI per attivare la Modalità TV/);
   assert.match(vcMm, /Modalità TV attiva • Gioco su TV, Controller su iPhone/);
   assert.match(vcMm, /AirPlay\/HDMI disconnesso — gioco tornato su iPhone/);
   assert.match(vcMm, /self\.tvModeButton\.frame = CGRectMake\(cursorX, qbPad, tvBtnW, itemH\);/);
+
+  // 2b. Larger ergonomic TV Mode controls + stronger Heavy/Rigid tactile eyes-free haptics (press, release, stick rim detent)
+  assert.match(vcMm, /UIImpactFeedbackStyleHeavy/);
+  assert.match(vcMm, /UIImpactFeedbackStyleRigid/);
+  assert.match(vcMm, /\[self\.tvHeavyTapHaptic impactOccurredWithIntensity:1\.0\];/);
+  assert.match(vcMm, /triggerTVTactileDetentWithIntensity:/);
+  assert.match(vcMm, /self\.leftStickAtOuterRim = YES;/);
+  assert.match(vcMm, /if \(releasedPrimaryButton && self\.tvGamepadMode\)/);
+  assert.match(vcMm, /isCompact \? 178\.0 : 216\.0/);
+  assert.match(vcMm, /isCompact \? 124\.0 : 148\.0/);
+  assert.match(vcMm, /isCompact \? 76\.0 : 90\.0/);
+  assert.match(vcMm, /isCompact \? 94\.0 : 114\.0/);
 
   // 3. Crash-safe AirPlay/HDMI TV Mode lifecycle (lock-screen, background/foreground, 1080p cap, never makeKeyAndVisible on TV)
   assert.match(vcHeader, /void MarathonIOS_VideoParkForDisplaySwap\(bool park\);/);
