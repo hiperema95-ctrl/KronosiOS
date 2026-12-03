@@ -12,6 +12,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #include <ios_virtual_controller.h>
 
@@ -1176,12 +1177,58 @@ static void GetPaletteForTheme(int theme,
 // ============================================================================
 // External Display (AirPlay / HDMI) & Metal View Discovery Helpers
 // ============================================================================
+static BOOL IsRunningInsideLiveContainer(void) {
+    if (NSClassFromString(@"LCSharedUtils") != nil) return YES;
+    if ([[NSUserDefaults class] respondsToSelector:NSSelectorFromString(@"isLiveProcess")]) return YES;
+    NSString *home = NSHomeDirectory() ?: @"";
+    if ([home containsString:@"/Documents/Data/Application/"]) return YES;
+    return NO;
+}
+
+static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws, UIScreen *mainScreen) {
+    if (!ws) return NO;
+    NSString *role = ws.session.role ?: @"";
+    if (![role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        // Covers UIWindowSceneSessionRoleExternalDisplayNonInteractive, legacy ExternalDisplay,
+        // and unclaimed LiveContainer iOS 27 scenes (delegateClass == nil / Unattached)
+        return YES;
+    }
+    if (ws.screen != nil && mainScreen != nil && ws.screen != mainScreen) {
+        return YES;
+    }
+    return NO;
+}
+
 static UIWindowScene *FindExternalWindowScene(void) {
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            if ([ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
-            if (ws.activationState == UISceneActivationStateUnattached) continue;
+    UIApplication *app = [UIApplication sharedApplication];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIScreen *mainScreen = [UIScreen mainScreen];
+#pragma clang diagnostic pop
+
+    // 1. Scan all connectedScenes (including unclaimed/unattached external display scenes under LiveContainer!)
+    UIWindowScene *unattachedFallback = nil;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (!IsExternalWindowSceneCandidate(ws, mainScreen)) continue;
+        if (ws.activationState != UISceneActivationStateUnattached) {
+            return ws;
+        }
+        if (!unattachedFallback) {
+            unattachedFallback = ws;
+        }
+    }
+    if (unattachedFallback) {
+        return unattachedFallback;
+    }
+
+    // 2. Fallback: inspect openSessions (catches scenes whose session is open even before activation)
+    for (UISceneSession *session in app.openSessions) {
+        UIScene *scene = session.scene;
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (IsExternalWindowSceneCandidate(ws, mainScreen)) {
             return ws;
         }
     }
@@ -1199,6 +1246,58 @@ static UIScreen *FindExternalScreen(void) {
     }
 #pragma clang diagnostic pop
     return nil;
+}
+
+static BOOL IsMainScreenMirroredOrCaptured(void) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIScreen *mainScreen = [UIScreen mainScreen];
+    if (mainScreen && mainScreen.isCaptured) {
+        return YES;
+    }
+#pragma clang diagnostic pop
+    AVAudioSessionRouteDescription *route = [AVAudioSession sharedInstance].currentRoute;
+    for (AVAudioSessionPortDescription *outPort in route.outputs) {
+        if ([outPort.portType isEqualToString:AVAudioSessionPortAirPlay] ||
+            [outPort.portType isEqualToString:AVAudioSessionPortHDMI]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extScene, UIScreen *extScreen) {
+    UIApplication *app = [UIApplication sharedApplication];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSArray<UIScreen *> *screens = [UIScreen screens];
+    UIScreen *mainScreen = [UIScreen mainScreen];
+    BOOL mainCaptured = mainScreen ? mainScreen.isCaptured : NO;
+#pragma clang diagnostic pop
+    NSMutableString *sceneDesc = [NSMutableString string];
+    for (UIScene *s in app.connectedScenes) {
+        NSString *role = s.session.role ?: @"?";
+        long state = (long)s.activationState;
+        BOOL isMainScr = NO;
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)s;
+            isMainScr = (ws.screen == mainScreen);
+        }
+        if (sceneDesc.length > 0) [sceneDesc appendString:@", "];
+        [sceneDesc appendFormat:@"(role=%@ state=%ld mainScr=%d del=%d)", role, state, isMainScr ? 1 : 0, s.delegate ? 1 : 0];
+    }
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "%s: liveContainer=%d screens=%lu scenes=%lu mainCaptured=%d extScene=%d extScreen=%d [%s]",
+             tag ? tag : "probe",
+             IsRunningInsideLiveContainer() ? 1 : 0,
+             (unsigned long)screens.count,
+             (unsigned long)app.connectedScenes.count,
+             mainCaptured ? 1 : 0,
+             extScene ? 1 : 0,
+             extScreen ? 1 : 0,
+             sceneDesc.UTF8String);
+    MarathonIOS_LogLine("TVMODE", buf);
 }
 
 static CAMetalLayer *FindCAMetalLayerInView(UIView *view) {
@@ -1989,7 +2088,11 @@ struct TrackedTouchSlot {
     UIWindow *tvWin = nil;
     if (extScene) {
         tvWin = [[UIWindow alloc] initWithWindowScene:extScene];
-        tvWin.frame = extScene.coordinateSpace.bounds;
+        CGRect sceneBounds = extScene.coordinateSpace.bounds;
+        if (sceneBounds.size.width <= 0.0 || sceneBounds.size.height <= 0.0) {
+            sceneBounds = extScene.screen ? extScene.screen.bounds : (extScreen ? extScreen.bounds : CGRectMake(0, 0, 1280, 720));
+        }
+        tvWin.frame = sceneBounds;
     } else if (extScreen) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2091,12 +2194,31 @@ struct TrackedTouchSlot {
            duration:3.5];
 }
 
+- (void)showUnavailableTVModeToast {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    if (IsRunningInsideLiveContainer() && IsMainScreenMirroredOrCaptured()) {
+        [self showToast:(it ? @"AirPlay esterno bloccato da LiveContainer — usa Feather o HDMI"
+                            : @"AirPlay external display blocked by LiveContainer — use Feather or HDMI")
+               duration:4.0];
+    } else {
+        [self showToast:(it ? @"Collega AirPlay o HDMI per attivare la Modalità TV"
+                            : @"Connect AirPlay or HDMI to enable TV Mode")
+               duration:2.8];
+    }
+}
+
 - (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent {
-    BOOL hasExt = (FindExternalWindowScene() != nil) || (FindExternalScreen() != nil);
+    UIWindowScene *extScene = FindExternalWindowScene();
+    UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
+    BOOL hasExt = (extScene != nil) || (extScreen != nil);
     BOOL prev = self.tvDisplayAvailable;
     self.tvDisplayAvailable = hasExt;
     self.tvModeButton.available = hasExt;
     self.tvModeButton.active = self.tvGamepadMode;
+
+    if (!silent || hasExt != prev) {
+        LogExternalDisplayDiagnostics(silent ? "refresh-silent" : "refresh-event", extScene, extScreen);
+    }
 
     // Never tear down or mutate UIWindows while backgrounded — handled cleanly on foreground resume!
     if (![self isAppForegroundActive]) {
@@ -2125,12 +2247,11 @@ struct TrackedTouchSlot {
 
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
+    LogExternalDisplayDiagnostics("enableTVMode", extScene, extScreen);
     if (!extScene && !extScreen) {
         self.tvDisplayAvailable = NO;
         self.tvModeButton.available = NO;
-        [self showToast:(it ? @"Collega AirPlay o HDMI per attivare la Modalità TV"
-                            : @"Connect AirPlay or HDMI to enable TV Mode")
-               duration:2.8];
+        [self showUnavailableTVModeToast];
         return;
     }
 
@@ -2357,10 +2478,10 @@ struct TrackedTouchSlot {
     } else {
         [self refreshExternalDisplayAvailabilitySilent:YES];
         if (!self.tvDisplayAvailable) {
-            const BOOL it = MarathonIOSUseItalianLabels();
-            [self showToast:(it ? @"Collega AirPlay o HDMI per attivare la Modalità TV"
-                                : @"Connect AirPlay or HDMI to enable TV Mode")
-                   duration:2.8];
+            UIWindowScene *extScene = FindExternalWindowScene();
+            UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
+            LogExternalDisplayDiagnostics("toggleTVMode-unavailable", extScene, extScreen);
+            [self showUnavailableTVModeToast];
             return;
         }
         [self enableTVMode];
@@ -2373,6 +2494,8 @@ struct TrackedTouchSlot {
     [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UISceneDidDisconnectNotification object:nil];
     [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UISceneDidActivateNotification object:nil];
     [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:kMarathonExternalDisplayChangedNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenCapturedDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:AVAudioSessionRouteChangeNotification object:nil];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenDidConnectNotification object:nil];

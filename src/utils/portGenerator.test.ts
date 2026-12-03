@@ -948,7 +948,14 @@ test('Top-center clockwork gear button between BACK and START + crash-safe AirPl
   assert.match(vcMm, /isCompact \? 76\.0 : 90\.0/);
   assert.match(vcMm, /isCompact \? 94\.0 : 114\.0/);
 
-  // 3. Crash-safe AirPlay/HDMI TV Mode lifecycle (lock-screen, background/foreground, 1080p cap, never makeKeyAndVisible on TV)
+  // 3. Crash-safe AirPlay/HDMI TV Mode lifecycle + LiveContainer unclaimed scene & AirPlay diagnostics
+  assert.match(vcMm, /IsRunningInsideLiveContainer/);
+  assert.match(vcMm, /IsExternalWindowSceneCandidate/);
+  assert.match(vcMm, /app\.openSessions/);
+  assert.match(vcMm, /UIScreenCapturedDidChangeNotification/);
+  assert.match(vcMm, /AVAudioSessionRouteChangeNotification/);
+  assert.match(vcMm, /LogExternalDisplayDiagnostics/);
+  assert.match(vcMm, /AirPlay esterno bloccato da LiveContainer — usa Feather o HDMI/);
   assert.match(vcHeader, /void MarathonIOS_VideoParkForDisplaySwap\(bool park\);/);
   assert.match(vcHeader, /void MarathonIOS_RenderThreadEnter\(void\);/);
   assert.match(vcHeader, /void MarathonIOS_RenderThreadLeave\(void\);/);
