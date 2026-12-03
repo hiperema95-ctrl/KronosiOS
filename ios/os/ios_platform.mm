@@ -64,6 +64,17 @@
 }
 
 - (void)applyTargetFps:(int)fps suspended:(BOOL)suspended {
+    const NSInteger maxHz = [UIScreen mainScreen] ? [UIScreen mainScreen].maximumFramesPerSecond : 60;
+    if (maxHz <= 65) {
+        // On 60Hz non-ProMotion displays (iPhone 11–16 non-Pro, iPhone 12 Pro, SE), NEVER attach a
+        // CADisplayLink to the busy SDL main RunLoop: missing main-thread CADisplayLink commit deadlines
+        // interferes with QuartzCore drawable retirement and collapses 60 FPS -> 40 FPS!
+        if (self.displayLink) {
+            [self.displayLink invalidate];
+            self.displayLink = nil;
+        }
+        return;
+    }
     if (!self.displayLink) {
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -77,15 +88,13 @@
         // 120Hz divides evenly into 120 (1x), 60 (2x), 40 (3x), and 30 (4x) FPS.
         // Clamping CADisplayLink to 30-40Hz or 48-60Hz causes any 0.5ms overrun to snap to the next
         // 33ms/16ms VBlank, collapsing 60 FPS -> 33 FPS and 30 FPS -> 22 FPS!
-        const NSInteger maxHz = [UIScreen mainScreen] ? [UIScreen mainScreen].maximumFramesPerSecond : 60;
         // 120 FPS modes (Boost / Ultra / Advanced 120): strictly pin 120Hz so iOS notification banners
         // never knock ProMotion down to 80Hz/60Hz mid-gameplay (Low Power Mode still falls back to 60Hz automatically).
         // 60 FPS modes (Normal / Eco): prefer 60Hz LTPO for cooler OLED power while keeping 120Hz max
         // headroom so transient VBlank hiccups never snap down to 30Hz!
-        CAFrameRateRange range = (maxHz >= 120)
-            ? ((fps >= 100) ? CAFrameRateRangeMake(120.0f, 120.0f, 120.0f)
-                            : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f))
-            : CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
+        CAFrameRateRange range = (fps >= 100)
+            ? CAFrameRateRangeMake(120.0f, 120.0f, 120.0f)
+            : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f);
         self.displayLink.preferredFrameRateRange = range;
     }
     self.displayLink.paused = NO;
@@ -466,7 +475,7 @@ static void EnsureDiagnosticsInitialized() {
     id cadObj = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CADisableMinimumFrameDurationOnPhone"];
     const BOOL cadPlist = [cadObj respondsToSelector:@selector(boolValue)] ? [cadObj boolValue] : NO;
     NSString *bundleIdStr = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.0";
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.1";
     NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
 
     {

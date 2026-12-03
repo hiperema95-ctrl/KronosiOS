@@ -1,5 +1,5 @@
-name: Build Marathon06iOS v0.8.0 iOS IPA
-run-name: Marathon06iOS v0.8.0 (build #${{ github.run_number }})
+name: Build Marathon06iOS v0.8.1 iOS IPA
+run-name: Marathon06iOS v0.8.1 (build #${{ github.run_number }})
 
 on:
   push:
@@ -51,7 +51,7 @@ env:
   FFMPEG_VERSION: "7.1"
   APP_DISPLAY_NAME: "Marathon06iOS"
   APP_BUNDLE_ID: "com.hiperema.kronos06.ios"
-  APP_VERSION: "0.8.0"
+  APP_VERSION: "0.8.1"
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
   HOMEBREW_NO_ENV_HINTS: "1"
@@ -630,13 +630,13 @@ jobs:
           ldid -S"${GITHUB_WORKSPACE}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
 
           cd "${OUT_DIR}"
-          IPA_NAME="Marathon06iOS-v0.8.0-iOS-arm64.ipa"
+          IPA_NAME="Marathon06iOS-v0.8.1-iOS-arm64.ipa"
           zip -qry "${IPA_NAME}" Payload
           ls -lh "${IPA_NAME}"
 
       - name: 11. Carica Artefatto .ipa
         uses: actions/upload-artifact@v4
         with:
-          name: Marathon06iOS-v0.8.0-iOS-arm64
+          name: Marathon06iOS-v0.8.1-iOS-arm64
           path: dist-ipa/*.ipa
           retention-days: 30

@@ -139,6 +139,7 @@ void MarathonIOS_PerfRecordBaseFrame(double frameMs, double paceSleepMs, double 
 void MarathonIOS_PerfRecordPlumePresent(void);
 void MarathonIOS_PerfRecordPlumeGpuMs(double gpuMs);
 void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);
+void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);
 void MarathonIOS_PerfLogTick1Hz(void);
 
 // Lifecycle & config notifications

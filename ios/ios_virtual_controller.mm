@@ -55,6 +55,14 @@ static constexpr uint32_t kBtnY         = 0x8000;
 static constexpr NSInteger kTagLT = -1;
 static constexpr NSInteger kTagRT = -2;
 
+static constexpr NSInteger kQuickPillOpacity  = 1;
+static constexpr NSInteger kQuickPillHaptics  = 2;
+static constexpr NSInteger kQuickPillAutoFade = 3;
+
+static NSString *const kPrefOverlayOpacity  = @"MarathonIOS_OverlayOpacity";
+static NSString *const kPrefHapticsEnabled  = @"MarathonIOS_HapticsOn";
+static NSString *const kPrefAutoFadeSeconds = @"MarathonIOS_AutoFadeSeconds";
+
 static constexpr int kMaxTrackedTouches = 10;
 
 enum TouchRole : int {
@@ -63,8 +71,20 @@ enum TouchRole : int {
     kRoleRightCamera,
     kRoleDPad,
     kRoleABXY,
-    kRoleButton
+    kRoleButton,
+    kRoleGearMenu,
+    kRoleQuickBar
 };
+
+static BOOL MarathonIOSUseItalianLabels() {
+    static BOOL s_isItalian = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
+        s_isItalian = [lang.lowercaseString hasPrefix:@"it"];
+    });
+    return s_isItalian;
+}
 
 static void GetPaletteForTheme(int theme,
                                UIColor **outPrimary,
@@ -190,6 +210,7 @@ static void GetPaletteForTheme(int theme,
     CGFloat knobDim = MIN(w, h) * 0.42;
     self.knobView.bounds = CGRectMake(0, 0, knobDim, knobDim);
     self.knobView.layer.cornerRadius = knobDim * 0.5;
+    self.knobView.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self.knobView.bounds].CGPath;
     self.knobCoreRing.frame = self.knobView.bounds;
     self.knobCoreRing.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.knobView.bounds, 6.0, 6.0)].CGPath;
 
@@ -395,6 +416,7 @@ static void GetPaletteForTheme(int theme,
     [super layoutSubviews];
     CGFloat corner = self.isPillStyle ? (self.bounds.size.height * 0.45) : (self.bounds.size.height * 0.5);
     self.layer.cornerRadius = corner;
+    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:corner].CGPath;
 
     self.titleLabel.frame = self.bounds;
     self.innerRingLayer.frame = self.bounds;
@@ -444,12 +466,480 @@ static void GetPaletteForTheme(int theme,
 @end
 
 // ============================================================================
+// Sonic '06 Clockwork Gear Multifunction Button (AppIcon-inspired)
+// Outer 12-tooth bevelled gear rotates smoothly when toggling the Quick-HUD drawer;
+// Inner minimalist neon emblem stays upright and adapts live to Sonic / Shadow / Silver!
+// ============================================================================
+@interface Sonic06GearRingView : UIView
+@property (nonatomic, assign) int theme;
+@property (nonatomic, assign) BOOL drawerOpen;
+@property (nonatomic, assign) BOOL pressedState;
+@end
+
+@implementation Sonic06GearRingView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat w = rect.size.width;
+    CGFloat h = rect.size.height;
+    CGPoint c = CGPointMake(w * 0.5, h * 0.5);
+    CGFloat R = MIN(w, h) * 0.5 - 2.0;
+    if (R < 8.0) return;
+
+    UIColor *primary = nil, *secondary = nil, *fill = nil, *knobFill = nil, *label = nil, *pressedFill = nil;
+    GetPaletteForTheme(self.theme, &primary, &secondary, &fill, &knobFill, &label, &pressedFill);
+
+    // Metallic rim accent inspired by AppIcon.jpg's clockwork ring, fused with active character palette
+    UIColor *gearRimLight = nil;
+    UIColor *gearRimDark  = nil;
+    UIColor *dialBg       = nil;
+    switch (self.theme) {
+        case MARATHON_THEME_SHADOW:
+            gearRimLight = [UIColor colorWithRed:1.00 green:0.76 blue:0.32 alpha:0.96];
+            gearRimDark  = [UIColor colorWithRed:0.78 green:0.12 blue:0.18 alpha:0.94];
+            dialBg       = [UIColor colorWithRed:0.06 green:0.03 blue:0.05 alpha:0.88];
+            break;
+        case MARATHON_THEME_SILVER:
+            gearRimLight = [UIColor colorWithRed:0.94 green:0.99 blue:1.00 alpha:0.96];
+            gearRimDark  = [UIColor colorWithRed:0.20 green:0.76 blue:0.96 alpha:0.92];
+            dialBg       = [UIColor colorWithRed:0.06 green:0.16 blue:0.22 alpha:0.86];
+            break;
+        case MARATHON_THEME_SONIC:
+        default:
+            gearRimLight = [UIColor colorWithRed:0.98 green:0.86 blue:0.46 alpha:0.95];
+            gearRimDark  = [UIColor colorWithRed:0.14 green:0.50 blue:0.98 alpha:0.94];
+            dialBg       = [UIColor colorWithRed:0.04 green:0.09 blue:0.21 alpha:0.88];
+            break;
+    }
+
+    // 1. Build 12-tooth bevelled trapezoid clockwork cogwheel path
+    const int kTeeth = 12;
+    const CGFloat rOuter = R * 0.98;
+    const CGFloat rRoot  = R * 0.81;
+    const CGFloat step   = (M_PI * 2.0) / static_cast<CGFloat>(kTeeth);
+
+    UIBezierPath *gearPath = [UIBezierPath bezierPath];
+    for (int i = 0; i < kTeeth; ++i) {
+        CGFloat baseA = i * step - M_PI * 0.5;
+        CGFloat a0 = baseA - step * 0.25; // root left
+        CGFloat a1 = baseA - step * 0.14; // tip left
+        CGFloat a2 = baseA + step * 0.14; // tip right
+        CGFloat a3 = baseA + step * 0.25; // root right
+
+        CGPoint p0 = CGPointMake(c.x + std::cos(a0) * rRoot,  c.y + std::sin(a0) * rRoot);
+        CGPoint p1 = CGPointMake(c.x + std::cos(a1) * rOuter, c.y + std::sin(a1) * rOuter);
+        CGPoint p2 = CGPointMake(c.x + std::cos(a2) * rOuter, c.y + std::sin(a2) * rOuter);
+        CGPoint p3 = CGPointMake(c.x + std::cos(a3) * rRoot,  c.y + std::sin(a3) * rRoot);
+
+        if (i == 0) {
+            [gearPath moveToPoint:p0];
+        } else {
+            [gearPath addLineToPoint:p0];
+        }
+        [gearPath addLineToPoint:p1];
+        [gearPath addLineToPoint:p2];
+        [gearPath addLineToPoint:p3];
+    }
+    [gearPath closePath];
+
+    // Outer subtle aura glow when drawer is open or pressed
+    CGContextSaveGState(ctx);
+    CGFloat glowAlpha = self.drawerOpen ? 0.85 : (self.pressedState ? 0.95 : 0.45);
+    CGContextSetShadowWithColor(ctx, CGSizeZero, self.drawerOpen ? 7.0 : 4.0, [primary colorWithAlphaComponent:glowAlpha].CGColor);
+    [gearPath addClip];
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    NSArray *gradColors = @[
+        (id)[gearRimLight colorWithAlphaComponent:self.drawerOpen ? 1.0 : 0.88].CGColor,
+        (id)[gearRimDark colorWithAlphaComponent:0.92].CGColor
+    ];
+    CGFloat locs[2] = { 0.0, 1.0 };
+    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)gradColors, locs);
+    CGContextDrawLinearGradient(ctx, grad,
+                                CGPointMake(c.x - R, c.y - R),
+                                CGPointMake(c.x + R, c.y + R), 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(cs);
+    CGContextRestoreGState(ctx);
+
+    // Crisp outer cog outline
+    [[gearRimLight colorWithAlphaComponent:0.85] setStroke];
+    gearPath.lineWidth = 1.1;
+    gearPath.lineJoinStyle = kCGLineJoinRound;
+    [gearPath stroke];
+
+    // 2. Inner dark clockwork dial face
+    CGFloat rDial = R * 0.72;
+    UIBezierPath *dialPath = [UIBezierPath bezierPathWithArcCenter:c radius:rDial startAngle:0 endAngle:M_PI * 2.0 clockwise:YES];
+    [(self.pressedState ? pressedFill : dialBg) setFill];
+    [dialPath fill];
+
+    // Inner bevel ring
+    [[primary colorWithAlphaComponent:self.drawerOpen ? 0.95 : 0.70] setStroke];
+    dialPath.lineWidth = 1.4;
+    [dialPath stroke];
+
+    // 3. 12 subtle clock-dial tick marks (cardinals slightly longer, matching AppIcon.jpg)
+    for (int i = 0; i < 12; ++i) {
+        CGFloat a = i * (M_PI / 6.0) - M_PI * 0.5;
+        BOOL isCardinal = (i % 3 == 0);
+        CGFloat tOuter = rDial - 2.0;
+        CGFloat tInner = rDial - (isCardinal ? 5.2 : 3.6);
+        UIBezierPath *tick = [UIBezierPath bezierPath];
+        [tick moveToPoint:CGPointMake(c.x + std::cos(a) * tInner, c.y + std::sin(a) * tInner)];
+        [tick addLineToPoint:CGPointMake(c.x + std::cos(a) * tOuter, c.y + std::sin(a) * tOuter)];
+        [(isCardinal ? [gearRimLight colorWithAlphaComponent:0.85] : [secondary colorWithAlphaComponent:0.45]) setStroke];
+        tick.lineWidth = isCardinal ? 1.3 : 0.85;
+        tick.lineCapStyle = kCGLineCapRound;
+        [tick stroke];
+    }
+}
+
+@end
+
+@interface Sonic06CharacterEmblemView : UIView
+@property (nonatomic, assign) int theme;
+@property (nonatomic, assign) BOOL highlighted;
+@end
+
+@implementation Sonic06CharacterEmblemView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat w = rect.size.width;
+    CGFloat h = rect.size.height;
+    CGPoint c = CGPointMake(w * 0.5, h * 0.5);
+    CGFloat u = MIN(w, h) * 0.285; // Normalized emblem scale inside clock dial
+    if (u < 4.0) return;
+
+    auto P = [&](CGFloat x, CGFloat y) -> CGPoint {
+        return CGPointMake(c.x + x * u, c.y + y * u);
+    };
+
+    CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    if (self.theme == MARATHON_THEME_SHADOW) {
+        // Shadow the Hedgehog: Minimalist glowing crimson/amber upturned quills + sharp ear (AppIcon right motif)
+        UIColor *glowColor   = [UIColor colorWithRed:1.00 green:0.14 blue:0.20 alpha:1.0];
+        UIColor *strokeColor = [UIColor colorWithRed:1.00 green:0.30 blue:0.24 alpha:1.0];
+        UIColor *accentColor = [UIColor colorWithRed:1.00 green:0.78 blue:0.28 alpha:0.96];
+
+        CGContextSetShadowWithColor(ctx, CGSizeZero, self.highlighted ? 6.5 : 4.0, glowColor.CGColor);
+
+        UIBezierPath *quills = [UIBezierPath bezierPath];
+        // Upper crest sweeping into sharp ear + upturned top quill
+        [quills moveToPoint:P(-0.78, -0.58)];
+        [quills addQuadCurveToPoint:P(0.18, -0.82) controlPoint:P(-0.22, -0.88)];
+        // Sharp ear peak
+        [quills addLineToPoint:P(0.42, -0.96)];
+        [quills addLineToPoint:P(0.46, -0.56)];
+        // Top upturned quill
+        [quills addQuadCurveToPoint:P(0.96, -0.44) controlPoint:P(0.76, -0.64)];
+        [quills addQuadCurveToPoint:P(0.48, -0.10) controlPoint:P(0.76, -0.14)];
+        // Middle upturned quill
+        [quills addQuadCurveToPoint:P(0.92, 0.14) controlPoint:P(0.78, -0.02)];
+        [quills addQuadCurveToPoint:P(0.36, 0.34) controlPoint:P(0.70, 0.32)];
+        // Lower upturned quill
+        [quills addQuadCurveToPoint:P(0.68, 0.68) controlPoint:P(0.58, 0.52)];
+        [quills addQuadCurveToPoint:P(-0.08, 0.62) controlPoint:P(0.30, 0.78)];
+        // Inner cheek curve
+        [quills addQuadCurveToPoint:P(-0.34, 0.12) controlPoint:P(-0.42, 0.40)];
+
+        [strokeColor setStroke];
+        quills.lineWidth = 2.0;
+        [quills stroke];
+
+        // Signature Shadow crimson/gold brow stripe accent
+        UIBezierPath *stripe = [UIBezierPath bezierPath];
+        [stripe moveToPoint:P(-0.56, -0.34)];
+        [stripe addQuadCurveToPoint:P(0.34, -0.34) controlPoint:P(-0.04, -0.56)];
+        [stripe addQuadCurveToPoint:P(0.12, 0.14) controlPoint:P(0.34, -0.06)];
+        [accentColor setStroke];
+        stripe.lineWidth = 1.45;
+        [stripe stroke];
+    } else if (self.theme == MARATHON_THEME_SILVER) {
+        // Silver the Hedgehog: Minimalist 5-spike flared forehead quills + twin glowing cyan eyes (AppIcon bottom motif)
+        UIColor *glowColor  = [UIColor colorWithRed:0.22 green:0.90 blue:1.00 alpha:1.0];
+        UIColor *quillColor = [UIColor colorWithRed:0.94 green:0.99 blue:1.00 alpha:1.0];
+        UIColor *eyeColor   = [UIColor colorWithRed:0.24 green:0.92 blue:1.00 alpha:1.0];
+
+        CGContextSetShadowWithColor(ctx, CGSizeZero, self.highlighted ? 6.5 : 4.2, glowColor.CGColor);
+
+        UIBezierPath *crown = [UIBezierPath bezierPath];
+        // Left wide side quill -> left upper spike -> tall center spike -> right upper spike -> right wide side quill
+        [crown moveToPoint:P(-0.42, 0.24)];
+        [crown addQuadCurveToPoint:P(-0.96, -0.04) controlPoint:P(-0.76, 0.18)];
+        [crown addQuadCurveToPoint:P(-0.42, -0.18) controlPoint:P(-0.72, -0.22)];
+        [crown addQuadCurveToPoint:P(-0.60, -0.70) controlPoint:P(-0.58, -0.44)];
+        [crown addQuadCurveToPoint:P(-0.18, -0.32) controlPoint:P(-0.34, -0.52)];
+        [crown addLineToPoint:P(0.00, -0.94)];
+        [crown addLineToPoint:P(0.18, -0.32)];
+        [crown addQuadCurveToPoint:P(0.60, -0.70) controlPoint:P(0.34, -0.52)];
+        [crown addQuadCurveToPoint:P(0.42, -0.18) controlPoint:P(0.58, -0.44)];
+        [crown addQuadCurveToPoint:P(0.96, -0.04) controlPoint:P(0.72, -0.22)];
+        [crown addQuadCurveToPoint:P(0.42, 0.24) controlPoint:P(0.76, 0.18)];
+        // Sleek forehead brow arch connecting across center
+        [crown addQuadCurveToPoint:P(0.00, 0.42) controlPoint:P(0.22, 0.26)];
+        [crown addQuadCurveToPoint:P(-0.42, 0.24) controlPoint:P(-0.22, 0.26)];
+
+        [quillColor setStroke];
+        crown.lineWidth = 1.85;
+        [crown stroke];
+
+        // Twin glowing cyan psychokinetic eyes + nose dot (AppIcon bottom motif)
+        UIBezierPath *eyes = [UIBezierPath bezierPath];
+        [eyes moveToPoint:P(-0.44, 0.56)];
+        [eyes addQuadCurveToPoint:P(-0.14, 0.62) controlPoint:P(-0.30, 0.42)];
+        [eyes moveToPoint:P(0.44, 0.56)];
+        [eyes addQuadCurveToPoint:P(0.14, 0.62) controlPoint:P(0.30, 0.42)];
+        [eyeColor setStroke];
+        eyes.lineWidth = 1.7;
+        [eyes stroke];
+
+        UIBezierPath *dot = [UIBezierPath bezierPathWithArcCenter:P(0.0, 0.74) radius:MAX(1.2, u * 0.10) startAngle:0 endAngle:M_PI * 2.0 clockwise:YES];
+        [quillColor setFill];
+        [dot fill];
+    } else {
+        // Sonic the Hedgehog: Minimalist glowing cobalt/cyan 3 swept-back left-pointing quills (AppIcon left motif)
+        UIColor *glowColor   = [UIColor colorWithRed:0.12 green:0.56 blue:1.00 alpha:1.0];
+        UIColor *strokeColor = [UIColor colorWithRed:0.32 green:0.78 blue:1.00 alpha:1.0];
+        UIColor *coreColor   = [UIColor colorWithRed:0.90 green:0.97 blue:1.00 alpha:0.95];
+
+        CGContextSetShadowWithColor(ctx, CGSizeZero, self.highlighted ? 6.5 : 4.2, glowColor.CGColor);
+
+        UIBezierPath *quills = [UIBezierPath bezierPath];
+        // Upper forehead crest sweeping back-left into top Sonic quill
+        [quills moveToPoint:P(0.68, -0.58)];
+        [quills addQuadCurveToPoint:P(-0.18, -0.84) controlPoint:P(0.28, -0.88)];
+        [quills addQuadCurveToPoint:P(-0.92, -0.44) controlPoint:P(-0.62, -0.78)];
+        [quills addQuadCurveToPoint:P(-0.32, -0.26) controlPoint:P(-0.62, -0.32)];
+        // Middle swept-back Sonic quill
+        [quills addQuadCurveToPoint:P(-0.98, 0.08) controlPoint:P(-0.74, -0.18)];
+        [quills addQuadCurveToPoint:P(-0.24, 0.24) controlPoint:P(-0.62, 0.16)];
+        // Lower swept-back Sonic quill
+        [quills addQuadCurveToPoint:P(-0.64, 0.76) controlPoint:P(-0.56, 0.44)];
+        [quills addQuadCurveToPoint:P(0.18, 0.50) controlPoint:P(-0.20, 0.76)];
+
+        [strokeColor setStroke];
+        quills.lineWidth = 2.05;
+        [quills stroke];
+
+        // Speed-line ear/brow glint inside emblem
+        UIBezierPath *glint = [UIBezierPath bezierPath];
+        [glint moveToPoint:P(0.46, -0.34)];
+        [glint addQuadCurveToPoint:P(0.12, 0.16) controlPoint:P(0.54, -0.02)];
+        [glint addQuadCurveToPoint:P(0.56, 0.24) controlPoint:P(0.32, 0.26)];
+        [coreColor setStroke];
+        glint.lineWidth = 1.45;
+        [glint stroke];
+    }
+
+    CGContextRestoreGState(ctx);
+}
+
+@end
+
+@interface Sonic06GearMenuButton : UIView
+@property (nonatomic, strong) Sonic06GearRingView *gearRingView;
+@property (nonatomic, strong) Sonic06CharacterEmblemView *emblemView;
+@property (nonatomic, assign) int theme;
+@property (nonatomic, assign) BOOL drawerOpen;
+@property (nonatomic, assign) BOOL pressedState;
+- (void)applyTheme:(int)theme;
+- (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
+- (void)setPressedVisual:(BOOL)pressed;
+@end
+
+@implementation Sonic06GearMenuButton
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+
+        _gearRingView = [[Sonic06GearRingView alloc] initWithFrame:CGRectZero];
+        [self addSubview:_gearRingView];
+
+        _emblemView = [[Sonic06CharacterEmblemView alloc] initWithFrame:CGRectZero];
+        [self addSubview:_emblemView];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGAffineTransform prevRot = self.gearRingView.transform;
+    self.gearRingView.transform = CGAffineTransformIdentity;
+    self.gearRingView.frame = self.bounds;
+    self.gearRingView.transform = prevRot;
+    self.emblemView.frame = self.bounds;
+}
+
+- (void)applyTheme:(int)theme {
+    _theme = theme;
+    self.gearRingView.theme = theme;
+    self.emblemView.theme = theme;
+    [self.gearRingView setNeedsDisplay];
+    [self.emblemView setNeedsDisplay];
+}
+
+- (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated {
+    _drawerOpen = open;
+    self.gearRingView.drawerOpen = open;
+    self.emblemView.highlighted = open;
+    [self.gearRingView setNeedsDisplay];
+    [self.emblemView setNeedsDisplay];
+
+    CGAffineTransform targetGear = open ? CGAffineTransformMakeRotation(M_PI / 3.0) : CGAffineTransformIdentity;
+    CGAffineTransform targetEmblem = open ? CGAffineTransformMakeScale(1.07, 1.07) : CGAffineTransformIdentity;
+    if (animated) {
+        [UIView animateWithDuration:0.32
+                              delay:0.0
+             usingSpringWithDamping:0.72
+              initialSpringVelocity:0.65
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                         animations:^{
+            self.gearRingView.transform = targetGear;
+            self.emblemView.transform = targetEmblem;
+        } completion:nil];
+    } else {
+        self.gearRingView.transform = targetGear;
+        self.emblemView.transform = targetEmblem;
+    }
+}
+
+- (void)setPressedVisual:(BOOL)pressed {
+    if (_pressedState == pressed) return;
+    _pressedState = pressed;
+    self.gearRingView.pressedState = pressed;
+    [self.gearRingView setNeedsDisplay];
+    if (pressed) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.transform = CGAffineTransformMakeScale(0.90, 0.90);
+        [CATransaction commit];
+    } else {
+        [UIView animateWithDuration:0.10 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
+}
+
+@end
+
+// ============================================================================
+// Sonic '06 Quick-HUD Drawer Pill & Bar (Opacità / Aptica / Sfuma)
+// ============================================================================
+@interface Sonic06QuickBarPill : UIView
+@property (nonatomic, assign) NSInteger pillId;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, assign) BOOL activeHighlight;
+@property (nonatomic, assign) BOOL pressedState;
+@property (nonatomic, strong) UIColor *primaryColor;
+@property (nonatomic, strong) UIColor *secondaryColor;
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary;
+- (void)updateAppearance;
+@end
+
+@implementation Sonic06QuickBarPill
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.layer.borderWidth = 1.1;
+        self.layer.masksToBounds = YES;
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _titleLabel.textAlignment = NSTextAlignmentCenter;
+        _titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        _titleLabel.adjustsFontSizeToFitWidth = YES;
+        _titleLabel.minimumScaleFactor = 0.72;
+        _titleLabel.userInteractionEnabled = NO;
+        [self addSubview:_titleLabel];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.layer.cornerRadius = self.bounds.size.height * 0.48;
+    self.titleLabel.frame = CGRectInset(self.bounds, 6.0, 0.0);
+}
+
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary {
+    self.primaryColor = primary;
+    self.secondaryColor = secondary;
+    [self updateAppearance];
+}
+
+- (void)updateAppearance {
+    UIColor *pri = self.primaryColor ?: [UIColor colorWithRed:0.16 green:0.56 blue:1.0 alpha:1.0];
+    if (self.pressedState) {
+        self.backgroundColor = [pri colorWithAlphaComponent:0.46];
+        self.layer.borderColor = [pri colorWithAlphaComponent:0.95].CGColor;
+        self.titleLabel.textColor = [UIColor whiteColor];
+    } else if (self.activeHighlight) {
+        self.backgroundColor = [pri colorWithAlphaComponent:0.24];
+        self.layer.borderColor = [pri colorWithAlphaComponent:0.78].CGColor;
+        self.titleLabel.textColor = [UIColor colorWithWhite:0.98 alpha:1.0];
+    } else {
+        self.backgroundColor = [UIColor colorWithRed:0.12 green:0.14 blue:0.19 alpha:0.64];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+        self.titleLabel.textColor = [UIColor colorWithWhite:0.86 alpha:0.94];
+    }
+}
+
+- (void)setActiveHighlight:(BOOL)activeHighlight {
+    _activeHighlight = activeHighlight;
+    [self updateAppearance];
+}
+
+- (void)setPressedState:(BOOL)pressedState {
+    if (_pressedState == pressedState) return;
+    _pressedState = pressedState;
+    [self updateAppearance];
+}
+
+@end
+
+// ============================================================================
 // Direct Multi-Touch Tracking Slot
 // ============================================================================
 struct TrackedTouchSlot {
     __unsafe_unretained UITouch *touch;
     TouchRole role;
     __unsafe_unretained Sonic06PadButton *activeButton;
+    NSInteger quickPillId;
 };
 
 // ============================================================================
@@ -463,6 +953,7 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) CHHapticEngine *rumbleEngine;
 @property (nonatomic, assign) BOOL rumbleReady;
 
+@property (nonatomic, strong) UIView *controlsContainer;
 @property (nonatomic, strong) Sonic06StickView *leftStickView;
 @property (nonatomic, strong) Sonic06DPadView *dpadView;
 @property (nonatomic, strong) UIView *cameraGhostRing;
@@ -481,12 +972,28 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) NSArray<Sonic06PadButton *> *otherButtons;
 @property (nonatomic, strong) NSArray<Sonic06PadButton *> *allButtons;
 
+// Multifunction Clockwork Gear Button & Quick-HUD Drawer
+@property (nonatomic, strong) Sonic06GearMenuButton *gearButton;
+@property (nonatomic, strong) UIView *quickBarView;
+@property (nonatomic, strong) Sonic06QuickBarPill *pillOpacity;
+@property (nonatomic, strong) Sonic06QuickBarPill *pillHaptics;
+@property (nonatomic, strong) Sonic06QuickBarPill *pillAutoFade;
+@property (nonatomic, strong) NSArray<Sonic06QuickBarPill *> *quickPills;
+
+@property (nonatomic, assign) BOOL quickBarOpen;
+@property (nonatomic, assign) CGFloat preferredOpacity;
+@property (nonatomic, assign) BOOL hapticsEnabled;
+@property (nonatomic, assign) NSInteger autoFadeSeconds; // 0 = Off, 4 = 4s, 8 = 8s
+@property (nonatomic, assign) BOOL isIdleFaded;
+@property (nonatomic, strong) NSTimer *idleFadeTimer;
+
 @property (nonatomic, assign) CGPoint leftStickOrigin;
 @property (nonatomic, assign) CGPoint rightStickOrigin;
 @property (nonatomic, assign) CGRect leftStickZone;
 @property (nonatomic, assign) CGRect dpadHitZone;
 @property (nonatomic, assign) CGRect abxyClusterZone;
 @property (nonatomic, assign) CGRect rightCameraZone;
+@property (nonatomic, assign) CGRect gearHitZone;
 @property (nonatomic, assign) BOOL isCompactLayout;
 @property (nonatomic, assign) int activeTheme;
 
@@ -494,6 +1001,9 @@ struct TrackedTouchSlot {
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness;
 - (void)resetAllInputs;
 - (void)updateFPSOverlayAnchor;
+- (void)toggleQuickBarOpen:(BOOL)open animated:(BOOL)animated;
+- (void)wakeControlsAnimated:(BOOL)animated;
+- (void)scheduleIdleFadeTimer;
 @end
 
 @implementation MarathonTouchOverlayView
@@ -507,16 +1017,48 @@ struct TrackedTouchSlot {
         self.layer.allowsGroupOpacity = NO;
         _activeTheme = g_currentTheme.load(std::memory_order_relaxed);
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
-            _slots[i] = { nullptr, kRoleNone, nullptr };
+            _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
         }
 
+        [self loadSavedPreferences];
         [self setupHaptics];
         [self buildControls];
         [self applyTheme:_activeTheme animated:NO];
+        [self refreshQuickBarLabels];
         [self observePhysicalControllers];
-        self.alpha = 0.84;
+
+        // Keep root overlay alpha = 1.0 so hitTest: ALWAYS catches taps to wake faded controls!
+        self.alpha = 1.0;
+        self.controlsContainer.alpha = self.preferredOpacity;
+        [self scheduleIdleFadeTimer];
     }
     return self;
+}
+
+- (void)dealloc {
+    [_idleFadeTimer invalidate];
+    _idleFadeTimer = nil;
+}
+
+- (void)loadSavedPreferences {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kPrefOverlayOpacity] != nil) {
+        double savedOp = [ud doubleForKey:kPrefOverlayOpacity];
+        self.preferredOpacity = static_cast<CGFloat>(std::fmax(0.25, std::fmin(1.0, savedOp)));
+    } else {
+        self.preferredOpacity = 0.80;
+    }
+    if ([ud objectForKey:kPrefHapticsEnabled] != nil) {
+        self.hapticsEnabled = [ud boolForKey:kPrefHapticsEnabled];
+    } else {
+        self.hapticsEnabled = YES;
+    }
+    if ([ud objectForKey:kPrefAutoFadeSeconds] != nil) {
+        NSInteger sec = [ud integerForKey:kPrefAutoFadeSeconds];
+        self.autoFadeSeconds = (sec == 4 || sec == 8) ? sec : 0;
+    } else {
+        self.autoFadeSeconds = 4;
+    }
 }
 
 - (void)setupHaptics {
@@ -531,6 +1073,9 @@ struct TrackedTouchSlot {
     NSError *err = nil;
     self.rumbleEngine = [[CHHapticEngine alloc] initAndReturnError:&err];
     if (err || !self.rumbleEngine) return;
+
+    // CRITICAL: playsHapticsOnly = YES prevents any conflict with AVAudioSession / CoreAudio game audio!
+    self.rumbleEngine.playsHapticsOnly = YES;
 
     __weak typeof(self) weakSelf = self;
     self.rumbleEngine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
@@ -548,20 +1093,21 @@ struct TrackedTouchSlot {
 }
 
 - (void)triggerFastTapHaptic:(BOOL)isPrimaryFaceButton {
+    if (!self.hapticsEnabled) return;
     const uint64_t nowMs = TouchMonotonicNowMs();
     uint64_t last = g_lastTapHapticMs.load(std::memory_order_relaxed);
     if (nowMs - last < 28) return;
     if (!g_lastTapHapticMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
 
     if (isPrimaryFaceButton) {
-        [self.buttonTapHaptic impactOccurredWithIntensity:0.50];
+        [self.buttonTapHaptic impactOccurredWithIntensity:0.54];
     } else {
-        [self.lightTapHaptic impactOccurredWithIntensity:0.40];
+        [self.lightTapHaptic impactOccurredWithIntensity:0.42];
     }
 }
 
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness {
-    if (!self.rumbleEngine || !self.rumbleReady) return;
+    if (!self.hapticsEnabled || !self.rumbleEngine || !self.rumbleReady) return;
     CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:intensity];
     CHHapticEventParameter *pSharp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
     CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient parameters:@[pInt, pSharp] relativeTime:0];
@@ -582,16 +1128,31 @@ struct TrackedTouchSlot {
     btn.xboxDotColor = dotColor;
     btn.titleLabel.text = title;
     btn.titleLabel.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightHeavy];
-    [self addSubview:btn];
+    [self.controlsContainer addSubview:btn];
     return btn;
 }
 
+- (Sonic06QuickBarPill *)makeQuickPillWithId:(NSInteger)pillId {
+    Sonic06QuickBarPill *pill = [[Sonic06QuickBarPill alloc] initWithFrame:CGRectZero];
+    pill.pillId = pillId;
+    [self.quickBarView addSubview:pill];
+    return pill;
+}
+
 - (void)buildControls {
+    // Container for all opacity-managed & auto-fading virtual controller visuals
+    self.controlsContainer = [[UIView alloc] initWithFrame:self.bounds];
+    self.controlsContainer.userInteractionEnabled = NO;
+    self.controlsContainer.backgroundColor = [UIColor clearColor];
+    self.controlsContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.controlsContainer.layer.allowsGroupOpacity = NO;
+    [self addSubview:self.controlsContainer];
+
     self.leftStickView = [[Sonic06StickView alloc] initWithFrame:CGRectZero];
-    [self addSubview:self.leftStickView];
+    [self.controlsContainer addSubview:self.leftStickView];
 
     self.dpadView = [[Sonic06DPadView alloc] initWithFrame:CGRectZero];
-    [self addSubview:self.dpadView];
+    [self.controlsContainer addSubview:self.dpadView];
 
     self.cameraGhostRing = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 52, 52)];
     self.cameraGhostRing.userInteractionEnabled = NO;
@@ -599,7 +1160,7 @@ struct TrackedTouchSlot {
     self.cameraGhostRing.layer.borderWidth = 1.6;
     self.cameraGhostRing.backgroundColor = [UIColor clearColor];
     self.cameraGhostRing.alpha = 0.0;
-    [self addSubview:self.cameraGhostRing];
+    [self.controlsContainer addSubview:self.cameraGhostRing];
 
     self.btnA = [self makeButton:@"A" tag:kBtnA fontSize:18 pill:NO abxy:YES xboxDot:[UIColor colorWithRed:0.22 green:0.88 blue:0.38 alpha:0.95]];
     self.btnB = [self makeButton:@"B" tag:kBtnB fontSize:18 pill:NO abxy:YES xboxDot:[UIColor colorWithRed:0.98 green:0.26 blue:0.26 alpha:0.95]];
@@ -621,12 +1182,47 @@ struct TrackedTouchSlot {
         self.btnLB, self.btnLT, self.btnRB, self.btnRT,
         self.btnBack, self.btnStart
     ];
+
+    // Center Multifunction Clockwork Gear Button (fades cleanly with controls during cutscenes)
+    self.gearButton = [[Sonic06GearMenuButton alloc] initWithFrame:CGRectZero];
+    [self.controlsContainer addSubview:self.gearButton];
+
+    // Quick-HUD Drawer mounted directly on self (always crisp & legible even at 35% controller opacity!)
+    self.quickBarView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.quickBarView.userInteractionEnabled = NO;
+    self.quickBarView.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.10 alpha:0.88];
+    self.quickBarView.layer.borderWidth = 1.4;
+    self.quickBarView.layer.shadowRadius = 10.0;
+    self.quickBarView.layer.shadowOpacity = 0.45;
+    self.quickBarView.layer.shadowOffset = CGSizeZero;
+    self.quickBarView.alpha = 0.0;
+    self.quickBarView.hidden = YES;
+    [self addSubview:self.quickBarView];
+
+    self.pillOpacity  = [self makeQuickPillWithId:kQuickPillOpacity];
+    self.pillHaptics  = [self makeQuickPillWithId:kQuickPillHaptics];
+    self.pillAutoFade = [self makeQuickPillWithId:kQuickPillAutoFade];
+    self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade ];
 }
 
 - (void)applyTheme:(int)theme animated:(BOOL)animated {
     self.activeTheme = theme;
     UIColor *primary = nil, *secondary = nil, *fill = nil, *knobFill = nil, *label = nil, *pressedFill = nil;
     GetPaletteForTheme(theme, &primary, &secondary, &fill, &knobFill, &label, &pressedFill);
+
+    UIColor *barBg = nil;
+    switch (theme) {
+        case MARATHON_THEME_SHADOW:
+            barBg = [UIColor colorWithRed:0.07 green:0.03 blue:0.05 alpha:0.90];
+            break;
+        case MARATHON_THEME_SILVER:
+            barBg = [UIColor colorWithRed:0.05 green:0.14 blue:0.20 alpha:0.88];
+            break;
+        case MARATHON_THEME_SONIC:
+        default:
+            barBg = [UIColor colorWithRed:0.04 green:0.08 blue:0.18 alpha:0.90];
+            break;
+    }
 
     void (^applyBlock)(void) = ^{
         [self.leftStickView applyThemePrimary:primary secondary:secondary fill:fill knobFill:knobFill];
@@ -635,6 +1231,13 @@ struct TrackedTouchSlot {
         for (Sonic06PadButton *btn in self.allButtons) {
             [btn applyThemePrimary:primary secondary:secondary fill:fill pressedFill:pressedFill labelColor:label];
         }
+        [self.gearButton applyTheme:theme];
+        self.quickBarView.backgroundColor = barBg;
+        self.quickBarView.layer.borderColor = [primary colorWithAlphaComponent:0.86].CGColor;
+        self.quickBarView.layer.shadowColor = primary.CGColor;
+        for (Sonic06QuickBarPill *pill in self.quickPills) {
+            [pill applyThemePrimary:primary secondary:secondary];
+        }
     };
 
     if (animated) {
@@ -642,6 +1245,175 @@ struct TrackedTouchSlot {
     } else {
         applyBlock();
     }
+}
+
+- (void)refreshQuickBarLabels {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
+    self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
+    self.pillOpacity.activeHighlight = (pct >= 75);
+
+    self.pillHaptics.titleLabel.text = self.hapticsEnabled
+        ? (it ? @"Aptica Sì" : @"Haptics ON")
+        : (it ? @"Aptica No" : @"Haptics OFF");
+    self.pillHaptics.activeHighlight = self.hapticsEnabled;
+
+    if (self.autoFadeSeconds > 0) {
+        self.pillAutoFade.titleLabel.text = [NSString stringWithFormat:(it ? @"Sfuma %lds" : @"Fade %lds"), (long)self.autoFadeSeconds];
+        self.pillAutoFade.activeHighlight = YES;
+    } else {
+        self.pillAutoFade.titleLabel.text = it ? @"Sfuma Off" : @"Fade Off";
+        self.pillAutoFade.activeHighlight = NO;
+    }
+}
+
+- (void)applyControlsOpacityAnimated:(BOOL)animated {
+    CGFloat targetAlpha = self.isIdleFaded ? 0.0 : self.preferredOpacity;
+    if (targetAlpha >= 0.01) {
+        self.controlsContainer.hidden = NO;
+    }
+    NSTimeInterval dur = animated ? (targetAlpha < 0.01 ? 0.60 : 0.20) : 0.0;
+    [UIView animateWithDuration:dur
+                          delay:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        self.controlsContainer.alpha = targetAlpha;
+    } completion:^(BOOL finished) {
+        if (finished && self.isIdleFaded && self.controlsContainer.alpha < 0.01) {
+            // Hiding the faded container lets backboardd bypass UIKit compositing & enter Direct-to-Display scanout!
+            self.controlsContainer.hidden = YES;
+        }
+    }];
+}
+
+- (BOOL)hasAnyActiveTouch {
+    for (int i = 0; i < kMaxTrackedTouches; ++i) {
+        if (_slots[i].touch != nullptr) return YES;
+    }
+    return NO;
+}
+
+- (void)scheduleIdleFadeTimer {
+    [self.idleFadeTimer invalidate];
+    self.idleFadeTimer = nil;
+
+    if (self.autoFadeSeconds <= 0 || self.hidden || self.quickBarOpen || [self hasAnyActiveTouch]) {
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    self.idleFadeTimer = [NSTimer scheduledTimerWithTimeInterval:static_cast<NSTimeInterval>(self.autoFadeSeconds)
+                                                         repeats:NO
+                                                           block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.autoFadeSeconds <= 0 || strongSelf.hidden || strongSelf.quickBarOpen || [strongSelf hasAnyActiveTouch]) {
+            return;
+        }
+        strongSelf.isIdleFaded = YES;
+        [strongSelf applyControlsOpacityAnimated:YES];
+    }];
+}
+
+- (void)wakeControlsAnimated:(BOOL)animated {
+    if (self.hidden) return;
+    [self.idleFadeTimer invalidate];
+    self.idleFadeTimer = nil;
+
+    BOOL wasFaded = self.isIdleFaded || (self.controlsContainer.alpha < self.preferredOpacity - 0.03);
+    self.isIdleFaded = NO;
+    if (wasFaded) {
+        [self applyControlsOpacityAnimated:animated];
+    }
+    if (!self.quickBarOpen && ![self hasAnyActiveTouch]) {
+        [self scheduleIdleFadeTimer];
+    }
+}
+
+- (void)toggleQuickBarOpen:(BOOL)open animated:(BOOL)animated {
+    if (self.quickBarOpen == open) return;
+    self.quickBarOpen = open;
+    [self.gearButton setDrawerOpen:open animated:animated];
+
+    if (open) {
+        [self wakeControlsAnimated:YES];
+        [self.idleFadeTimer invalidate];
+        self.idleFadeTimer = nil;
+        [self refreshQuickBarLabels];
+        self.quickBarView.hidden = NO;
+        if (animated) {
+            self.quickBarView.alpha = 0.0;
+            self.quickBarView.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.88, 0.88),
+                CGAffineTransformMakeTranslation(0.0, 10.0)
+            );
+        }
+    }
+
+    void (^animBlock)(void) = ^{
+        self.quickBarView.alpha = open ? 1.0 : 0.0;
+        self.quickBarView.transform = open
+            ? CGAffineTransformIdentity
+            : CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.90, 0.90),
+                CGAffineTransformMakeTranslation(0.0, 8.0)
+            );
+    };
+    void (^doneBlock)(BOOL) = ^(BOOL finished) {
+        (void)finished;
+        if (!self.quickBarOpen) {
+            self.quickBarView.hidden = YES;
+            self.quickBarView.transform = CGAffineTransformIdentity;
+            [self scheduleIdleFadeTimer];
+        }
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:open ? 0.24 : 0.16
+                              delay:0.0
+             usingSpringWithDamping:open ? 0.78 : 1.0
+              initialSpringVelocity:open ? 0.55 : 0.0
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                         animations:animBlock
+                         completion:doneBlock];
+    } else {
+        animBlock();
+        doneBlock(YES);
+    }
+}
+
+- (void)handleQuickPillAction:(NSInteger)pillId {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (pillId == kQuickPillOpacity) {
+        // Cycle cleanly: 35% -> 58% -> 80% -> 100% -> 35%
+        if (self.preferredOpacity < 0.45)      self.preferredOpacity = 0.58;
+        else if (self.preferredOpacity < 0.70) self.preferredOpacity = 0.80;
+        else if (self.preferredOpacity < 0.92) self.preferredOpacity = 1.00;
+        else                                   self.preferredOpacity = 0.35;
+        [ud setDouble:self.preferredOpacity forKey:kPrefOverlayOpacity];
+        self.isIdleFaded = NO;
+        [self applyControlsOpacityAnimated:YES];
+        [self triggerFastTapHaptic:NO];
+    } else if (pillId == kQuickPillHaptics) {
+        self.hapticsEnabled = !self.hapticsEnabled;
+        [ud setBool:self.hapticsEnabled forKey:kPrefHapticsEnabled];
+        if (self.hapticsEnabled) {
+            [self.lightTapHaptic prepare];
+            [self.buttonTapHaptic prepare];
+            [self triggerFastTapHaptic:YES];
+        }
+    } else if (pillId == kQuickPillAutoFade) {
+        // Cycle cleanly: 4s -> 8s -> Off -> 4s
+        if (self.autoFadeSeconds == 4)      self.autoFadeSeconds = 8;
+        else if (self.autoFadeSeconds == 8) self.autoFadeSeconds = 0;
+        else                                self.autoFadeSeconds = 4;
+        [ud setInteger:self.autoFadeSeconds forKey:kPrefAutoFadeSeconds];
+        self.isIdleFaded = NO;
+        [self applyControlsOpacityAnimated:YES];
+        [self triggerFastTapHaptic:NO];
+    }
+    [self refreshQuickBarLabels];
 }
 
 - (void)safeAreaInsetsDidChange {
@@ -709,7 +1481,39 @@ struct TrackedTouchSlot {
     self.btnBack.frame  = CGRectMake(centerX - menuW - 12.0, topPad + 2.0, menuW, menuH);
     self.btnStart.frame = CGRectMake(centerX + 12.0,         topPad + 2.0, menuW, menuH);
 
-    // 6. Right-side camera swipe zone
+    // 6. Bottom-Center Multifunction Clockwork Gear Button & Expanding Quick-HUD Drawer
+    CGFloat gearSize = isCompact ? 46.0 : 54.0;
+    CGFloat gearX    = centerX - gearSize * 0.5;
+    CGFloat gearY    = h - bottomPad - gearSize - 2.0;
+    CGAffineTransform prevGearT = self.gearButton.transform;
+    self.gearButton.transform = CGAffineTransformIdentity;
+    self.gearButton.frame = CGRectMake(gearX, gearY, gearSize, gearSize);
+    self.gearButton.transform = prevGearT;
+    self.gearHitZone = CGRectInset(self.gearButton.frame, -12.0, -12.0);
+
+    // Quick-HUD Drawer positioned directly above the Gear Button (edgyios style, ready for future extra pills)
+    CGFloat qbH    = isCompact ? 40.0 : 44.0;
+    CGFloat qbPad  = 5.0;
+    CGFloat itemH  = qbH - qbPad * 2.0;
+    NSUInteger pillCount = MAX((NSUInteger)1, self.quickPills.count);
+    CGFloat desiredW = isCompact ? 310.0 : 356.0;
+    CGFloat qbW    = MIN(w - 28.0, desiredW);
+    CGFloat qbX    = centerX - qbW * 0.5;
+    CGFloat qbY    = gearY - qbH - 10.0;
+
+    CGAffineTransform prevQbT = self.quickBarView.transform;
+    self.quickBarView.transform = CGAffineTransformIdentity;
+    self.quickBarView.frame = CGRectMake(qbX, qbY, qbW, qbH);
+    self.quickBarView.layer.cornerRadius = qbH * 0.5;
+    self.quickBarView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.quickBarView.bounds cornerRadius:qbH * 0.5].CGPath;
+    CGFloat itemW = (qbW - qbPad * (pillCount + 1)) / static_cast<CGFloat>(pillCount);
+    for (NSUInteger i = 0; i < self.quickPills.count; ++i) {
+        Sonic06QuickBarPill *pill = self.quickPills[i];
+        pill.frame = CGRectMake(qbPad + i * (itemW + qbPad), qbPad, itemW, itemH);
+    }
+    self.quickBarView.transform = prevQbT;
+
+    // 7. Right-side camera swipe zone
     CGFloat camMinX = w * 0.54;
     CGFloat camMinY = topPad + shH + 10.0;
     self.rightCameraZone = CGRectMake(camMinX, camMinY, w - camMinX, h - camMinY);
@@ -721,7 +1525,7 @@ struct TrackedTouchSlot {
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat leftPad = MAX(safe.left, 18.0) + 6.0;
     CGFloat topPad  = MAX(safe.top, 12.0) + 6.0;
-    BOOL touchVisible = (!self.hidden && self.alpha >= 0.01);
+    BOOL touchVisible = !self.hidden;
     CGFloat anchorY = topPad;
     if (touchVisible && self.btnLB && CGRectGetHeight(self.btnLB.frame) > 1.0) {
         anchorY = CGRectGetMaxY(self.btnLB.frame) + 8.0;
@@ -736,6 +1540,17 @@ struct TrackedTouchSlot {
         CGRect hitRect = CGRectInset(btn.frame, -16.0, -16.0);
         if (CGRectContainsPoint(hitRect, pt)) {
             return btn;
+        }
+    }
+    return nil;
+}
+
+- (Sonic06QuickBarPill *)hitQuickPillAtPoint:(CGPoint)pt {
+    if (!self.quickBarOpen || self.quickBarView.hidden) return nil;
+    CGPoint localPt = [self convertPoint:pt toView:self.quickBarView];
+    for (Sonic06QuickBarPill *pill in self.quickPills) {
+        if (CGRectContainsPoint(CGRectInset(pill.frame, -3.0, -5.0), localPt)) {
+            return pill;
         }
     }
     return nil;
@@ -768,10 +1583,21 @@ struct TrackedTouchSlot {
     return best;
 }
 
-// Pass-through center touches outside controls/zones so ImGui menus remain tappable (while HID ignores mouse on touch!)
+// Pass-through center touches outside controls/zones so ImGui menus remain tappable,
+// while ALWAYS waking auto-faded controls on any touch anywhere on screen!
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
         return nil;
+    }
+    // Any tap anywhere on screen immediately wakes faded controls (useful during/after cutscenes!)
+    [self wakeControlsAnimated:YES];
+
+    // Quick-HUD Drawer & Center Clockwork Gear Button take top priority
+    if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), point)) {
+        return self;
+    }
+    if (CGRectContainsPoint(self.gearHitZone, point)) {
+        return self;
     }
     if ([self hitOtherButtonAtPoint:point] != nil ||
         [self hitABXYButtonAtPoint:point allowDiamondFallback:YES] != nil ||
@@ -779,6 +1605,10 @@ struct TrackedTouchSlot {
         CGRectContainsPoint(self.leftStickZone, point) ||
         CGRectContainsPoint(self.rightCameraZone, point)) {
         return self;
+    }
+    // Tapping outside controls closes the Quick-HUD Drawer cleanly without blocking ImGui
+    if (self.quickBarOpen) {
+        [self toggleQuickBarOpen:NO animated:YES];
     }
     return nil;
 }
@@ -901,6 +1731,7 @@ struct TrackedTouchSlot {
             _slots[i].touch = t;
             _slots[i].role = role;
             _slots[i].activeButton = btn;
+            _slots[i].quickPillId = 0;
             return i;
         }
     }
@@ -926,7 +1757,7 @@ struct TrackedTouchSlot {
         const BOOL missingFromEvent = (allTouches != nil && ![allTouches containsObject:tracked]);
         if (stalePhase || missingFromEvent) {
             TouchRole role = _slots[i].role;
-            _slots[i] = { nullptr, kRoleNone, nullptr };
+            _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
             if (role == kRoleLeftStick) {
                 g_lx.store(0, std::memory_order_release);
                 g_ly.store(0, std::memory_order_release);
@@ -940,6 +1771,12 @@ struct TrackedTouchSlot {
                 needButtonRecompute = YES;
             } else if (role == kRoleABXY || role == kRoleButton) {
                 needButtonRecompute = YES;
+            } else if (role == kRoleGearMenu) {
+                [self.gearButton setPressedVisual:NO];
+            } else if (role == kRoleQuickBar) {
+                for (Sonic06QuickBarPill *pill in self.quickPills) {
+                    pill.pressedState = NO;
+                }
             }
         }
     }
@@ -947,12 +1784,35 @@ struct TrackedTouchSlot {
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self wakeControlsAnimated:YES];
     BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
     int pendingHaptic = 0; // 0=none, 1=light, 2=primary ABXY
 
     for (UITouch *t in touches) {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
+
+        // 0a. Quick-HUD Drawer pills (when open)
+        if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), pt)) {
+            Sonic06QuickBarPill *pill = [self hitQuickPillAtPoint:pt];
+            int slot = [self allocSlotForTouch:t role:kRoleQuickBar button:nil];
+            if (slot >= 0 && pill) {
+                _slots[slot].quickPillId = pill.pillId;
+                pill.pressedState = YES;
+                [self handleQuickPillAction:pill.pillId];
+            }
+            continue;
+        }
+
+        // 0b. Center Multifunction Clockwork Gear Button
+        if (CGRectContainsPoint(self.gearHitZone, pt)) {
+            if ([self allocSlotForTouch:t role:kRoleGearMenu button:nil] >= 0) {
+                [self.gearButton setPressedVisual:YES];
+                [self toggleQuickBarOpen:!self.quickBarOpen animated:YES];
+                if (pendingHaptic == 0) pendingHaptic = 1;
+            }
+            continue;
+        }
 
         // 1. Check shoulders / triggers / BACK / START (expanded +16pt hit rect)
         Sonic06PadButton *otherBtn = [self hitOtherButtonAtPoint:pt];
@@ -986,7 +1846,7 @@ struct TrackedTouchSlot {
             continue;
         }
 
-        // 4. Check Left Analog Stick zone (instant directional response!)
+        // 4. Check Left Analog Stick zone (instant directional response + subtle haptic detent!)
         if (![self hasActiveRole:kRoleLeftStick] && CGRectContainsPoint(self.leftStickZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleLeftStick button:nil] >= 0) {
                 CGPoint center = self.leftStickView.center;
@@ -1004,6 +1864,7 @@ struct TrackedTouchSlot {
                     );
                 }
                 [self updateLeftStickForPoint:pt];
+                if (pendingHaptic == 0) pendingHaptic = 1;
             }
             continue;
         }
@@ -1092,7 +1953,8 @@ struct TrackedTouchSlot {
         if (idx < 0) continue;
 
         TouchRole role = _slots[idx].role;
-        _slots[idx] = { nullptr, kRoleNone, nullptr };
+        NSInteger pillId = _slots[idx].quickPillId;
+        _slots[idx] = { nullptr, kRoleNone, nullptr, 0 };
 
         switch (role) {
             case kRoleLeftStick: {
@@ -1123,6 +1985,18 @@ struct TrackedTouchSlot {
                 needButtonRecompute = YES;
                 break;
 
+            case kRoleGearMenu:
+                [self.gearButton setPressedVisual:NO];
+                break;
+
+            case kRoleQuickBar:
+                for (Sonic06QuickBarPill *pill in self.quickPills) {
+                    if (pill.pillId == pillId || pill.pressedState) {
+                        pill.pressedState = NO;
+                    }
+                }
+                break;
+
             default:
                 break;
         }
@@ -1130,6 +2004,9 @@ struct TrackedTouchSlot {
 
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
+    }
+    if (![self hasAnyActiveTouch]) {
+        [self scheduleIdleFadeTimer];
     }
 }
 
@@ -1139,7 +2016,7 @@ struct TrackedTouchSlot {
 
 - (void)resetAllInputs {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
-        _slots[i] = { nullptr, kRoleNone, nullptr };
+        _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
     }
     g_buttons.store(0, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
@@ -1155,6 +2032,11 @@ struct TrackedTouchSlot {
     for (Sonic06PadButton *btn in self.allButtons) {
         [btn setPressedVisual:NO];
     }
+    [self.gearButton setPressedVisual:NO];
+    for (Sonic06QuickBarPill *pill in self.quickPills) {
+        pill.pressedState = NO;
+    }
+    [self scheduleIdleFadeTimer];
 }
 
 - (void)observePhysicalControllers {
@@ -1165,9 +2047,13 @@ struct TrackedTouchSlot {
                 usingBlock:^(__unused NSNotification *note) {
         BOOL hasPhysical = ([GCController controllers].count > 0);
         g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
-        if (hasPhysical) [self resetAllInputs];
+        if (hasPhysical) {
+            [self toggleQuickBarOpen:NO animated:NO];
+            [self resetAllInputs];
+        }
         self.hidden = hasPhysical;
         [self updateFPSOverlayAnchor];
+        if (!hasPhysical) [self wakeControlsAnimated:YES];
     }];
     [nc addObserverForName:GCControllerDidDisconnectNotification
                     object:nil
@@ -1177,6 +2063,7 @@ struct TrackedTouchSlot {
         g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         self.hidden = hasPhysical;
         [self updateFPSOverlayAnchor];
+        if (!hasPhysical) [self wakeControlsAnimated:YES];
     }];
 }
 
@@ -1282,9 +2169,15 @@ void MarathonIOS_SetVirtualControllerVisible(bool visible) {
         const BOOL hasPhysical = ([GCController controllers].count > 0);
         g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (g_overlayView) {
-            if (!visible) [g_overlayView resetAllInputs];
+            if (!visible) {
+                [g_overlayView toggleQuickBarOpen:NO animated:NO];
+                [g_overlayView resetAllInputs];
+            }
             g_overlayView.hidden = !visible || hasPhysical;
             [g_overlayView updateFPSOverlayAnchor];
+            if (visible && !hasPhysical) {
+                [g_overlayView wakeControlsAnimated:YES];
+            }
         }
     });
 }

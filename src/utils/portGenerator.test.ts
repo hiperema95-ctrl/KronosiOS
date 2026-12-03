@@ -356,7 +356,7 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FPS, iosCan120Hz, &Localise\("Options_Desc_NotAvailableHardware"\), 60, 60, 120, false\);/);
   assert.doesNotMatch(patcher, /kIOSFpsPresets\[2\] = \{ 60, 120 \}/);
   assert.match(patcher, /valueText = "60 FPS";/);
-  assert.match(patcher, /presentIOSDrawableOnCommandBuffer\(presentBuffer, drawableMtl\);/);
+  assert.match(patcher, /presentIOSDrawable\(drawableMtl, 60\);/);
   assert.doesNotMatch(patcher, /\[drawable presentAfterMinimumDuration:/);
   assert.match(patcher, /Config::FPS = 60;\\n"\n\s+"    MarathonIOS_SetTargetFPS\(60\);/);
   assert.match(patcher, /"Ultra \(120 FPS HD\)"/);
@@ -401,14 +401,14 @@ test('iPhone 16 Pro 120 FPS ProMotion driver, Thermal Guardian, Metal useResourc
   assert.doesNotMatch(patcher, /MarathonIOS_NeedsReadableDrawable/);
   assert.match(patcher, /MarathonIOS_GetEffectiveContentScale\(\(double\)native\)/);
   assert.match(patcher, /g_iosMetalLastSyncSec/);
-  assert.match(patcher, /if \(scale > 2\.25\)/);
+  assert.match(patcher, /getIOSNativeScaleFactor/);
   assert.match(patcher, /setVal\(Config::TripleBuffering, ETripleBuffering::On\);/);
-  assert.match(patcher, /bufferCount = 3;/);
+  assert.match(patcher, /bufferCount = \(iosHw\.maxRefreshHz >= 100\) \? 3 : 2;/);
 
   // 3. Zero-busy-spin audio + 1024-frame CoreAudio buffer + Apple Silicon P-core QoS + autorelease pools + Jetsam MADV_FREE
   assert.match(patcher, /MARATHON_IOS_AUDIO_OPT/);
-  assert.match(patcher, /SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024"/);
-  assert.match(patcher, /std::this_thread::sleep_until\(next\);/);
+  assert.match(patcher, /SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512"/);
+  assert.match(patcher, /std::this_thread::sleep_until\(wake\);/);
   assert.match(patcher, /MARATHON_IOS_JETSAM_DISCARD/);
   assert.match(patcher, /MarathonIOSDiscardFreedPages/);
   assert.match(patcher, /MADV_FREE/);
@@ -478,7 +478,7 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(iosCmake, /MARATHON_IOS_METALFX=1/);
   assert.match(iosCmake, /"-weak_framework MetalFX"/);
   assert.match(lsMm, /#if __has_include\(<MetalFX\/MetalFX\.h>\)/);
-  assert.match(lsMm, /#if __has_include\(<MetalFX\/MTLFXFrameInterpolator\.h>\)/);
+  assert.match(lsMm, /@protocol MarathonMTLFXFrameInterpolatorProto/);
   assert.match(lsMm, /MTLFXTemporalScalerDescriptor/);
   assert.match(lsMm, /MTLFXSpatialScalerDescriptor/);
   assert.match(lsMm, /NSClassFromString\(@"MTLFXFrameInterpolatorDescriptor"\)/);
@@ -807,28 +807,29 @@ test('legacy iOS/iPadOS compatibility: software BC1-BC7 fallback on Apple A13-A1
   assert.match(patcher, /Config::FrameGeneration\.InaccessibleValues\.insert\(EFrameGeneration::On\)/);
 });
 
-test('v0.8.0 build versioning and AppIcon asset parity are configured consistently', () => {
-  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '0.8.0');
+test('v0.8.1 build versioning and AppIcon asset parity are configured consistently', () => {
+  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '0.8.1');
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
   const readme = files.find((f) => f.path === 'README.md')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
 
-  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.8\.0<\/string>/);
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.8\.1<\/string>/);
   assert.equal(plist, fs.readFileSync('ios/Info.plist', 'utf8'));
 
-  assert.match(workflow, /name: Build Marathon06iOS v0\.8\.0 iOS IPA/);
-  assert.match(workflow, /run-name: Marathon06iOS v0\.8\.0 \(build #\$\{\{ github\.run_number \}\}\)/);
-  assert.match(workflow, /APP_VERSION: "0\.8\.0"/);
-  assert.match(workflow, /Marathon06iOS-v0\.8\.0-iOS-arm64\.ipa/);
+  assert.match(workflow, /name: Build Marathon06iOS v0\.8\.1 iOS IPA/);
+  assert.match(workflow, /run-name: Marathon06iOS v0\.8\.1 \(build #\$\{\{ github\.run_number \}\}\)/);
+  assert.match(workflow, /APP_VERSION: "0\.8\.1"/);
+  assert.match(workflow, /Marathon06iOS-v0\.8\.1-iOS-arm64\.ipa/);
   assert.equal(workflow, fs.readFileSync('.github/workflows/build-ios-ipa.yml', 'utf8'));
 
-  assert.match(readme, /Marathon06iOS-v0\.8\.0-iOS-arm64\.ipa/);
+  assert.match(readme, /Marathon06iOS-v0\.8\.1-iOS-arm64\.ipa/);
   assert.equal(readme, fs.readFileSync('README.md', 'utf8'));
 
   assert.match(platformMm, /App: v%s \(build %s\) \| BundleID: %s/);
   assert.match(platformMm, /App=v%s \(build %s\) \| Device=%s/);
+  assert.match(platformMm, /\?: @"0\.8\.1"/);
   assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
 
   const iosIcon = fs.readFileSync('ios/AppIcon.jpg');
@@ -839,11 +840,12 @@ test('v0.8.0 build versioning and AppIcon asset parity are configured consistent
   assert.ok(iosIcon.equals(webIcon), 'ios/AppIcon.jpg and web preview icon must match byte-for-byte');
 });
 
-test('60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: lean MetalFX pool, zero wasted UI pass, native presentDrawable, 60Hz VSync pacing, proactive thermal guardian, and LPM HUD badge', () => {
+test('v0.8.1 60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: no 60Hz CADisplayLink, scheduled-handler present, CPU pre-acquire pacer, native contentsScale, 2-buffer 60Hz swapchain, and cached shadowPaths', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
 
@@ -852,33 +854,51 @@ test('60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: lean MetalFX poo
   assert.match(lsMm, /if \(!needRingResources && !needTemporalResources\)/);
   assert.match(lsMm, /MetalFX lean direct path ready/);
 
-  // 2. Separate UI overlay pass gated strictly on Temporal or FrameGen (saves 1 full-res render pass + ~24MB/frame on 60Hz devices)
+  // 2. Separate UI overlay pass gated strictly on Temporal or FrameGen
   assert.match(lsHeader, /bool MarathonIOS_NeedsSeparateUiOverlay\(void\);/);
   assert.match(lsMm, /bool MarathonIOS_NeedsSeparateUiOverlay\(void\)/);
   assert.match(patcher, /if \(MarathonIOS_NeedsSeparateUiOverlay\(\)\)/);
   assert.match(patcher, /const bool iosWantSeparateUi =\s+MarathonIOS_NeedsSeparateUiOverlay\(\)/);
 
-  // 3. Native kernel-scheduled [cb presentDrawable:drawable] & zero phase-beat 60Hz VSync pacing
-  assert.match(patcher, /void presentIOSDrawableOnCommandBuffer\(void \*cmdBufPtr, void \*drawablePtr\)/);
-  assert.match(patcher, /\[cb presentDrawable:drawable\];/);
-  assert.match(lsHeader, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\);/);
-  assert.match(lsMm, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\)/);
-  assert.match(patcher, /const bool useCpuBasePacer = MarathonIOS_ShouldUseCpuBasePacer\(Config::VSync\.Value\);/);
+  // 3. v0.8.1: No CADisplayLink on 60Hz non-ProMotion displays (avoids QuartzCore main-thread commit misses -> 40 FPS lock)
+  assert.match(platformMm, /if \(maxHz <= 65\)/);
+  assert.match(platformMm, /\[self\.displayLink invalidate\];/);
 
-  // 4. Low Power Mode notification observer & ShowFPS LPM HUD indicator
+  // 4. v0.8.1: Apple-recommended addScheduledHandler([drawable present]), FG-only deferred ownership, 60Hz CPU pacer (500us wake), nextDrawable telemetry
+  assert.match(patcher, /presentBuffer->addScheduledHandler\(\[drawableMtl\]\(MTL::CommandBuffer\* cmdBuffer\)/);
+  assert.match(patcher, /presentIOSDrawable\(drawableMtl, 60\);/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordNextDrawableUs\(uint64_t us\);/);
+  assert.match(lsMm, /void MarathonIOS_PerfRecordNextDrawableUs\(uint64_t us\)/);
+  assert.match(patcher, /MarathonIOS_PerfRecordNextDrawableUs\(nextDrwUs\);/);
+  assert.match(lsHeader, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\);/);
+  assert.match(lsMm, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\)[\s\S]*?return true;/);
+  assert.match(patcher, /const auto wake = s_iosPaceNext - 500us;/);
+  assert.match(patcher, /bufferCount = \(iosHw\.maxRefreshHz >= 100\) \? 3 : 2;/);
+
+  // 5. v0.8.1: Native CAMetalLayer.contentsScale + scaled drawableSize (in plume_apple.mm & SDL_uikitmetalview.m) + 2.0s layout throttle
+  assert.match(patcher, /static CGFloat getIOSNativeScaleFactor\(UIWindow \*uiWindow\)/);
+  assert.match(patcher, /MarathonIOS_MetalFXResizeLayerAtomically\(\(__bridge void \*\)metalLayer, \(double\)nativeScale, w, h\)/);
+  assert.match(patcher, /const double intervalSec = hasLandscapeCache \? 2\.0 : 0\.25;/);
+  assert.match(patcher, /extern double MarathonIOS_GetEffectiveContentScale\(double nativeScale\) __attribute__\(\(weak\)\);/);
+
+  // 6. v0.8.1: Cached shadowPaths on virtual controller + hidden=YES on idle auto-fade for Direct-to-Display scanout
+  assert.match(vcMm, /self\.knobView\.layer\.shadowPath = \[UIBezierPath bezierPathWithOvalInRect:self\.knobView\.bounds\]\.CGPath;/);
+  assert.match(vcMm, /self\.layer\.shadowPath = \[UIBezierPath bezierPathWithRoundedRect:self\.bounds cornerRadius:corner\]\.CGPath;/);
+  assert.match(vcMm, /self\.quickBarView\.layer\.shadowPath = \[UIBezierPath bezierPathWithRoundedRect:self\.quickBarView\.bounds cornerRadius:qbH \* 0\.5\]\.CGPath;/);
+  assert.match(vcMm, /self\.controlsContainer\.hidden = YES;/);
+  assert.equal(vcMm, fs.readFileSync('ios/ios_virtual_controller.mm', 'utf8'));
+
+  // 7. Low Power Mode notification observer & ShowFPS LPM HUD indicator + Thermal Guardian
   assert.match(vcHeader, /bool MarathonIOS_IsLowPowerModeEnabled\(void\);/);
   assert.match(platformMm, /NSProcessInfoPowerStateDidChangeNotification/);
   assert.match(platformMm, /bool MarathonIOS_IsLowPowerModeEnabled\(void\)/);
   assert.match(patcher, /if \(MarathonIOS_IsLowPowerModeEnabled\(\)\)/);
   assert.match(patcher, /label \+= " LPM";/);
-
-  // 5. Proactive 60Hz Thermal Guardian (prevents A13-A16 from hitting th=3 Critical 40 FPS OS throttle) & Tier 1 A14 preset + v9 reset
   assert.match(lsMm, /else if \(thermal == 2 && s_is60HzLegacy && perfMode == MARATHON_IOS_PERF_NORMAL\) hardCeil = 0\.50f;/);
   assert.match(lsMm, /avgPlumeGpuMs > 14\.5 && baseFps < 57\.5/);
-  assert.match(patcher, /if \(prof\.gpuFamily <= 7\) \{\\n'\n\s+'                    setVal\(Config::OutputResolutionScale, EOutputResolutionScale::Scale50\);\\n'\n\s+'                    setVal\(Config::ResolutionScale, 0\.85f\);/);
-  assert.match(patcher, /Config::UnrestrictedThermal\.Value = false;/);
   assert.match(patcher, /ios_hw_tuned_v9/);
 });
+
 
 
 

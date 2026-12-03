@@ -617,7 +617,7 @@ static std::atomic<bool> g_fgRuntimeActive{false};
 // 0=NATIVE, 1=MFX-S, 2=MFX-T, 3=MFX-T+FG (Apple), 4=MFX-S+FG (Apple), 5=MFX-T+FG2x, 6=MFX-S+FG2x, 7=FG2x
 static std::atomic<int> g_activeBackendCode{0};
 
-static std::atomic<double> g_lastVsyncPeriodSec{1.0 / 120.0};
+static std::atomic<double> g_lastVsyncPeriodSec{0.0};
 static std::atomic<uint32_t> g_consecutive60HzTicks{0};
 static std::atomic<bool> g_displaySustained60Hz{false};
 
@@ -1471,7 +1471,7 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
         }
         char buf[192];
         std::snprintf(buf, sizeof(buf),
-                      "MetalFX lean late-acquire path ready: internal=%ux%u -> output=%ux%u (0MB ring pool, Spatial=CAS, FG=Off)",
+                      "MetalFX lean direct path ready: internal=%ux%u -> output=%ux%u (0MB ring pool, Spatial=CAS, FG=Off)",
                       inW, inH, outW, outH);
         MarathonIOS_LogLine("METAL_INFO", buf);
         MarathonIOS_PerfLogEvent("METALFX", buf);
@@ -2032,27 +2032,20 @@ bool MarathonIOS_NeedsSeparateUiOverlay(void) {
 }
 
 bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled) {
-    // Always pace CPU strictly at 60 FPS when VSync is off OR when FrameGen is active!
-    if (!vsyncEnabled || MarathonIOS_GetFrameGenBaseFPS() > 0) {
-        return true;
-    }
-    static int s_cachedMaxHz = 0;
-    if (s_cachedMaxHz == 0) {
-        MarathonIOSHardwareProfile hp{};
-        MarathonIOS_GetHardwareProfile(&hp);
-        s_cachedMaxHz = (hp.maxRefreshHz > 0) ? hp.maxRefreshHz : 60;
-    }
-    // On 120Hz ProMotion displays, ALWAYS pace guest simulation at 60Hz (prevents 2x fast-forward!).
-    // On native 60Hz displays with VSync ON & FG=Off, hardware 60Hz VSync already paces cleanly with zero phase beat!
-    return s_cachedMaxHz > 65;
+    (void)vsyncEnabled;
+    // Always pace guest simulation cleanly at 60 FPS BEFORE CheckSwapChain() on BOTH 60Hz and 120Hz displays!
+    // Sleeping before nextDrawable() keeps ZERO drawables checked out during the ~11-13ms idle budget,
+    // preventing CAImageQueue triple-buffer saturation & 40 FPS VBlank stalling on 60Hz OLED devices.
+    return true;
 }
 
 bool MarathonIOS_MetalFXOwnsPresentation(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
-    const bool fgActive = (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
-                          !g_fgAutoPaused.load(std::memory_order_acquire);
-    const bool mfxActive = (g_upscaleMode.load(std::memory_order_acquire) != MARATHON_IOS_MFX_OFF);
-    return fgActive || mfxActive;
+    // Single-owner deferred presentation is ONLY used when 2x Frame Generation is actively running
+    // (so RunMetalFXPacerThread exclusively owns the 3-drawable pool). When FG=Off (all 60Hz devices
+    // including Spatial CAS), use clean PlumeDirect + Apple-recommended addScheduledHandler([drawable present])!
+    return (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
+           !g_fgAutoPaused.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_IsFrameGenSupported(void) {
@@ -2208,6 +2201,13 @@ void MarathonIOS_PerfRecordWaitFenceMs(double waitMs) {
     }
 }
 
+void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us) {
+    g_perf.pacerNextDrwSumUs.fetch_add(us, std::memory_order_relaxed);
+    g_perf.pacerNextDrwCount.fetch_add(1, std::memory_order_relaxed);
+    uint64_t curMax = g_perf.pacerNextDrwMaxUs.load(std::memory_order_relaxed);
+    while (us > curMax && !g_perf.pacerNextDrwMaxUs.compare_exchange_weak(curMax, us, std::memory_order_relaxed)) {}
+}
+
 void MarathonIOS_PerfLogTick1Hz(void) {
     const double now = MonotonicNowSec();
     const double prev = g_perf.lastTickSec.exchange(now, std::memory_order_relaxed);
@@ -2248,7 +2248,13 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     const double baseFps = static_cast<double>(baseF) / dt;
     const double outFps = static_cast<double>(plumeP + pacerP) / dt;
     const double vsyncPeriod = g_lastVsyncPeriodSec.load(std::memory_order_relaxed);
-    const double vsyncHz = (vsyncPeriod > 0.001) ? (1.0 / vsyncPeriod) : 0.0;
+    static int s_perfMaxHz = 0;
+    if (s_perfMaxHz == 0) {
+        MarathonIOSHardwareProfile hp{};
+        MarathonIOS_GetHardwareProfile(&hp);
+        s_perfMaxHz = (hp.maxRefreshHz > 0) ? hp.maxRefreshHz : 60;
+    }
+    const double vsyncHz = (vsyncPeriod > 0.001) ? (1.0 / vsyncPeriod) : static_cast<double>(s_perfMaxHz);
     const int lpm = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? 1 : 0;
 
     const double avgFrameMs = (baseF > 0) ? (static_cast<double>(frSum) / (baseF * 1000.0)) : 0.0;

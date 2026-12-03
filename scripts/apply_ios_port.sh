@@ -2750,13 +2750,23 @@ RenderDeviceVendor getRenderDeviceVendor(uint64_t) {
     return RenderDeviceVendor::APPLE;
 }
 
-static CGFloat getIOSScaleFactor(UIWindow *uiWindow) {
+static CGFloat getIOSNativeScaleFactor(UIWindow *uiWindow) {
 #ifdef PLUME_APPLE_RETINA_ENABLED
     UIScreen *screen = uiWindow ? uiWindow.screen : nil;
     if (!screen) screen = [UIScreen mainScreen];
-    // Dynamic OutputResolutionScale (0.75..1.00 of native Retina scale) controls swapchain pixel budget
-    // cleanly for A18 Pro thermal headroom (e.g. 0.75 * 3.0 = 2.25x -> ~1966x904 vs 2622x1206).
     CGFloat native = screen ? screen.nativeScale : 1.0;
+    return (native > 0.0) ? native : 1.0;
+#else
+    (void)uiWindow;
+    return 1.0;
+#endif
+}
+
+static CGFloat getIOSScaleFactor(UIWindow *uiWindow) {
+#ifdef PLUME_APPLE_RETINA_ENABLED
+    // Dynamic OutputResolutionScale (0.45..1.00 of native Retina scale) controls swapchain pixel budget
+    // cleanly while CAMetalLayer.contentsScale stays strictly at screen.nativeScale (Apple best practice!).
+    CGFloat native = getIOSNativeScaleFactor(uiWindow);
     return (CGFloat)MarathonIOS_GetEffectiveContentScale((double)native);
 #else
     (void)uiWindow;
@@ -2823,11 +2833,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     }
 
     CGRect bounds = metalView ? metalView.bounds : metalLayer.bounds;
-    CGFloat scale = getIOSScaleFactor(win);
-    if (scale <= 0.0) scale = 1.0;
-    // Apple Silicon 120 FPS swapchain tuning: triple buffering (3 drawables) + ALWAYS framebufferOnly = YES + opaque = YES!
-    // Native MetalFX reads Plume's private intermediary backbuffer & writes to drawable via render pass -> keeps full A18 Pro AFBC compression!
-    if (metalLayer.maximumDrawableCount != 3) {
+    UIScreen *scr = (win && win.screen) ? win.screen : [UIScreen mainScreen];
+    const NSInteger maxHz = scr ? [scr maximumFramesPerSecond] : 60;
+    CGFloat nativeScale = getIOSNativeScaleFactor(win);
+    CGFloat drawScale = getIOSScaleFactor(win);
+    if (drawScale <= 0.0) drawScale = 1.0;
+    // Keep triple buffering (3 drawables) on 120Hz ProMotion; leave 60Hz displays at system default.
+    // ALWAYS keep framebufferOnly = YES + opaque = YES for full Apple Silicon AFBC compression & Direct-to-Display scanout!
+    if (maxHz >= 100 && metalLayer.maximumDrawableCount != 3) {
         metalLayer.maximumDrawableCount = 3;
     }
     if (!metalLayer.framebufferOnly) {
@@ -2837,18 +2850,19 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         metalLayer.opaque = YES;
     }
 
-    uint32_t w = (uint32_t)std::lround(bounds.size.width * scale);
-    uint32_t h = (uint32_t)std::lround(bounds.size.height * scale);
+    uint32_t w = (uint32_t)std::lround(bounds.size.width * drawScale);
+    uint32_t h = (uint32_t)std::lround(bounds.size.height * drawScale);
     if (w > 0 && h > 0) {
         CGSize expected = CGSizeMake((CGFloat)w, (CGFloat)h);
-        const bool scaleChanged = (std::fabs((double)metalLayer.contentsScale - (double)scale) > 0.001);
+        const bool scaleChanged = (std::fabs((double)metalLayer.contentsScale - (double)nativeScale) > 0.001);
         const bool sizeChanged = !CGSizeEqualToSize(metalLayer.drawableSize, expected);
         if (scaleChanged || sizeChanged) {
-            const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)scale, w, h);
+            // Keep CAMetalLayer.contentsScale strictly at nativeScale while scaling ONLY drawableSize!
+            const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)nativeScale, w, h);
             if (sizeChanged) {
-                char msg[176];
-                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt scale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
-                              w, h, bounds.size.width, bounds.size.height, (double)scale,
+                char msg[192];
+                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
+                              w, h, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
                               (double)MarathonIOS_GetOutputResolutionScale(),
                               (unsigned long)metalLayer.maximumDrawableCount,
                               bridged ? 1 : 0);
@@ -2872,14 +2886,17 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
     if ([NSThread isMainThread]) {
         syncIOSMetalViewOnMainThread(metalLayer);
     } else {
-        // Once cached, throttle main-thread UIKit layout sync to 4 Hz (250ms), OR immediately when OutputResolutionScale changes!
-        const bool hasCache = (g_iosMetalCachedW.load(std::memory_order_relaxed) > 0 &&
-                               g_iosMetalCachedH.load(std::memory_order_relaxed) > 0);
+        // Once cached and landscape, throttle main-thread UIKit layout sync to 0.5 Hz (2.0s) to avoid
+        // waking the UIKit main RunLoop mid-frame; still reacts immediately on OutputResolutionScale change!
+        const uint32_t cw = g_iosMetalCachedW.load(std::memory_order_relaxed);
+        const uint32_t ch = g_iosMetalCachedH.load(std::memory_order_relaxed);
+        const bool hasLandscapeCache = (cw > 0 && ch > 0 && cw >= ch);
         const float curOutScale = MarathonIOS_GetOutputResolutionScale();
         const bool scaleChanged = (std::fabs(curOutScale - g_iosLastSyncedOutScale.load(std::memory_order_acquire)) > 0.005f);
         const double nowSec = CFAbsoluteTimeGetCurrent();
         const double lastSec = g_iosMetalLastSyncSec.load(std::memory_order_relaxed);
-        if (!hasCache || scaleChanged || (nowSec - lastSec) >= 0.25) {
+        const double intervalSec = hasLandscapeCache ? 2.0 : 0.25;
+        if (cw == 0 || ch == 0 || scaleChanged || (nowSec - lastSec) >= intervalSec) {
             bool expected = false;
             if (g_iosMetalSyncPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                 g_iosMetalLastSyncSec.store(nowSec, std::memory_order_relaxed);
@@ -2894,14 +2911,14 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
     uint32_t w = g_iosMetalCachedW.load(std::memory_order_acquire);
     uint32_t h = g_iosMetalCachedH.load(std::memory_order_acquire);
     if (w == 0 || h == 0) {
-        CGRect b = metalLayer.bounds;
-        CGFloat sc = metalLayer.contentsScale > 0.0 ? metalLayer.contentsScale : 1.0;
-        w = (uint32_t)std::lround(b.size.width * sc);
-        h = (uint32_t)std::lround(b.size.height * sc);
+        CGSize ds = metalLayer.drawableSize;
+        w = (uint32_t)std::lround(ds.width);
+        h = (uint32_t)std::lround(ds.height);
         if (w == 0 || h == 0) {
-            CGSize ds = metalLayer.drawableSize;
-            w = (uint32_t)std::lround(ds.width);
-            h = (uint32_t)std::lround(ds.height);
+            CGRect b = metalLayer.bounds;
+            CGFloat sc = metalLayer.contentsScale > 0.0 ? metalLayer.contentsScale : 1.0;
+            w = (uint32_t)std::lround(b.size.width * sc);
+            h = (uint32_t)std::lround(b.size.height * sc);
         }
     }
     dstWidth = w;
@@ -3038,6 +3055,7 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordPlumePresent(void);\n'
             'extern "C" void MarathonIOS_PerfRecordPlumeGpuMs(double gpuMs);\n'
             'extern "C" void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);\n'
+            'extern "C" void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\n'
             "#endif\n"
             "namespace plume {\n"
@@ -3873,9 +3891,11 @@ if metal_cpp.exists():
             drawableMtl->present();
         });'''
         new_present_sched = '''#if !PLUME_MACOS
-        presentIOSDrawableOnCommandBuffer(presentBuffer, drawableMtl);
-        presentBuffer->addScheduledHandler([](MTL::CommandBuffer* cmdBuffer) {
+        // Apple-recommended scheduled-handler presentation (matches upstream Plume & avoids 40 FPS
+        // CAImageQueue VBlank stalling observed with presentDrawable: on 60Hz iOS OLED displays!).
+        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
             (void)cmdBuffer;
+            presentIOSDrawable(drawableMtl, 60);
             MarathonIOS_PerfRecordPlumePresent();
         });
 #else
@@ -3965,7 +3985,15 @@ if metal_cpp.exists():
         }
 #endif
 
+#if !PLUME_MACOS
+        const auto tNextDrw0 = std::chrono::steady_clock::now();
         CA::MetalDrawable *nextDrawable = layer->nextDrawable();
+        const uint64_t nextDrwUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tNextDrw0).count());
+        MarathonIOS_PerfRecordNextDrawableUs(nextDrwUs);
+#else
+        CA::MetalDrawable *nextDrawable = layer->nextDrawable();
+#endif
         if (nextDrawable == nullptr) {
             fprintf(stderr, "No more drawables available for rendering.\\n");
             return false;
@@ -4739,13 +4767,17 @@ if vid_cpp.exists():
             "#elif defined(MARATHON_RECOMP_METAL)\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateVulkanInterface : CreateMetalInterface);\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateMetalInterface : CreateVulkanInterface);",
             "#elif defined(MARATHON_IOS_NATIVE_METAL)\n    interfaceFunctions.push_back(CreateMetalInterface);\n#elif defined(MARATHON_RECOMP_METAL)\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateVulkanInterface : CreateMetalInterface);\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateMetalInterface : CreateVulkanInterface);"
         )
-        # Default to triple buffering (3 drawables) on iOS Metal Auto mode to avoid nextDrawable() VBlank stalls at 120Hz
+        # Triple buffering (3 drawables) on 120Hz ProMotion; classic 2-buffer swapchain on 60Hz displays (matches upstream Plume)
         old_metal_tb = '''        case Backend::METAL:
             bufferCount = 2;
             break;'''
         new_metal_tb = '''        case Backend::METAL:
 #if defined(MARATHON_IOS_PORT)
-            bufferCount = 3;
+        {
+            MarathonIOSHardwareProfile iosHw{};
+            MarathonIOS_GetHardwareProfile(&iosHw);
+            bufferCount = (iosHw.maxRefreshHz >= 100) ? 3 : 2;
+        }
 #else
             bufferCount = 2;
 #endif
@@ -5116,8 +5148,8 @@ static void DrawFPS()
             {
                 if (now < s_iosPaceNext)
                 {
-                    // Wake 1.2ms early so OS sleep jitter never overshoots the 120Hz VBlank boundary
-                    const auto wake = s_iosPaceNext - 1200us;
+                    // Wake 500us early so OS sleep jitter never overshoots VBlank while minimizing spin-wait heat
+                    const auto wake = s_iosPaceNext - 500us;
                     if (now < wake)
                     {
                         std::this_thread::sleep_until(wake);
@@ -5606,7 +5638,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\n#import "SDL_uikitwindow.h"',
+            '#import "SDL_uikitvideo.h"\n#import "SDL_uikitwindow.h"\n#include <math.h>\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -5643,6 +5675,17 @@ if sdl_metalview.exists():
         assert old_layout in mvsrc, "Failed to locate layoutSubviews in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(old_layout, new_layout, 1)
 
+        old_update_drw = '''    size.width *= self.layer.contentsScale;
+    size.height *= self.layer.contentsScale;'''
+        new_update_drw = '''    CGFloat drawScale = self.layer.contentsScale;
+    if (MarathonIOS_GetEffectiveContentScale != NULL) {
+        drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
+    }
+    size.width = round(size.width * drawScale);
+    size.height = round(size.height * drawScale);'''
+        assert old_update_drw in mvsrc, "Failed to locate updateDrawableSize scale multiply in SDL_uikitmetalview.m"
+        mvsrc = mvsrc.replace(old_update_drw, new_update_drw, 1)
+
         old_init = '''        metalview = [[SDL_uikitmetalview alloc] initWithFrame:data.uiwindow.bounds
                                                         scale:scale];'''
         new_init = '''        CGRect viewFrame = data.uiwindow.bounds;
@@ -5659,16 +5702,13 @@ if sdl_metalview.exists():
         if (viewFrame.size.width <= 0 || viewFrame.size.height <= 0) {
             viewFrame = UIKit_ComputeViewFrame(window, data.uiwindow.screen);
         }
-        if (scale > 2.25) {
-            scale = 2.25;
-        }
 #endif
         metalview = [[SDL_uikitmetalview alloc] initWithFrame:viewFrame
                                                         scale:scale];'''
         assert old_init in mvsrc, "Failed to locate initWithFrame in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(old_init, new_init, 1)
         sdl_metalview.write_text(mvsrc, encoding="utf-8")
-        print("Patched SDL_uikitmetalview.m for LiveContainer scene-aligned frame + layoutSubviews sync.")
+        print("Patched SDL_uikitmetalview.m for LiveContainer scene-aligned frame + native contentsScale + scaled drawableSize.")
 
 # 8. SDL_uikitwindow.m: actively request iOS 16+ Landscape geometry update + sync UIWindow.frame in UIKit_ShowWindow
 if sdl_window.exists():

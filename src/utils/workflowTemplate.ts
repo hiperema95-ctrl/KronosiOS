@@ -78,7 +78,7 @@ export function generateBuildWorkflowYaml(p: WorkflowTemplateParams): string {
                 echo "==> Rilevato link Google Drive: normalizzato a download diretto (confirm=t)."
               fi
             fi
-            curl -fSL -A "Mozilla/5.0" "\${DL_URL}" -o "\${OUT_FILE}"
+            curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 240 -A "Mozilla/5.0" "\${DL_URL}" -o "\${OUT_FILE}"
             if file "\${OUT_FILE}" | grep -qi "HTML"; then
               echo "::error::Il link ha restituito una pagina HTML invece del file! Su Google Drive imposta Condividi -> 'Chiunque abbia il link' (Visualizzatore)."
               exit 1
@@ -188,8 +188,22 @@ on:
     branches:
       - main
       - master
+    paths:
+      - "ios/**"
+      - "scripts/**"
+      - "cmake/**"
+      - ".github/workflows/build-ios-ipa.yml"
   workflow_dispatch:
     inputs:
+      runner:
+        description: "macOS Runner GitHub (cambia pool se uno è in coda)"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-26
       build_configuration:
         description: "CMake build configuration"
         required: false
@@ -203,6 +217,11 @@ on:
         required: false
         default: "${p.upstreamRef}"
         type: string
+      clean_cache:
+        description: "Forza rebuild pulito senza usare cache (FreeType/FFmpeg/HostTools/ccache)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: \${{ github.workflow }}-\${{ github.ref }}
@@ -215,12 +234,20 @@ env:
   APP_DISPLAY_NAME: "${p.appName}"
   APP_BUNDLE_ID: "${p.bundleId}"
   APP_VERSION: "${p.appVersion}"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+  CCACHE_DIR: \${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: "2G"
+  CCACHE_COMPRESS: "1"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_SLOPPINESS: "pch_defines,time_macros,include_file_mtime"
 
 jobs:
   build-ios-ipa:
     name: Cross-Compile iOS arm64 (.ipa)
-    runs-on: macos-15
-    timeout-minutes: 90
+    runs-on: \${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 60
 
     steps:
       - name: 1. Checkout Clean-Room iOS Port Overlay
@@ -231,7 +258,7 @@ jobs:
       - name: 2. Audit Sicurezza Repo Pubblico (Zero Copyrighted Binaries)
         run: |
           echo "==> Verifica assenza di binari Xbox 360 / SEGA nel repository pubblico..."
-          FORBIDDEN="\$(find ios-port -maxdepth 5 \\( -iname '*.xex' -o -iname '*.xbe' -o -iname '*.iso' -o -iname '*.xiso' -o -iname 'shader.arc' -o -iname 'shader_lt.arc' \\) -not -path '*/.git/*')"
+          FORBIDDEN="$(find ios-port -maxdepth 5 \\( -iname '*.xex' -o -iname '*.xbe' -o -iname '*.iso' -o -iname '*.xiso' -o -iname 'shader.arc' -o -iname 'shader_lt.arc' \\) -not -path '*/.git/*')"
           if [ -n "\${FORBIDDEN}" ]; then
             echo "::error::Trovati file binari protetti da copyright nel repository pubblico:"
             echo "\${FORBIDDEN}"
@@ -240,25 +267,61 @@ jobs:
           echo "OK: Repository 100% pulito (zero file binari protetti)."
 
       - name: 3. Clone Upstream sonicnext-dev/MarathonRecomp (v1.0.0 + Submodules)
+        id: upstream
         run: |
           REF="\${{ inputs.upstream_ref || '${p.upstreamRef}' }}"
-          git clone --depth 1 --branch "\${REF}" --recurse-submodules --shallow-submodules \\
-            "${p.upstreamRepoUrl}" MarathonRecomp-Upstream
+          CLONED=0
+          for ATTEMPT in 1 2 3; do
+            echo "==> Clone upstream (tentativo \${ATTEMPT}/3, ref=\${REF})..."
+            rm -rf MarathonRecomp-Upstream
+            if git clone --depth 1 --branch "\${REF}" --recurse-submodules --shallow-submodules \\
+              "${p.upstreamRepoUrl}" MarathonRecomp-Upstream; then
+              CLONED=1
+              break
+            fi
+            echo "WARN: git clone fallito (tentativo \${ATTEMPT}/3), riprovo tra 5s..."
+            sleep 5
+          done
+          if [ "\${CLONED}" -ne 1 ]; then
+            echo "::error::Impossibile clonare sonicnext-dev/MarathonRecomp dopo 3 tentativi."
+            exit 1
+          fi
           cd MarathonRecomp-Upstream
+          UPSTREAM_SHA="$(git rev-parse --short=12 HEAD)"
+          echo "sha=\${UPSTREAM_SHA}" >> "\${GITHUB_OUTPUT}"
           git log -1 --oneline
 
       - name: 4. Fetch Effimero Private Build Inputs (da GitHub Secrets, mai committati)
 ${secretSection}
 
-      - name: 5. Configura Xcode 16.2, Dipendenze macOS & Toolchain iOS
+      - name: 5. Configura Xcode, Dipendenze macOS (Fast Brew) & ccache
+        id: xcode
         run: |
           if [ -d "/Applications/Xcode_16.2.app/Contents/Developer" ]; then
             sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
           fi
           xcodebuild -version
-          brew install cmake ninja ldid pkg-config zstd nasm${moltenVkStep}
+          XCODE_VER="$(xcodebuild -version | head -n 1 | tr ' ' '_')"
+          echo "version=\${XCODE_VER}" >> "\${GITHUB_OUTPUT}"
+
+          # Installa solo i tool mancanti senza auto-update (risparmia 2-4 min ad ogni build)
+          BREW_PKGS=()
+          command -v cmake >/dev/null 2>&1 || BREW_PKGS+=(cmake)
+          command -v ninja >/dev/null 2>&1 || BREW_PKGS+=(ninja)
+          command -v ldid >/dev/null 2>&1 || BREW_PKGS+=(ldid)
+          command -v pkg-config >/dev/null 2>&1 || BREW_PKGS+=(pkg-config)
+          command -v zstd >/dev/null 2>&1 || BREW_PKGS+=(zstd)
+          command -v nasm >/dev/null 2>&1 || BREW_PKGS+=(nasm)
+          command -v ccache >/dev/null 2>&1 || BREW_PKGS+=(ccache)
+          if [ "\${#BREW_PKGS[@]}" -gt 0 ]; then
+            echo "==> Installing missing brew packages: \${BREW_PKGS[*]}"
+            brew install "\${BREW_PKGS[@]}"
+          else
+            echo "OK: Tutte le dipendenze build sono già installate."
+          fi${moltenVkStep}
 
       - name: 6. Applica Patch Clean-Room iOS su MarathonRecomp v1.0.0
+        id: apply_patch
         run: |
           chmod +x ios-port/scripts/apply_ios_port.sh
           ./ios-port/scripts/apply_ios_port.sh \\
@@ -266,7 +329,26 @@ ${secretSection}
             "\${GITHUB_WORKSPACE}/ios-port" \\
             "\${GITHUB_WORKSPACE}/ios-deps"
 
-      - name: 7. Compila Host Tools nativi macOS arm64 (XenonRecomp, XenosRecomp iOS Metal, u8extract, file_to_c)
+          # Hash deterministico dei soli host tool (upstream SHA + diff in tools/ e CMakeLists.txt)
+          # Così la cache degli host tool rimane 100% valida quando modifichiamo solo ios/* o runtime C++!
+          TOOLS_HASH="$({
+            echo "\${{ steps.upstream.outputs.sha }}"
+            echo "\${{ steps.xcode.outputs.version }}"
+            git -C MarathonRecomp-Upstream diff -- tools/ CMakeLists.txt
+          } | shasum -a 256 | awk '{print substr($1,1,16)}')"
+          echo "tools_hash=\${TOOLS_HASH}" >> "\${GITHUB_OUTPUT}"
+          echo "==> Host tools cache hash: \${TOOLS_HASH}"
+
+      - name: 7a. Cache Host Tools nativi macOS arm64
+        if: \${{ !inputs.clean_cache }}
+        id: cache_host_tools
+        uses: actions/cache@v4
+        with:
+          path: \${{ github.workspace }}/ios-deps/host-tools-bin
+          key: host-tools-v1-\${{ runner.os }}-\${{ runner.arch }}-\${{ steps.apply_patch.outputs.tools_hash }}
+
+      - name: 7b. Compila Host Tools nativi macOS arm64 (se non in cache)
+        if: \${{ steps.cache_host_tools.outputs.cache-hit != 'true' }}
         working-directory: MarathonRecomp-Upstream
         env:
           VCPKG_ROOT: \${{ github.workspace }}/ios-deps/vcpkg-ios-stub
@@ -277,15 +359,38 @@ ${secretSection}
             -DXENOS_RECOMP_METAL_IOS=ON
           cmake --build "\${GITHUB_WORKSPACE}/build-host" \\
             --target XenonRecomp XenosRecomp u8extract file_to_c --parallel
-          ls -lh "\${GITHUB_WORKSPACE}/build-host/tools/"*/* || true
 
-      - name: 8. Cross-Compila FreeType e FFmpeg (XMA Decoder) statici per iOS arm64
+          BIN_DIR="\${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
+          mkdir -p "\${BIN_DIR}"
+          for TOOL in XenonRecomp XenosRecomp u8extract file_to_c; do
+            FOUND="$(find "\${GITHUB_WORKSPACE}/build-host" -type f -name "\${TOOL}" -perm +111 | head -n 1)"
+            if [ -z "\${FOUND}" ]; then
+              echo "::error::Host tool \${TOOL} non trovato in build-host!"
+              exit 1
+            fi
+            cp "\${FOUND}" "\${BIN_DIR}/\${TOOL}"
+            chmod +x "\${BIN_DIR}/\${TOOL}"
+          done
+          ls -lh "\${BIN_DIR}"
+
+      - name: 8a. Cache FreeType + FFmpeg (XMA Decoder) statici iOS arm64
+        if: \${{ !inputs.clean_cache }}
+        id: cache_ios_deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            \${{ github.workspace }}/ios-deps/freetype-install
+            \${{ github.workspace }}/ios-deps/ffmpeg-install
+          key: ios-deps-v1-\${{ runner.os }}-\${{ runner.arch }}-ios\${{ env.IOS_DEPLOYMENT_TARGET }}-ft\${{ env.FREETYPE_VERSION }}-ff\${{ env.FFMPEG_VERSION }}
+
+      - name: 8b. Cross-Compila FreeType e FFmpeg (XMA Decoder) statici per iOS arm64 (se non in cache)
+        if: \${{ steps.cache_ios_deps.outputs.cache-hit != 'true' }}
         run: |
-          IOS_SDK="\$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           download_with_mirrors() {
-            local dest="\$1"
+            local dest="$1"
             shift
-            for url in "\$@"; do
+            for url in "$@"; do
               echo "==> Downloading \${url}..."
               if curl -fSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 180 "\${url}" -o "\${dest}"; then
                 return 0
@@ -345,8 +450,8 @@ ${secretSection}
           )
           patch_once(
               "libavcodec/Makefile",
-              "OBJS-\$(CONFIG_XMA2_DECODER)            += wmaprodec.o wma.o wma_common.o",
-              "OBJS-\$(CONFIG_XMA2_DECODER)            += wmaprodec.o wma.o wma_common.o\\nOBJS-\$(CONFIG_XMAFRAMES_DECODER)       += wmaprodec.o wma.o wma_common.o"
+              "OBJS-$(CONFIG_XMA2_DECODER)            += wmaprodec.o wma.o wma_common.o",
+              "OBJS-$(CONFIG_XMA2_DECODER)            += wmaprodec.o wma.o wma_common.o\\nOBJS-$(CONFIG_XMAFRAMES_DECODER)       += wmaprodec.o wma.o wma_common.o"
           )
           patch_once(
               "libavcodec/allcodecs.c",
@@ -480,43 +585,58 @@ ${secretSection}
             --enable-parser=vorbis,h264,aac,flac,opus,mpegaudio,vc1,mpegvideo,mpeg4video \\
             --enable-protocol=file \\
             --enable-static --disable-shared
-          make -j"\$(sysctl -n hw.ncpu)"
+          make -j"$(sysctl -n hw.ncpu)"
           make install
 
-          # Verifica archivi statici FreeType, FFmpeg e decoder XMAFRAMES pronti per Step 9
+      - name: 8c. Verifica FreeType + FFmpeg (XMAFRAMES) pronti
+        run: |
           ls -lh "\${GITHUB_WORKSPACE}/ios-deps/freetype-install/lib/libfreetype.a"
           ls -lh "\${GITHUB_WORKSPACE}/ios-deps/freetype-install/include/freetype2/ft2build.h"
           ls -lh "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install/lib/"lib*.a
           grep -q "AV_CODEC_ID_XMAFRAMES" "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install/include/libavcodec/codec_id.h"
           nm "\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install/lib/libavcodec.a" | grep -q "ff_xmaframes_decoder"
-          echo "OK: AV_CODEC_ID_XMAFRAMES e ff_xmaframes_decoder verificati in libavcodec.a!"
+          echo "OK: AV_CODEC_ID_XMAFRAMES e ff_xmaframes_decoder verificati in libavcodec.a (cache-hit=\${{ steps.cache_ios_deps.outputs.cache-hit || 'false' }})!"
 
-      - name: 9. Cross-Compila MarathonRecomp v1.0.0 per iOS arm64 (${p.rendererBackend === 'metal3-native' ? 'Metal 3 Nativo' : 'MoltenVK Metal 3'})
+      - name: 9a. Cache ccache per compilazione incrementale iOS arm64
+        if: \${{ !inputs.clean_cache }}
+        uses: actions/cache@v4
+        with:
+          path: \${{ env.CCACHE_DIR }}
+          key: ccache-v1-\${{ runner.os }}-\${{ runner.arch }}-\${{ steps.xcode.outputs.version }}-\${{ inputs.build_configuration || '${p.buildConfiguration}' }}-\${{ steps.upstream.outputs.sha }}-\${{ github.run_id }}
+          restore-keys: |
+            ccache-v1-\${{ runner.os }}-\${{ runner.arch }}-\${{ steps.xcode.outputs.version }}-\${{ inputs.build_configuration || '${p.buildConfiguration}' }}-\${{ steps.upstream.outputs.sha }}-
+            ccache-v1-\${{ runner.os }}-\${{ runner.arch }}-\${{ steps.xcode.outputs.version }}-\${{ inputs.build_configuration || '${p.buildConfiguration}' }}-
+
+      - name: 9b. Cross-Compila MarathonRecomp v1.0.0 per iOS arm64 (Metal 3 Nativo + ccache)
         working-directory: MarathonRecomp-Upstream
         env:
           VCPKG_ROOT: \${{ github.workspace }}/ios-deps/vcpkg-ios-stub
         run: |
           CONFIG="\${{ inputs.build_configuration || '${p.buildConfiguration}' }}"
-          IOS_SDK="\$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           FREETYPE_ROOT="\${GITHUB_WORKSPACE}/ios-deps/freetype-install"
           FFMPEG_ROOT="\${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install"
+          BIN_DIR="\${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
 
-          # Localizza dinamicamente i 4 host tool nativi macOS compilati allo Step 7
-          HOST_XENON="\$(find "\${GITHUB_WORKSPACE}/build-host" -type f -name "XenonRecomp" -perm +111 | head -n 1)"
-          HOST_XENOS="\$(find "\${GITHUB_WORKSPACE}/build-host" -type f -name "XenosRecomp" -perm +111 | head -n 1)"
-          HOST_U8="\$(find "\${GITHUB_WORKSPACE}/build-host" -type f -name "u8extract" -perm +111 | head -n 1)"
-          HOST_F2C="\$(find "\${GITHUB_WORKSPACE}/build-host" -type f -name "file_to_c" -perm +111 | head -n 1)"
+          # Localizza i 4 host tool nativi macOS (dalla cache o appena compilati allo Step 7b)
+          HOST_XENON="\${BIN_DIR}/XenonRecomp"
+          HOST_XENOS="\${BIN_DIR}/XenosRecomp"
+          HOST_U8="\${BIN_DIR}/u8extract"
+          HOST_F2C="\${BIN_DIR}/file_to_c"
           for BIN in "\${HOST_XENON}" "\${HOST_XENOS}" "\${HOST_U8}" "\${HOST_F2C}"; do
-            if [ -z "\${BIN}" ] || [ ! -x "\${BIN}" ]; then
-              echo "::error::Host tool macOS mancante in build-host! Verifica lo Step 7."
+            if [ ! -x "\${BIN}" ]; then
+              echo "::error::Host tool macOS mancante (\${BIN})! Verifica lo Step 7."
               exit 1
             fi
           done
-          echo "==> Host tools rilevati:"
+          echo "==> Host tools pronti (cache-hit=\${{ steps.cache_host_tools.outputs.cache-hit || 'false' }}):"
           echo "    XenonRecomp: \${HOST_XENON}"
           echo "    XenosRecomp: \${HOST_XENOS}"
           echo "    u8extract:   \${HOST_U8}"
           echo "    file_to_c:   \${HOST_F2C}"
+
+          mkdir -p "\${CCACHE_DIR}"
+          ccache --zero-stats || true
 
           cmake -S . -B "\${GITHUB_WORKSPACE}/build-ios" -G Ninja \\
             -DCMAKE_SYSTEM_NAME=iOS \\
@@ -524,6 +644,10 @@ ${secretSection}
             -DCMAKE_OSX_ARCHITECTURES=arm64 \\
             -DCMAKE_OSX_DEPLOYMENT_TARGET="\${IOS_DEPLOYMENT_TARGET}" \\
             -DCMAKE_BUILD_TYPE="\${CONFIG}" \\
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \\
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \\
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \\
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \\
             -DCMAKE_FIND_ROOT_PATH="\${IOS_SDK};\${FREETYPE_ROOT};\${FFMPEG_ROOT}" \\
             -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \\
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \\
@@ -537,9 +661,9 @@ ${secretSection}
             -DMARATHON_RECOMP_METAL=ON \\
             -DSDL_HIDAPI_LIBUSB=OFF \\
             -DSDL_HIDAPI_LIBUSB_SHARED=OFF \\
-            -DSDL_HIDAPI_JOYSTICK=OFF \\${p.rendererBackend === 'metal3-native' ? `
+            -DSDL_HIDAPI_JOYSTICK=OFF \\
             -DSDL_VULKAN=OFF \\
-            -DSDL_RENDER_VULKAN=OFF \\` : ''}
+            -DSDL_RENDER_VULKAN=OFF \\
             -DMARATHON_HOST_XENON_RECOMP="\${HOST_XENON}" \\
             -DMARATHON_HOST_XENOS_RECOMP="\${HOST_XENOS}" \\
             -DMARATHON_HOST_U8EXTRACT="\${HOST_U8}" \\
@@ -549,14 +673,15 @@ ${secretSection}
             -DCMAKE_PREFIX_PATH="\${FREETYPE_ROOT};\${FFMPEG_ROOT}"
 
           cmake --build "\${GITHUB_WORKSPACE}/build-ios" --target MarathonRecomp --parallel
+          ccache --show-stats || true
 
-      - name: 10. Impacchetta .ipa (${p.targetInstaller === 'both' ? 'Feather + LiveContainer' : p.targetInstaller}) & Firma Ad-Hoc (ldid)
+      - name: 10. Impacchetta .ipa (Feather + LiveContainer) & Firma Ad-Hoc (ldid)
         run: |
           OUT_DIR="\${GITHUB_WORKSPACE}/dist-ipa"
           APP_DIR="\${OUT_DIR}/Payload/MarathonRecomp.app"
           mkdir -p "\${APP_DIR}"
 
-          BIN_PATH="\$(find "\${GITHUB_WORKSPACE}/build-ios" -type f -name "MarathonRecomp" -perm +111 | head -n 1)"
+          BIN_PATH="$(find "\${GITHUB_WORKSPACE}/build-ios" -type f -name "MarathonRecomp" -perm +111 | head -n 1)"
           if [ -z "\${BIN_PATH}" ]; then
             echo "::error::Binario arm64 MarathonRecomp non trovato!"
             exit 1
@@ -2885,9 +3010,10 @@ if sa.exists():
     sa_src = sa.read_text(encoding="utf-8")
     if "MARATHON_IOS_ATOMIC_REF_POLYFILL" not in sa_src:
         polyfill = '''
-#if defined(__APPLE__) && defined(__cplusplus) && !defined(__cpp_lib_atomic_ref) && !defined(MARATHON_IOS_ATOMIC_REF_POLYFILL)
-#define MARATHON_IOS_ATOMIC_REF_POLYFILL 1
+#if defined(__APPLE__) && defined(__cplusplus)
 #include <atomic>
+#if !defined(__cpp_lib_atomic_ref) && !defined(MARATHON_IOS_ATOMIC_REF_POLYFILL)
+#define MARATHON_IOS_ATOMIC_REF_POLYFILL 1
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -3033,11 +3159,12 @@ public:
 };
 } // namespace std
 #endif
+#endif
 '''
         sa.write_text(sa_src + polyfill, encoding="utf-8")
         print("Patched stdafx.h with deadlock-free C++20 Apple libc++ std::atomic_ref polyfill (256 buckets, notify_all).")
 
-# 8. apu/driver/sdl3_driver.cpp + apu/audio.cpp: 1024-frame CoreAudio buffer, eliminate 187.5 Hz audio busy-spin, QoS, suspend pause & guard macOS AVFoundationDriver on iOS
+# 8. apu/driver/sdl3_driver.cpp + apu/audio.cpp: 512-frame CoreAudio buffer (2x XAudio2 frame), USER_INTERACTIVE QoS + 400us early-wake precision pacing (fixes title screen music glitches), suspend pause & guard macOS AVFoundationDriver on iOS
 aud_p = pathlib.Path(sys.argv[8])
 if aud_p.exists():
     asrc = aud_p.read_text(encoding="utf-8")
@@ -3046,8 +3173,9 @@ if aud_p.exists():
         new_audio_init = (
             '    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");\\n'
             '#if defined(MARATHON_IOS_PORT)\\n'
-            '    // MARATHON_IOS_AUDIO_OPT: 1024-frame CoreAudio buffer (~21.3ms at 48kHz) cuts audio DSP wakeups & battery drain\\n'
-            '    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");\\n'
+            '    // MARATHON_IOS_AUDIO_OPT: 512-frame CoreAudio buffer (~10.67ms at 48kHz = exact 2x Xbox 360 256-sample XAudio2 frame)\\n'
+            '    // Prevents 1024-frame burst underruns/glitches on title screen BGM while keeping DSP wakeups low.\\n'
+            '    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");\\n'
             '#endif'
         )
         assert old_audio_init in asrc, "Failed to locate SDL_HINT_AUDIO_CATEGORY in apu/driver/sdl3_driver.cpp"
@@ -3073,7 +3201,7 @@ if aud_p.exists():
     {'''
             new_audio_loop = '''    GuestThreadContext ctx(0);
 #if defined(MARATHON_IOS_PORT)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
     size_t channels = g_downMixToStereo ? 2 : XAUDIO_NUM_CHANNELS;
@@ -3095,8 +3223,14 @@ if aud_p.exists():
         while (std::chrono::steady_clock::now() < next)
             std::this_thread::yield();'''
             new_audio_spin = '''#if defined(MARATHON_IOS_PORT)
-        // Zero busy-spin on iOS: sleep_until avoids burning an A18 Pro core 187.5 times/sec
-        std::this_thread::sleep_until(next);
+        // Precision low-jitter audio pacing on iOS: wake 400us early to defeat XNU timer coalescing
+        // slack (1-6ms) that starves the 187.5 Hz XAudio2 mixer on title/loading screens.
+        const auto wake = next - std::chrono::microseconds(400);
+        if (std::chrono::steady_clock::now() < wake)
+            std::this_thread::sleep_until(wake);
+
+        while (std::chrono::steady_clock::now() < next)
+            std::this_thread::yield();
 #else
         std::this_thread::sleep_for(std::chrono::floor<std::chrono::milliseconds>(next - now));
 
@@ -3107,9 +3241,9 @@ if aud_p.exists():
             asrc = asrc.replace(old_audio_spin, new_audio_spin, 1)
 
         aud_p.write_text(asrc, encoding="utf-8")
-        print("Patched apu/driver/sdl3_driver.cpp: 1024-frame CoreAudio buffer.")
+        print("Patched apu/driver/sdl3_driver.cpp: 512-frame CoreAudio buffer + low-jitter pacing.")
 
-# 8b. apu/audio.cpp (upstream PR #504+): eliminate 187.5 Hz audio busy-spin, QoS, suspend pause & keep iOS on SDL3 CoreAudio (skip macOS AVFoundationDriver)
+# 8b. apu/audio.cpp (upstream PR #504+): USER_INTERACTIVE QoS + 400us early-wake precision pacing, suspend pause & keep iOS on SDL3 CoreAudio (skip macOS AVFoundationDriver)
 aud_main_p = pathlib.Path(sys.argv[11]) if len(sys.argv) > 11 else pathlib.Path()
 if aud_main_p.exists():
     amsrc = aud_main_p.read_text(encoding="utf-8")
@@ -3142,7 +3276,7 @@ if aud_main_p.exists():
     {'''
         new_main_loop = '''    GuestThreadContext ctx(0);
 #if defined(MARATHON_IOS_PORT)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
     while (!g_audioThreadShouldExit)
@@ -3162,8 +3296,14 @@ if aud_main_p.exists():
         while (std::chrono::steady_clock::now() < next)
             std::this_thread::yield();'''
         new_main_spin = '''#if defined(MARATHON_IOS_PORT)
-        // Zero busy-spin on iOS: sleep_until avoids burning an A18 Pro core 187.5 times/sec
-        std::this_thread::sleep_until(next);
+        // Precision low-jitter audio pacing on iOS: wake 400us early to defeat XNU timer coalescing
+        // slack (1-6ms) that starves the 187.5 Hz XAudio2 mixer on title/loading screens.
+        const auto wake = next - std::chrono::microseconds(400);
+        if (std::chrono::steady_clock::now() < wake)
+            std::this_thread::sleep_until(wake);
+
+        while (std::chrono::steady_clock::now() < next)
+            std::this_thread::yield();
 #else
         std::this_thread::sleep_for(std::chrono::floor<std::chrono::milliseconds>(next - now));
 
@@ -3174,7 +3314,7 @@ if aud_main_p.exists():
         amsrc = amsrc.replace(old_main_spin, new_main_spin, 1)
 
         aud_main_p.write_text(amsrc, encoding="utf-8")
-        print("Patched apu/audio.cpp: eliminated 187.5Hz busy-spin + QoS + suspend pause + iOS SDL3 audio guard.")
+        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard.")
 
 # 9. kernel/heap.cpp: return freed >=64KB interior pages back to iOS Jetsam via madvise(MADV_FREE) without touching o1heap headers
 heap_p = pathlib.Path(sys.argv[9])
@@ -3370,13 +3510,23 @@ RenderDeviceVendor getRenderDeviceVendor(uint64_t) {
     return RenderDeviceVendor::APPLE;
 }
 
-static CGFloat getIOSScaleFactor(UIWindow *uiWindow) {
+static CGFloat getIOSNativeScaleFactor(UIWindow *uiWindow) {
 #ifdef PLUME_APPLE_RETINA_ENABLED
     UIScreen *screen = uiWindow ? uiWindow.screen : nil;
     if (!screen) screen = [UIScreen mainScreen];
-    // Dynamic OutputResolutionScale (0.75..1.00 of native Retina scale) controls swapchain pixel budget
-    // cleanly for A18 Pro thermal headroom (e.g. 0.75 * 3.0 = 2.25x -> ~1966x904 vs 2622x1206).
     CGFloat native = screen ? screen.nativeScale : 1.0;
+    return (native > 0.0) ? native : 1.0;
+#else
+    (void)uiWindow;
+    return 1.0;
+#endif
+}
+
+static CGFloat getIOSScaleFactor(UIWindow *uiWindow) {
+#ifdef PLUME_APPLE_RETINA_ENABLED
+    // Dynamic OutputResolutionScale (0.45..1.00 of native Retina scale) controls swapchain pixel budget
+    // cleanly while CAMetalLayer.contentsScale stays strictly at screen.nativeScale (Apple best practice!).
+    CGFloat native = getIOSNativeScaleFactor(uiWindow);
     return (CGFloat)MarathonIOS_GetEffectiveContentScale((double)native);
 #else
     (void)uiWindow;
@@ -3443,11 +3593,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     }
 
     CGRect bounds = metalView ? metalView.bounds : metalLayer.bounds;
-    CGFloat scale = getIOSScaleFactor(win);
-    if (scale <= 0.0) scale = 1.0;
-    // Apple Silicon 120 FPS swapchain tuning: triple buffering (3 drawables) + ALWAYS framebufferOnly = YES + opaque = YES!
-    // Native MetalFX reads Plume's private intermediary backbuffer & writes to drawable via render pass -> keeps full A18 Pro AFBC compression!
-    if (metalLayer.maximumDrawableCount != 3) {
+    UIScreen *scr = (win && win.screen) ? win.screen : [UIScreen mainScreen];
+    const NSInteger maxHz = scr ? [scr maximumFramesPerSecond] : 60;
+    CGFloat nativeScale = getIOSNativeScaleFactor(win);
+    CGFloat drawScale = getIOSScaleFactor(win);
+    if (drawScale <= 0.0) drawScale = 1.0;
+    // Keep triple buffering (3 drawables) on 120Hz ProMotion; leave 60Hz displays at system default.
+    // ALWAYS keep framebufferOnly = YES + opaque = YES for full Apple Silicon AFBC compression & Direct-to-Display scanout!
+    if (maxHz >= 100 && metalLayer.maximumDrawableCount != 3) {
         metalLayer.maximumDrawableCount = 3;
     }
     if (!metalLayer.framebufferOnly) {
@@ -3457,18 +3610,19 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         metalLayer.opaque = YES;
     }
 
-    uint32_t w = (uint32_t)std::lround(bounds.size.width * scale);
-    uint32_t h = (uint32_t)std::lround(bounds.size.height * scale);
+    uint32_t w = (uint32_t)std::lround(bounds.size.width * drawScale);
+    uint32_t h = (uint32_t)std::lround(bounds.size.height * drawScale);
     if (w > 0 && h > 0) {
         CGSize expected = CGSizeMake((CGFloat)w, (CGFloat)h);
-        const bool scaleChanged = (std::fabs((double)metalLayer.contentsScale - (double)scale) > 0.001);
+        const bool scaleChanged = (std::fabs((double)metalLayer.contentsScale - (double)nativeScale) > 0.001);
         const bool sizeChanged = !CGSizeEqualToSize(metalLayer.drawableSize, expected);
         if (scaleChanged || sizeChanged) {
-            const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)scale, w, h);
+            // Keep CAMetalLayer.contentsScale strictly at nativeScale while scaling ONLY drawableSize!
+            const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)nativeScale, w, h);
             if (sizeChanged) {
-                char msg[176];
-                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt scale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
-                              w, h, bounds.size.width, bounds.size.height, (double)scale,
+                char msg[192];
+                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
+                              w, h, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
                               (double)MarathonIOS_GetOutputResolutionScale(),
                               (unsigned long)metalLayer.maximumDrawableCount,
                               bridged ? 1 : 0);
@@ -3492,14 +3646,17 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
     if ([NSThread isMainThread]) {
         syncIOSMetalViewOnMainThread(metalLayer);
     } else {
-        // Once cached, throttle main-thread UIKit layout sync to 4 Hz (250ms), OR immediately when OutputResolutionScale changes!
-        const bool hasCache = (g_iosMetalCachedW.load(std::memory_order_relaxed) > 0 &&
-                               g_iosMetalCachedH.load(std::memory_order_relaxed) > 0);
+        // Once cached and landscape, throttle main-thread UIKit layout sync to 0.5 Hz (2.0s) to avoid
+        // waking the UIKit main RunLoop mid-frame; still reacts immediately on OutputResolutionScale change!
+        const uint32_t cw = g_iosMetalCachedW.load(std::memory_order_relaxed);
+        const uint32_t ch = g_iosMetalCachedH.load(std::memory_order_relaxed);
+        const bool hasLandscapeCache = (cw > 0 && ch > 0 && cw >= ch);
         const float curOutScale = MarathonIOS_GetOutputResolutionScale();
         const bool scaleChanged = (std::fabs(curOutScale - g_iosLastSyncedOutScale.load(std::memory_order_acquire)) > 0.005f);
         const double nowSec = CFAbsoluteTimeGetCurrent();
         const double lastSec = g_iosMetalLastSyncSec.load(std::memory_order_relaxed);
-        if (!hasCache || scaleChanged || (nowSec - lastSec) >= 0.25) {
+        const double intervalSec = hasLandscapeCache ? 2.0 : 0.25;
+        if (cw == 0 || ch == 0 || scaleChanged || (nowSec - lastSec) >= intervalSec) {
             bool expected = false;
             if (g_iosMetalSyncPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                 g_iosMetalLastSyncSec.store(nowSec, std::memory_order_relaxed);
@@ -3514,14 +3671,14 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
     uint32_t w = g_iosMetalCachedW.load(std::memory_order_acquire);
     uint32_t h = g_iosMetalCachedH.load(std::memory_order_acquire);
     if (w == 0 || h == 0) {
-        CGRect b = metalLayer.bounds;
-        CGFloat sc = metalLayer.contentsScale > 0.0 ? metalLayer.contentsScale : 1.0;
-        w = (uint32_t)std::lround(b.size.width * sc);
-        h = (uint32_t)std::lround(b.size.height * sc);
+        CGSize ds = metalLayer.drawableSize;
+        w = (uint32_t)std::lround(ds.width);
+        h = (uint32_t)std::lround(ds.height);
         if (w == 0 || h == 0) {
-            CGSize ds = metalLayer.drawableSize;
-            w = (uint32_t)std::lround(ds.width);
-            h = (uint32_t)std::lround(ds.height);
+            CGRect b = metalLayer.bounds;
+            CGFloat sc = metalLayer.contentsScale > 0.0 ? metalLayer.contentsScale : 1.0;
+            w = (uint32_t)std::lround(b.size.width * sc);
+            h = (uint32_t)std::lround(b.size.height * sc);
         }
     }
     dstWidth = w;
@@ -3658,6 +3815,7 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordPlumePresent(void);\\n'
             'extern "C" void MarathonIOS_PerfRecordPlumeGpuMs(double gpuMs);\\n'
             'extern "C" void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);\\n'
+            'extern "C" void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);\\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
             "#endif\\n"
             "namespace plume {\\n"
@@ -4493,9 +4651,11 @@ if metal_cpp.exists():
             drawableMtl->present();
         });'''
         new_present_sched = '''#if !PLUME_MACOS
-        presentIOSDrawableOnCommandBuffer(presentBuffer, drawableMtl);
-        presentBuffer->addScheduledHandler([](MTL::CommandBuffer* cmdBuffer) {
+        // Apple-recommended scheduled-handler presentation (matches upstream Plume & avoids 40 FPS
+        // CAImageQueue VBlank stalling observed with presentDrawable: on 60Hz iOS OLED displays!).
+        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
             (void)cmdBuffer;
+            presentIOSDrawable(drawableMtl, 60);
             MarathonIOS_PerfRecordPlumePresent();
         });
 #else
@@ -4585,7 +4745,15 @@ if metal_cpp.exists():
         }
 #endif
 
+#if !PLUME_MACOS
+        const auto tNextDrw0 = std::chrono::steady_clock::now();
         CA::MetalDrawable *nextDrawable = layer->nextDrawable();
+        const uint64_t nextDrwUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tNextDrw0).count());
+        MarathonIOS_PerfRecordNextDrawableUs(nextDrwUs);
+#else
+        CA::MetalDrawable *nextDrawable = layer->nextDrawable();
+#endif
         if (nextDrawable == nullptr) {
             fprintf(stderr, "No more drawables available for rendering.\\\\n");
             return false;
@@ -5359,13 +5527,17 @@ if vid_cpp.exists():
             "#elif defined(MARATHON_RECOMP_METAL)\\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateVulkanInterface : CreateMetalInterface);\\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateMetalInterface : CreateVulkanInterface);",
             "#elif defined(MARATHON_IOS_NATIVE_METAL)\\n    interfaceFunctions.push_back(CreateMetalInterface);\\n#elif defined(MARATHON_RECOMP_METAL)\\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateVulkanInterface : CreateMetalInterface);\\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateMetalInterface : CreateVulkanInterface);"
         )
-        # Default to triple buffering (3 drawables) on iOS Metal Auto mode to avoid nextDrawable() VBlank stalls at 120Hz
+        # Triple buffering (3 drawables) on 120Hz ProMotion; classic 2-buffer swapchain on 60Hz displays (matches upstream Plume)
         old_metal_tb = '''        case Backend::METAL:
             bufferCount = 2;
             break;'''
         new_metal_tb = '''        case Backend::METAL:
 #if defined(MARATHON_IOS_PORT)
-            bufferCount = 3;
+        {
+            MarathonIOSHardwareProfile iosHw{};
+            MarathonIOS_GetHardwareProfile(&iosHw);
+            bufferCount = (iosHw.maxRefreshHz >= 100) ? 3 : 2;
+        }
 #else
             bufferCount = 2;
 #endif
@@ -5736,8 +5908,8 @@ static void DrawFPS()
             {
                 if (now < s_iosPaceNext)
                 {
-                    // Wake 1.2ms early so OS sleep jitter never overshoots the 120Hz VBlank boundary
-                    const auto wake = s_iosPaceNext - 1200us;
+                    // Wake 500us early so OS sleep jitter never overshoots VBlank while minimizing spin-wait heat
+                    const auto wake = s_iosPaceNext - 500us;
                     if (now < wake)
                     {
                         std::this_thread::sleep_until(wake);
@@ -6226,7 +6398,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"',
+            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -6263,6 +6435,17 @@ if sdl_metalview.exists():
         assert old_layout in mvsrc, "Failed to locate layoutSubviews in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(old_layout, new_layout, 1)
 
+        old_update_drw = '''    size.width *= self.layer.contentsScale;
+    size.height *= self.layer.contentsScale;'''
+        new_update_drw = '''    CGFloat drawScale = self.layer.contentsScale;
+    if (MarathonIOS_GetEffectiveContentScale != NULL) {
+        drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
+    }
+    size.width = round(size.width * drawScale);
+    size.height = round(size.height * drawScale);'''
+        assert old_update_drw in mvsrc, "Failed to locate updateDrawableSize scale multiply in SDL_uikitmetalview.m"
+        mvsrc = mvsrc.replace(old_update_drw, new_update_drw, 1)
+
         old_init = '''        metalview = [[SDL_uikitmetalview alloc] initWithFrame:data.uiwindow.bounds
                                                         scale:scale];'''
         new_init = '''        CGRect viewFrame = data.uiwindow.bounds;
@@ -6279,16 +6462,13 @@ if sdl_metalview.exists():
         if (viewFrame.size.width <= 0 || viewFrame.size.height <= 0) {
             viewFrame = UIKit_ComputeViewFrame(window, data.uiwindow.screen);
         }
-        if (scale > 2.25) {
-            scale = 2.25;
-        }
 #endif
         metalview = [[SDL_uikitmetalview alloc] initWithFrame:viewFrame
                                                         scale:scale];'''
         assert old_init in mvsrc, "Failed to locate initWithFrame in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(old_init, new_init, 1)
         sdl_metalview.write_text(mvsrc, encoding="utf-8")
-        print("Patched SDL_uikitmetalview.m for LiveContainer scene-aligned frame + layoutSubviews sync.")
+        print("Patched SDL_uikitmetalview.m for LiveContainer scene-aligned frame + native contentsScale + scaled drawableSize.")
 
 # 8. SDL_uikitwindow.m: actively request iOS 16+ Landscape geometry update + sync UIWindow.frame in UIKit_ShowWindow
 if sdl_window.exists():
