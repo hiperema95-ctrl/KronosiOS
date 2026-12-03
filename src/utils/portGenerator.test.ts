@@ -523,7 +523,8 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(platformMm, /#include <ios_lossless_scaler\.h>/);
   assert.match(platformMm, /MarathonIOS_OnProMotionVSync\(link\.timestamp, link\.targetTimestamp\);/);
   assert.doesNotMatch(platformMm, /MarathonIOS_LosslessOnDisplayLinkTick/);
-  assert.match(platformMm, /MarathonIOS_LosslessOnSuspendChanged\(suspended\);/);
+  assert.match(platformMm, /MarathonIOS_LosslessOnSuspendChanged\(true\);/);
+  assert.match(platformMm, /MarathonIOS_LosslessOnSuspendChanged\(false\);/);
   assert.match(platformMm, /void MarathonIOS_NotifyFrameGenChanged\(void\)/);
   assert.match(platformMm, /const int fgOut = MarathonIOS_GetFrameGenOutputFPS\(\);/);
 
@@ -897,6 +898,61 @@ test('v0.8.1 60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: no 60Hz C
   assert.match(lsMm, /else if \(thermal == 2 && s_is60HzLegacy && perfMode == MARATHON_IOS_PERF_NORMAL\) hardCeil = 0\.50f;/);
   assert.match(lsMm, /avgPlumeGpuMs > 14\.5 && baseFps < 57\.5/);
   assert.match(patcher, /ios_hw_tuned_v9/);
+});
+
+test('Top-center clockwork gear button between BACK and START + crash-safe AirPlay/HDMI TV Mode (video on TV, controller on iPhone)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Top-center gear button placed cleanly between BACK and START + downward-expanding Quick-HUD drawer
+  assert.match(vcMm, /self\.btnBack\.frame\s*=\s*CGRectMake\(gearX - gearGap - menuW, topPad \+ 2\.0, menuW, menuH\);/);
+  assert.match(vcMm, /self\.btnStart\.frame\s*=\s*CGRectMake\(gearX \+ gearSize \+ gearGap, topPad \+ 2\.0, menuW, menuH\);/);
+  assert.match(vcMm, /CGFloat qbY\s*=\s*CGRectGetMaxY\(self\.gearButton\.frame\) \+ 8\.0;/);
+  assert.match(vcMm, /CGAffineTransformMakeTranslation\(0\.0, -8\.0\)/);
+
+  // 2. 4th Quick-HUD AirPlay/HDMI TV Mode button + themed toast banner + dedicated TV controller backdrop
+  assert.match(vcMm, /kQuickPillTVMode\s*=\s*4;/);
+  assert.match(vcMm, /@interface Sonic06TVModeButton : UIView/);
+  assert.match(vcMm, /@interface Sonic06TVGamepadBackdropView : UIView/);
+  assert.match(vcMm, /Collega AirPlay o HDMI per attivare la Modalità TV/);
+  assert.match(vcMm, /Modalità TV attiva • Gioco su TV, Controller su iPhone/);
+  assert.match(vcMm, /AirPlay\/HDMI disconnesso — gioco tornato su iPhone/);
+  assert.match(vcMm, /self\.tvModeButton\.frame = CGRectMake\(cursorX, qbPad, tvBtnW, itemH\);/);
+
+  // 3. Crash-safe AirPlay/HDMI TV Mode lifecycle (lock-screen, background/foreground, 1080p cap, never makeKeyAndVisible on TV)
+  assert.match(vcHeader, /void MarathonIOS_VideoParkForDisplaySwap\(bool park\);/);
+  assert.match(vcHeader, /void MarathonIOS_RenderThreadEnter\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_RenderThreadLeave\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_RequestSwapChainResync\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_ConsumeSwapChainResync\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_IsTVModeActive\(void\);/);
+  assert.match(platformMm, /WaitForRenderThreadIdle\(300\)/);
+  assert.match(platformMm, /MarathonIOS_ResetMetalLayerCache/);
+  assert.match(vcMm, /teardownTVExternalWindowOnly/);
+  assert.match(vcMm, /resumeTVModeAfterForegroundActivationWithAttempt:/);
+  assert.match(vcMm, /scheduleTVSwapChainFollowUpNudgesForGeneration:/);
+  assert.match(vcMm, /if \(rawW > 1920\.0 && rawW > 0\.0\)/);
+  assert.match(vcMm, /tvWin\.hidden = NO;/);
+
+  // 4. SDL3 external scene isolation & Plume Metal TV swapchain resync
+  assert.match(patcher, /SDL_uikitappdelegate\.m/);
+  assert.match(patcher, /MarathonIOSExternalDisplayChanged/);
+  assert.match(patcher, /s_marathonSdlMainStarted/);
+  assert.match(patcher, /SDL_uikitmodes\.m/);
+  assert.match(patcher, /if \(uiscreen != \[UIScreen mainScreen\]\)/);
+  assert.match(patcher, /if \(MarathonIOS_ConsumeSwapChainResync\(\)\)/);
+  assert.match(patcher, /struct MarathonIOSRenderScope/);
+  assert.match(patcher, /extern "C" void MarathonIOS_ResetMetalLayerCache\(void\)/);
+  assert.match(patcher, /const bool isTVExternal = MarathonIOS_IsTVModeActive\(\)/);
+
+  // 5. Byte-for-byte parity between generated files and workspace disk files
+  assert.equal(vcHeader, fs.readFileSync('ios/include/ios_virtual_controller.h', 'utf8'));
+  assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
+  assert.equal(vcMm, fs.readFileSync('ios/ios_virtual_controller.mm', 'utf8'));
+  assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
 });
 
 

@@ -121,11 +121,19 @@ static std::atomic<const char*> g_lastRenderPhase{"idle"};
 static std::atomic<uint64_t> g_hbFrameCount{0};
 static std::atomic<int> g_stallDumpStage{0};
 
-// App foreground/background lifecycle state (prevents kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted)
+// App foreground/background & AirPlay TV display-swap lifecycle state (prevents kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted & orphaned CAMetalLayer crashes)
 static std::atomic<bool> g_appSuspended{false};
+static std::atomic<bool> g_displaySwapParked{false};
+static std::atomic<bool> g_renderThreadInFlight{false};
+static std::atomic<bool> g_swapChainForceResync{false};
+static std::atomic<bool> g_tvModeActive{false};
 static std::atomic<bool> g_lifecycleRegistered{false};
 static std::mutex g_suspendMutex;
 static std::condition_variable g_suspendCv;
+static std::mutex g_renderIdleMutex;
+static std::condition_variable g_renderIdleCv;
+
+extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
 
 // ProMotion LTPO target FPS & event-driven Thermal Guardian state
 // Guest simulation is strictly 60Hz (Sonic '06 speed breaks at != 60Hz); ProMotion pins 120Hz when 2x FrameGen is active!
@@ -418,11 +426,11 @@ static void StartFreezeWatchdogThread() {
                 std::lock_guard<std::mutex> lock(g_logFileMutex);
                 if (g_logFile) std::fflush(g_logFile);
             }
-            if (!g_appSuspended.load(std::memory_order_acquire)) {
+            if (!g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
                 MarathonIOS_PerfLogTick1Hz();
             }
             if (!g_watchdogArmed.load(std::memory_order_acquire)) continue;
-            if (g_appSuspended.load(std::memory_order_acquire)) {
+            if (g_appSuspended.load(std::memory_order_acquire) || g_displaySwapParked.load(std::memory_order_acquire)) {
                 uint64_t nowPaused = MonotonicNowMs();
                 g_lastMainHbMs.store(nowPaused, std::memory_order_release);
                 g_lastRenderHbMs.store(nowPaused, std::memory_order_release);
@@ -621,8 +629,93 @@ void MarathonIOS_RenderHeartbeat(const char* phase) {
     }
 }
 
+static inline bool IsRenderingPaused() {
+    return g_appSuspended.load(std::memory_order_acquire) ||
+           g_displaySwapParked.load(std::memory_order_acquire);
+}
+
+static void WaitForRenderThreadIdle(int timeoutMs) {
+    if (!g_renderThreadInFlight.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lock(g_renderIdleMutex);
+    g_renderIdleCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), []() {
+        return !g_renderThreadInFlight.load(std::memory_order_acquire);
+    });
+}
+
 bool MarathonIOS_IsAppSuspended(void) {
-    return g_appSuspended.load(std::memory_order_acquire);
+    return IsRenderingPaused();
+}
+
+void MarathonIOS_RenderThreadEnter(void) {
+    if (IsRenderingPaused()) {
+        std::unique_lock<std::mutex> lock(g_suspendMutex);
+        g_suspendCv.wait(lock, []() {
+            return !IsRenderingPaused();
+        });
+    }
+    g_renderThreadInFlight.store(true, std::memory_order_release);
+}
+
+void MarathonIOS_RenderThreadLeave(void) {
+    g_renderThreadInFlight.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_renderIdleMutex);
+    }
+    g_renderIdleCv.notify_all();
+}
+
+void MarathonIOS_VideoParkForDisplaySwap(bool park) {
+    EnsureDiagnosticsInitialized();
+    const bool prev = g_displaySwapParked.exchange(park, std::memory_order_acq_rel);
+    if (park) {
+        if (!prev) {
+            MarathonIOS_LosslessOnSuspendChanged(true);
+        }
+        // Synchronously drain any in-flight Metal command submission on g_renderThread (bounded wait, zero UIKit deadlock)
+        WaitForRenderThreadIdle(300);
+        if (!prev) {
+            MarathonIOS_LogLine("TVMODE", "Metal render pipeline parked safely for external display handoff");
+        }
+    } else {
+        g_swapChainForceResync.store(true, std::memory_order_release);
+        if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+            MarathonIOS_ResetMetalLayerCache();
+        }
+        if (!g_appSuspended.load(std::memory_order_acquire)) {
+            uint64_t now = MonotonicNowMs();
+            g_lastMainHbMs.store(now, std::memory_order_release);
+            g_lastRenderHbMs.store(now, std::memory_order_release);
+            g_stallDumpStage.store(0, std::memory_order_relaxed);
+            MarathonIOS_LosslessOnSuspendChanged(false);
+            {
+                std::lock_guard<std::mutex> lock(g_suspendMutex);
+            }
+            g_suspendCv.notify_all();
+            RefreshThermalAndProMotion(false);
+            if (prev) {
+                MarathonIOS_LogLine("TVMODE", "Metal render pipeline resumed with forced swapchain resync");
+            }
+        }
+    }
+}
+
+void MarathonIOS_RequestSwapChainResync(void) {
+    g_swapChainForceResync.store(true, std::memory_order_release);
+    if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+        MarathonIOS_ResetMetalLayerCache();
+    }
+}
+
+bool MarathonIOS_ConsumeSwapChainResync(void) {
+    return g_swapChainForceResync.exchange(false, std::memory_order_acq_rel);
+}
+
+bool MarathonIOS_IsTVModeActive(void) {
+    return g_tvModeActive.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetTVModeActive(bool active) {
+    g_tvModeActive.store(active, std::memory_order_release);
 }
 
 void MarathonIOS_SetAppSuspended(bool suspended) {
@@ -630,32 +723,41 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
     bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);
     if (prev == suspended) return;
 
-    MarathonIOS_LosslessOnSuspendChanged(suspended);
-
     if (suspended) {
+        MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
         MarathonIOS_ApplyProMotionRefreshRate(g_effectiveTargetFps.load(std::memory_order_acquire));
+        // Drain any in-flight Metal command buffer on g_renderThread before iOS revokes GPU access!
+        WaitForRenderThreadIdle(300);
         MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — pausing Metal submissions & ProMotion cleanly");
     } else {
-        uint64_t now = MonotonicNowMs();
-        g_lastMainHbMs.store(now, std::memory_order_release);
-        g_lastRenderHbMs.store(now, std::memory_order_release);
-        g_stallDumpStage.store(0, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lock(g_suspendMutex);
+        g_swapChainForceResync.store(true, std::memory_order_release);
+        if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+            MarathonIOS_ResetMetalLayerCache();
         }
-        g_suspendCv.notify_all();
-        RefreshThermalAndProMotion(false);
+        // Only unpark GPU when display-swap handoff isn't actively holding the park lock (e.g. AirPlay unlock retry!)
+        if (!g_displaySwapParked.load(std::memory_order_acquire)) {
+            uint64_t now = MonotonicNowMs();
+            g_lastMainHbMs.store(now, std::memory_order_release);
+            g_lastRenderHbMs.store(now, std::memory_order_release);
+            g_stallDumpStage.store(0, std::memory_order_relaxed);
+            MarathonIOS_LosslessOnSuspendChanged(false);
+            {
+                std::lock_guard<std::mutex> lock(g_suspendMutex);
+            }
+            g_suspendCv.notify_all();
+            RefreshThermalAndProMotion(false);
+        }
         MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
     }
 }
 
 void MarathonIOS_WaitUntilActive(void) {
-    if (!g_appSuspended.load(std::memory_order_acquire)) return;
+    if (!IsRenderingPaused()) return;
 
     if ([NSThread isMainThread]) {
-        // Pump CFRunLoop so UIKit's UIApplicationDidBecomeActiveNotification is delivered immediately (zero deadlock!)
-        while (g_appSuspended.load(std::memory_order_acquire)) {
+        // Pump CFRunLoop so UIKit's UIApplicationDidBecomeActiveNotification & AirPlay scene reconnection deliver immediately (zero deadlock!)
+        while (IsRenderingPaused()) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, true);
             uint64_t now = MonotonicNowMs();
             g_lastMainHbMs.store(now, std::memory_order_release);
@@ -666,13 +768,13 @@ void MarathonIOS_WaitUntilActive(void) {
     } else {
         std::unique_lock<std::mutex> lock(g_suspendMutex);
         g_suspendCv.wait(lock, []() {
-            return !g_appSuspended.load(std::memory_order_acquire);
+            return !IsRenderingPaused();
         });
     }
 }
 
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {
-    const BOOL suspended = g_appSuspended.load(std::memory_order_acquire) ? YES : NO;
+    const BOOL suspended = IsRenderingPaused() ? YES : NO;
     static std::atomic<int> s_lastAppliedKey{-1};
     const int key = (targetFps << 1) | (suspended ? 1 : 0);
     if (s_lastAppliedKey.exchange(key, std::memory_order_acq_rel) == key) return;

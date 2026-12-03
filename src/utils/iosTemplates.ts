@@ -811,11 +811,19 @@ static std::atomic<const char*> g_lastRenderPhase{"idle"};
 static std::atomic<uint64_t> g_hbFrameCount{0};
 static std::atomic<int> g_stallDumpStage{0};
 
-// App foreground/background lifecycle state (prevents kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted)
+// App foreground/background & AirPlay TV display-swap lifecycle state (prevents kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted & orphaned CAMetalLayer crashes)
 static std::atomic<bool> g_appSuspended{false};
+static std::atomic<bool> g_displaySwapParked{false};
+static std::atomic<bool> g_renderThreadInFlight{false};
+static std::atomic<bool> g_swapChainForceResync{false};
+static std::atomic<bool> g_tvModeActive{false};
 static std::atomic<bool> g_lifecycleRegistered{false};
 static std::mutex g_suspendMutex;
 static std::condition_variable g_suspendCv;
+static std::mutex g_renderIdleMutex;
+static std::condition_variable g_renderIdleCv;
+
+extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
 
 // ProMotion LTPO target FPS & event-driven Thermal Guardian state
 // Guest simulation is strictly 60Hz (Sonic '06 speed breaks at != 60Hz); ProMotion pins 120Hz when 2x FrameGen is active!
@@ -1108,11 +1116,11 @@ static void StartFreezeWatchdogThread() {
                 std::lock_guard<std::mutex> lock(g_logFileMutex);
                 if (g_logFile) std::fflush(g_logFile);
             }
-            if (!g_appSuspended.load(std::memory_order_acquire)) {
+            if (!g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
                 MarathonIOS_PerfLogTick1Hz();
             }
             if (!g_watchdogArmed.load(std::memory_order_acquire)) continue;
-            if (g_appSuspended.load(std::memory_order_acquire)) {
+            if (g_appSuspended.load(std::memory_order_acquire) || g_displaySwapParked.load(std::memory_order_acquire)) {
                 uint64_t nowPaused = MonotonicNowMs();
                 g_lastMainHbMs.store(nowPaused, std::memory_order_release);
                 g_lastRenderHbMs.store(nowPaused, std::memory_order_release);
@@ -1311,8 +1319,93 @@ void MarathonIOS_RenderHeartbeat(const char* phase) {
     }
 }
 
+static inline bool IsRenderingPaused() {
+    return g_appSuspended.load(std::memory_order_acquire) ||
+           g_displaySwapParked.load(std::memory_order_acquire);
+}
+
+static void WaitForRenderThreadIdle(int timeoutMs) {
+    if (!g_renderThreadInFlight.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lock(g_renderIdleMutex);
+    g_renderIdleCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), []() {
+        return !g_renderThreadInFlight.load(std::memory_order_acquire);
+    });
+}
+
 bool MarathonIOS_IsAppSuspended(void) {
-    return g_appSuspended.load(std::memory_order_acquire);
+    return IsRenderingPaused();
+}
+
+void MarathonIOS_RenderThreadEnter(void) {
+    if (IsRenderingPaused()) {
+        std::unique_lock<std::mutex> lock(g_suspendMutex);
+        g_suspendCv.wait(lock, []() {
+            return !IsRenderingPaused();
+        });
+    }
+    g_renderThreadInFlight.store(true, std::memory_order_release);
+}
+
+void MarathonIOS_RenderThreadLeave(void) {
+    g_renderThreadInFlight.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_renderIdleMutex);
+    }
+    g_renderIdleCv.notify_all();
+}
+
+void MarathonIOS_VideoParkForDisplaySwap(bool park) {
+    EnsureDiagnosticsInitialized();
+    const bool prev = g_displaySwapParked.exchange(park, std::memory_order_acq_rel);
+    if (park) {
+        if (!prev) {
+            MarathonIOS_LosslessOnSuspendChanged(true);
+        }
+        // Synchronously drain any in-flight Metal command submission on g_renderThread (bounded wait, zero UIKit deadlock)
+        WaitForRenderThreadIdle(300);
+        if (!prev) {
+            MarathonIOS_LogLine("TVMODE", "Metal render pipeline parked safely for external display handoff");
+        }
+    } else {
+        g_swapChainForceResync.store(true, std::memory_order_release);
+        if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+            MarathonIOS_ResetMetalLayerCache();
+        }
+        if (!g_appSuspended.load(std::memory_order_acquire)) {
+            uint64_t now = MonotonicNowMs();
+            g_lastMainHbMs.store(now, std::memory_order_release);
+            g_lastRenderHbMs.store(now, std::memory_order_release);
+            g_stallDumpStage.store(0, std::memory_order_relaxed);
+            MarathonIOS_LosslessOnSuspendChanged(false);
+            {
+                std::lock_guard<std::mutex> lock(g_suspendMutex);
+            }
+            g_suspendCv.notify_all();
+            RefreshThermalAndProMotion(false);
+            if (prev) {
+                MarathonIOS_LogLine("TVMODE", "Metal render pipeline resumed with forced swapchain resync");
+            }
+        }
+    }
+}
+
+void MarathonIOS_RequestSwapChainResync(void) {
+    g_swapChainForceResync.store(true, std::memory_order_release);
+    if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+        MarathonIOS_ResetMetalLayerCache();
+    }
+}
+
+bool MarathonIOS_ConsumeSwapChainResync(void) {
+    return g_swapChainForceResync.exchange(false, std::memory_order_acq_rel);
+}
+
+bool MarathonIOS_IsTVModeActive(void) {
+    return g_tvModeActive.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetTVModeActive(bool active) {
+    g_tvModeActive.store(active, std::memory_order_release);
 }
 
 void MarathonIOS_SetAppSuspended(bool suspended) {
@@ -1320,32 +1413,41 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
     bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);
     if (prev == suspended) return;
 
-    MarathonIOS_LosslessOnSuspendChanged(suspended);
-
     if (suspended) {
+        MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
         MarathonIOS_ApplyProMotionRefreshRate(g_effectiveTargetFps.load(std::memory_order_acquire));
+        // Drain any in-flight Metal command buffer on g_renderThread before iOS revokes GPU access!
+        WaitForRenderThreadIdle(300);
         MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — pausing Metal submissions & ProMotion cleanly");
     } else {
-        uint64_t now = MonotonicNowMs();
-        g_lastMainHbMs.store(now, std::memory_order_release);
-        g_lastRenderHbMs.store(now, std::memory_order_release);
-        g_stallDumpStage.store(0, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lock(g_suspendMutex);
+        g_swapChainForceResync.store(true, std::memory_order_release);
+        if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+            MarathonIOS_ResetMetalLayerCache();
         }
-        g_suspendCv.notify_all();
-        RefreshThermalAndProMotion(false);
+        // Only unpark GPU when display-swap handoff isn't actively holding the park lock (e.g. AirPlay unlock retry!)
+        if (!g_displaySwapParked.load(std::memory_order_acquire)) {
+            uint64_t now = MonotonicNowMs();
+            g_lastMainHbMs.store(now, std::memory_order_release);
+            g_lastRenderHbMs.store(now, std::memory_order_release);
+            g_stallDumpStage.store(0, std::memory_order_relaxed);
+            MarathonIOS_LosslessOnSuspendChanged(false);
+            {
+                std::lock_guard<std::mutex> lock(g_suspendMutex);
+            }
+            g_suspendCv.notify_all();
+            RefreshThermalAndProMotion(false);
+        }
         MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
     }
 }
 
 void MarathonIOS_WaitUntilActive(void) {
-    if (!g_appSuspended.load(std::memory_order_acquire)) return;
+    if (!IsRenderingPaused()) return;
 
     if ([NSThread isMainThread]) {
-        // Pump CFRunLoop so UIKit's UIApplicationDidBecomeActiveNotification is delivered immediately (zero deadlock!)
-        while (g_appSuspended.load(std::memory_order_acquire)) {
+        // Pump CFRunLoop so UIKit's UIApplicationDidBecomeActiveNotification & AirPlay scene reconnection deliver immediately (zero deadlock!)
+        while (IsRenderingPaused()) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, true);
             uint64_t now = MonotonicNowMs();
             g_lastMainHbMs.store(now, std::memory_order_release);
@@ -1356,13 +1458,13 @@ void MarathonIOS_WaitUntilActive(void) {
     } else {
         std::unique_lock<std::mutex> lock(g_suspendMutex);
         g_suspendCv.wait(lock, []() {
-            return !g_appSuspended.load(std::memory_order_acquire);
+            return !IsRenderingPaused();
         });
     }
 }
 
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {
-    const BOOL suspended = g_appSuspended.load(std::memory_order_acquire) ? YES : NO;
+    const BOOL suspended = IsRenderingPaused() ? YES : NO;
     static std::atomic<int> s_lastAppliedKey{-1};
     const int key = (targetFps << 1) | (suspended ? 1 : 0);
     if (s_lastAppliedKey.exchange(key, std::memory_order_acq_rel) == key) return;
@@ -1754,6 +1856,13 @@ void MarathonIOS_RenderHeartbeat(const char* phase);
 bool MarathonIOS_IsAppSuspended(void);
 void MarathonIOS_SetAppSuspended(bool suspended);
 void MarathonIOS_WaitUntilActive(void);
+void MarathonIOS_VideoParkForDisplaySwap(bool park);
+void MarathonIOS_RenderThreadEnter(void);
+void MarathonIOS_RenderThreadLeave(void);
+void MarathonIOS_RequestSwapChainResync(void);
+bool MarathonIOS_ConsumeSwapChainResync(void);
+bool MarathonIOS_IsTVModeActive(void);
+void MarathonIOS_SetTVModeActive(bool active);
 void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);
@@ -1829,10 +1938,12 @@ static constexpr NSInteger kTagRT = -2;
 static constexpr NSInteger kQuickPillOpacity  = 1;
 static constexpr NSInteger kQuickPillHaptics  = 2;
 static constexpr NSInteger kQuickPillAutoFade = 3;
+static constexpr NSInteger kQuickPillTVMode   = 4;
 
 static NSString *const kPrefOverlayOpacity  = @"MarathonIOS_OverlayOpacity";
 static NSString *const kPrefHapticsEnabled  = @"MarathonIOS_HapticsOn";
 static NSString *const kPrefAutoFadeSeconds = @"MarathonIOS_AutoFadeSeconds";
+static NSString *const kMarathonExternalDisplayChangedNotification = @"MarathonIOSExternalDisplayChanged";
 
 static constexpr int kMaxTrackedTouches = 10;
 
@@ -2704,6 +2815,362 @@ static void GetPaletteForTheme(int theme,
 @end
 
 // ============================================================================
+// AirPlay / HDMI TV Mode Vector Icon Button (EdgyiOS-style, character-themed)
+// ============================================================================
+@interface Sonic06TVModeButton : UIView
+@property (nonatomic, assign) BOOL available;    // YES when AirPlay or HDMI external display is connected
+@property (nonatomic, assign) BOOL active;       // YES when TV Mode is active (video on TV, controller on iPhone)
+@property (nonatomic, assign) BOOL pressedState;
+@property (nonatomic, strong) UIColor *primaryColor;
+@property (nonatomic, strong) UIColor *secondaryColor;
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary;
+@end
+
+@implementation Sonic06TVModeButton
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.layer.masksToBounds = YES;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.layer.cornerRadius = self.bounds.size.height * 0.48;
+    [self setNeedsDisplay];
+}
+
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary {
+    self.primaryColor = primary;
+    self.secondaryColor = secondary;
+    [self setNeedsDisplay];
+}
+
+- (void)setAvailable:(BOOL)available {
+    if (_available != available) {
+        _available = available;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setActive:(BOOL)active {
+    if (_active != active) {
+        _active = active;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setPressedState:(BOOL)pressedState {
+    if (_pressedState != pressedState) {
+        _pressedState = pressedState;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat corner = rect.size.height * 0.48;
+    CGRect box = CGRectInset(rect, 0.75, 0.75);
+    UIBezierPath *bg = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:MAX(6.0, corner - 0.75)];
+    UIColor *cyanAccent = [UIColor colorWithRed:0.220 green:0.741 blue:0.973 alpha:1.0]; // #38BDF8
+    UIColor *pri = self.primaryColor ?: cyanAccent;
+
+    if (self.pressedState) {
+        [[pri colorWithAlphaComponent:0.46] setFill];
+        [bg fill];
+        [[pri colorWithAlphaComponent:0.98] setStroke];
+        bg.lineWidth = 1.4;
+        [bg stroke];
+    } else if (self.active) {
+        [[cyanAccent colorWithAlphaComponent:0.32] setFill];
+        [bg fill];
+        [[cyanAccent colorWithAlphaComponent:0.98] setStroke];
+        bg.lineWidth = 1.4;
+        [bg stroke];
+    } else if (self.available) {
+        [[cyanAccent colorWithAlphaComponent:0.15] setFill];
+        [bg fill];
+        [[cyanAccent colorWithAlphaComponent:0.78] setStroke];
+        bg.lineWidth = 1.15;
+        [bg stroke];
+    } else {
+        [[UIColor colorWithRed:0.12 green:0.14 blue:0.19 alpha:0.64] setFill];
+        [bg fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.14] setStroke];
+        bg.lineWidth = 1.0;
+        [bg stroke];
+    }
+
+    // Crisp vector TV/Monitor icon (16:10 display bezel + screen glint + stand)
+    CGFloat w = rect.size.width;
+    CGFloat h = rect.size.height;
+    CGFloat tvW = MIN(w * 0.50, h * 0.78);
+    CGFloat tvH = tvW * 0.64;
+    CGFloat tvX = (w - tvW) * 0.5;
+    CGFloat tvY = (h - tvH) * 0.5 - h * 0.08;
+
+    UIColor *strokeCol = self.active
+        ? [UIColor colorWithRed:0.88 green:0.98 blue:1.0 alpha:1.0]
+        : (self.available
+            ? [UIColor colorWithWhite:0.97 alpha:0.96]
+            : [UIColor colorWithWhite:0.68 alpha:0.42]);
+
+    CGRect screenRect = CGRectMake(tvX, tvY, tvW, tvH);
+    UIBezierPath *tvFrame = [UIBezierPath bezierPathWithRoundedRect:screenRect cornerRadius:2.4];
+
+    if (self.active) {
+        [[cyanAccent colorWithAlphaComponent:0.42] setFill];
+        [tvFrame fill];
+    } else if (self.available) {
+        [[cyanAccent colorWithAlphaComponent:0.14] setFill];
+        [tvFrame fill];
+    }
+
+    [strokeCol setStroke];
+    tvFrame.lineWidth = self.active ? 1.7 : 1.45;
+    [tvFrame stroke];
+
+    // Subtle reflection glint inside screen when external display is connected or active
+    if (self.available || self.active) {
+        UIBezierPath *glint = [UIBezierPath bezierPath];
+        [glint moveToPoint:CGPointMake(tvX + tvW * 0.22, tvY + tvH * 0.26)];
+        [glint addLineToPoint:CGPointMake(tvX + tvW * 0.46, tvY + tvH * 0.26)];
+        [[UIColor colorWithWhite:1.0 alpha:self.active ? 0.88 : 0.48] setStroke];
+        glint.lineWidth = 1.1;
+        glint.lineCapStyle = kCGLineCapRound;
+        [glint stroke];
+    }
+
+    // Monitor stand neck & base
+    CGFloat standTopY = tvY + tvH + 1.0;
+    CGFloat standBotY = standTopY + MAX(2.4, h * 0.10);
+    UIBezierPath *stand = [UIBezierPath bezierPath];
+    [stand moveToPoint:CGPointMake(w * 0.5, standTopY)];
+    [stand addLineToPoint:CGPointMake(w * 0.5, standBotY)];
+    [stand moveToPoint:CGPointMake(w * 0.5 - tvW * 0.28, standBotY)];
+    [stand addLineToPoint:CGPointMake(w * 0.5 + tvW * 0.28, standBotY)];
+    [strokeCol setStroke];
+    stand.lineWidth = 1.45;
+    stand.lineCapStyle = kCGLineCapRound;
+    [stand stroke];
+
+    // Status indicator dot in top-right (cyan when AirPlay/HDMI ready, emerald green when TV Mode ON)
+    if (self.available || self.active) {
+        CGFloat dotR = 2.5;
+        CGRect dotRect = CGRectMake(box.origin.x + box.size.width - dotR * 2.0 - 5.0,
+                                    box.origin.y + 4.0,
+                                    dotR * 2.0, dotR * 2.0);
+        UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:dotRect];
+        [(self.active ? [UIColor colorWithRed:0.18 green:0.92 blue:0.55 alpha:1.0] : cyanAccent) setFill];
+        [dot fill];
+    }
+}
+
+@end
+
+// ============================================================================
+// Dedicated Full-Screen Controller Backdrop for iPhone when TV Mode is Active
+// ============================================================================
+@interface Sonic06TVGamepadBackdropView : UIView
+@property (nonatomic, assign) int themeMode;
+@property (nonatomic, strong) UILabel *statusBadgeLabel;
+- (void)applyTheme:(int)theme;
+@end
+
+@implementation Sonic06TVGamepadBackdropView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:0.025 green:0.030 blue:0.048 alpha:1.0];
+        self.opaque = YES;
+        self.userInteractionEnabled = NO;
+        _themeMode = MARATHON_THEME_SONIC;
+
+        _statusBadgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _statusBadgeLabel.textAlignment = NSTextAlignmentCenter;
+        _statusBadgeLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
+        _statusBadgeLabel.textColor = [UIColor colorWithWhite:0.88 alpha:0.62];
+        _statusBadgeLabel.text = MarathonIOSUseItalianLabels()
+            ? @"MODALITÀ TV ATTIVA  •  CONTROLLER SU SCHERMO"
+            : @"TV MODE ACTIVE  •  ON-SCREEN CONTROLLER";
+        _statusBadgeLabel.userInteractionEnabled = NO;
+        [self addSubview:_statusBadgeLabel];
+    }
+    return self;
+}
+
+- (void)applyTheme:(int)theme {
+    if (_themeMode != theme) {
+        _themeMode = theme;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    self.statusBadgeLabel.frame = CGRectMake(24.0, h * 0.5 - 11.0, MAX(120.0, w - 48.0), 22.0);
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat W = rect.size.width;
+    CGFloat H = rect.size.height;
+    CGPoint center = CGPointMake(W * 0.5, H * 0.5);
+
+    UIColor *baseCol = nil;
+    UIColor *glowCol = nil;
+    UIColor *accentCol = nil;
+    switch (self.themeMode) {
+        case MARATHON_THEME_SHADOW:
+            baseCol   = [UIColor colorWithRed:0.032 green:0.022 blue:0.028 alpha:1.0];
+            glowCol   = [UIColor colorWithRed:0.24 green:0.03 blue:0.06 alpha:0.42];
+            accentCol = [UIColor colorWithRed:0.92 green:0.14 blue:0.20 alpha:0.24];
+            break;
+        case MARATHON_THEME_SILVER:
+            baseCol   = [UIColor colorWithRed:0.022 green:0.044 blue:0.060 alpha:1.0];
+            glowCol   = [UIColor colorWithRed:0.06 green:0.24 blue:0.32 alpha:0.40];
+            accentCol = [UIColor colorWithRed:0.24 green:0.86 blue:1.00 alpha:0.24];
+            break;
+        case MARATHON_THEME_SONIC:
+        default:
+            baseCol   = [UIColor colorWithRed:0.020 green:0.032 blue:0.062 alpha:1.0];
+            glowCol   = [UIColor colorWithRed:0.04 green:0.14 blue:0.34 alpha:0.42];
+            accentCol = [UIColor colorWithRed:0.16 green:0.56 blue:1.00 alpha:0.24];
+            break;
+    }
+
+    [baseCol setFill];
+    CGContextFillRect(ctx, rect);
+
+    // Subtle console-grade radial spotlight centered on the controller pad
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    NSArray *colors = @[
+        (__bridge id)glowCol.CGColor,
+        (__bridge id)[UIColor colorWithRed:0.04 green:0.05 blue:0.08 alpha:0.16].CGColor,
+        (__bridge id)[UIColor colorWithRed:0.02 green:0.025 blue:0.04 alpha:0.0].CGColor
+    ];
+    CGFloat locs[] = { 0.0, 0.48, 1.0 };
+    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
+    CGContextDrawRadialGradient(ctx, grad, center, 10.0, center, MAX(W, H) * 0.56, 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(cs);
+
+    // Subtle ergonomic grip guide lines top & bottom for blind thumb orientation
+    UIBezierPath *frameLines = [UIBezierPath bezierPath];
+    [frameLines moveToPoint:CGPointMake(W * 0.34, 16.0)];
+    [frameLines addLineToPoint:CGPointMake(W * 0.66, 16.0)];
+    [frameLines moveToPoint:CGPointMake(W * 0.36, H - 14.0)];
+    [frameLines addLineToPoint:CGPointMake(W * 0.64, H - 14.0)];
+    [accentCol setStroke];
+    frameLines.lineWidth = 1.0;
+    [frameLines stroke];
+
+    // Faint centered character crest watermark
+    CGContextSaveGState(ctx);
+    CGContextSetAlpha(ctx, 0.075);
+    CGFloat emblemR = MIN(W, H) * 0.24;
+    UIBezierPath *outerRing = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(center.x - emblemR, center.y - emblemR, emblemR * 2.0, emblemR * 2.0)];
+    [accentCol setStroke];
+    outerRing.lineWidth = 1.6;
+    [outerRing stroke];
+    CGContextRestoreGState(ctx);
+}
+
+@end
+
+// ============================================================================
+// External Display (AirPlay / HDMI) & Metal View Discovery Helpers
+// ============================================================================
+static UIWindowScene *FindExternalWindowScene(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if ([ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+            if (ws.activationState == UISceneActivationStateUnattached) continue;
+            return ws;
+        }
+    }
+    return nil;
+}
+
+static UIScreen *FindExternalScreen(void) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIScreen *mainScreen = [UIScreen mainScreen];
+    for (UIScreen *scr in [UIScreen screens]) {
+        if (scr != mainScreen) {
+            return scr;
+        }
+    }
+#pragma clang diagnostic pop
+    return nil;
+}
+
+static CAMetalLayer *FindCAMetalLayerInView(UIView *view) {
+    if (!view) return nil;
+    if ([view.layer isKindOfClass:[CAMetalLayer class]]) {
+        return (CAMetalLayer *)view.layer;
+    }
+    for (CALayer *sublayer in view.layer.sublayers) {
+        if ([sublayer isKindOfClass:[CAMetalLayer class]]) {
+            return (CAMetalLayer *)sublayer;
+        }
+    }
+    return nil;
+}
+
+static UIView *FindMetalLayerViewInTree(UIView *root, UIView *excluded) {
+    if (!root || root == excluded) return nil;
+    if (FindCAMetalLayerInView(root) != nil) {
+        return root;
+    }
+    for (UIView *sub in root.subviews) {
+        if (sub == excluded) continue;
+        UIView *nested = FindMetalLayerViewInTree(sub, excluded);
+        if (nested) return nested;
+    }
+    return nil;
+}
+
+static UIView *FindGameMetalView(UIView *overlaySelf) {
+    // 1. In SDL3 UIKit, rootViewController.view is often SDL_uikitmetalview itself (overlaySelf.superview)!
+    UIView *hostView = overlaySelf.superview;
+    if (hostView && hostView != overlaySelf) {
+        UIView *found = FindMetalLayerViewInTree(hostView, overlaySelf);
+        if (found) return found;
+    }
+    // 2. Scan the entire iPhone UIWindow
+    if (overlaySelf.window) {
+        UIView *found = FindMetalLayerViewInTree(overlaySelf.window, overlaySelf);
+        if (found) return found;
+    }
+    // 3. Fallback across all Application-role UIWindows (covers LiveContainer / multi-window wrappers)
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+        for (UIWindow *w in ws.windows) {
+            UIView *found = FindMetalLayerViewInTree(w, overlaySelf);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
+// ============================================================================
 // Direct Multi-Touch Tracking Slot
 // ============================================================================
 struct TrackedTouchSlot {
@@ -2724,6 +3191,7 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) CHHapticEngine *rumbleEngine;
 @property (nonatomic, assign) BOOL rumbleReady;
 
+@property (nonatomic, strong) Sonic06TVGamepadBackdropView *tvBackdropView;
 @property (nonatomic, strong) UIView *controlsContainer;
 @property (nonatomic, strong) Sonic06StickView *leftStickView;
 @property (nonatomic, strong) Sonic06DPadView *dpadView;
@@ -2749,7 +3217,31 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) Sonic06QuickBarPill *pillOpacity;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillHaptics;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillAutoFade;
+@property (nonatomic, strong) Sonic06TVModeButton *tvModeButton;
 @property (nonatomic, strong) NSArray<Sonic06QuickBarPill *> *quickPills;
+
+// Sleek Toast Banner (AirPlay/HDMI feedback)
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) NSTimer *toastTimer;
+
+// Crash-safe AirPlay / HDMI TV Mode state
+@property (nonatomic, assign) BOOL tvGamepadMode;
+@property (nonatomic, assign) BOOL tvDisplayAvailable;
+@property (nonatomic, assign) BOOL tvModeSuspendedForBackground;
+@property (nonatomic, assign) uint64_t tvResumeGeneration;
+@property (nonatomic, strong) UIWindow *tvExternalWindow;
+@property (nonatomic, strong) UIViewController *tvExternalRootVC;
+@property (nonatomic, weak) UIWindow *tvPhoneWindow;
+@property (nonatomic, weak) UIViewController *tvPhoneRootVC;
+@property (nonatomic, strong) UIView *tvPhoneHostView;
+@property (nonatomic, strong) UIView *tvMovedMetalView;
+@property (nonatomic, weak) UIView *tvOriginalMetalSuperview;
+@property (nonatomic, assign) BOOL tvMetalWasRootVCView;
+@property (nonatomic, assign) BOOL tvOverlayWasInMetalView;
+@property (nonatomic, assign) BOOL tvOriginalMetalUserInteraction;
+@property (nonatomic, assign) CGRect tvOriginalMetalFrame;
+@property (nonatomic, assign) UIViewAutoresizing tvOriginalMetalAutoresizing;
+@property (nonatomic, assign) CGFloat tvOriginalMetalScale;
 
 @property (nonatomic, assign) BOOL quickBarOpen;
 @property (nonatomic, assign) CGFloat preferredOpacity;
@@ -2775,6 +3267,11 @@ struct TrackedTouchSlot {
 - (void)toggleQuickBarOpen:(BOOL)open animated:(BOOL)animated;
 - (void)wakeControlsAnimated:(BOOL)animated;
 - (void)scheduleIdleFadeTimer;
+- (void)showToast:(NSString *)message duration:(NSTimeInterval)seconds;
+- (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent;
+- (void)enableTVMode;
+- (void)disableTVModeWithNotify:(BOOL)notify;
+- (void)toggleTVMode;
 @end
 
 @implementation MarathonTouchOverlayView
@@ -2797,6 +3294,8 @@ struct TrackedTouchSlot {
         [self applyTheme:_activeTheme animated:NO];
         [self refreshQuickBarLabels];
         [self observePhysicalControllers];
+        [self observeExternalDisplayAndLifecycle];
+        [self refreshExternalDisplayAvailabilitySilent:YES];
 
         // Keep root overlay alpha = 1.0 so hitTest: ALWAYS catches taps to wake faded controls!
         self.alpha = 1.0;
@@ -2809,6 +3308,9 @@ struct TrackedTouchSlot {
 - (void)dealloc {
     [_idleFadeTimer invalidate];
     _idleFadeTimer = nil;
+    [_toastTimer invalidate];
+    _toastTimer = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)loadSavedPreferences {
@@ -2911,6 +3413,13 @@ struct TrackedTouchSlot {
 }
 
 - (void)buildControls {
+    // Dedicated full-screen controller backdrop (hidden until TV Mode is active!)
+    self.tvBackdropView = [[Sonic06TVGamepadBackdropView alloc] initWithFrame:self.bounds];
+    self.tvBackdropView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.tvBackdropView.hidden = YES;
+    self.tvBackdropView.alpha = 0.0;
+    [self addSubview:self.tvBackdropView];
+
     // Container for all opacity-managed & auto-fading virtual controller visuals
     self.controlsContainer = [[UIView alloc] initWithFrame:self.bounds];
     self.controlsContainer.userInteractionEnabled = NO;
@@ -2954,11 +3463,11 @@ struct TrackedTouchSlot {
         self.btnBack, self.btnStart
     ];
 
-    // Center Multifunction Clockwork Gear Button (fades cleanly with controls during cutscenes)
+    // Top-Center Multifunction Clockwork Gear Button (centered cleanly between BACK and START)
     self.gearButton = [[Sonic06GearMenuButton alloc] initWithFrame:CGRectZero];
     [self.controlsContainer addSubview:self.gearButton];
 
-    // Quick-HUD Drawer mounted directly on self (always crisp & legible even at 35% controller opacity!)
+    // Quick-HUD Drawer mounted directly on self (expands cleanly BELOW the Gear Button!)
     self.quickBarView = [[UIView alloc] initWithFrame:CGRectZero];
     self.quickBarView.userInteractionEnabled = NO;
     self.quickBarView.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.10 alpha:0.88];
@@ -2974,6 +3483,25 @@ struct TrackedTouchSlot {
     self.pillHaptics  = [self makeQuickPillWithId:kQuickPillHaptics];
     self.pillAutoFade = [self makeQuickPillWithId:kQuickPillAutoFade];
     self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade ];
+
+    self.tvModeButton = [[Sonic06TVModeButton alloc] initWithFrame:CGRectZero];
+    [self.quickBarView addSubview:self.tvModeButton];
+
+    // Sleek Toast Pill Banner (EdgyiOS-style status banner for AirPlay / HDMI feedback)
+    self.toastLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.toastLabel.textAlignment = NSTextAlignmentCenter;
+    self.toastLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    self.toastLabel.textColor = [UIColor colorWithWhite:0.98 alpha:1.0];
+    self.toastLabel.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.10 alpha:0.92];
+    self.toastLabel.layer.borderWidth = 1.25;
+    self.toastLabel.layer.masksToBounds = YES;
+    self.toastLabel.numberOfLines = 1;
+    self.toastLabel.adjustsFontSizeToFitWidth = YES;
+    self.toastLabel.minimumScaleFactor = 0.72;
+    self.toastLabel.userInteractionEnabled = NO;
+    self.toastLabel.alpha = 0.0;
+    self.toastLabel.hidden = YES;
+    [self addSubview:self.toastLabel];
 }
 
 - (void)applyTheme:(int)theme animated:(BOOL)animated {
@@ -3002,6 +3530,7 @@ struct TrackedTouchSlot {
         for (Sonic06PadButton *btn in self.allButtons) {
             [btn applyThemePrimary:primary secondary:secondary fill:fill pressedFill:pressedFill labelColor:label];
         }
+        [self.tvBackdropView applyTheme:theme];
         [self.gearButton applyTheme:theme];
         self.quickBarView.backgroundColor = barBg;
         self.quickBarView.layer.borderColor = [primary colorWithAlphaComponent:0.86].CGColor;
@@ -3009,6 +3538,9 @@ struct TrackedTouchSlot {
         for (Sonic06QuickBarPill *pill in self.quickPills) {
             [pill applyThemePrimary:primary secondary:secondary];
         }
+        [self.tvModeButton applyThemePrimary:primary secondary:secondary];
+        self.toastLabel.backgroundColor = barBg;
+        self.toastLabel.layer.borderColor = [primary colorWithAlphaComponent:0.90].CGColor;
     };
 
     if (animated) {
@@ -3021,25 +3553,81 @@ struct TrackedTouchSlot {
 - (void)refreshQuickBarLabels {
     const BOOL it = MarathonIOSUseItalianLabels();
     int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
-    self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
-    self.pillOpacity.activeHighlight = (pct >= 75);
+    if (self.tvGamepadMode) {
+        self.pillOpacity.titleLabel.text = @"TV 100%";
+        self.pillOpacity.activeHighlight = YES;
+    } else {
+        self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
+        self.pillOpacity.activeHighlight = (pct >= 75);
+    }
 
     self.pillHaptics.titleLabel.text = self.hapticsEnabled
         ? (it ? @"Aptica Sì" : @"Haptics ON")
         : (it ? @"Aptica No" : @"Haptics OFF");
     self.pillHaptics.activeHighlight = self.hapticsEnabled;
 
-    if (self.autoFadeSeconds > 0) {
+    if (self.tvGamepadMode) {
+        self.pillAutoFade.titleLabel.text = it ? @"Fisso" : @"Fixed";
+        self.pillAutoFade.activeHighlight = NO;
+    } else if (self.autoFadeSeconds > 0) {
         self.pillAutoFade.titleLabel.text = [NSString stringWithFormat:(it ? @"Sfuma %lds" : @"Fade %lds"), (long)self.autoFadeSeconds];
         self.pillAutoFade.activeHighlight = YES;
     } else {
         self.pillAutoFade.titleLabel.text = it ? @"Sfuma Off" : @"Fade Off";
         self.pillAutoFade.activeHighlight = NO;
     }
+
+    self.tvModeButton.available = self.tvDisplayAvailable;
+    self.tvModeButton.active = self.tvGamepadMode;
+}
+
+- (void)updateToastFrame {
+    CGFloat w = self.bounds.size.width;
+    if (w <= 0.0) return;
+    CGSize fit = [self.toastLabel sizeThatFits:CGSizeMake(w - 48.0, 32.0)];
+    CGFloat toastW = MIN(w - 32.0, MAX(180.0, fit.width + 26.0));
+    CGFloat toastH = self.isCompactLayout ? 30.0 : 34.0;
+    CGFloat toastX = (w - toastW) * 0.5;
+    CGFloat toastY = (self.quickBarOpen && !self.quickBarView.hidden)
+        ? (CGRectGetMaxY(self.quickBarView.frame) + 10.0)
+        : (CGRectGetMaxY(self.gearButton.frame) + 12.0);
+    self.toastLabel.frame = CGRectMake(toastX, toastY, toastW, toastH);
+    self.toastLabel.layer.cornerRadius = toastH * 0.5;
+}
+
+- (void)showToast:(NSString *)message duration:(NSTimeInterval)seconds {
+    if (message.length == 0) return;
+    [self.toastTimer invalidate];
+    self.toastTimer = nil;
+
+    self.toastLabel.text = [NSString stringWithFormat:@"  %@  ", message];
+    self.toastLabel.hidden = NO;
+    [self updateToastFrame];
+    [self bringSubviewToFront:self.toastLabel];
+
+    [UIView animateWithDuration:0.18 animations:^{
+        self.toastLabel.alpha = 1.0;
+    }];
+
+    __weak typeof(self) weakSelf = self;
+    self.toastTimer = [NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [UIView animateWithDuration:0.25 animations:^{
+            strongSelf.toastLabel.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (strongSelf.toastLabel.alpha < 0.05) {
+                strongSelf.toastLabel.hidden = YES;
+            }
+        }];
+    }];
 }
 
 - (void)applyControlsOpacityAnimated:(BOOL)animated {
-    CGFloat targetAlpha = self.isIdleFaded ? 0.0 : self.preferredOpacity;
+    CGFloat activeAlpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
+    CGFloat targetAlpha = (self.isIdleFaded && !self.tvGamepadMode) ? 0.0 : activeAlpha;
     if (targetAlpha >= 0.01) {
         self.controlsContainer.hidden = NO;
     }
@@ -3050,7 +3638,7 @@ struct TrackedTouchSlot {
                      animations:^{
         self.controlsContainer.alpha = targetAlpha;
     } completion:^(BOOL finished) {
-        if (finished && self.isIdleFaded && self.controlsContainer.alpha < 0.01) {
+        if (finished && self.isIdleFaded && !self.tvGamepadMode && self.controlsContainer.alpha < 0.01) {
             // Hiding the faded container lets backboardd bypass UIKit compositing & enter Direct-to-Display scanout!
             self.controlsContainer.hidden = YES;
         }
@@ -3068,7 +3656,7 @@ struct TrackedTouchSlot {
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
 
-    if (self.autoFadeSeconds <= 0 || self.hidden || self.quickBarOpen || [self hasAnyActiveTouch]) {
+    if (self.tvGamepadMode || self.autoFadeSeconds <= 0 || self.hidden || self.quickBarOpen || [self hasAnyActiveTouch]) {
         return;
     }
 
@@ -3079,7 +3667,7 @@ struct TrackedTouchSlot {
         (void)timer;
         MarathonTouchOverlayView *strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (strongSelf.autoFadeSeconds <= 0 || strongSelf.hidden || strongSelf.quickBarOpen || [strongSelf hasAnyActiveTouch]) {
+        if (strongSelf.tvGamepadMode || strongSelf.autoFadeSeconds <= 0 || strongSelf.hidden || strongSelf.quickBarOpen || [strongSelf hasAnyActiveTouch]) {
             return;
         }
         strongSelf.isIdleFaded = YES;
@@ -3092,12 +3680,13 @@ struct TrackedTouchSlot {
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
 
-    BOOL wasFaded = self.isIdleFaded || (self.controlsContainer.alpha < self.preferredOpacity - 0.03);
+    CGFloat activeAlpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
+    BOOL wasFaded = self.isIdleFaded || (self.controlsContainer.alpha < activeAlpha - 0.03);
     self.isIdleFaded = NO;
     if (wasFaded) {
         [self applyControlsOpacityAnimated:animated];
     }
-    if (!self.quickBarOpen && ![self hasAnyActiveTouch]) {
+    if (!self.tvGamepadMode && !self.quickBarOpen && ![self hasAnyActiveTouch]) {
         [self scheduleIdleFadeTimer];
     }
 }
@@ -3111,13 +3700,15 @@ struct TrackedTouchSlot {
         [self wakeControlsAnimated:YES];
         [self.idleFadeTimer invalidate];
         self.idleFadeTimer = nil;
+        [self refreshExternalDisplayAvailabilitySilent:YES];
         [self refreshQuickBarLabels];
         self.quickBarView.hidden = NO;
         if (animated) {
             self.quickBarView.alpha = 0.0;
+            // Slide smoothly downward from the top-center Gear Button
             self.quickBarView.transform = CGAffineTransformConcat(
                 CGAffineTransformMakeScale(0.88, 0.88),
-                CGAffineTransformMakeTranslation(0.0, 10.0)
+                CGAffineTransformMakeTranslation(0.0, -8.0)
             );
         }
     }
@@ -3128,7 +3719,7 @@ struct TrackedTouchSlot {
             ? CGAffineTransformIdentity
             : CGAffineTransformConcat(
                 CGAffineTransformMakeScale(0.90, 0.90),
-                CGAffineTransformMakeTranslation(0.0, 8.0)
+                CGAffineTransformMakeTranslation(0.0, -6.0)
             );
     };
     void (^doneBlock)(BOOL) = ^(BOOL finished) {
@@ -3152,11 +3743,18 @@ struct TrackedTouchSlot {
         animBlock();
         doneBlock(YES);
     }
+    if (!self.toastLabel.hidden) {
+        [self updateToastFrame];
+    }
 }
 
 - (void)handleQuickPillAction:(NSInteger)pillId {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if (pillId == kQuickPillOpacity) {
+        if (self.tvGamepadMode) {
+            [self triggerFastTapHaptic:NO];
+            return;
+        }
         // Cycle cleanly: 35% -> 58% -> 80% -> 100% -> 35%
         if (self.preferredOpacity < 0.45)      self.preferredOpacity = 0.58;
         else if (self.preferredOpacity < 0.70) self.preferredOpacity = 0.80;
@@ -3175,6 +3773,10 @@ struct TrackedTouchSlot {
             [self triggerFastTapHaptic:YES];
         }
     } else if (pillId == kQuickPillAutoFade) {
+        if (self.tvGamepadMode) {
+            [self triggerFastTapHaptic:NO];
+            return;
+        }
         // Cycle cleanly: 4s -> 8s -> Off -> 4s
         if (self.autoFadeSeconds == 4)      self.autoFadeSeconds = 8;
         else if (self.autoFadeSeconds == 8) self.autoFadeSeconds = 0;
@@ -3183,8 +3785,546 @@ struct TrackedTouchSlot {
         self.isIdleFaded = NO;
         [self applyControlsOpacityAnimated:YES];
         [self triggerFastTapHaptic:NO];
+    } else if (pillId == kQuickPillTVMode) {
+        [self triggerFastTapHaptic:YES];
+        [self toggleTVMode];
     }
     [self refreshQuickBarLabels];
+}
+
+// ============================================================================
+// Crash-Safe AirPlay / HDMI TV Mode Engine (Zero Lock-Screen / App-Switch Crashes)
+// ============================================================================
+- (BOOL)isAppForegroundActive {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState == UIApplicationStateActive) {
+        return YES;
+    }
+    for (UIScene *scene in app.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if ([ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication] &&
+                ws.activationState == UISceneActivationStateForegroundActive) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (void)teardownTVExternalWindowOnly {
+    UIView *metalView = self.tvMovedMetalView;
+    if (metalView && self.tvExternalRootVC && metalView.superview == self.tvExternalRootVC.view) {
+        [metalView removeFromSuperview];
+    }
+    if (self.tvExternalWindow) {
+        self.tvExternalWindow.hidden = YES;
+        self.tvExternalWindow.rootViewController = nil;
+        self.tvExternalWindow = nil;
+    }
+    self.tvExternalRootVC = nil;
+}
+
+- (void)syncTVMetalLayerDrawableForWindow:(UIWindow *)tvWin screen:(UIScreen *)extScreen {
+    UIView *metalView = self.tvMovedMetalView;
+    if (!metalView || !tvWin) return;
+
+    CGRect tvBounds = tvWin.bounds;
+    if (tvBounds.size.width <= 0.0 || tvBounds.size.height <= 0.0) {
+        tvBounds = extScreen ? extScreen.bounds : CGRectMake(0, 0, 1280, 720);
+    }
+
+    metalView.frame = tvBounds;
+    [tvWin setNeedsLayout];
+    [tvWin layoutIfNeeded];
+    [metalView setNeedsLayout];
+    [metalView layoutIfNeeded];
+
+    CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+    if (ml) {
+        CGFloat tvScale = extScreen ? extScreen.scale : 1.0;
+        if (tvScale <= 0.0) tvScale = 1.0;
+
+        // Cap TV drawable width to 1920px (1080p) to prevent 4K Jetsam OOM & guarantee locked 60 FPS on TV!
+        CGFloat rawW = tvBounds.size.width * tvScale;
+        CGFloat rawH = tvBounds.size.height * tvScale;
+        if (rawW > 1920.0 && rawW > 0.0) {
+            CGFloat factor = 1920.0 / rawW;
+            rawW = 1920.0;
+            rawH = std::round(rawH * factor);
+        }
+        ml.contentsScale = tvScale;
+        ml.framebufferOnly = YES;
+        ml.opaque = YES;
+        if (rawW >= 64.0 && rawH >= 64.0) {
+            ml.drawableSize = CGSizeMake(std::round(rawW), std::round(rawH));
+        }
+        ml.frame = metalView.bounds;
+    }
+
+    MarathonIOS_RequestSwapChainResync();
+}
+
+- (BOOL)attachMetalViewToExternalDisplay:(UIView *)metalView
+                                   scene:(UIWindowScene *)extScene
+                                  screen:(UIScreen *)extScreen {
+    if (!metalView || (!extScene && !extScreen)) return NO;
+
+    [self teardownTVExternalWindowOnly];
+
+    UIWindow *tvWin = nil;
+    if (extScene) {
+        tvWin = [[UIWindow alloc] initWithWindowScene:extScene];
+        tvWin.frame = extScene.coordinateSpace.bounds;
+    } else if (extScreen) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        tvWin = [[UIWindow alloc] initWithFrame:extScreen.bounds];
+        tvWin.screen = extScreen;
+#pragma clang diagnostic pop
+    }
+    if (!tvWin) return NO;
+
+    tvWin.backgroundColor = [UIColor blackColor];
+    tvWin.userInteractionEnabled = NO;
+
+    UIViewController *tvVC = [[UIViewController alloc] init];
+    tvVC.view.backgroundColor = [UIColor blackColor];
+    tvVC.view.frame = tvWin.bounds;
+    tvVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tvWin.rootViewController = tvVC;
+
+    [metalView removeFromSuperview];
+    metalView.userInteractionEnabled = NO;
+    metalView.frame = tvVC.view.bounds;
+    metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [tvVC.view addSubview:metalView];
+
+    // CRITICAL: use hidden = NO (NEVER makeKeyAndVisible!) so iPhone remains keyWindow for multi-touch & CoreHaptics!
+    tvWin.hidden = NO;
+
+    self.tvExternalWindow = tvWin;
+    self.tvExternalRootVC = tvVC;
+
+    [self syncTVMetalLayerDrawableForWindow:tvWin screen:extScreen];
+
+    if (self.tvPhoneWindow) {
+        [self.tvPhoneWindow makeKeyAndVisible];
+    }
+    return YES;
+}
+
+- (void)scheduleTVSwapChainFollowUpNudgesForGeneration:(uint64_t)gen {
+    static const double kDelays[] = { 0.35, 0.95 };
+    __weak typeof(self) weakSelf = self;
+    for (int i = 0; i < 2; ++i) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDelays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MarathonTouchOverlayView *strongSelf = weakSelf;
+            if (!strongSelf || gen != strongSelf.tvResumeGeneration) return;
+            if (!strongSelf.tvGamepadMode || strongSelf.tvModeSuspendedForBackground) return;
+            if (![strongSelf isAppForegroundActive]) return;
+            UIWindowScene *curScene = FindExternalWindowScene();
+            UIScreen *curScreen = curScene ? curScene.screen : FindExternalScreen();
+            if (!curScene && !curScreen) return;
+            if (strongSelf.tvExternalWindow) {
+                [strongSelf syncTVMetalLayerDrawableForWindow:strongSelf.tvExternalWindow screen:curScreen];
+            }
+        });
+    }
+}
+
+- (void)resumeTVModeAfterForegroundActivationWithAttempt:(int)attempt generation:(uint64_t)gen {
+    if (gen != self.tvResumeGeneration || !self.tvGamepadMode) return;
+    if (![self isAppForegroundActive]) return;
+
+    UIWindowScene *extScene = FindExternalWindowScene();
+    UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
+    if (extScene || extScreen) {
+        // Park Metal render pipeline before attaching fresh external UIWindow & reparenting CAMetalLayer!
+        MarathonIOS_VideoParkForDisplaySwap(true);
+
+        BOOL attached = [self attachMetalViewToExternalDisplay:self.tvMovedMetalView scene:extScene screen:extScreen];
+        if (attached) {
+            self.tvModeSuspendedForBackground = NO;
+            self.tvDisplayAvailable = YES;
+            self.tvModeButton.available = YES;
+            self.tvModeButton.active = YES;
+            if ([self isAppForegroundActive]) {
+                MarathonIOS_VideoParkForDisplaySwap(false);
+                [self scheduleTVSwapChainFollowUpNudgesForGeneration:gen];
+            }
+            MarathonIOS_LogLine("TVMODE", "Resumed AirPlay/HDMI TV Mode cleanly after foreground activation");
+            return;
+        }
+    }
+
+    // AirPlay often takes 0.3s-1.5s to renegotiate after screen unlock: keep Metal safely parked while retrying!
+    if (attempt < 4) {
+        const double delaySec = (attempt == 0) ? 0.30 : (attempt == 1 ? 0.40 : 0.50);
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf resumeTVModeAfterForegroundActivationWithAttempt:(attempt + 1) generation:gen];
+        });
+        return;
+    }
+
+    // External display did not return after unlock -> cleanly restore video onto iPhone!
+    self.tvModeSuspendedForBackground = NO;
+    [self disableTVModeWithNotify:NO];
+    const BOOL it = MarathonIOSUseItalianLabels();
+    [self showToast:(it ? @"AirPlay/HDMI disconnesso — gioco tornato su iPhone"
+                        : @"AirPlay/HDMI disconnected — video returned to iPhone")
+           duration:3.5];
+}
+
+- (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent {
+    BOOL hasExt = (FindExternalWindowScene() != nil) || (FindExternalScreen() != nil);
+    BOOL prev = self.tvDisplayAvailable;
+    self.tvDisplayAvailable = hasExt;
+    self.tvModeButton.available = hasExt;
+    self.tvModeButton.active = self.tvGamepadMode;
+
+    // Never tear down or mutate UIWindows while backgrounded — handled cleanly on foreground resume!
+    if (![self isAppForegroundActive]) {
+        return;
+    }
+
+    if (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil)) {
+        [self disableTVModeWithNotify:NO];
+        if (!silent) {
+            const BOOL it = MarathonIOSUseItalianLabels();
+            [self showToast:(it ? @"AirPlay/HDMI disconnesso — gioco tornato su iPhone"
+                                : @"AirPlay/HDMI disconnected — video returned to iPhone")
+                   duration:3.5];
+        }
+    } else if (hasExt && !prev && !silent && !self.tvGamepadMode) {
+        const BOOL it = MarathonIOSUseItalianLabels();
+        [self showToast:(it ? @"AirPlay/HDMI rilevato — Modalità TV disponibile"
+                            : @"AirPlay/HDMI detected — TV Mode available")
+               duration:2.6];
+    }
+}
+
+- (void)enableTVMode {
+    if (self.tvGamepadMode) return;
+    const BOOL it = MarathonIOSUseItalianLabels();
+
+    UIWindowScene *extScene = FindExternalWindowScene();
+    UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
+    if (!extScene && !extScreen) {
+        self.tvDisplayAvailable = NO;
+        self.tvModeButton.available = NO;
+        [self showToast:(it ? @"Collega AirPlay o HDMI per attivare la Modalità TV"
+                            : @"Connect AirPlay or HDMI to enable TV Mode")
+               duration:2.8];
+        return;
+    }
+
+    UIView *metalView = FindGameMetalView(self);
+    if (!metalView) {
+        [self showToast:(it ? @"Schermo video non pronto — riprova tra un istante"
+                            : @"Video display not ready — try again in a moment")
+               duration:2.5];
+        return;
+    }
+
+    UIWindow *phoneWin = self.window ?: metalView.window;
+    UIViewController *phoneVC = phoneWin ? phoneWin.rootViewController : nil;
+    if (!phoneWin || !phoneVC) {
+        [self showToast:(it ? @"Schermo video non pronto — riprova tra un istante"
+                            : @"Video display not ready — try again in a moment")
+               duration:2.5];
+        return;
+    }
+
+    // 1. CRITICAL: Park Metal render pipeline + MetalFX Pacer synchronously BEFORE reparenting CAMetalLayer!
+    MarathonIOS_VideoParkForDisplaySwap(true);
+
+    // 2. Save exact iPhone view hierarchy state for zero-glitch restoration
+    self.tvPhoneWindow = phoneWin;
+    self.tvPhoneRootVC = phoneVC;
+    self.tvMovedMetalView = metalView;
+    self.tvOriginalMetalSuperview = metalView.superview;
+    self.tvMetalWasRootVCView = (phoneVC.view == metalView);
+    self.tvOverlayWasInMetalView = (self.superview == metalView);
+    self.tvOriginalMetalUserInteraction = metalView.userInteractionEnabled;
+    self.tvOriginalMetalFrame = metalView.frame;
+    self.tvOriginalMetalAutoresizing = metalView.autoresizingMask;
+    CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+    self.tvOriginalMetalScale = ml ? ml.contentsScale : [UIScreen mainScreen].nativeScale;
+
+    // 3. Detach touch overlay from metalView so ZERO virtual buttons ever render on the TV!
+    if (self.tvMetalWasRootVCView) {
+        UIView *host = [[UIView alloc] initWithFrame:phoneWin.bounds];
+        host.backgroundColor = [UIColor blackColor];
+        host.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        host.multipleTouchEnabled = YES;
+        self.tvPhoneHostView = host;
+
+        [self removeFromSuperview];
+        phoneVC.view = host;
+        self.frame = host.bounds;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [host addSubview:self];
+        [host bringSubviewToFront:self];
+    } else if (self.tvOverlayWasInMetalView) {
+        UIView *host = phoneVC.view ?: phoneWin;
+        [self removeFromSuperview];
+        self.frame = host.bounds;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [host addSubview:self];
+        [host bringSubviewToFront:self];
+    }
+
+    // 4. Create dedicated external TV UIWindow and attach metalView cleanly (1080p capped!)
+    MarathonIOS_SetTVModeActive(true);
+    BOOL attached = [self attachMetalViewToExternalDisplay:metalView scene:extScene screen:extScreen];
+    if (!attached) {
+        MarathonIOS_SetTVModeActive(false);
+        // Roll back cleanly to iPhone if external window creation failed
+        if (self.tvMetalWasRootVCView && phoneVC) {
+            [self removeFromSuperview];
+            metalView.frame = self.tvOriginalMetalFrame;
+            metalView.autoresizingMask = self.tvOriginalMetalAutoresizing;
+            metalView.userInteractionEnabled = self.tvOriginalMetalUserInteraction;
+            phoneVC.view = metalView;
+            self.frame = metalView.bounds;
+            [metalView addSubview:self];
+            self.tvPhoneHostView = nil;
+        }
+        MarathonIOS_VideoParkForDisplaySwap(false);
+        [self showToast:(it ? @"Schermo video non pronto — riprova tra un istante"
+                            : @"Video display not ready — try again in a moment")
+               duration:2.5];
+        return;
+    }
+
+    self.tvGamepadMode = YES;
+    self.tvModeSuspendedForBackground = NO;
+    self.tvResumeGeneration += 1;
+    uint64_t gen = self.tvResumeGeneration;
+
+    // 5. Transform iPhone into a sleek dedicated full-screen controller pad (no auto-fade, 100% crisp)
+    [self.idleFadeTimer invalidate];
+    self.idleFadeTimer = nil;
+    self.isIdleFaded = NO;
+    self.tvBackdropView.hidden = NO;
+    self.tvBackdropView.alpha = 1.0;
+    self.controlsContainer.hidden = NO;
+    self.controlsContainer.alpha = 1.0;
+    [self refreshQuickBarLabels];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+
+    // 6. Resume Metal rendering + force swapchain resync + follow-up AirPlay nudges
+    if ([self isAppForegroundActive]) {
+        MarathonIOS_VideoParkForDisplaySwap(false);
+        [self scheduleTVSwapChainFollowUpNudgesForGeneration:gen];
+    }
+
+    MarathonIOS_LogLine("TVMODE", "AirPlay/HDMI TV Mode ENABLED — video on TV, dedicated controller on iPhone");
+    [self showToast:(it ? @"Modalità TV attiva • Gioco su TV, Controller su iPhone"
+                        : @"TV Mode active • Video on TV, Controller on iPhone")
+           duration:3.2];
+}
+
+- (void)disableTVModeWithNotify:(BOOL)notify {
+    if (!self.tvGamepadMode && !self.tvExternalWindow) return;
+
+    self.tvResumeGeneration += 1;
+    self.tvModeSuspendedForBackground = NO;
+
+    // 1. CRITICAL: Park Metal render pipeline synchronously BEFORE moving CAMetalLayer back to iPhone!
+    MarathonIOS_VideoParkForDisplaySwap(true);
+    MarathonIOS_SetTVModeActive(false);
+
+    UIView *metalView = self.tvMovedMetalView;
+    UIWindow *phoneWin = self.tvPhoneWindow ?: self.window;
+    UIViewController *phoneVC = self.tvPhoneRootVC ?: (phoneWin ? phoneWin.rootViewController : nil);
+
+    // 2. Tear down dedicated external TV window
+    [self teardownTVExternalWindowOnly];
+
+    // 3. Restore metalView & touch overlay onto iPhone window cleanly
+    if (metalView) {
+        [metalView removeFromSuperview];
+        metalView.userInteractionEnabled = self.tvOriginalMetalUserInteraction;
+        metalView.autoresizingMask = self.tvOriginalMetalAutoresizing;
+
+        if (self.tvMetalWasRootVCView && phoneVC) {
+            [self removeFromSuperview];
+            CGRect targetBounds = phoneWin ? phoneWin.bounds : self.tvOriginalMetalFrame;
+            if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
+                targetBounds = [UIScreen mainScreen].bounds;
+            }
+            metalView.frame = targetBounds;
+            phoneVC.view = metalView;
+            self.tvPhoneHostView = nil;
+
+            self.frame = metalView.bounds;
+            self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [metalView addSubview:self];
+            [metalView bringSubviewToFront:self];
+        } else {
+            UIView *origSuper = self.tvOriginalMetalSuperview ?: (phoneVC ? phoneVC.view : phoneWin);
+            if (origSuper) {
+                CGRect targetBounds = origSuper.bounds;
+                metalView.frame = (targetBounds.size.width > 0 && targetBounds.size.height > 0)
+                    ? targetBounds
+                    : self.tvOriginalMetalFrame;
+                [origSuper insertSubview:metalView atIndex:0];
+                if (self.tvOverlayWasInMetalView) {
+                    [self removeFromSuperview];
+                    self.frame = metalView.bounds;
+                    [metalView addSubview:self];
+                    [metalView bringSubviewToFront:self];
+                } else {
+                    [origSuper bringSubviewToFront:self];
+                }
+            }
+        }
+
+        // Restore iPhone native CAMetalLayer scale & force Plume swapchain resync back to iPhone dimensions
+        CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+        if (ml) {
+            CGFloat phoneScale = (self.tvOriginalMetalScale > 0.0) ? self.tvOriginalMetalScale : [UIScreen mainScreen].nativeScale;
+            if (phoneScale <= 0.0) phoneScale = 2.0;
+            ml.contentsScale = phoneScale;
+            ml.frame = metalView.bounds;
+            ml.drawableSize = CGSizeMake(std::round(metalView.bounds.size.width * phoneScale),
+                                         std::round(metalView.bounds.size.height * phoneScale));
+        }
+        [metalView setNeedsLayout];
+        [metalView layoutIfNeeded];
+    }
+
+    self.tvMovedMetalView = nil;
+    self.tvOriginalMetalSuperview = nil;
+    self.tvPhoneHostView = nil;
+    self.tvGamepadMode = NO;
+
+    self.tvBackdropView.alpha = 0.0;
+    self.tvBackdropView.hidden = YES;
+
+    const BOOL hasPhysical = ([GCController controllers].count > 0);
+    self.hidden = hasPhysical;
+    self.controlsContainer.alpha = self.preferredOpacity;
+    self.controlsContainer.hidden = NO;
+
+    [self refreshQuickBarLabels];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    [self scheduleIdleFadeTimer];
+
+    if (phoneWin) {
+        [phoneWin makeKeyAndVisible];
+    }
+
+    // 4. ONLY resume Metal if app is currently active in foreground (NEVER commit Metal while backgrounded!)
+    MarathonIOS_RequestSwapChainResync();
+    if ([self isAppForegroundActive]) {
+        MarathonIOS_VideoParkForDisplaySwap(false);
+    }
+
+    MarathonIOS_LogLine("TVMODE", "AirPlay/HDMI TV Mode DISABLED — video restored cleanly to iPhone");
+    if (notify) {
+        const BOOL it = MarathonIOSUseItalianLabels();
+        [self showToast:(it ? @"Modalità TV disattivata — gioco tornato su iPhone"
+                            : @"TV Mode off — video returned to iPhone")
+               duration:2.6];
+    }
+}
+
+- (void)toggleTVMode {
+    if (self.tvGamepadMode) {
+        [self disableTVModeWithNotify:YES];
+    } else {
+        [self refreshExternalDisplayAvailabilitySilent:YES];
+        if (!self.tvDisplayAvailable) {
+            const BOOL it = MarathonIOSUseItalianLabels();
+            [self showToast:(it ? @"Collega AirPlay o HDMI per attivare la Modalità TV"
+                                : @"Connect AirPlay or HDMI to enable TV Mode")
+                   duration:2.8];
+            return;
+        }
+        [self enableTVMode];
+    }
+}
+
+- (void)observeExternalDisplayAndLifecycle {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UISceneWillConnectNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UISceneDidDisconnectNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UISceneDidActivateNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:kMarathonExternalDisplayChangedNotification object:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenDidConnectNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenDidDisconnectNotification object:nil];
+#pragma clang diagnostic pop
+    [nc addObserver:self selector:@selector(onAppWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(onAppDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(onAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+
+- (void)onExternalDisplayChanged:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isAppForegroundActive]) {
+            return;
+        }
+        [self refreshExternalDisplayAvailabilitySilent:NO];
+        if (self.tvGamepadMode) {
+            UIWindowScene *extScene = FindExternalWindowScene();
+            UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
+            if (extScene || extScreen) {
+                BOOL sceneChanged = (extScene != nil && self.tvExternalWindow.windowScene != extScene);
+                if (!self.tvExternalWindow || sceneChanged) {
+                    MarathonIOS_VideoParkForDisplaySwap(true);
+                    [self attachMetalViewToExternalDisplay:self.tvMovedMetalView scene:extScene screen:extScreen];
+                    if ([self isAppForegroundActive]) {
+                        MarathonIOS_VideoParkForDisplaySwap(false);
+                        self.tvResumeGeneration += 1;
+                        [self scheduleTVSwapChainFollowUpNudgesForGeneration:self.tvResumeGeneration];
+                    }
+                } else {
+                    [self syncTVMetalLayerDrawableForWindow:self.tvExternalWindow screen:extScreen];
+                }
+            }
+        }
+    });
+}
+
+- (void)onAppWillResignActive:(NSNotification *)note {
+    (void)note;
+    [self resetAllInputs];
+}
+
+- (void)onAppDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self resetAllInputs];
+    if (self.tvGamepadMode) {
+        // CRITICAL: Tear down external TV UIWindow while keeping tvPhoneHostView intact so AirPlay/WindowServer
+        // NEVER leaves a dead orphaned CAMetalLayer surface across screen lock or app switch!
+        self.tvResumeGeneration += 1;
+        self.tvModeSuspendedForBackground = YES;
+        MarathonIOS_VideoParkForDisplaySwap(true);
+        [self teardownTVExternalWindowOnly];
+        MarathonIOS_LogLine("TVMODE", "Background/lock detected — parked Metal & tore down external TV window safely");
+    }
+}
+
+- (void)onAppDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.tvGamepadMode) {
+            self.tvResumeGeneration += 1;
+            uint64_t gen = self.tvResumeGeneration;
+            [self resumeTVModeAfterForegroundActivationWithAttempt:0 generation:gen];
+        } else {
+            [self refreshExternalDisplayAvailabilitySilent:YES];
+        }
+    });
 }
 
 - (void)safeAreaInsetsDidChange {
@@ -3198,6 +4338,8 @@ struct TrackedTouchSlot {
     CGFloat h = self.bounds.size.height;
     if (w <= 0 || h <= 0) return;
 
+    self.tvBackdropView.frame = self.bounds;
+
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat leftPad   = MAX(safe.left, 18.0) + 6.0;
     CGFloat rightPad  = MAX(safe.right, 18.0) + 6.0;
@@ -3206,10 +4348,12 @@ struct TrackedTouchSlot {
 
     BOOL isCompact = (MIN(w, h) < 420.0);
     self.isCompactLayout = isCompact;
-    CGFloat stickSize = isCompact ? 132.0 : 158.0;
-    CGFloat dpadSize  = isCompact ? 86.0  : 102.0;
-    CGFloat abxyBtn   = isCompact ? 56.0  : 64.0;
-    CGFloat abxyStep  = isCompact ? 55.0  : 64.0;
+    // Slightly larger ergonomic controls when iPhone acts as a dedicated TV Mode gamepad!
+    CGFloat tvBoost   = self.tvGamepadMode ? 1.08 : 1.0;
+    CGFloat stickSize = std::round((isCompact ? 132.0 : 158.0) * tvBoost);
+    CGFloat dpadSize  = std::round((isCompact ? 86.0  : 102.0) * tvBoost);
+    CGFloat abxyBtn   = std::round((isCompact ? 56.0  : 64.0)  * tvBoost);
+    CGFloat abxyStep  = std::round((isCompact ? 55.0  : 64.0)  * tvBoost);
     CGFloat shW       = isCompact ? 66.0  : 78.0;
     CGFloat shH       = isCompact ? 36.0  : 42.0;
     CGFloat menuW     = isCompact ? 64.0  : 74.0;
@@ -3247,42 +4391,53 @@ struct TrackedTouchSlot {
     self.btnRB.frame = CGRectMake(w - rightPad - shW, topPad, shW, shH);
     self.btnRT.frame = CGRectMake(w - rightPad - shW * 2.0 - 10.0, topPad, shW, shH);
 
-    // 5. Top-Center BACK & START
-    CGFloat centerX = w * 0.5;
-    self.btnBack.frame  = CGRectMake(centerX - menuW - 12.0, topPad + 2.0, menuW, menuH);
-    self.btnStart.frame = CGRectMake(centerX + 12.0,         topPad + 2.0, menuW, menuH);
-
-    // 6. Bottom-Center Multifunction Clockwork Gear Button & Expanding Quick-HUD Drawer
-    CGFloat gearSize = isCompact ? 46.0 : 54.0;
+    // 5. Top-Center Cluster: [ BACK ]   ( GEAR )   [ START ]
+    CGFloat centerX  = w * 0.5;
+    CGFloat gearSize = isCompact ? 42.0 : 48.0;
+    CGFloat gearGap  = isCompact ? 10.0 : 14.0;
     CGFloat gearX    = centerX - gearSize * 0.5;
-    CGFloat gearY    = h - bottomPad - gearSize - 2.0;
+    CGFloat gearY    = MAX(topPad - 2.0, topPad + 2.0 + (menuH - gearSize) * 0.5);
+
     CGAffineTransform prevGearT = self.gearButton.transform;
     self.gearButton.transform = CGAffineTransformIdentity;
     self.gearButton.frame = CGRectMake(gearX, gearY, gearSize, gearSize);
     self.gearButton.transform = prevGearT;
-    self.gearHitZone = CGRectInset(self.gearButton.frame, -12.0, -12.0);
+    self.gearHitZone = CGRectInset(self.gearButton.frame, -10.0, -10.0);
 
-    // Quick-HUD Drawer positioned directly above the Gear Button (edgyios style, ready for future extra pills)
+    self.btnBack.frame  = CGRectMake(gearX - gearGap - menuW, topPad + 2.0, menuW, menuH);
+    self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
+
+    // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button (3 text pills + 4th TV/AirPlay icon)
     CGFloat qbH    = isCompact ? 40.0 : 44.0;
     CGFloat qbPad  = 5.0;
     CGFloat itemH  = qbH - qbPad * 2.0;
+    CGFloat tvBtnW = isCompact ? 42.0 : 48.0;
     NSUInteger pillCount = MAX((NSUInteger)1, self.quickPills.count);
-    CGFloat desiredW = isCompact ? 310.0 : 356.0;
+    CGFloat desiredW = isCompact ? 358.0 : 416.0;
     CGFloat qbW    = MIN(w - 28.0, desiredW);
     CGFloat qbX    = centerX - qbW * 0.5;
-    CGFloat qbY    = gearY - qbH - 10.0;
+    CGFloat qbY    = CGRectGetMaxY(self.gearButton.frame) + 8.0;
 
     CGAffineTransform prevQbT = self.quickBarView.transform;
     self.quickBarView.transform = CGAffineTransformIdentity;
     self.quickBarView.frame = CGRectMake(qbX, qbY, qbW, qbH);
     self.quickBarView.layer.cornerRadius = qbH * 0.5;
     self.quickBarView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.quickBarView.bounds cornerRadius:qbH * 0.5].CGPath;
-    CGFloat itemW = (qbW - qbPad * (pillCount + 1)) / static_cast<CGFloat>(pillCount);
+
+    CGFloat totalPillSpace = qbW - qbPad * (pillCount + 2) - tvBtnW;
+    CGFloat itemW = MAX(52.0, totalPillSpace / static_cast<CGFloat>(pillCount));
+    CGFloat cursorX = qbPad;
     for (NSUInteger i = 0; i < self.quickPills.count; ++i) {
         Sonic06QuickBarPill *pill = self.quickPills[i];
-        pill.frame = CGRectMake(qbPad + i * (itemW + qbPad), qbPad, itemW, itemH);
+        pill.frame = CGRectMake(cursorX, qbPad, itemW, itemH);
+        cursorX += itemW + qbPad;
     }
+    self.tvModeButton.frame = CGRectMake(cursorX, qbPad, tvBtnW, itemH);
     self.quickBarView.transform = prevQbT;
+
+    if (!self.toastLabel.hidden) {
+        [self updateToastFrame];
+    }
 
     // 7. Right-side camera swipe zone
     CGFloat camMinX = w * 0.54;
@@ -3305,10 +4460,11 @@ struct TrackedTouchSlot {
     g_fpsAnchorWinY.store(static_cast<float>(anchorY), std::memory_order_release);
 }
 
-// Find expanded hit on shoulder/menu buttons (+16pt padding for effortless top-edge tapping)
+// Find expanded hit on shoulder/menu buttons (+12pt horizontal / +16pt vertical so BACK/START never steal Gear taps!)
 - (Sonic06PadButton *)hitOtherButtonAtPoint:(CGPoint)pt {
     for (Sonic06PadButton *btn in self.otherButtons) {
-        CGRect hitRect = CGRectInset(btn.frame, -16.0, -16.0);
+        CGFloat xPad = (btn == self.btnBack || btn == self.btnStart) ? -6.0 : -16.0;
+        CGRect hitRect = CGRectInset(btn.frame, xPad, -16.0);
         if (CGRectContainsPoint(hitRect, pt)) {
             return btn;
         }
@@ -3316,15 +4472,18 @@ struct TrackedTouchSlot {
     return nil;
 }
 
-- (Sonic06QuickBarPill *)hitQuickPillAtPoint:(CGPoint)pt {
-    if (!self.quickBarOpen || self.quickBarView.hidden) return nil;
+- (NSInteger)hitQuickBarItemIdAtPoint:(CGPoint)pt {
+    if (!self.quickBarOpen || self.quickBarView.hidden) return 0;
     CGPoint localPt = [self convertPoint:pt toView:self.quickBarView];
+    if (CGRectContainsPoint(CGRectInset(self.tvModeButton.frame, -4.0, -5.0), localPt)) {
+        return kQuickPillTVMode;
+    }
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         if (CGRectContainsPoint(CGRectInset(pill.frame, -3.0, -5.0), localPt)) {
-            return pill;
+            return pill.pillId;
         }
     }
-    return nil;
+    return 0;
 }
 
 // Find nearest ABXY face button inside the expanded diamond (zero dead gaps + supports thumb-sliding!)
@@ -3381,7 +4540,8 @@ struct TrackedTouchSlot {
     if (self.quickBarOpen) {
         [self toggleQuickBarOpen:NO animated:YES];
     }
-    return nil;
+    // In TV Mode, iPhone is a dedicated controller surface (never pass touches through to empty black host view)
+    return self.tvGamepadMode ? self : nil;
 }
 
 - (void)recomputeAtomicButtonState {
@@ -3548,6 +4708,7 @@ struct TrackedTouchSlot {
                 for (Sonic06QuickBarPill *pill in self.quickPills) {
                     pill.pressedState = NO;
                 }
+                self.tvModeButton.pressedState = NO;
             }
         }
     }
@@ -3563,19 +4724,28 @@ struct TrackedTouchSlot {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
 
-        // 0a. Quick-HUD Drawer pills (when open)
+        // 0a. Quick-HUD Drawer pills & TV Mode icon button (when open)
         if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), pt)) {
-            Sonic06QuickBarPill *pill = [self hitQuickPillAtPoint:pt];
+            NSInteger itemId = [self hitQuickBarItemIdAtPoint:pt];
             int slot = [self allocSlotForTouch:t role:kRoleQuickBar button:nil];
-            if (slot >= 0 && pill) {
-                _slots[slot].quickPillId = pill.pillId;
-                pill.pressedState = YES;
-                [self handleQuickPillAction:pill.pillId];
+            if (slot >= 0 && itemId != 0) {
+                _slots[slot].quickPillId = itemId;
+                if (itemId == kQuickPillTVMode) {
+                    self.tvModeButton.pressedState = YES;
+                } else {
+                    for (Sonic06QuickBarPill *pill in self.quickPills) {
+                        if (pill.pillId == itemId) {
+                            pill.pressedState = YES;
+                            break;
+                        }
+                    }
+                }
+                [self handleQuickPillAction:itemId];
             }
             continue;
         }
 
-        // 0b. Center Multifunction Clockwork Gear Button
+        // 0b. Top-Center Multifunction Clockwork Gear Button
         if (CGRectContainsPoint(self.gearHitZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleGearMenu button:nil] >= 0) {
                 [self.gearButton setPressedVisual:YES];
@@ -3766,6 +4936,9 @@ struct TrackedTouchSlot {
                         pill.pressedState = NO;
                     }
                 }
+                if (pillId == kQuickPillTVMode || self.tvModeButton.pressedState) {
+                    self.tvModeButton.pressedState = NO;
+                }
                 break;
 
             default:
@@ -3807,6 +4980,7 @@ struct TrackedTouchSlot {
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         pill.pressedState = NO;
     }
+    self.tvModeButton.pressedState = NO;
     [self scheduleIdleFadeTimer];
 }
 
@@ -3822,9 +4996,10 @@ struct TrackedTouchSlot {
             [self toggleQuickBarOpen:NO animated:NO];
             [self resetAllInputs];
         }
-        self.hidden = hasPhysical;
+        // Keep overlay reachable while in TV Mode so user can still toggle TV Mode OFF anytime
+        self.hidden = hasPhysical && !self.tvGamepadMode;
         [self updateFPSOverlayAnchor];
-        if (!hasPhysical) [self wakeControlsAnimated:YES];
+        if (!hasPhysical || self.tvGamepadMode) [self wakeControlsAnimated:YES];
     }];
     [nc addObserverForName:GCControllerDidDisconnectNotification
                     object:nil
@@ -3832,9 +5007,9 @@ struct TrackedTouchSlot {
                 usingBlock:^(__unused NSNotification *note) {
         BOOL hasPhysical = ([GCController controllers].count > 0);
         g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
-        self.hidden = hasPhysical;
+        self.hidden = hasPhysical && !self.tvGamepadMode;
         [self updateFPSOverlayAnchor];
-        if (!hasPhysical) [self wakeControlsAnimated:YES];
+        if (!hasPhysical || self.tvGamepadMode) [self wakeControlsAnimated:YES];
     }];
 }
 
@@ -3941,12 +5116,15 @@ void MarathonIOS_SetVirtualControllerVisible(bool visible) {
         g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
         if (g_overlayView) {
             if (!visible) {
+                if (g_overlayView.tvGamepadMode) {
+                    [g_overlayView disableTVModeWithNotify:NO];
+                }
                 [g_overlayView toggleQuickBarOpen:NO animated:NO];
                 [g_overlayView resetAllInputs];
             }
-            g_overlayView.hidden = !visible || hasPhysical;
+            g_overlayView.hidden = (!visible || hasPhysical) && !g_overlayView.tvGamepadMode;
             [g_overlayView updateFPSOverlayAnchor];
-            if (visible && !hasPhysical) {
+            if (visible && (!hasPhysical || g_overlayView.tvGamepadMode)) {
                 [g_overlayView wakeControlsAnimated:YES];
             }
         }

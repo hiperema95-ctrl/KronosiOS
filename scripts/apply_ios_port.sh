@@ -2705,6 +2705,7 @@ extern "C" double MarathonIOS_GetEffectiveContentScale(double nativeScale);
 extern "C" float MarathonIOS_GetOutputResolutionScale(void);
 extern "C" void MarathonIOS_PerfLogEvent(const char* tag, const char* msg);
 extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);
+extern "C" bool MarathonIOS_IsTVModeActive(void);
 
 namespace plume {
 
@@ -2780,34 +2781,45 @@ static std::atomic<bool> g_iosMetalSyncPending{false};
 static std::atomic<double> g_iosMetalLastSyncSec{0.0};
 static std::atomic<float> g_iosLastSyncedOutScale{0.0f};
 
-// Safely syncs UIWindow + SDL_uikitmetalview + CAMetalLayer on main thread (fixes LiveContainer portrait-squished half-screen!)
+extern "C" void MarathonIOS_ResetMetalLayerCache(void) {
+    g_iosMetalCachedW.store(0, std::memory_order_release);
+    g_iosMetalCachedH.store(0, std::memory_order_release);
+    g_iosMetalLastSyncSec.store(0.0, std::memory_order_release);
+}
+
+// Safely syncs UIWindow + SDL_uikitmetalview + CAMetalLayer on main thread (handles both iPhone LiveContainer & AirPlay/HDMI TV Mode!)
 static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     if (!metalLayer) return;
 
     UIView *metalView = [metalLayer.delegate isKindOfClass:[UIView class]] ? (UIView *)metalLayer.delegate : nil;
     UIWindow *win = metalView ? metalView.window : nil;
+    UIScreen *scr = (win && win.screen) ? win.screen : [UIScreen mainScreen];
+    const bool isTVExternal = MarathonIOS_IsTVModeActive() && (win != nil) && (scr != nil) && (scr != [UIScreen mainScreen]);
 
     if (@available(iOS 13.0, *)) {
         UIWindowScene *scene = win ? win.windowScene : nil;
         if (scene) {
             CGRect sceneBounds = scene.coordinateSpace.bounds;
-            // On iOS 16+ inside LiveContainer, host scene may still be Portrait right after launch; gently request Landscape.
-            if (@available(iOS 16.0, *)) {
-                if (sceneBounds.size.height > sceneBounds.size.width) {
-                    static int s_rotateAttempts = 0;
-                    static CFAbsoluteTime s_lastRotateReq = 0.0;
-                    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                    if (s_rotateAttempts < 5 && (now - s_lastRotateReq) >= 0.35) {
-                        s_rotateAttempts++;
-                        s_lastRotateReq = now;
-                        if (win.rootViewController) {
-                            [win.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+            // On iOS 16+ inside LiveContainer, host phone scene may still be Portrait right after launch; gently request Landscape.
+            // Never request phone orientation changes on an external AirPlay/HDMI TV scene!
+            if (!isTVExternal) {
+                if (@available(iOS 16.0, *)) {
+                    if (sceneBounds.size.height > sceneBounds.size.width) {
+                        static int s_rotateAttempts = 0;
+                        static CFAbsoluteTime s_lastRotateReq = 0.0;
+                        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                        if (s_rotateAttempts < 5 && (now - s_lastRotateReq) >= 0.35) {
+                            s_rotateAttempts++;
+                            s_lastRotateReq = now;
+                            if (win.rootViewController) {
+                                [win.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+                            }
+                            UIWindowSceneGeometryPreferencesIOS *prefs =
+                                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+                            [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
+                                (void)error;
+                            }];
                         }
-                        UIWindowSceneGeometryPreferencesIOS *prefs =
-                            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
-                        [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
-                            (void)error;
-                        }];
                     }
                 }
             }
@@ -2833,14 +2845,13 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     }
 
     CGRect bounds = metalView ? metalView.bounds : metalLayer.bounds;
-    UIScreen *scr = (win && win.screen) ? win.screen : [UIScreen mainScreen];
     const NSInteger maxHz = scr ? [scr maximumFramesPerSecond] : 60;
-    CGFloat nativeScale = getIOSNativeScaleFactor(win);
-    CGFloat drawScale = getIOSScaleFactor(win);
+    CGFloat nativeScale = isTVExternal ? ((scr && scr.scale > 0.0) ? scr.scale : 1.0) : getIOSNativeScaleFactor(win);
+    CGFloat drawScale = isTVExternal ? nativeScale : getIOSScaleFactor(win);
     if (drawScale <= 0.0) drawScale = 1.0;
     // Keep triple buffering (3 drawables) on 120Hz ProMotion; leave 60Hz displays at system default.
     // ALWAYS keep framebufferOnly = YES + opaque = YES for full Apple Silicon AFBC compression & Direct-to-Display scanout!
-    if (maxHz >= 100 && metalLayer.maximumDrawableCount != 3) {
+    if (!isTVExternal && maxHz >= 100 && metalLayer.maximumDrawableCount != 3) {
         metalLayer.maximumDrawableCount = 3;
     }
     if (!metalLayer.framebufferOnly) {
@@ -2850,8 +2861,16 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         metalLayer.opaque = YES;
     }
 
-    uint32_t w = (uint32_t)std::lround(bounds.size.width * drawScale);
-    uint32_t h = (uint32_t)std::lround(bounds.size.height * drawScale);
+    double rawW = (double)bounds.size.width * (double)drawScale;
+    double rawH = (double)bounds.size.height * (double)drawScale;
+    if (isTVExternal && rawW > 1920.0) {
+        // 1080p cap on external 4K TVs -> prevents Jetsam OOM & preserves locked 60 FPS!
+        const double factor = 1920.0 / rawW;
+        rawW = 1920.0;
+        rawH = std::round(rawH * factor);
+    }
+    uint32_t w = (uint32_t)std::lround(rawW);
+    uint32_t h = (uint32_t)std::lround(rawH);
     if (w > 0 && h > 0) {
         CGSize expected = CGSizeMake((CGFloat)w, (CGFloat)h);
         const bool scaleChanged = (std::fabs((double)metalLayer.contentsScale - (double)nativeScale) > 0.001);
@@ -2861,8 +2880,8 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
             const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)nativeScale, w, h);
             if (sizeChanged) {
                 char msg[192];
-                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
-                              w, h, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
+                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (tv=%d bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
+                              w, h, isTVExternal ? 1 : 0, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
                               (double)MarathonIOS_GetOutputResolutionScale(),
                               (unsigned long)metalLayer.maximumDrawableCount,
                               bridged ? 1 : 0);
@@ -3057,6 +3076,7 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);\n'
             'extern "C" void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\n'
+            'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\n'
             "#endif\n"
             "namespace plume {\n"
             "#if !PLUME_MACOS\n"
@@ -3258,6 +3278,11 @@ if metal_cpp.exists():
     }'''
         new_needs_resize = '''    bool MetalSwapChain::needsResize() const {
         MetalAutoreleasePool releasePool;
+#if !PLUME_MACOS
+        if (MarathonIOS_ConsumeSwapChainResync()) {
+            return true;
+        }
+#endif
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
         if ((layer == nullptr) || (width != windowWidth) || (height != windowHeight)) {
@@ -5573,7 +5598,7 @@ static void BeginCommandList()
         )
         vsrc = vsrc.replace(
             "static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)\n{",
-            "static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)\n{\n#if defined(MARATHON_IOS_PORT)\n    MarathonIOS_RenderHeartbeat(\"Render:ExecuteCommandList\");\n#endif",
+            "static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)\n{\n#if defined(MARATHON_IOS_PORT)\n    struct MarathonIOSRenderScope {\n        MarathonIOSRenderScope() { MarathonIOS_RenderThreadEnter(); }\n        ~MarathonIOSRenderScope() { MarathonIOS_RenderThreadLeave(); }\n    } iosRenderScope;\n    MarathonIOS_RenderHeartbeat(\"Render:ExecuteCommandList\");\n#endif",
             1
         )
 
@@ -5614,22 +5639,173 @@ extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float*
         vid_cpp.write_text(vsrc, encoding="utf-8")
         print("Patched MarathonRecomp/gpu/video.cpp for pure Metal 3 + watchdog heartbeats + live iOS touch coordinate mapping.")
 
-# 6. SDL_uikitvideo.m: filter external AirPlay/HDMI scenes in UIKit_GetActiveWindowScene (Feather stability)
+# 6. SDL3 AirPlay/HDMI External Display Scene & Screen Guards (zero crash on connect/disconnect/lock/unlock!)
 if sdl_uikit.exists():
     ssrc = sdl_uikit.read_text(encoding="utf-8")
     if "MARATHON_IOS_AIRPLAY_SCENE_FIX" not in ssrc:
-        old_scene = '''            if ([scene isKindOfClass:[UIWindowScene class]]) {
+        old_scene = '''        // First, try to find an active foreground scene
+        for (UIScene *scene in connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
                 UIWindowScene *windowScene = (UIWindowScene *)scene;
-                if (windowScene.activationState == UISceneActivationStateForegroundActive) {'''
-        new_scene = '''            /* MARATHON_IOS_AIRPLAY_SCENE_FIX */
+                if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+                    return windowScene;
+                }
+            }
+        }
+
+        // If no active scene, return any foreground scene
+        for (UIScene *scene in connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *windowScene = (UIWindowScene *)scene;
+                if (windowScene.activationState == UISceneActivationStateForegroundInactive) {
+                    return windowScene;
+                }
+            }
+        }
+
+        // Last resort: return first window scene
+        for (UIScene *scene in connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                return (UIWindowScene *)scene;
+            }
+        }'''
+        new_scene = '''        /* MARATHON_IOS_AIRPLAY_SCENE_FIX: exclusively select UIWindowSceneSessionRoleApplication */
+        for (UIScene *scene in connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]]) {
                 UIWindowScene *windowScene = (UIWindowScene *)scene;
                 if (![windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
-                if (windowScene.activationState == UISceneActivationStateForegroundActive) {'''
+                if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+                    return windowScene;
+                }
+            }
+        }
+
+        for (UIScene *scene in connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *windowScene = (UIWindowScene *)scene;
+                if (![windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+                if (windowScene.activationState == UISceneActivationStateForegroundInactive) {
+                    return windowScene;
+                }
+            }
+        }
+
+        for (UIScene *scene in connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *windowScene = (UIWindowScene *)scene;
+                if (![windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+                return windowScene;
+            }
+        }'''
         if old_scene in ssrc:
             ssrc = ssrc.replace(old_scene, new_scene, 1)
             sdl_uikit.write_text(ssrc, encoding="utf-8")
-            print("Patched SDL_uikitvideo.m to filter non-application window scenes on iOS.")
+            print("Patched SDL_uikitvideo.m to filter non-application window scenes across all UIKit_GetActiveWindowScene loops.")
+
+sdl_appdel = sdl_uikit.parent / "SDL_uikitappdelegate.m"
+if sdl_appdel.exists():
+    adsrc = sdl_appdel.read_text(encoding="utf-8")
+    if "MARATHON_IOS_AIRPLAY_SCENE_FIX" not in adsrc:
+        old_cfg = '''    // This doesn't appear to be called, but it needs to be implemented to signal that we support the UIScene life cycle
+    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
+        new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: keep ExternalDisplay scene connected for AirPlay/HDMI TV Mode (mirroring when TV Mode OFF) */
+    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
+
+        old_conn = '''    if (![scene isKindOfClass:[UIWindowScene class]]) {
+        return;
+    }'''
+        new_conn = '''    if (![scene isKindOfClass:[UIWindowScene class]]) {
+        return;
+    }
+    if (![session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        /* Notify virtual controller overlay that AirPlay/HDMI external display is ready for TV Mode */
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil];
+        return;
+    }'''
+
+        old_post = '''- (void)postFinishLaunch
+{
+    [self performSelector:@selector(hideLaunchScreen) withObject:nil afterDelay:0.0];'''
+        new_post = '''- (void)postFinishLaunch
+{
+    static BOOL s_marathonSdlMainStarted = NO;
+    if (s_marathonSdlMainStarted) {
+        return;
+    }
+    s_marathonSdlMainStarted = YES;
+    [self performSelector:@selector(hideLaunchScreen) withObject:nil afterDelay:0.0];'''
+
+        old_fg = '''- (void)sceneDidBecomeActive:(UIScene *)scene
+{
+    SDL_OnApplicationDidEnterForeground();
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene
+{
+    SDL_OnApplicationWillEnterBackground();
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene
+{
+    SDL_OnApplicationWillEnterForeground();
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene
+{
+    SDL_OnApplicationDidEnterBackground();
+}'''
+        new_fg = '''- (void)sceneDidBecomeActive:(UIScene *)scene
+{
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
+    SDL_OnApplicationDidEnterForeground();
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene
+{
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
+    SDL_OnApplicationWillEnterBackground();
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene
+{
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
+    SDL_OnApplicationWillEnterForeground();
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene
+{
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
+    SDL_OnApplicationDidEnterBackground();
+}'''
+        if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
+            adsrc = (adsrc
+                     .replace(old_cfg, new_cfg, 1)
+                     .replace(old_conn, new_conn, 1)
+                     .replace(old_post, new_post, 1)
+                     .replace(old_fg, new_fg, 1))
+            sdl_appdel.write_text(adsrc, encoding="utf-8")
+            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI TV Mode external scene isolation + single main() guard).")
+
+sdl_modes = sdl_uikit.parent / "SDL_uikitmodes.m"
+if sdl_modes.exists():
+    umsrc = sdl_modes.read_text(encoding="utf-8")
+    if "MARATHON_IOS_AIRPLAY_SCENE_FIX" not in umsrc:
+        old_add_disp = '''bool UIKit_AddDisplay(UIScreen *uiscreen, bool send_event)
+{
+    UIScreenMode *uiscreenmode = uiscreen.currentMode;'''
+        new_add_disp = '''bool UIKit_AddDisplay(UIScreen *uiscreen, bool send_event)
+{
+#ifndef SDL_PLATFORM_TVOS
+    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: skip secondary AirPlay/HDMI UIScreens in SDL display enumeration (prevents currentMode=nil / 0x0 crash) */
+    if (uiscreen != [UIScreen mainScreen]) {
+        return true;
+    }
+#endif
+    UIScreenMode *uiscreenmode = uiscreen.currentMode;'''
+        if old_add_disp in umsrc:
+            umsrc = umsrc.replace(old_add_disp, new_add_disp, 1)
+            sdl_modes.write_text(umsrc, encoding="utf-8")
+            print("Patched SDL_uikitmodes.m (UIKit_AddDisplay skips secondary AirPlay/HDMI UIScreen).")
 
 # 7. SDL_uikitmetalview.m: initialize Metal view with live UIWindowScene/computed frame & sync superview/window bounds in layoutSubviews
 if sdl_metalview.exists():
@@ -5638,7 +5814,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\n#import "SDL_uikitwindow.h"\n#include <math.h>\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));',
+            '#import "SDL_uikitvideo.h"\n#import "SDL_uikitwindow.h"\n#include <math.h>\n#include <stdbool.h>\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -5678,11 +5854,19 @@ if sdl_metalview.exists():
         old_update_drw = '''    size.width *= self.layer.contentsScale;
     size.height *= self.layer.contentsScale;'''
         new_update_drw = '''    CGFloat drawScale = self.layer.contentsScale;
-    if (MarathonIOS_GetEffectiveContentScale != NULL) {
+    const BOOL isTVExt = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
+                          self.window != nil && self.window.screen != nil &&
+                          self.window.screen != [UIScreen mainScreen]);
+    if (!isTVExt && MarathonIOS_GetEffectiveContentScale != NULL) {
         drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
     }
     size.width = round(size.width * drawScale);
-    size.height = round(size.height * drawScale);'''
+    size.height = round(size.height * drawScale);
+    if (isTVExt && size.width > 1920.0) {
+        CGFloat factor = 1920.0 / size.width;
+        size.width = 1920.0;
+        size.height = round(size.height * factor);
+    }'''
         assert old_update_drw in mvsrc, "Failed to locate updateDrawableSize scale multiply in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(old_update_drw, new_update_drw, 1)
 
