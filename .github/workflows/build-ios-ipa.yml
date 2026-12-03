@@ -16,12 +16,14 @@ on:
       runner:
         description: "macOS Runner GitHub (cambia pool se uno è in coda)"
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: choice
         options:
-          - macos-latest
+          - macos-15-intel
+          - macos-26-intel
           - macos-15
           - macos-26
+          - macos-latest
       build_configuration:
         description: "CMake build configuration"
         required: false
@@ -64,7 +66,7 @@ env:
 jobs:
   build-ios-ipa:
     name: Cross-Compile iOS arm64 (.ipa)
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 60
 
     steps:
