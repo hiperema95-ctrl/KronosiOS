@@ -1183,7 +1183,18 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
   assert.match(patcher, /if \(curW <= 0\.001f \|\| curH <= 0\.001f\)/);
   assert.doesNotMatch(patcher, /if \(curW <= 1\.0f \|\| curH <= 1\.0f\)/);
   assert.match(patcher, /pCamImp->SetAspectRatio\(targetW, targetH\);/);
-  assert.match(patcher, /pCamImp->Update\(\);/);
+  assert.doesNotMatch(patcher, /pCamImp->Update\(\);/);
+  assert.match(patcher, /struct PpcCallerFrameGuard \{ uint8_t bytes\[256\]; \};/);
+  assert.match(patcher, /guest_stack_var<PpcCallerFrameGuard, false> stackGuard;/);
+  assert.match(patcher, /if \(!pDoc \|\| App::s_isLoading \|\| App::s_isPaused/);
+  assert.match(patcher, /pGame->m_State != Sonicteam::GameImp::GameState_Stage/);
+  assert.match(patcher, /pGame->GetCamera\("Main", static_cast<int>\(si\)\)/);
+  assert.equal((patcher.match(/SyncIOSDedicated2PCameras\(pDoc\);/g) || []).length, 1);
+  assert.match(patcher, /MARATHON_IOS_XNOTIFY_SAFE/);
+  assert.match(patcher, /static Mutex gListenersMutex\{\};/);
+  assert.match(patcher, /gListeners\.find\(pListener\) == gListeners\.end\(\)/);
+  assert.match(patcher, /CONFIG_DEFINE\("System", bool, ShowConsole, false, false\);\\n'\s*\n\s*'CONFIG_DEFINE_LOCALISED\("System", bool, MultiplayerSplitScreen, false, false\);/);
+  assert.match(patcher, /bool hadDuplicateHeader = false;/);
   assert.match(patcher, /MarathonIOS_P2GetActiveSplitLayout\(\) != MARATHON_P2_SPLIT_VERTICAL/);
   assert.match(patcher, /if \(MarathonIOS_P2GetActiveSplitLayout\(\) != MARATHON_P2_SPLIT_VERTICAL\)\s*targetScaleX \*= 2;/);
 

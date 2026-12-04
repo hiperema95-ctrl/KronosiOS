@@ -1996,13 +1996,21 @@ enum class EMultiplayerVideoQuality : uint32_t
         cfg_h.write_text(chsrc, encoding="utf-8")
         print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration, EOutputResolutionScale & EMultiplayerVideoQuality enums.")
 
-# 5j. user/config_def.h: promuovi Config::ShowFPS + aggiungi PerformanceMode, ThermalScaling, MetalFXUpscaling, FrameGeneration, OutputResolutionScale & Multiplayer 2P
+# 5j. user/config_def.h: aggiungi Multiplayer 2P nel blocco contiguo "System" + promuovi Config::ShowFPS e aggiungi controlli prestazioni nel blocco "Video"
 if cfg_def_h.exists():
     dsrc = cfg_def_h.read_text(encoding="utf-8")
+    old_sys_end = 'CONFIG_DEFINE("System", bool, ShowConsole, false, false);'
+    new_sys_end = (
+        'CONFIG_DEFINE("System", bool, ShowConsole, false, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("System", bool, MultiplayerSplitScreen, false, false);\\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("System", EMultiplayerVideoQuality, MultiplayerVideoQuality, EMultiplayerVideoQuality::Balanced, false);'
+    )
+    if "MultiplayerSplitScreen" not in dsrc:
+        assert old_sys_end in dsrc, "Failed to locate ShowConsole definition in user/config_def.h"
+        dsrc = dsrc.replace(old_sys_end, new_sys_end, 1)
+
     old_showfps_def = 'CONFIG_DEFINE("Video", bool, ShowFPS, false, false);'
     new_showfps_def = (
-        'CONFIG_DEFINE_LOCALISED("System", bool, MultiplayerSplitScreen, false, false);\\n'
-        'CONFIG_DEFINE_ENUM_LOCALISED("System", EMultiplayerVideoQuality, MultiplayerVideoQuality, EMultiplayerVideoQuality::Balanced, false);\\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EPerformanceMode, PerformanceMode, EPerformanceMode::Normal, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ShowFPS, false, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ThermalScaling, true, false);\\n'
@@ -2014,8 +2022,8 @@ if cfg_def_h.exists():
     if "PerformanceMode" not in dsrc:
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
         dsrc = dsrc.replace(old_showfps_def, new_showfps_def, 1)
-        cfg_def_h.write_text(dsrc, encoding="utf-8")
-        print("Patched user/config_def.h: added MultiplayerSplitScreen, MultiplayerVideoQuality, PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
+    cfg_def_h.write_text(dsrc, encoding="utf-8")
+    print("Patched user/config_def.h: added contiguous System Multiplayer 2P options + Video PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
 
 # 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
 if cfg_loc_c.exists():
@@ -2397,7 +2405,7 @@ CONFIG_DEFINE_LOCALE(Brightness)'''
         print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration, OutputResolutionScale & Multiplayer 2P.")
 PY_WIZ
 
-echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
+echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
 python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/user/paths.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/stdafx.h" \\
@@ -2409,7 +2417,8 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/apu/driver/sdl3_driver.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/kernel/heap.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/cpu/guest_thread.cpp" \\
-  "\${UPSTREAM_DIR}/MarathonRecomp/apu/audio.cpp" << 'PY_PATHS'
+  "\${UPSTREAM_DIR}/MarathonRecomp/apu/audio.cpp" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/kernel/xam.cpp" << 'PY_PATHS'
 import sys, pathlib
 
 p = pathlib.Path(sys.argv[1])
@@ -2443,6 +2452,9 @@ if cfg_p.exists():
             '#include "config.h"\\n'
             '#if defined(MARATHON_IOS_PORT)\\n'
             '#include <cmath>\\n'
+            '#include <sstream>\\n'
+            '#include <vector>\\n'
+            '#include <unordered_map>\\n'
             '#include <ios_virtual_controller.h>\\n'
             '#include <ios_lossless_scaler.h>\\n'
             '#include <ios_p2_server.h>\\n'
@@ -2856,6 +2868,73 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EMultiplayerVideoQuality)
     }'''
         assert old_cfg_first in csrc, "Failed to locate first-launch check in user/config.cpp"
         csrc = csrc.replace(old_cfg_first, new_cfg_first, 1)
+
+        old_cfg_parse = '''        if (tomlStream.is_open())
+            toml = toml::parse(tomlStream);'''
+        new_cfg_parse = '''        if (tomlStream.is_open())
+        {
+#if defined(MARATHON_IOS_PORT)
+            // Self-heal any legacy config.toml with duplicate [System]/[Video] headers by merging sections in order
+            std::vector<std::string> secOrder;
+            std::unordered_map<std::string, std::vector<std::string>> secLines;
+            std::string curSec;
+            std::string line;
+            bool hadDuplicateHeader = false;
+            while (std::getline(tomlStream, line))
+            {
+                std::string trimmed = line;
+                while (!trimmed.empty() && (trimmed.back() == '\\\\r' || trimmed.back() == ' ' || trimmed.back() == '\\\\t'))
+                    trimmed.pop_back();
+                size_t firstNonWs = trimmed.find_first_not_of(" \\\\t");
+                if (firstNonWs != std::string::npos)
+                    trimmed = trimmed.substr(firstNonWs);
+                if (trimmed.size() >= 3 && trimmed.front() == '[' && trimmed.back() == ']' && trimmed[1] != '[')
+                {
+                    if (secLines.find(trimmed) != secLines.end())
+                    {
+                        hadDuplicateHeader = true;
+                    }
+                    else
+                    {
+                        secOrder.push_back(trimmed);
+                        secLines[trimmed] = {};
+                    }
+                    curSec = trimmed;
+                }
+                else
+                {
+                    if (secLines.find(curSec) == secLines.end())
+                    {
+                        secOrder.push_back(curSec);
+                        secLines[curSec] = {};
+                    }
+                    secLines[curSec].push_back(line);
+                }
+            }
+            std::ostringstream merged;
+            for (const auto& sec : secOrder)
+            {
+                if (!sec.empty())
+                    merged << sec << '\\\\n';
+                for (const auto& l : secLines[sec])
+                    merged << l << '\\\\n';
+            }
+            const std::string mergedStr = merged.str();
+            std::istringstream mergedStream(mergedStr);
+            toml = toml::parse(mergedStream);
+            if (hadDuplicateHeader)
+            {
+                tomlStream.close();
+                std::ofstream repairedOut(configPath, std::ios::trunc);
+                if (repairedOut.is_open())
+                    repairedOut << mergedStr;
+            }
+#else
+            toml = toml::parse(tomlStream);
+#endif
+        }'''
+        assert old_cfg_parse in csrc, "Failed to locate toml::parse(tomlStream) in user/config.cpp"
+        csrc = csrc.replace(old_cfg_parse, new_cfg_parse, 1)
 
         old_cfg_catch = '''    catch (toml::parse_error& err)
     {
@@ -3278,12 +3357,12 @@ static void SyncIOSDedicated2PCameras(Sonicteam::DocMarathonState* pDoc)
     static const void* s_lastGamePtr = nullptr;
     static bool s_loggedFirstCamFix = false;
 
-    if (!pDoc || Video::s_viewportWidth == 0 || Video::s_viewportHeight == 0)
+    if (!pDoc || App::s_isLoading || App::s_isPaused || Video::s_viewportWidth == 0 || Video::s_viewportHeight == 0)
         return;
 
     const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode");
     const auto pGame = pGameMode ? pGameMode->GetGame() : nullptr;
-    if (!pGame || pGame->m_Screens.size() < 2)
+    if (!pGame || pGame->m_State != Sonicteam::GameImp::GameState_Stage || pGame->m_Screens.size() < 2)
     {
         s_savedCamAspects.clear();
         s_lastGamePtr = pGame;
@@ -3305,111 +3384,124 @@ static void SyncIOSDedicated2PCameras(Sonicteam::DocMarathonState* pDoc)
 
     for (size_t si = 0; si < screenCount; ++si)
     {
-        for (auto& spCam : pGame->m_Screens[si])
+        // Target ONLY the main player gameplay camera for each split screen (never Shadow/CSM/Radar/Reflection cameras)
+        Sonicteam::SoX::Scenery::CameraImp* pCamImp = pGame->GetCamera("Main", static_cast<int>(si));
+        if (!pCamImp)
+            pCamImp = pGame->GetCamera("MainCamera", static_cast<int>(si));
+        if (!pCamImp)
         {
-            auto* pCamImp = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCam.get());
-            if (!pCamImp || pCamImp->m_pVftable.get() == nullptr)
-                continue;
-
-            const std::string_view camName = !pCamImp->m_Name.empty()
-                ? std::string_view(pCamImp->m_Name.c_str())
-                : std::string_view{};
-            if (!camName.empty() && (
-                camName.find("Shadow") != std::string_view::npos ||
-                camName.find("shadow") != std::string_view::npos ||
-                camName.find("CSM") != std::string_view::npos ||
-                camName.find("csm") != std::string_view::npos ||
-                camName.find("Rader") != std::string_view::npos ||
-                camName.find("Radar") != std::string_view::npos ||
-                camName.find("Reflect") != std::string_view::npos ||
-                camName.find("reflect") != std::string_view::npos))
+            for (auto& spCam : pGame->m_Screens[si])
             {
-                continue;
+                auto* cand = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCam.get());
+                if (!cand || !g_memory.IsInMemoryRange(cand) || cand->m_Name.empty())
+                    continue;
+                const std::string_view n(cand->m_Name.c_str());
+                if (n.find("Shadow") != std::string_view::npos || n.find("shadow") != std::string_view::npos ||
+                    n.find("CSM") != std::string_view::npos || n.find("csm") != std::string_view::npos ||
+                    n.find("Rader") != std::string_view::npos || n.find("Radar") != std::string_view::npos ||
+                    n.find("Reflect") != std::string_view::npos || n.find("reflect") != std::string_view::npos ||
+                    n.find("Light") != std::string_view::npos || n.find("light") != std::string_view::npos)
+                    continue;
+                pCamImp = cand;
+                break;
+            }
+        }
+        if (!pCamImp || !g_memory.IsInMemoryRange(pCamImp))
+            continue;
+
+        const float curW = pCamImp->m_AspectRatio.X.get();
+        const float curH = pCamImp->m_AspectRatio.Y.get();
+        if (curW <= 0.001f || curH <= 0.001f)
+            continue;
+
+        auto it = s_savedCamAspects.find(pCamImp);
+        if (it == s_savedCamAspects.end())
+        {
+            it = s_savedCamAspects.emplace(pCamImp, SavedCamAspect{ curW, curH, false }).first;
+        }
+        const float origW = it->second.origW;
+        const float origH = it->second.origH;
+        const float origRatio = origW / origH;
+
+        float targetW = origW;
+        float targetH = origH;
+        bool wantModify = false;
+
+        if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
+        {
+            // Sonic '06 2P vertical split renders each half-width camera into coframebufferN,
+            // then Dedicated 2P expands X by 2x to full widescreen: target aspect = full screenAspect!
+            if (origRatio < screenAspect * 0.78f)
+            {
+                targetW = vpW;
+                targetH = vpH;
+            }
+            else
+            {
+                targetW = origW * 2.0f;
+                targetH = origH;
+            }
+            wantModify = true;
+        }
+        else if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
+        {
+            if (origRatio > screenAspect * 1.30f)
+            {
+                targetW = vpW;
+                targetH = vpH;
+            }
+            else
+            {
+                targetW = origW;
+                targetH = origH * 2.0f;
+            }
+            wantModify = true;
+        }
+        else if (!it->second.modified)
+        {
+            continue;
+        }
+
+        const float curRatio = curW / curH;
+        const float targetRatio = targetW / targetH;
+        if (std::fabs(curRatio - targetRatio) > 0.02f)
+        {
+            const auto* pVft = pCamImp->m_pVftable.get();
+            const uint32_t fpSetAspect = (pVft != nullptr && g_memory.IsInMemoryRange(pVft))
+                ? pVft->fpSetAspectRatio.get()
+                : 0;
+            if (fpSetAspect != 0 && fpSetAspect < PPC_MEMORY_SIZE && g_memory.FindFunction(fpSetAspect) != nullptr)
+            {
+                // Reserve a 256-byte PPC caller linkage frame on ctx->r1 so GuestToHostFunction
+                // can NEVER overwrite sub_8238BFD0's stack frame! Never invoke pCamImp->Update() here;
+                // DocMarathonState::Update's native PrepareRenderTask updates matrices safely every frame.
+                struct PpcCallerFrameGuard { uint8_t bytes[256]; };
+                guest_stack_var<PpcCallerFrameGuard, false> stackGuard;
+                pCamImp->SetAspectRatio(targetW, targetH);
             }
 
-            const float curW = pCamImp->m_AspectRatio.X.get();
-            const float curH = pCamImp->m_AspectRatio.Y.get();
-            if (curW <= 0.001f || curH <= 0.001f)
-                continue;
-
-            auto it = s_savedCamAspects.find(pCamImp);
-            if (it == s_savedCamAspects.end())
+            // Fallback direct write if guest virtual setter was unavailable or a no-op
+            const float afterW = pCamImp->m_AspectRatio.X.get();
+            const float afterH = pCamImp->m_AspectRatio.Y.get();
+            if (afterH <= 0.001f || std::fabs((afterW / afterH) - targetRatio) > 0.02f)
             {
-                it = s_savedCamAspects.emplace(pCamImp, SavedCamAspect{ curW, curH, false }).first;
-            }
-            const float origW = it->second.origW;
-            const float origH = it->second.origH;
-            const float origRatio = origW / origH;
-
-            float targetW = origW;
-            float targetH = origH;
-            bool wantModify = false;
-
-            if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
-            {
-                // Sonic '06 2P vertical split renders each half-width camera into coframebufferN,
-                // then Dedicated 2P expands X by 2x to full widescreen: target aspect = full screenAspect!
-                if (origRatio < screenAspect * 0.78f)
-                {
-                    targetW = vpW;
-                    targetH = vpH;
-                }
-                else
-                {
-                    targetW = origW * 2.0f;
-                    targetH = origH;
-                }
-                wantModify = true;
-            }
-            else if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
-            {
-                if (origRatio > screenAspect * 1.30f)
-                {
-                    targetW = vpW;
-                    targetH = vpH;
-                }
-                else
-                {
-                    targetW = origW;
-                    targetH = origH * 2.0f;
-                }
-                wantModify = true;
-            }
-            else if (!it->second.modified)
-            {
-                continue;
+                pCamImp->m_AspectRatio.X = targetW;
+                pCamImp->m_AspectRatio.Y = targetH;
             }
 
-            const float curRatio = curW / curH;
-            const float targetRatio = targetW / targetH;
-            if (std::fabs(curRatio - targetRatio) > 0.02f)
+            it->second.modified = wantModify;
+            if (wantModify && !s_loggedFirstCamFix)
             {
-                if (pCamImp->m_pVftable->fpSetAspectRatio.get() != 0)
-                    pCamImp->SetAspectRatio(targetW, targetH);
-
-                // Fallback direct write if guest virtual setter was a no-op
-                const float afterW = pCamImp->m_AspectRatio.X.get();
-                const float afterH = pCamImp->m_AspectRatio.Y.get();
-                if (afterH <= 0.001f || std::fabs((afterW / afterH) - targetRatio) > 0.02f)
-                {
-                    pCamImp->m_AspectRatio.X = targetW;
-                    pCamImp->m_AspectRatio.Y = targetH;
-                }
-
-                if (pCamImp->m_pVftable->fpUpdate.get() != 0)
-                    pCamImp->Update();
-
-                it->second.modified = wantModify;
-                if (wantModify && !s_loggedFirstCamFix)
-                {
-                    s_loggedFirstCamFix = true;
-                    char logBuf[192];
-                    std::snprintf(logBuf, sizeof(logBuf),
-                                  "Dedicated 2P Camera[%zu] '%.*s': (%.3f,%.3f) -> (%.1f,%.1f) [aspect %.3f -> %.3f]",
-                                  si, static_cast<int>(camName.size()), camName.data(),
-                                  origW, origH, targetW, targetH, origRatio, targetRatio);
-                    MarathonIOS_LogLine("P2_CAM", logBuf);
-                }
+                s_loggedFirstCamFix = true;
+                const std::string_view camName = !pCamImp->m_Name.empty()
+                    ? std::string_view(pCamImp->m_Name.c_str())
+                    : std::string_view("Main");
+                char logBuf[192];
+                std::snprintf(logBuf, sizeof(logBuf),
+                              "Dedicated 2P Camera[%zu] '%.*s': (%.3f,%.3f) -> (%.1f,%.1f) [aspect %.3f -> %.3f]",
+                              si, static_cast<int>(camName.size()), camName.data(),
+                              origW, origH, targetW, targetH, origRatio, targetRatio);
+                MarathonIOS_LogLine("P2_CAM", logBuf);
             }
         }
     }
@@ -3425,9 +3517,6 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
 
     __imp__sub_825EA610(ctx, base);'''
         new_doc_call = '''    App::Update(App::s_deltaTime);
-#if defined(MARATHON_IOS_PORT)
-    SyncIOSDedicated2PCameras(pDoc);
-#endif
 
     __imp__sub_825EA610(ctx, base);
 #if defined(MARATHON_IOS_PORT)
@@ -4034,6 +4123,104 @@ if gt_p.exists():
         gtsrc = gtsrc.replace(old_gt_start, new_gt_start, 1)
         gt_p.write_text(gtsrc, encoding="utf-8")
         print("Patched cpu/guest_thread.cpp: Apple Silicon P-core QoS + ObjC autorelease pool guard.")
+
+# 6i. kernel/xam.cpp: thread-safe gListeners + null/invalid handle guard in XNotifyGetNext & XamNotifyCreateListener (fixes SIGSEGV in __imp__XNotifyGetNext+64)
+xam_p = pathlib.Path(sys.argv[12])
+if xam_p.exists():
+    xsrc = xam_p.read_text(encoding="utf-8")
+    if "MARATHON_IOS_XNOTIFY_SAFE" not in xsrc:
+        old_glisteners = 'std::unordered_set<XamListener*> gListeners{};'
+        new_glisteners = '''// MARATHON_IOS_XNOTIFY_SAFE: mutex + live-set handle validation prevents SIGSEGV on null/stale XNotify handles
+static Mutex gListenersMutex{};
+std::unordered_set<XamListener*> gListeners{};'''
+        assert old_glisteners in xsrc, "Failed to locate gListeners in kernel/xam.cpp"
+        xsrc = xsrc.replace(old_glisteners, new_glisteners, 1)
+
+        old_ctor_dtor = '''XamListener::XamListener()
+{
+    gListeners.insert(this);
+}
+
+XamListener::~XamListener()
+{
+    gListeners.erase(this);
+}'''
+        new_ctor_dtor = '''XamListener::XamListener()
+{
+    std::lock_guard lock(gListenersMutex);
+    gListeners.insert(this);
+}
+
+XamListener::~XamListener()
+{
+    std::lock_guard lock(gListenersMutex);
+    gListeners.erase(this);
+}'''
+        assert old_ctor_dtor in xsrc, "Failed to locate XamListener ctor/dtor in kernel/xam.cpp"
+        xsrc = xsrc.replace(old_ctor_dtor, new_ctor_dtor, 1)
+
+        old_notify_block = '''uint32_t XamNotifyCreateListener(uint64_t qwAreas)
+{
+    auto* listener = CreateKernelObject<XamListener>();
+
+    listener->areas = qwAreas;
+
+    return GetKernelHandle(listener);
+}
+
+void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
+{
+    for (const auto& listener : gListeners)
+    {
+        if (((1 << MSG_AREA(dwId)) & listener->areas) == 0)
+            continue;
+
+        listener->notifications.emplace_back(dwId, dwParam);
+    }
+}
+
+bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* pdwId, be<uint32_t>* pParam)
+{
+    auto& listener = *GetKernelObject<XamListener>(hNotification);'''
+        new_notify_block = '''uint32_t XamNotifyCreateListener(uint64_t qwAreas)
+{
+    auto* listener = CreateKernelObject<XamListener>();
+    if (!listener)
+        return 0;
+
+    listener->areas = qwAreas;
+
+    return GetKernelHandle(listener);
+}
+
+void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
+{
+    std::lock_guard lock(gListenersMutex);
+    for (const auto& listener : gListeners)
+    {
+        if (!listener || ((1ULL << MSG_AREA(dwId)) & listener->areas) == 0)
+            continue;
+
+        listener->notifications.emplace_back(dwId, dwParam);
+    }
+}
+
+bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* pdwId, be<uint32_t>* pParam)
+{
+    if (hNotification == 0 || hNotification == GUEST_INVALID_HANDLE_VALUE || hNotification >= PPC_MEMORY_SIZE)
+        return false;
+
+    std::lock_guard lock(gListenersMutex);
+    auto* pListener = GetKernelObject<XamListener>(hNotification);
+    if (!pListener || gListeners.find(pListener) == gListeners.end())
+        return false;
+
+    auto& listener = *pListener;'''
+        assert old_notify_block in xsrc, "Failed to locate XamNotifyCreateListener/XNotifyGetNext in kernel/xam.cpp"
+        xsrc = xsrc.replace(old_notify_block, new_notify_block, 1)
+
+        xam_p.write_text(xsrc, encoding="utf-8")
+        print("Patched kernel/xam.cpp: thread-safe gListenersMutex + null/stale handle guard in XNotifyGetNext.")
 PY_PATHS
 
 echo "==> [7/8] Patch thirdparty/plume (UIKit CAMetalLayer landscape fix + ProMotion), SDL3 UIKit LiveContainer layout/rotation, game_window.cpp e video.cpp..."
