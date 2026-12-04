@@ -12505,8 +12505,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     display: block;
     background: #000;
   }
+  /* Always preserve exact 1:1 widescreen aspect ratio on Phone 2 (zero stretching) */
   body.dedicated-2p #liveVideo {
-    object-fit: fill;
+    object-fit: contain;
   }
 
   #pad {
@@ -14331,7 +14332,19 @@ void MarathonIOS_P2CaptureMetalFrame(void* commandBufferMtl,
         id<MTLTexture> uiTex = uiOverlayTexMtl ? (__bridge id<MTLTexture>)uiOverlayTexMtl : nil;
         id<MTLDevice> dev = cmdBuf.device;
 
-        if (!dev || !EnsureCapturePipelineForDevice(dev, qSpec.width, qSpec.height)) {
+        // Match P2 stream aspect ratio dynamically to Host widescreen sceneTex so Phone 2
+        // receives exact 1:1 undistorted widescreen frames (zero horizontal/vertical stretch).
+        uint32_t streamH = qSpec.height;
+        uint32_t streamW = qSpec.width;
+        if (sceneTex && sceneTex.width > 0 && sceneTex.height > 0) {
+            const float hostAspect = std::clamp(
+                static_cast<float>(sceneTex.width) / static_cast<float>(sceneTex.height),
+                1.25f, 2.40f);
+            const uint32_t evenW = (static_cast<uint32_t>(std::lround(static_cast<float>(streamH) * hostAspect)) + 1u) & ~1u;
+            streamW = std::clamp<uint32_t>(evenW, 320u, 1152u);
+        }
+
+        if (!dev || !EnsureCapturePipelineForDevice(dev, streamW, streamH)) {
             g_captureSlotBusy[slot].store(false, std::memory_order_release);
             return;
         }

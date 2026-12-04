@@ -3193,7 +3193,10 @@ if app_p.exists():
             '#include "app.h"\\n'
             '#if defined(MARATHON_IOS_PORT)\\n'
             '#define MARATHON_IOS_CHARACTER_THEME 1\\n'
+            '#include <cmath>\\n'
+            '#include <cstdio>\\n'
             '#include <string_view>\\n'
+            '#include <unordered_map>\\n'
             '#include <ios_virtual_controller.h>\\n'
             '#include <ios_p2_server.h>\\n'
             'extern "C" bool MarathonIOS_EnforceMultiplayerEco(bool active);\\n'
@@ -3265,6 +3268,174 @@ if app_p.exists():
         assert old_dt_fix in asrc, "Failed to locate App::s_deltaTime assignment in app.cpp"
         asrc = asrc.replace(old_dt_fix, new_dt_fix, 1)
 
+        old_doc_upd = '''// Sonicteam::DocMarathonState::Update
+PPC_FUNC_IMPL(__imp__sub_825EA610);'''
+        new_doc_upd = '''#if defined(MARATHON_IOS_PORT)
+static void SyncIOSDedicated2PCameras(Sonicteam::DocMarathonState* pDoc)
+{
+    struct SavedCamAspect { float origW; float origH; bool modified; };
+    static std::unordered_map<const void*, SavedCamAspect> s_savedCamAspects;
+    static const void* s_lastGamePtr = nullptr;
+    static bool s_loggedFirstCamFix = false;
+
+    if (!pDoc || Video::s_viewportWidth == 0 || Video::s_viewportHeight == 0)
+        return;
+
+    const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode");
+    const auto pGame = pGameMode ? pGameMode->GetGame() : nullptr;
+    if (!pGame || pGame->m_Screens.size() < 2)
+    {
+        s_savedCamAspects.clear();
+        s_lastGamePtr = pGame;
+        s_loggedFirstCamFix = false;
+        return;
+    }
+    if (pGame != s_lastGamePtr)
+    {
+        s_savedCamAspects.clear();
+        s_lastGamePtr = pGame;
+        s_loggedFirstCamFix = false;
+    }
+
+    const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
+    const float vpW = static_cast<float>(Video::s_viewportWidth);
+    const float vpH = static_cast<float>(Video::s_viewportHeight);
+    const float screenAspect = vpW / vpH;
+    const size_t screenCount = std::min<size_t>(pGame->m_Screens.size(), 2);
+
+    for (size_t si = 0; si < screenCount; ++si)
+    {
+        for (auto& spCam : pGame->m_Screens[si])
+        {
+            auto* pCamImp = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCam.get());
+            if (!pCamImp || pCamImp->m_pVftable.get() == nullptr)
+                continue;
+
+            const std::string_view camName = !pCamImp->m_Name.empty()
+                ? std::string_view(pCamImp->m_Name.c_str())
+                : std::string_view{};
+            if (!camName.empty() && (
+                camName.find("Shadow") != std::string_view::npos ||
+                camName.find("shadow") != std::string_view::npos ||
+                camName.find("CSM") != std::string_view::npos ||
+                camName.find("csm") != std::string_view::npos ||
+                camName.find("Rader") != std::string_view::npos ||
+                camName.find("Radar") != std::string_view::npos ||
+                camName.find("Reflect") != std::string_view::npos ||
+                camName.find("reflect") != std::string_view::npos))
+            {
+                continue;
+            }
+
+            const float curW = pCamImp->m_AspectRatio.X.get();
+            const float curH = pCamImp->m_AspectRatio.Y.get();
+            if (curW <= 0.001f || curH <= 0.001f)
+                continue;
+
+            auto it = s_savedCamAspects.find(pCamImp);
+            if (it == s_savedCamAspects.end())
+            {
+                it = s_savedCamAspects.emplace(pCamImp, SavedCamAspect{ curW, curH, false }).first;
+            }
+            const float origW = it->second.origW;
+            const float origH = it->second.origH;
+            const float origRatio = origW / origH;
+
+            float targetW = origW;
+            float targetH = origH;
+            bool wantModify = false;
+
+            if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
+            {
+                // Sonic '06 2P vertical split renders each half-width camera into coframebufferN,
+                // then Dedicated 2P expands X by 2x to full widescreen: target aspect = full screenAspect!
+                if (origRatio < screenAspect * 0.78f)
+                {
+                    targetW = vpW;
+                    targetH = vpH;
+                }
+                else
+                {
+                    targetW = origW * 2.0f;
+                    targetH = origH;
+                }
+                wantModify = true;
+            }
+            else if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
+            {
+                if (origRatio > screenAspect * 1.30f)
+                {
+                    targetW = vpW;
+                    targetH = vpH;
+                }
+                else
+                {
+                    targetW = origW;
+                    targetH = origH * 2.0f;
+                }
+                wantModify = true;
+            }
+            else if (!it->second.modified)
+            {
+                continue;
+            }
+
+            const float curRatio = curW / curH;
+            const float targetRatio = targetW / targetH;
+            if (std::fabs(curRatio - targetRatio) > 0.02f)
+            {
+                if (pCamImp->m_pVftable->fpSetAspectRatio.get() != 0)
+                    pCamImp->SetAspectRatio(targetW, targetH);
+
+                // Fallback direct write if guest virtual setter was a no-op
+                const float afterW = pCamImp->m_AspectRatio.X.get();
+                const float afterH = pCamImp->m_AspectRatio.Y.get();
+                if (afterH <= 0.001f || std::fabs((afterW / afterH) - targetRatio) > 0.02f)
+                {
+                    pCamImp->m_AspectRatio.X = targetW;
+                    pCamImp->m_AspectRatio.Y = targetH;
+                }
+
+                if (pCamImp->m_pVftable->fpUpdate.get() != 0)
+                    pCamImp->Update();
+
+                it->second.modified = wantModify;
+                if (wantModify && !s_loggedFirstCamFix)
+                {
+                    s_loggedFirstCamFix = true;
+                    char logBuf[192];
+                    std::snprintf(logBuf, sizeof(logBuf),
+                                  "Dedicated 2P Camera[%zu] '%.*s': (%.3f,%.3f) -> (%.1f,%.1f) [aspect %.3f -> %.3f]",
+                                  si, static_cast<int>(camName.size()), camName.data(),
+                                  origW, origH, targetW, targetH, origRatio, targetRatio);
+                    MarathonIOS_LogLine("P2_CAM", logBuf);
+                }
+            }
+        }
+    }
+}
+#endif
+
+// Sonicteam::DocMarathonState::Update
+PPC_FUNC_IMPL(__imp__sub_825EA610);'''
+        assert old_doc_upd in asrc, "Failed to locate DocMarathonState::Update declaration in app.cpp"
+        asrc = asrc.replace(old_doc_upd, new_doc_upd, 1)
+
+        old_doc_call = '''    App::Update(App::s_deltaTime);
+
+    __imp__sub_825EA610(ctx, base);'''
+        new_doc_call = '''    App::Update(App::s_deltaTime);
+#if defined(MARATHON_IOS_PORT)
+    SyncIOSDedicated2PCameras(pDoc);
+#endif
+
+    __imp__sub_825EA610(ctx, base);
+#if defined(MARATHON_IOS_PORT)
+    SyncIOSDedicated2PCameras(pDoc);
+#endif'''
+        assert old_doc_call in asrc, "Failed to locate __imp__sub_825EA610 call in app.cpp"
+        asrc = asrc.replace(old_doc_call, new_doc_call, 1)
+
         old_gamemode = '''    if (const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode"))
     {
         switch (pGameMode->GetGame()->m_State)'''
@@ -3306,49 +3477,6 @@ if app_p.exists():
                 {
                     s_lastIOSTheme = theme;
                     MarathonIOS_SetCharacterTheme(theme);
-                }
-            }
-
-            // Dedicated Fullscreen 2P (Smartphone Mode only): Anamorphic 1:1 3D camera aspect ratio!
-            // When each player's half-screen viewport is expanded to full screen on their respective phone,
-            // setting each camera's aspect to full (vpW, vpH) eliminates 2x vertical/horizontal stretching.
-            if (pGame->m_Screens.size() >= 2 && Video::s_viewportWidth > 0 && Video::s_viewportHeight > 0)
-            {
-                const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
-                const int detectedSplit = MarathonIOS_P2GetDetectedSplitLayout();
-                const float vpW = static_cast<float>(Video::s_viewportWidth);
-                const float vpH = static_cast<float>(Video::s_viewportHeight);
-                const float screenAspect = vpW / vpH;
-                for (size_t si = 0; si < 2; ++si)
-                {
-                    for (auto& spCam : pGame->m_Screens[si])
-                    {
-                        auto* pCamImp = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCam.get());
-                        if (!pCamImp || pCamImp->m_pVftable.get() == nullptr)
-                            continue;
-                        const float curW = pCamImp->m_AspectRatio.X.get();
-                        const float curH = pCamImp->m_AspectRatio.Y.get();
-                        if (curW <= 1.0f || curH <= 1.0f)
-                            continue;
-                        const float camRatio = curW / curH;
-                        if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
-                        {
-                            if (camRatio > screenAspect * 1.45f)
-                                pCamImp->SetAspectRatio(vpW, vpH);
-                        }
-                        else if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
-                        {
-                            if (camRatio < screenAspect * 0.72f)
-                                pCamImp->SetAspectRatio(vpW, vpH);
-                        }
-                        else if (activeSplit == MARATHON_P2_SPLIT_NONE)
-                        {
-                            if (detectedSplit == MARATHON_P2_SPLIT_HORIZONTAL && camRatio < screenAspect * 1.35f)
-                                pCamImp->SetAspectRatio(vpW, vpH * 0.5f);
-                            else if (detectedSplit == MARATHON_P2_SPLIT_VERTICAL && camRatio > screenAspect * 0.75f)
-                                pCamImp->SetAspectRatio(vpW * 0.5f, vpH);
-                        }
-                    }
                 }
             }
         }
@@ -7678,7 +7806,7 @@ if aspect_cpp.exists():
         assert '#include <app.h>' in asrc, "Failed to locate #include <app.h> in patches/aspect_ratio_patches.cpp"
         asrc = asrc.replace(
             '#include <app.h>',
-            '#include <app.h>\\n#if defined(MARATHON_IOS_PORT)\\n#include <cfloat>\\n#include <cmath>\\n#endif',
+            '#include <app.h>\\n#if defined(MARATHON_IOS_PORT)\\n#include <cfloat>\\n#include <cmath>\\n#include <ios_p2_server.h>\\n#endif',
             1
         )
 
@@ -7765,6 +7893,42 @@ static inline bool IsIosUltrawideActive()
     const auto transform = GetTransform(pModifier, flags);'''
             assert old_get_transform in asrc, "Failed to locate GetTransform(pModifier, flags) in Draw() of patches/aspect_ratio_patches.cpp"
             asrc = asrc.replace(old_get_transform, new_get_transform, 1)
+
+            # Dedicated Fullscreen 2P (Vertical Split): keep 2D CSD HUD at exact 1:1 widescreen proportions!
+            # 1) Right-aligned multiplayer HUD (Action Gauge) uses full ultrawide offset when each player gets full screen.
+            old_mp_align = '''            if ((in_flags & CSD_MULTIPLAYER) != 0 && g_aspectRatio > WIDE_ASPECT_RATIO)
+                result.Offset.X = g_aspectRatioMultiplayerOffsetX * 2.0f;'''
+            new_mp_align = '''#if defined(MARATHON_IOS_PORT)
+            if ((in_flags & CSD_MULTIPLAYER) != 0 && g_aspectRatio > WIDE_ASPECT_RATIO &&
+                MarathonIOS_P2GetActiveSplitLayout() != MARATHON_P2_SPLIT_VERTICAL)
+#else
+            if ((in_flags & CSD_MULTIPLAYER) != 0 && g_aspectRatio > WIDE_ASPECT_RATIO)
+#endif
+                result.Offset.X = g_aspectRatioMultiplayerOffsetX * 2.0f;'''
+            assert old_mp_align in asrc, "Failed to locate CSD_MULTIPLAYER offset override in GetTransform()"
+            asrc = asrc.replace(old_mp_align, new_mp_align, 1)
+
+            # 2) Do NOT double targetScaleX on coframebuffer0/1 when Dedicated 2P already expands X by 2.0x!
+            old_cofbo_scale = '''            else if (fboName.starts_with("coframebuffer"))
+            {
+                // coframebufferN is stretched 2x wide on the x-axis.
+                // Following plain viewport will squash CSD.
+                targetScaleX *= 2;
+            }'''
+            new_cofbo_scale = '''            else if (fboName.starts_with("coframebuffer"))
+            {
+                // coframebufferN is stretched 2x wide on the x-axis.
+                // Following plain viewport will squash CSD — UNLESS Dedicated Fullscreen 2P
+                // expands each player's half-screen back to full widescreen (2.0x on X).
+#if defined(MARATHON_IOS_PORT)
+                if (MarathonIOS_P2GetActiveSplitLayout() != MARATHON_P2_SPLIT_VERTICAL)
+                    targetScaleX *= 2;
+#else
+                targetScaleX *= 2;
+#endif
+            }'''
+            assert old_cofbo_scale in asrc, "Failed to locate coframebuffer targetScaleX *= 2 in Draw()"
+            asrc = asrc.replace(old_cofbo_scale, new_cofbo_scale, 1)
         else:
             old_paths_decl = 'static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};'
             new_paths_decl = '''static std::map<Chao::CSD::Project*, ptrdiff_t> g_projects{};

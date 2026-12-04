@@ -1165,18 +1165,27 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
   assert.match(p2Mm, /\{ 854u, 480u, 0\.72f, 0\.032 \}/);
   assert.match(p2Mm, /const qualityLabels = \['Fluida', 'Bilanciata', 'Alta'\];/);
 
-  // 5. Dual-fullscreen GPU split-screen detector, seam-clamped P1/P2 crops, and Anamorphic 1:1 3D camera aspect ratio
+  // 5. Dual-fullscreen GPU split-screen detector, seam-clamped P1/P2 crops, and 1:1 Widescreen 3D camera + 2D CSD HUD + native-aspect P2 stream
   assert.match(lsHeader, /float sceneCropX;/);
   assert.match(lsHeader, /float sceneCropH;/);
   assert.match(lsMm, /MarathonIOS_P2IsDedicatedSplitActive\(\)/);
   assert.match(lsMm, /float2 safeMin = cropMin \+ texelSz \* 0\.5f;/);
   assert.match(p2Mm, /2P • Schermo Dedicato/);
+  assert.doesNotMatch(p2Mm, /object-fit:\s*fill;/);
+  assert.match(p2Mm, /body\.dedicated-2p #liveVideo \{\s*object-fit: contain;/);
+  assert.match(p2Mm, /const float hostAspect = std::clamp\(/);
+  assert.match(p2Mm, /EnsureCapturePipelineForDevice\(dev, streamW, streamH\)/);
   assert.match(patcher, /MARATHON_IOS_P2_SPLIT_DETECT/);
   assert.match(patcher, /if \(App::s_isLoading \|\| App::s_isPaused \|\| OptionsMenu::s_isVisible\)/);
   assert.match(patcher, /MarathonIOS_P2SetDetectedSplitLayout\(effectiveSplit\);/);
   assert.match(patcher, /mfxIn\.sceneCropH = 0\.5f;/);
-  assert.match(patcher, /pCamImp->SetAspectRatio\(vpW, vpH\);/);
-  assert.match(patcher, /pCamImp->SetAspectRatio\(vpW, vpH \* 0\.5f\);/);
+  assert.match(patcher, /static void SyncIOSDedicated2PCameras\(Sonicteam::DocMarathonState\* pDoc\)/);
+  assert.match(patcher, /if \(curW <= 0\.001f \|\| curH <= 0\.001f\)/);
+  assert.doesNotMatch(patcher, /if \(curW <= 1\.0f \|\| curH <= 1\.0f\)/);
+  assert.match(patcher, /pCamImp->SetAspectRatio\(targetW, targetH\);/);
+  assert.match(patcher, /pCamImp->Update\(\);/);
+  assert.match(patcher, /MarathonIOS_P2GetActiveSplitLayout\(\) != MARATHON_P2_SPLIT_VERTICAL/);
+  assert.match(patcher, /if \(MarathonIOS_P2GetActiveSplitLayout\(\) != MARATHON_P2_SPLIT_VERTICAL\)\s*targetScaleX \*= 2;/);
 
   // 6. Full byte-for-byte parity across ALL 23 generated repository files vs disk
   for (const file of files) {
