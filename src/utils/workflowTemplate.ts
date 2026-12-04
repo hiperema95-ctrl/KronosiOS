@@ -3318,15 +3318,7 @@ if aud_main_p.exists():
         amsrc = amsrc.replace(old_main_spin, new_main_spin, 1)
 
         # Hook XAudioSubmitRenderDriverFrame so TV Mode Phone / 3D Split Audio receives native 6-channel 5.1 PCM
-        old_submit_2ch = '''    if (g_driver->m_channels == 2)
-    {
-        // 0: left 1.0f, right 0.0f
-        // 1: left 0.0f, right 1.0f
-        // 2: left 0.75f, right 0.75f
-        // 3: left 0.0f, right 0.0f
-        // 4: left 1.0f, right 0.0f
-        // 5: left 0.0f, right 1.0f
-        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
+        old_submit_2ch = '''        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
 
         for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
         {
@@ -3344,17 +3336,8 @@ if aud_main_p.exists():
             audioFrames[i * 2 + 1] = isnan(samp1) ? 0.0f : samp1;
         }
 
-        g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
-    }'''
-        new_submit_2ch = '''    if (g_driver->m_channels == 2)
-    {
-        // 0: left 1.0f, right 0.0f
-        // 1: left 0.0f, right 1.0f
-        // 2: left 0.75f, right 0.75f
-        // 3: left 0.0f, right 0.0f
-        // 4: left 1.0f, right 0.0f
-        // 5: left 0.0f, right 1.0f
-        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
+        g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);'''
+        new_submit_2ch = '''        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
         bool handledByIosAudio = false;
 
 #if defined(MARATHON_IOS_PORT)
@@ -3400,8 +3383,7 @@ if aud_main_p.exists():
             }
 
             g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
-        }
-    }'''
+        }'''
         assert old_submit_2ch in amsrc, "Failed to locate 2ch XAudioSubmitRenderDriverFrame block in apu/audio.cpp"
         amsrc = amsrc.replace(old_submit_2ch, new_submit_2ch, 1)
 
