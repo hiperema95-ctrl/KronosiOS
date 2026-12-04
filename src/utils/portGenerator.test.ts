@@ -1179,23 +1179,24 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
   assert.match(patcher, /if \(App::s_isLoading \|\| App::s_isPaused \|\| OptionsMenu::s_isVisible\)/);
   assert.match(patcher, /MarathonIOS_P2SetDetectedSplitLayout\(effectiveSplit\);/);
   assert.match(patcher, /mfxIn\.sceneCropH = 0\.5f;/);
-  assert.match(patcher, /static void SyncIOSDedicated2PCameras\(Sonicteam::DocMarathonState\* pDoc\)/);
-  assert.match(patcher, /if \(curW <= 0\.001f \|\| curH <= 0\.001f\)/);
-  assert.doesNotMatch(patcher, /if \(curW <= 1\.0f \|\| curH <= 1\.0f\)/);
-  assert.match(patcher, /pCamImp->SetAspectRatio\(targetW, targetH\);/);
-  assert.doesNotMatch(patcher, /pCamImp->Update\(\);/);
-  assert.match(patcher, /struct PpcCallerFrameGuard \{ uint8_t bytes\[256\]; \};/);
-  assert.match(patcher, /guest_stack_var<PpcCallerFrameGuard, false> stackGuard;/);
-  assert.match(patcher, /if \(!pDoc \|\| App::s_isLoading \|\| App::s_isPaused/);
-  assert.match(patcher, /pGame->m_State != Sonicteam::GameImp::GameState_Stage/);
-  assert.match(patcher, /pGame->GetCamera\("Main", static_cast<int>\(si\)\)/);
-  assert.equal((patcher.match(/SyncIOSDedicated2PCameras\(pDoc\);/g) || []).length, 1);
+  assert.doesNotMatch(patcher, /SyncIOSDedicated2PCameras/);
+  assert.doesNotMatch(patcher, /PpcCallerFrameGuard/);
+  assert.match(patcher, /static void IOSHook_CameraSetAspectRatio\(PPCContext& ctx, uint8_t\* base\)/);
+  assert.match(patcher, /static void IOSHook_CameraUpdate\(PPCContext& ctx, uint8_t\* base\)/);
+  assert.match(patcher, /static void MultiplyIOSMat4\(/);
+  assert.match(patcher, /static void InstallIOSDedicated2PCameraHooks\(Sonicteam::DocMarathonState\* pDoc\)/);
+  assert.match(patcher, /g_memory\.InsertFunction\(fpSetAspect, &IOSHook_CameraSetAspectRatio\);/);
+  assert.match(patcher, /g_memory\.InsertFunction\(fpUpdate, &IOSHook_CameraUpdate\);/);
+  assert.match(patcher, /InstallIOSDedicated2PCameraHooks\(pDoc\);/);
+  assert.match(patcher, /const bool wantCoFboFull = !MarathonIOS_P2IsTVModeLocked\(\)/);
+  assert.match(patcher, /MARATHON_IOS_DEDICATED_COFBO/);
+  assert.match(patcher, /return internalSize;/);
   assert.match(patcher, /MARATHON_IOS_XNOTIFY_SAFE/);
   assert.match(patcher, /static Mutex gListenersMutex\{\};/);
   assert.match(patcher, /gListeners\.find\(pListener\) == gListeners\.end\(\)/);
   assert.match(patcher, /CONFIG_DEFINE\("System", bool, ShowConsole, false, false\);\\n'\s*\n\s*'CONFIG_DEFINE_LOCALISED\("System", bool, MultiplayerSplitScreen, false, false\);/);
   assert.match(patcher, /bool hadDuplicateHeader = false;/);
-  assert.match(patcher, /MarathonIOS_P2GetActiveSplitLayout\(\) != MARATHON_P2_SPLIT_VERTICAL/);
+  assert.match(patcher, /result\.Offset\.X = viewportWidth - 640\.0f \* g_aspectRatioScale;/);
   assert.match(patcher, /if \(MarathonIOS_P2GetActiveSplitLayout\(\) != MARATHON_P2_SPLIT_VERTICAL\)\s*targetScaleX \*= 2;/);
 
   // 6. Full byte-for-byte parity across ALL 23 generated repository files vs disk

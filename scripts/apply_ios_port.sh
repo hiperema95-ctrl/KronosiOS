@@ -2508,6 +2508,8 @@ if app_p.exists():
             '#include "app.h"\n'
             '#if defined(MARATHON_IOS_PORT)\n'
             '#define MARATHON_IOS_CHARACTER_THEME 1\n'
+            '#include <algorithm>\n'
+            '#include <atomic>\n'
             '#include <cmath>\n'
             '#include <cstdio>\n'
             '#include <string_view>\n'
@@ -2533,8 +2535,10 @@ if app_p.exists():
     MarathonIOS_Heartbeat("App::Update");
     {
         // Mandatory Eco 60 FPS lock whenever Local 2P Multiplayer is paired (prevents overheating)
+        // + full-widescreen coframebuffer0/1 resize sync when Dedicated 2P activates/deactivates
         // + bidirectional sync of live P2 browser Video Quality selector back to System Settings
         static bool s_iosP2WasConnected = false;
+        static bool s_iosLastCoFboFull = false;
         const bool p2Connected = MarathonIOS_P2IsConnected();
         if (p2Connected != s_iosP2WasConnected)
         {
@@ -2544,6 +2548,14 @@ if app_p.exists():
                 Video::s_needsResize = true;
                 MarathonIOS_RequestSwapChainResync();
             }
+        }
+        const bool wantCoFboFull = !MarathonIOS_P2IsTVModeLocked() &&
+                                   MarathonIOS_P2GetDedicatedScreenEnabled() &&
+                                   p2Connected;
+        if (wantCoFboFull != s_iosLastCoFboFull)
+        {
+            s_iosLastCoFboFull = wantCoFboFull;
+            Video::s_needsResize = true;
         }
         if (p2Connected)
         {
@@ -2586,161 +2598,369 @@ if app_p.exists():
         old_doc_upd = '''// Sonicteam::DocMarathonState::Update
 PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         new_doc_upd = '''#if defined(MARATHON_IOS_PORT)
-static void SyncIOSDedicated2PCameras(Sonicteam::DocMarathonState* pDoc)
-{
-    struct SavedCamAspect { float origW; float origH; bool modified; };
-    static std::unordered_map<const void*, SavedCamAspect> s_savedCamAspects;
-    static const void* s_lastGamePtr = nullptr;
-    static bool s_loggedFirstCamFix = false;
+static std::atomic<PPCFunc*> g_iosOrigCameraSetAspectRatio{nullptr};
+static std::atomic<PPCFunc*> g_iosOrigCameraUpdate{nullptr};
+static std::atomic<bool> g_iosCameraHooksInstalled{false};
 
-    if (!pDoc || App::s_isLoading || App::s_isPaused || Video::s_viewportWidth == 0 || Video::s_viewportHeight == 0)
+static bool IsIOSMainGameplayCamera(const Sonicteam::SoX::Scenery::CameraImp* pCam)
+{
+    if (!pCam || !g_memory.IsInMemoryRange(pCam))
+        return false;
+    if (pCam->m_Name.empty())
+        return false;
+    const std::string_view n(pCam->m_Name.c_str());
+    if (n == "Main" || n == "MainCamera")
+        return true;
+    if (n.find("Shadow") != std::string_view::npos || n.find("shadow") != std::string_view::npos ||
+        n.find("CSM") != std::string_view::npos || n.find("csm") != std::string_view::npos ||
+        n.find("Rader") != std::string_view::npos || n.find("Radar") != std::string_view::npos ||
+        n.find("Reflect") != std::string_view::npos || n.find("reflect") != std::string_view::npos ||
+        n.find("Light") != std::string_view::npos || n.find("light") != std::string_view::npos)
+        return false;
+    return false;
+}
+
+static bool IsIOSPerspectiveProjMatrix(const Sonicteam::SoX::Math::Matrix4x4& mat, float& outAspect)
+{
+    const float m00 = mat.M[0][0].get();
+    const float m11 = mat.M[1][1].get();
+    const float a00 = std::fabs(m00);
+    const float a11 = std::fabs(m11);
+    if (a00 < 0.1f || a00 > 20.0f || a11 < 0.1f || a11 > 20.0f)
+        return false;
+    if (std::fabs(mat.M[0][1].get()) > 1e-3f || std::fabs(mat.M[1][0].get()) > 1e-3f ||
+        std::fabs(mat.M[0][2].get()) > 1e-3f || std::fabs(mat.M[1][2].get()) > 1e-3f ||
+        std::fabs(mat.M[0][3].get()) > 1e-3f || std::fabs(mat.M[1][3].get()) > 1e-3f ||
+        std::fabs(mat.M[3][3].get()) > 1e-3f)
+        return false;
+    if (std::fabs(mat.M[2][3].get()) < 0.5f && std::fabs(mat.M[3][2].get()) < 0.5f)
+        return false;
+    outAspect = a11 / a00;
+    return (outAspect > 0.25f && outAspect < 8.0f);
+}
+
+static void MultiplyIOSMat4(const Sonicteam::SoX::Math::Matrix4x4& a,
+                            const Sonicteam::SoX::Math::Matrix4x4& b,
+                            float out[4][4])
+{
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                sum += a.M[r][k].get() * b.M[k][c].get();
+            out[r][c] = sum;
+        }
+    }
+}
+
+static void WriteIOSMat4(Sonicteam::SoX::Math::Matrix4x4& dst, const float src[4][4])
+{
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            dst.M[r][c] = src[r][c];
+}
+
+static bool IsIOSMultiplayerStageActive()
+{
+    if (App::s_isLoading || App::s_isPaused || Video::s_viewportWidth == 0 || Video::s_viewportHeight == 0)
+        return false;
+    const auto pApp = App::s_pApp;
+    const auto pGame = pApp ? pApp->GetGame() : nullptr;
+    return pGame != nullptr && pGame->m_State == Sonicteam::GameImp::GameState_Stage && pGame->m_Screens.size() >= 2;
+}
+
+// In-flight virtual hook on CameraImp::SetAspectRatio(this, Vector2* pAspectRatio):
+// Zero PPC stack calls, zero crash risk — intercepts every gameplay camera aspect update BEFORE rendering!
+static void IOSHook_CameraSetAspectRatio(PPCContext& ctx, uint8_t* base)
+{
+    PPCFunc* origFn = g_iosOrigCameraSetAspectRatio.load(std::memory_order_acquire);
+    if (!origFn)
+        return;
+
+    const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
+    if (activeSplit == MARATHON_P2_SPLIT_NONE || !IsIOSMultiplayerStageActive() ||
+        ctx.r3.u32 == 0 || ctx.r3.u32 >= PPC_MEMORY_SIZE ||
+        ctx.r4.u32 == 0 || ctx.r4.u32 >= PPC_MEMORY_SIZE)
+    {
+        origFn(ctx, base);
+        return;
+    }
+
+    auto* pCam = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(base + ctx.r3.u32);
+    auto* pVec = reinterpret_cast<Sonicteam::SoX::Math::Vector2*>(base + ctx.r4.u32);
+    if (!IsIOSMainGameplayCamera(pCam))
+    {
+        origFn(ctx, base);
+        return;
+    }
+
+    const float inX = pVec->X.get();
+    const float inY = pVec->Y.get();
+    const float screenAspect = static_cast<float>(Video::s_viewportWidth) / static_cast<float>(Video::s_viewportHeight);
+    bool patched = false;
+    if (inX > 0.001f && inY > 0.001f)
+    {
+        const float inRatio = inX / inY;
+        if (activeSplit == MARATHON_P2_SPLIT_VERTICAL && inRatio < screenAspect * 0.78f)
+        {
+            pVec->X = inY * screenAspect;
+            patched = true;
+        }
+        else if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL && inRatio > screenAspect * 1.30f)
+        {
+            pVec->Y = inX / screenAspect;
+            patched = true;
+        }
+    }
+
+    origFn(ctx, base);
+
+    if (patched)
+    {
+        pVec->X = inX;
+        pVec->Y = inY;
+    }
+}
+
+// In-flight virtual hook on CameraImp::Update(out40, this):
+// Guarantees 3D projection matrices for both P1 & P2 Main cameras match full widescreen screenAspect
+// in Dedicated Fullscreen 2P (with automatic double-scale protection and zero PPC stack calls!).
+static void IOSHook_CameraUpdate(PPCContext& ctx, uint8_t* base)
+{
+    PPCFunc* origFn = g_iosOrigCameraUpdate.load(std::memory_order_acquire);
+    if (!origFn)
+        return;
+
+    static thread_local bool t_inCamUpdate = false;
+    if (t_inCamUpdate || ctx.r4.u32 == 0 || ctx.r4.u32 >= PPC_MEMORY_SIZE)
+    {
+        origFn(ctx, base);
+        return;
+    }
+
+    auto* pCam = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(base + ctx.r4.u32);
+    if (!IsIOSMainGameplayCamera(pCam) || !IsIOSMultiplayerStageActive())
+    {
+        origFn(ctx, base);
+        return;
+    }
+
+    t_inCamUpdate = true;
+    struct SavedOrigAspect { float x; float y; bool modified; };
+    static std::unordered_map<const void*, SavedOrigAspect> s_savedCam;
+    static uint32_t s_logCount = 0;
+
+    const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
+    const float screenAspect = static_cast<float>(Video::s_viewportWidth) / static_cast<float>(Video::s_viewportHeight);
+    const float curX = pCam->m_AspectRatio.X.get();
+    const float curY = pCam->m_AspectRatio.Y.get();
+    if (curX > 0.001f && curY > 0.001f)
+    {
+        auto it = s_savedCam.find(pCam);
+        if (it == s_savedCam.end())
+        {
+            it = s_savedCam.emplace(pCam, SavedOrigAspect{ curX, curY, false }).first;
+        }
+        const float curRatio = curX / curY;
+        if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
+        {
+            if (curRatio < screenAspect * 0.78f)
+            {
+                pCam->m_AspectRatio.X = curY * screenAspect;
+                it->second.modified = true;
+            }
+        }
+        else if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
+        {
+            if (curRatio > screenAspect * 1.30f)
+            {
+                pCam->m_AspectRatio.Y = curX / screenAspect;
+                it->second.modified = true;
+            }
+        }
+        else if (it->second.modified)
+        {
+            pCam->m_AspectRatio.X = it->second.x;
+            pCam->m_AspectRatio.Y = it->second.y;
+            it->second.modified = false;
+        }
+    }
+
+    const auto savedR3 = ctx.r3;
+    const auto savedR4 = ctx.r4;
+    origFn(ctx, base);
+
+    if (activeSplit == MARATHON_P2_SPLIT_VERTICAL || activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
+    {
+        auto checkAndFixProj = [&](Sonicteam::SoX::Math::Matrix4x4& projMat,
+                                   Sonicteam::SoX::Math::Matrix4x4* pViewProjMat,
+                                   const char* tag) -> float
+        {
+            float projAspect = 0.0f;
+            if (!IsIOSPerspectiveProjMatrix(projMat, projAspect))
+                return 0.0f;
+
+            const bool needWiden = (activeSplit == MARATHON_P2_SPLIT_VERTICAL && projAspect < screenAspect * 0.78f);
+            const bool needTaller = (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL && projAspect > screenAspect * 1.30f);
+            if (!needWiden && !needTaller)
+                return projAspect;
+
+            // Step 1: Ask CameraImp::Update to rebuild natively using compensated m_AspectRatio once
+            const float ratioFix = std::clamp(screenAspect / projAspect, 0.40f, 2.50f);
+            const float prevX = pCam->m_AspectRatio.X.get();
+            const float prevY = pCam->m_AspectRatio.Y.get();
+            if (prevX > 0.001f && prevY > 0.001f)
+            {
+                if (needWiden)
+                    pCam->m_AspectRatio.X = prevX * ratioFix;
+                else
+                    pCam->m_AspectRatio.Y = prevY / ratioFix;
+
+                ctx.r3 = savedR3;
+                ctx.r4 = savedR4;
+                origFn(ctx, base);
+            }
+
+            // Step 2: If CameraImp::Update ignored m_AspectRatio, directly fix projMat[0][0] (or [1][1]) + ViewProj!
+            float afterAspect = 0.0f;
+            if (IsIOSPerspectiveProjMatrix(projMat, afterAspect))
+            {
+                const bool stillWrong =
+                    (needWiden && afterAspect < screenAspect * 0.78f) ||
+                    (needTaller && afterAspect > screenAspect * 1.30f);
+                if (stillWrong)
+                {
+                    if (prevX > 0.001f && prevY > 0.001f)
+                    {
+                        pCam->m_AspectRatio.X = prevX;
+                        pCam->m_AspectRatio.Y = prevY;
+                    }
+                    if (needWiden)
+                    {
+                        const float xMul = afterAspect / screenAspect; // ~0.5f -> doubles horizontal FOV to full widescreen
+                        projMat.M[0][0] = projMat.M[0][0].get() * xMul;
+                        if (pViewProjMat != nullptr)
+                        {
+                            // Recompute View*Proj cleanly using plain float[4][4] (avoids Matrix4x4 non-const copy ctor)
+                            const float vp00 = pViewProjMat->M[0][0].get();
+                            float rowVP[4][4], colVP[4][4];
+                            MultiplyIOSMat4(pCam->m_ViewMatrix, projMat, rowVP);
+                            MultiplyIOSMat4(projMat, pCam->m_ViewMatrix, colVP);
+                            const float errRow = std::fabs(rowVP[0][0] - vp00 * xMul);
+                            const float errCol = std::fabs(colVP[0][0] - vp00 * xMul);
+                            WriteIOSMat4(*pViewProjMat, (errRow <= errCol) ? rowVP : colVP);
+                        }
+                    }
+                    else
+                    {
+                        const float yMul = screenAspect / afterAspect; // ~0.5f -> doubles vertical FOV
+                        projMat.M[1][1] = projMat.M[1][1].get() * yMul;
+                        if (pViewProjMat != nullptr)
+                        {
+                            const float vp11 = pViewProjMat->M[1][1].get();
+                            float rowVP[4][4], colVP[4][4];
+                            MultiplyIOSMat4(pCam->m_ViewMatrix, projMat, rowVP);
+                            MultiplyIOSMat4(projMat, pCam->m_ViewMatrix, colVP);
+                            const float errRow = std::fabs(rowVP[1][1] - vp11 * yMul);
+                            const float errCol = std::fabs(colVP[1][1] - vp11 * yMul);
+                            WriteIOSMat4(*pViewProjMat, (errRow <= errCol) ? rowVP : colVP);
+                        }
+                    }
+                    IsIOSPerspectiveProjMatrix(projMat, afterAspect);
+                }
+                if (s_logCount < 4)
+                {
+                    ++s_logCount;
+                    char logBuf[224];
+                    std::snprintf(logBuf, sizeof(logBuf),
+                                  "Dedicated 2P %s '%s': m_Aspect=(%.3f,%.3f) projAspect %.3f -> %.3f (screen=%.3f, split=%d)",
+                                  tag, pCam->m_Name.c_str(),
+                                  pCam->m_AspectRatio.X.get(), pCam->m_AspectRatio.Y.get(),
+                                  projAspect, afterAspect, screenAspect, activeSplit);
+                    MarathonIOS_LogLine("P2_CAM", logBuf);
+                }
+                return afterAspect;
+            }
+            return projAspect;
+        };
+
+        const float a90 = checkAndFixProj(pCam->m_Field90, &pCam->m_FieldD0, "m_Field90");
+        const float a30 = checkAndFixProj(pCam->m_FrameObserver.m_Field30, nullptr, "obs_Field30");
+        const float a70 = checkAndFixProj(pCam->m_FrameObserver.m_Field70, nullptr, "obs_Field70");
+        if (auto* pTransforms = pCam->m_FrameObserver.m_pTransforms.get();
+            pTransforms != nullptr && g_memory.IsInMemoryRange(pTransforms))
+        {
+            auto* tBytes = reinterpret_cast<uint8_t*>(pTransforms);
+            for (size_t off = 0x10; off + sizeof(Sonicteam::SoX::Math::Matrix4x4) <= sizeof(Sonicteam::SoX::Graphics::Transforms); off += 0x10)
+            {
+                auto& candMat = *reinterpret_cast<Sonicteam::SoX::Math::Matrix4x4*>(tBytes + off);
+                float candAspect = 0.0f;
+                if (IsIOSPerspectiveProjMatrix(candMat, candAspect))
+                    checkAndFixProj(candMat, nullptr, "transforms");
+            }
+        }
+        if (s_logCount < 2)
+        {
+            ++s_logCount;
+            char logBuf[224];
+            std::snprintf(logBuf, sizeof(logBuf),
+                          "Dedicated 2P CamUpdate '%s': m_Aspect=(%.3f,%.3f) m90=%.3f f30=%.3f f70=%.3f screen=%.3f split=%d",
+                          pCam->m_Name.c_str(),
+                          pCam->m_AspectRatio.X.get(), pCam->m_AspectRatio.Y.get(),
+                          a90, a30, a70, screenAspect, activeSplit);
+            MarathonIOS_LogLine("P2_CAM", logBuf);
+        }
+    }
+
+    t_inCamUpdate = false;
+}
+
+static void InstallIOSDedicated2PCameraHooks(Sonicteam::DocMarathonState* pDoc)
+{
+    if (g_iosCameraHooksInstalled.load(std::memory_order_acquire) || !pDoc || App::s_isLoading)
         return;
 
     const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode");
     const auto pGame = pGameMode ? pGameMode->GetGame() : nullptr;
-    if (!pGame || pGame->m_State != Sonicteam::GameImp::GameState_Stage || pGame->m_Screens.size() < 2)
-    {
-        s_savedCamAspects.clear();
-        s_lastGamePtr = pGame;
-        s_loggedFirstCamFix = false;
+    if (!pGame || pGame->m_State != Sonicteam::GameImp::GameState_Stage || pGame->m_Screens.empty())
         return;
-    }
-    if (pGame != s_lastGamePtr)
+
+    Sonicteam::SoX::Scenery::CameraImp* pCam = pGame->GetCamera("Main", 0);
+    if (!pCam || !g_memory.IsInMemoryRange(pCam))
+        return;
+
+    const auto* pVft = pCam->m_pVftable.get();
+    if (!pVft || !g_memory.IsInMemoryRange(pVft))
+        return;
+
+    const uint32_t fpSetAspect = pVft->fpSetAspectRatio.get();
+    const uint32_t fpUpdate = pVft->fpUpdate.get();
+
+    if (fpSetAspect != 0 && fpSetAspect < PPC_MEMORY_SIZE)
     {
-        s_savedCamAspects.clear();
-        s_lastGamePtr = pGame;
-        s_loggedFirstCamFix = false;
+        if (PPCFunc* orig = g_memory.FindFunction(fpSetAspect); orig != nullptr && orig != &IOSHook_CameraSetAspectRatio)
+        {
+            g_iosOrigCameraSetAspectRatio.store(orig, std::memory_order_release);
+            g_memory.InsertFunction(fpSetAspect, &IOSHook_CameraSetAspectRatio);
+        }
     }
-
-    const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
-    const float vpW = static_cast<float>(Video::s_viewportWidth);
-    const float vpH = static_cast<float>(Video::s_viewportHeight);
-    const float screenAspect = vpW / vpH;
-    const size_t screenCount = std::min<size_t>(pGame->m_Screens.size(), 2);
-
-    for (size_t si = 0; si < screenCount; ++si)
+    if (fpUpdate != 0 && fpUpdate < PPC_MEMORY_SIZE)
     {
-        // Target ONLY the main player gameplay camera for each split screen (never Shadow/CSM/Radar/Reflection cameras)
-        Sonicteam::SoX::Scenery::CameraImp* pCamImp = pGame->GetCamera("Main", static_cast<int>(si));
-        if (!pCamImp)
-            pCamImp = pGame->GetCamera("MainCamera", static_cast<int>(si));
-        if (!pCamImp)
+        if (PPCFunc* orig = g_memory.FindFunction(fpUpdate); orig != nullptr && orig != &IOSHook_CameraUpdate)
         {
-            for (auto& spCam : pGame->m_Screens[si])
-            {
-                auto* cand = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCam.get());
-                if (!cand || !g_memory.IsInMemoryRange(cand) || cand->m_Name.empty())
-                    continue;
-                const std::string_view n(cand->m_Name.c_str());
-                if (n.find("Shadow") != std::string_view::npos || n.find("shadow") != std::string_view::npos ||
-                    n.find("CSM") != std::string_view::npos || n.find("csm") != std::string_view::npos ||
-                    n.find("Rader") != std::string_view::npos || n.find("Radar") != std::string_view::npos ||
-                    n.find("Reflect") != std::string_view::npos || n.find("reflect") != std::string_view::npos ||
-                    n.find("Light") != std::string_view::npos || n.find("light") != std::string_view::npos)
-                    continue;
-                pCamImp = cand;
-                break;
-            }
-        }
-        if (!pCamImp || !g_memory.IsInMemoryRange(pCamImp))
-            continue;
-
-        const float curW = pCamImp->m_AspectRatio.X.get();
-        const float curH = pCamImp->m_AspectRatio.Y.get();
-        if (curW <= 0.001f || curH <= 0.001f)
-            continue;
-
-        auto it = s_savedCamAspects.find(pCamImp);
-        if (it == s_savedCamAspects.end())
-        {
-            it = s_savedCamAspects.emplace(pCamImp, SavedCamAspect{ curW, curH, false }).first;
-        }
-        const float origW = it->second.origW;
-        const float origH = it->second.origH;
-        const float origRatio = origW / origH;
-
-        float targetW = origW;
-        float targetH = origH;
-        bool wantModify = false;
-
-        if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
-        {
-            // Sonic '06 2P vertical split renders each half-width camera into coframebufferN,
-            // then Dedicated 2P expands X by 2x to full widescreen: target aspect = full screenAspect!
-            if (origRatio < screenAspect * 0.78f)
-            {
-                targetW = vpW;
-                targetH = vpH;
-            }
-            else
-            {
-                targetW = origW * 2.0f;
-                targetH = origH;
-            }
-            wantModify = true;
-        }
-        else if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
-        {
-            if (origRatio > screenAspect * 1.30f)
-            {
-                targetW = vpW;
-                targetH = vpH;
-            }
-            else
-            {
-                targetW = origW;
-                targetH = origH * 2.0f;
-            }
-            wantModify = true;
-        }
-        else if (!it->second.modified)
-        {
-            continue;
-        }
-
-        const float curRatio = curW / curH;
-        const float targetRatio = targetW / targetH;
-        if (std::fabs(curRatio - targetRatio) > 0.02f)
-        {
-            const auto* pVft = pCamImp->m_pVftable.get();
-            const uint32_t fpSetAspect = (pVft != nullptr && g_memory.IsInMemoryRange(pVft))
-                ? pVft->fpSetAspectRatio.get()
-                : 0;
-            if (fpSetAspect != 0 && fpSetAspect < PPC_MEMORY_SIZE && g_memory.FindFunction(fpSetAspect) != nullptr)
-            {
-                // Reserve a 256-byte PPC caller linkage frame on ctx->r1 so GuestToHostFunction
-                // can NEVER overwrite sub_8238BFD0's stack frame! Never invoke pCamImp->Update() here;
-                // DocMarathonState::Update's native PrepareRenderTask updates matrices safely every frame.
-                struct PpcCallerFrameGuard { uint8_t bytes[256]; };
-                guest_stack_var<PpcCallerFrameGuard, false> stackGuard;
-                pCamImp->SetAspectRatio(targetW, targetH);
-            }
-
-            // Fallback direct write if guest virtual setter was unavailable or a no-op
-            const float afterW = pCamImp->m_AspectRatio.X.get();
-            const float afterH = pCamImp->m_AspectRatio.Y.get();
-            if (afterH <= 0.001f || std::fabs((afterW / afterH) - targetRatio) > 0.02f)
-            {
-                pCamImp->m_AspectRatio.X = targetW;
-                pCamImp->m_AspectRatio.Y = targetH;
-            }
-
-            it->second.modified = wantModify;
-            if (wantModify && !s_loggedFirstCamFix)
-            {
-                s_loggedFirstCamFix = true;
-                const std::string_view camName = !pCamImp->m_Name.empty()
-                    ? std::string_view(pCamImp->m_Name.c_str())
-                    : std::string_view("Main");
-                char logBuf[192];
-                std::snprintf(logBuf, sizeof(logBuf),
-                              "Dedicated 2P Camera[%zu] '%.*s': (%.3f,%.3f) -> (%.1f,%.1f) [aspect %.3f -> %.3f]",
-                              si, static_cast<int>(camName.size()), camName.data(),
-                              origW, origH, targetW, targetH, origRatio, targetRatio);
-                MarathonIOS_LogLine("P2_CAM", logBuf);
-            }
+            g_iosOrigCameraUpdate.store(orig, std::memory_order_release);
+            g_memory.InsertFunction(fpUpdate, &IOSHook_CameraUpdate);
         }
     }
+
+    g_iosCameraHooksInstalled.store(true, std::memory_order_release);
+    char logBuf[160];
+    std::snprintf(logBuf, sizeof(logBuf),
+                  "Installed in-flight CameraImp hooks: fpSetAspect=0x%08X fpUpdate=0x%08X",
+                  fpSetAspect, fpUpdate);
+    MarathonIOS_LogLine("P2_CAM", logBuf);
 }
 #endif
 
@@ -2753,11 +2973,11 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
 
     __imp__sub_825EA610(ctx, base);'''
         new_doc_call = '''    App::Update(App::s_deltaTime);
-
-    __imp__sub_825EA610(ctx, base);
 #if defined(MARATHON_IOS_PORT)
-    SyncIOSDedicated2PCameras(pDoc);
-#endif'''
+    InstallIOSDedicated2PCameraHooks(pDoc);
+#endif
+
+    __imp__sub_825EA610(ctx, base);'''
         assert old_doc_call in asrc, "Failed to locate __imp__sub_825EA610 call in app.cpp"
         asrc = asrc.replace(old_doc_call, new_doc_call, 1)
 
@@ -7318,16 +7538,22 @@ static inline bool IsIosUltrawideActive()
             asrc = asrc.replace(old_get_transform, new_get_transform, 1)
 
             # Dedicated Fullscreen 2P (Vertical Split): keep 2D CSD HUD at exact 1:1 widescreen proportions!
-            # 1) Right-aligned multiplayer HUD (Action Gauge) uses full ultrawide offset when each player gets full screen.
+            # 1) Right-aligned multiplayer HUD (tagdisplay/battledisplay Action Gauge, authored in 0..640 space)
+            #    must shift from right-of-640 to right-of-viewportWidth so it anchors cleanly in the bottom-right corner.
             old_mp_align = '''            if ((in_flags & CSD_MULTIPLAYER) != 0 && g_aspectRatio > WIDE_ASPECT_RATIO)
                 result.Offset.X = g_aspectRatioMultiplayerOffsetX * 2.0f;'''
             new_mp_align = '''#if defined(MARATHON_IOS_PORT)
-            if ((in_flags & CSD_MULTIPLAYER) != 0 && g_aspectRatio > WIDE_ASPECT_RATIO &&
-                MarathonIOS_P2GetActiveSplitLayout() != MARATHON_P2_SPLIT_VERTICAL)
+            if ((in_flags & CSD_MULTIPLAYER) != 0)
+            {
+                if (MarathonIOS_P2GetActiveSplitLayout() == MARATHON_P2_SPLIT_VERTICAL)
+                    result.Offset.X = viewportWidth - 640.0f * g_aspectRatioScale;
+                else if (g_aspectRatio > WIDE_ASPECT_RATIO)
+                    result.Offset.X = g_aspectRatioMultiplayerOffsetX * 2.0f;
+            }
 #else
             if ((in_flags & CSD_MULTIPLAYER) != 0 && g_aspectRatio > WIDE_ASPECT_RATIO)
-#endif
-                result.Offset.X = g_aspectRatioMultiplayerOffsetX * 2.0f;'''
+                result.Offset.X = g_aspectRatioMultiplayerOffsetX * 2.0f;
+#endif'''
             assert old_mp_align in asrc, "Failed to locate CSD_MULTIPLAYER offset override in GetTransform()"
             asrc = asrc.replace(old_mp_align, new_mp_align, 1)
 
@@ -7700,6 +7926,37 @@ if video_cpp.exists():
 
         video_cpp.write_text(vsrc, encoding="utf-8")
         print("Patched gpu/video.cpp: unclamped hardcoded 16:9/720p viewport and scissor rects on ultrawide render targets.")
+
+# 6. gpu/render_resolution.cpp: allocate full-widescreen coframebuffer0/1 & codepthstencil in Dedicated Fullscreen 2P
+#    so both Smartphone 1 and Smartphone 2 render 3D scenes at native widescreen aspect ratio + 2x sharper horizontal detail!
+render_res_cpp = video_cpp.parent / "render_resolution.cpp"
+if render_res_cpp.exists():
+    rsrc = render_res_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_DEDICATED_COFBO" not in rsrc:
+        assert '#include "render_resolution.h"' in rsrc, "Failed to locate #include \"render_resolution.h\" in gpu/render_resolution.cpp"
+        rsrc = rsrc.replace(
+            '#include "render_resolution.h"',
+            '#include "render_resolution.h"\n#if defined(MARATHON_IOS_PORT)\n#define MARATHON_IOS_DEDICATED_COFBO 1\n#include <ios_p2_server.h>\n#endif',
+            1
+        )
+        old_cofbo = '''    if (name.starts_with("coframebuffer") || name == "codepthstencil")
+        return BufferSize { internalSize.Width / 2, internalSize.Height };'''
+        new_cofbo = '''    if (name.starts_with("coframebuffer") || name == "codepthstencil")
+    {
+#if defined(MARATHON_IOS_PORT)
+        if (!MarathonIOS_P2IsTVModeLocked() &&
+            MarathonIOS_P2GetDedicatedScreenEnabled() &&
+            MarathonIOS_P2IsConnected())
+        {
+            return internalSize;
+        }
+#endif
+        return BufferSize { internalSize.Width / 2, internalSize.Height };
+    }'''
+        assert old_cofbo in rsrc, "Failed to locate coframebuffer BufferSize in gpu/render_resolution.cpp"
+        rsrc = rsrc.replace(old_cofbo, new_cofbo, 1)
+        render_res_cpp.write_text(rsrc, encoding="utf-8")
+        print("Patched gpu/render_resolution.cpp: full-widescreen coframebuffer0/1 in Dedicated Fullscreen 2P.")
 PY_ULTRAWIDE
 
 echo "==> Patch iOS Clean-Room applicata con successo!"
