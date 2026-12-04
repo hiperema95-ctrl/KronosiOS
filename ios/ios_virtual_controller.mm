@@ -10,11 +10,13 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #include <ios_virtual_controller.h>
+#include <ios_p2_server.h>
 
 #include <atomic>
 #include <cmath>
@@ -56,11 +58,14 @@ static constexpr uint32_t kBtnY         = 0x8000;
 static constexpr NSInteger kTagLT = -1;
 static constexpr NSInteger kTagRT = -2;
 
-static constexpr NSInteger kQuickPillOpacity  = 1;
-static constexpr NSInteger kQuickPillHaptics  = 2;
-static constexpr NSInteger kQuickPillAutoFade = 3;
-static constexpr NSInteger kQuickPillTVMode   = 4;
-static constexpr NSInteger kQuickPillAudio    = 5;
+static constexpr NSInteger kQuickPillOpacity    = 1;
+static constexpr NSInteger kQuickPillHaptics    = 2;
+static constexpr NSInteger kQuickPillAutoFade   = 3;
+static constexpr NSInteger kQuickPillTVMode     = 4;
+static constexpr NSInteger kQuickPillAudio      = 5;
+static constexpr NSInteger kQuickPillTwoPlayers = 6;
+
+static constexpr NSTimeInterval kP2ConnectedPillAutoHideSeconds = 4.5;
 
 static NSString *const kPrefOverlayOpacity  = @"MarathonIOS_OverlayOpacity";
 static NSString *const kPrefHapticsEnabled  = @"MarathonIOS_HapticsOn";
@@ -79,7 +84,9 @@ enum TouchRole : int {
     kRoleButton,
     kRoleGearMenu,
     kRoleQuickBar,
-    kRoleAudioDropdown
+    kRoleAudioDropdown,
+    kRoleP2Pill,
+    kRoleP2Modal
 };
 
 static BOOL MarathonIOSUseItalianLabels() {
@@ -1545,6 +1552,161 @@ static void DrawTVAudioModeIconInRect(CGContextRef ctx,
 @end
 
 // ============================================================================
+// Local 2-Player Multiplayer Icon Button inside Quick-HUD Drawer
+// Crisp vector two-people silhouettes + green live indicator when P2 is connected
+// ============================================================================
+@interface Sonic06TwoPlayersButton : UIView
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL connected;
+@property (nonatomic, assign) BOOL pressedState;
+@property (nonatomic, strong) UIColor *themePrimary;
+@property (nonatomic, strong) UIColor *themeSecondary;
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary;
+@end
+
+@implementation Sonic06TwoPlayersButton
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)setActive:(BOOL)active {
+    if (_active == active) return;
+    _active = active;
+    [self setNeedsDisplay];
+}
+
+- (void)setConnected:(BOOL)connected {
+    if (_connected == connected) return;
+    _connected = connected;
+    [self setNeedsDisplay];
+}
+
+- (void)setPressedState:(BOOL)pressedState {
+    if (_pressedState == pressedState) return;
+    _pressedState = pressedState;
+    [self setNeedsDisplay];
+}
+
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary {
+    self.themePrimary = primary;
+    self.themeSecondary = secondary;
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat w = rect.size.width;
+    CGFloat h = rect.size.height;
+    CGRect pill = CGRectInset(rect, 1.0, 1.0);
+    CGFloat r = pill.size.height * 0.5;
+
+    UIColor *primary = self.themePrimary ?: [UIColor colorWithRed:0.08 green:0.50 blue:1.0 alpha:1.0];
+    UIColor *fillColor = nil;
+    UIColor *borderColor = nil;
+    UIColor *iconColor = nil;
+
+    if (self.pressedState) {
+        fillColor   = [primary colorWithAlphaComponent:0.54];
+        borderColor = [UIColor colorWithWhite:1.0 alpha:0.96];
+        iconColor   = [UIColor whiteColor];
+    } else if (self.connected) {
+        fillColor   = [UIColor colorWithRed:0.06 green:0.32 blue:0.18 alpha:0.92];
+        borderColor = [UIColor colorWithRed:0.20 green:0.92 blue:0.50 alpha:0.95];
+        iconColor   = [UIColor colorWithRed:0.88 green:1.0 blue:0.92 alpha:1.0];
+    } else if (self.active) {
+        fillColor   = [primary colorWithAlphaComponent:0.34];
+        borderColor = [primary colorWithAlphaComponent:0.94];
+        iconColor   = [UIColor whiteColor];
+    } else {
+        fillColor   = [UIColor colorWithWhite:0.14 alpha:0.62];
+        borderColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+        iconColor   = [UIColor colorWithWhite:0.82 alpha:0.90];
+    }
+
+    UIBezierPath *bg = [UIBezierPath bezierPathWithRoundedRect:pill cornerRadius:r];
+    [fillColor setFill];
+    [bg fill];
+    [borderColor setStroke];
+    bg.lineWidth = (self.active || self.connected) ? 1.55 : 1.15;
+    [bg stroke];
+
+    // Vector Two-People Silhouettes (matches EdgyiOS quick-bar icon cleanly)
+    CGFloat cx = w * 0.5;
+    CGFloat cy = h * 0.5 + 0.5;
+
+    // Back/right secondary person (slightly smaller & softer)
+    [[iconColor colorWithAlphaComponent:0.78] setFill];
+    CGFloat r2Head = 3.2;
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx + 2.2 - r2Head, cy - 6.6, r2Head * 2.0, r2Head * 2.0));
+    UIBezierPath *p2Body = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(cx - 1.2, cy + 0.4, 10.0, 6.2)
+                                                 byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
+                                                       cornerRadii:CGSizeMake(4.8, 4.8)];
+    [p2Body fill];
+
+    // Front/left primary person
+    [iconColor setFill];
+    CGFloat r1Head = 3.7;
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - 4.4 - r1Head, cy - 7.3, r1Head * 2.0, r1Head * 2.0));
+    UIBezierPath *p1Body = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(cx - 10.6, cy + 0.3, 12.4, 7.0)
+                                                 byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
+                                                       cornerRadii:CGSizeMake(5.8, 5.8)];
+    [p1Body fill];
+
+    // Live connection status dot (top-right inside button)
+    if (self.connected || self.active) {
+        UIColor *dotColor = self.connected
+            ? [UIColor colorWithRed:0.18 green:0.95 blue:0.52 alpha:1.0]
+            : [UIColor colorWithRed:0.98 green:0.74 blue:0.14 alpha:1.0];
+        [dotColor setFill];
+        CGContextFillEllipseInRect(ctx, CGRectMake(w - 10.0, 4.5, 5.0, 5.0));
+    }
+}
+
+@end
+
+// Crisp pixel-sharp QR Code generator via Apple CoreImage (zero third-party libs!)
+static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
+    if (text.length == 0) return nil;
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    if (!filter) return nil;
+    [filter setValue:data forKey:@"inputMessage"];
+    [filter setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *ciImage = filter.outputImage;
+    if (!ciImage) return nil;
+
+    CIContext *ciCtx = [CIContext contextWithOptions:nil];
+    CGImageRef cgImg = [ciCtx createCGImage:ciImage fromRect:ciImage.extent];
+    if (!cgImg) return nil;
+
+    CGSize sz = CGSizeMake(sizePx, sizePx);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+    UIImage *out = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull rctx) {
+        CGContextRef ctx = rctx.CGContext;
+        [[UIColor whiteColor] setFill];
+        CGContextFillRect(ctx, CGRectMake(0, 0, sz.width, sz.height));
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+        CGFloat inset = 6.0;
+        CGContextDrawImage(ctx, CGRectInset(CGRectMake(0, 0, sz.width, sz.height), inset, inset), cgImg);
+    }];
+    CGImageRelease(cgImg);
+    return out;
+}
+
+// ============================================================================
 // Dedicated Full-Screen Controller Backdrop for iPhone when TV Mode is Active
 // ============================================================================
 @interface Sonic06TVGamepadBackdropView : UIView
@@ -1853,7 +2015,30 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) Sonic06AudioModeButton *audioModeButton;
 @property (nonatomic, strong) Sonic06AudioDropdownView *audioDropdownView;
 @property (nonatomic, strong) Sonic06TVModeButton *tvModeButton;
+@property (nonatomic, strong) Sonic06TwoPlayersButton *twoPlayersButton;
 @property (nonatomic, strong) NSArray<Sonic06QuickBarPill *> *quickPills;
+
+// Local 2-Player Multiplayer ("Abbina" / "Connesso" pill + QR Pairing Modal)
+@property (nonatomic, strong) UIView *p2StatusPillView;
+@property (nonatomic, strong) UIView *p2StatusDotView;
+@property (nonatomic, strong) UILabel *p2StatusLabel;
+@property (nonatomic, strong) UIView *p2PairingBackdropView;
+@property (nonatomic, strong) UIView *p2PairingCardView;
+@property (nonatomic, strong) UIView *p2QrFrameView;
+@property (nonatomic, strong) UIImageView *p2QrImageView;
+@property (nonatomic, strong) UILabel *p2CardTitleLabel;
+@property (nonatomic, strong) UILabel *p2CardSubLabel;
+@property (nonatomic, strong) UILabel *p2CardUrlLabel;
+@property (nonatomic, strong) UILabel *p2CardCopyBtn;
+@property (nonatomic, strong) UILabel *p2CardCloseBtn;
+@property (nonatomic, assign) BOOL twoPlayerEnabled;
+@property (nonatomic, assign) BOOL p2ServerRunning;
+@property (nonatomic, assign) BOOL p2ClientConnected;
+@property (nonatomic, assign) BOOL p2VideoStreaming;
+@property (nonatomic, assign) BOOL p2PairingModalOpen;
+@property (nonatomic, assign) BOOL p2ConnectedPillDismissed;
+@property (nonatomic, copy) NSString *p2CurrentUrl;
+@property (nonatomic, strong) NSTimer *p2ConnectedAutoHideTimer;
 
 // TV Mode Sound Routing & Long-Press Dropdown state
 @property (nonatomic, assign) NSInteger tvAudioMode; // 0=TV, 1=iPhone, 2=3D Split
@@ -1862,7 +2047,7 @@ struct TrackedTouchSlot {
 @property (nonatomic, assign) CGPoint audioTouchStartPoint;
 @property (nonatomic, strong) NSTimer *audioLongPressTimer;
 
-// Sleek Toast Banner (AirPlay/HDMI feedback)
+// Sleek Toast Banner (AirPlay/HDMI/2P feedback)
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) NSTimer *toastTimer;
 
@@ -1909,6 +2094,12 @@ struct TrackedTouchSlot {
 - (void)toggleQuickBarOpen:(BOOL)open animated:(BOOL)animated;
 - (void)setAudioDropdownOpen:(BOOL)open animated:(BOOL)animated;
 - (void)selectTVAudioMode:(NSInteger)mode showToast:(BOOL)showToast;
+- (void)handleP2StateChangedRunning:(BOOL)running connected:(BOOL)connected url:(NSString *)url videoStreaming:(BOOL)streaming;
+- (void)toggleTwoPlayerMode;
+- (void)setP2PairingModalOpen:(BOOL)open animated:(BOOL)animated;
+- (void)refreshP2StatusPillAnimated:(BOOL)animated;
+- (void)updateP2FloatingFrames;
+- (void)copyP2LinkToPasteboard;
 - (void)wakeControlsAnimated:(BOOL)animated;
 - (void)scheduleIdleFadeTimer;
 - (void)showToast:(NSString *)message duration:(NSTimeInterval)seconds;
@@ -1917,6 +2108,18 @@ struct TrackedTouchSlot {
 - (void)disableTVModeWithNotify:(BOOL)notify;
 - (void)toggleTVMode;
 @end
+
+static __weak MarathonTouchOverlayView *g_p2CallbackOverlay = nil;
+
+static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const char *url, bool videoStreaming) {
+    MarathonTouchOverlayView *overlay = g_p2CallbackOverlay;
+    if (!overlay) return;
+    NSString *urlStr = (url && url[0] != '\0') ? [NSString stringWithUTF8String:url] : nil;
+    [overlay handleP2StateChangedRunning:(serverRunning ? YES : NO)
+                               connected:(p2Connected ? YES : NO)
+                                     url:urlStr
+                          videoStreaming:(videoStreaming ? YES : NO)];
+}
 
 @implementation MarathonTouchOverlayView
 
@@ -1928,6 +2131,7 @@ struct TrackedTouchSlot {
         self.exclusiveTouch = NO;
         self.layer.allowsGroupOpacity = NO;
         _activeTheme = g_currentTheme.load(std::memory_order_relaxed);
+        _p2CurrentUrl = @"http://172.20.10.1:8765";
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
             _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
         }
@@ -1941,6 +2145,23 @@ struct TrackedTouchSlot {
         [self observeExternalDisplayAndLifecycle];
         [self refreshExternalDisplayAvailabilitySilent:YES];
 
+        // Register real-time callback from local 2P Wi-Fi/Hotspot server
+        g_p2CallbackOverlay = self;
+        MarathonIOS_P2SetStateCallback(&OnMarathonP2StateChanged);
+        MarathonIOS_P2SetCharacterTheme(_activeTheme);
+        _p2ServerRunning = MarathonIOS_P2IsServerRunning() ? YES : NO;
+        _p2ClientConnected = MarathonIOS_P2IsConnected() ? YES : NO;
+        _p2VideoStreaming = MarathonIOS_P2IsVideoStreaming() ? YES : NO;
+        if (_p2ServerRunning || _p2ClientConnected) {
+            char urlBuf[128] = {};
+            MarathonIOS_P2GetURL(urlBuf, sizeof(urlBuf));
+            if (urlBuf[0] != '\0') {
+                _p2CurrentUrl = [NSString stringWithUTF8String:urlBuf];
+            }
+            _twoPlayerEnabled = YES;
+            [self refreshP2StatusPillAnimated:NO];
+        }
+
         // Keep root overlay alpha = 1.0 so hitTest: ALWAYS catches taps to wake faded controls!
         self.alpha = 1.0;
         self.controlsContainer.alpha = self.preferredOpacity;
@@ -1950,12 +2171,18 @@ struct TrackedTouchSlot {
 }
 
 - (void)dealloc {
+    if (g_p2CallbackOverlay == self) {
+        g_p2CallbackOverlay = nil;
+        MarathonIOS_P2SetStateCallback(nullptr);
+    }
     [_idleFadeTimer invalidate];
     _idleFadeTimer = nil;
     [_toastTimer invalidate];
     _toastTimer = nil;
     [_audioLongPressTimer invalidate];
     _audioLongPressTimer = nil;
+    [_p2ConnectedAutoHideTimer invalidate];
+    _p2ConnectedAutoHideTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -2175,6 +2402,33 @@ struct TrackedTouchSlot {
     self.tvModeButton = [[Sonic06TVModeButton alloc] initWithFrame:CGRectZero];
     [self.quickBarView addSubview:self.tvModeButton];
 
+    self.twoPlayersButton = [[Sonic06TwoPlayersButton alloc] initWithFrame:CGRectZero];
+    [self.quickBarView addSubview:self.twoPlayersButton];
+
+    // Floating 2P Pairing / Connected Pill ("Abbina" / "Connesso") below Quick-HUD
+    self.p2StatusPillView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.p2StatusPillView.userInteractionEnabled = NO;
+    self.p2StatusPillView.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.14 alpha:0.94];
+    self.p2StatusPillView.layer.borderWidth = 1.4;
+    self.p2StatusPillView.layer.masksToBounds = YES;
+    self.p2StatusPillView.alpha = 0.0;
+    self.p2StatusPillView.hidden = YES;
+    [self addSubview:self.p2StatusPillView];
+
+    self.p2StatusDotView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.p2StatusDotView.userInteractionEnabled = NO;
+    self.p2StatusDotView.layer.cornerRadius = 4.0;
+    [self.p2StatusPillView addSubview:self.p2StatusDotView];
+
+    self.p2StatusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.p2StatusLabel.userInteractionEnabled = NO;
+    self.p2StatusLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightHeavy];
+    self.p2StatusLabel.textColor = [UIColor whiteColor];
+    self.p2StatusLabel.textAlignment = NSTextAlignmentCenter;
+    self.p2StatusLabel.adjustsFontSizeToFitWidth = YES;
+    self.p2StatusLabel.minimumScaleFactor = 0.78;
+    [self.p2StatusPillView addSubview:self.p2StatusLabel];
+
     // Long-press Sound Dropdown ("tendina") mounted directly on self, directly below audioModeButton
     self.audioDropdownView = [[Sonic06AudioDropdownView alloc] initWithFrame:CGRectZero];
     self.audioDropdownView.selectedMode = self.tvAudioMode;
@@ -2182,7 +2436,93 @@ struct TrackedTouchSlot {
     self.audioDropdownView.hidden = YES;
     [self addSubview:self.audioDropdownView];
 
-    // Sleek Toast Pill Banner (EdgyiOS-style status banner for AirPlay / HDMI / Audio feedback)
+    // Sleek Character-Themed QR Pairing Modal (Scan QR / Copy Link / Close)
+    const BOOL it = MarathonIOSUseItalianLabels();
+    self.p2PairingBackdropView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.p2PairingBackdropView.userInteractionEnabled = NO;
+    self.p2PairingBackdropView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.56];
+    self.p2PairingBackdropView.alpha = 0.0;
+    self.p2PairingBackdropView.hidden = YES;
+    [self addSubview:self.p2PairingBackdropView];
+
+    self.p2PairingCardView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.p2PairingCardView.userInteractionEnabled = NO;
+    self.p2PairingCardView.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.13 alpha:0.96];
+    self.p2PairingCardView.layer.cornerRadius = 18.0;
+    self.p2PairingCardView.layer.borderWidth = 1.6;
+    self.p2PairingCardView.layer.shadowRadius = 18.0;
+    self.p2PairingCardView.layer.shadowOpacity = 0.55;
+    self.p2PairingCardView.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+    [self.p2PairingBackdropView addSubview:self.p2PairingCardView];
+
+    self.p2QrFrameView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.p2QrFrameView.userInteractionEnabled = NO;
+    self.p2QrFrameView.backgroundColor = [UIColor whiteColor];
+    self.p2QrFrameView.layer.cornerRadius = 12.0;
+    self.p2QrFrameView.layer.masksToBounds = YES;
+    [self.p2PairingCardView addSubview:self.p2QrFrameView];
+
+    self.p2QrImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.p2QrImageView.userInteractionEnabled = NO;
+    self.p2QrImageView.contentMode = UIViewContentModeScaleAspectFit;
+    [self.p2QrFrameView addSubview:self.p2QrImageView];
+
+    self.p2CardTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.p2CardTitleLabel.userInteractionEnabled = NO;
+    self.p2CardTitleLabel.text = it ? @"CONTROLLER 2P • ABBINA" : @"2P CONTROLLER • PAIRING";
+    self.p2CardTitleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightHeavy];
+    self.p2CardTitleLabel.textColor = [UIColor whiteColor];
+    self.p2CardTitleLabel.adjustsFontSizeToFitWidth = YES;
+    self.p2CardTitleLabel.minimumScaleFactor = 0.78;
+    [self.p2PairingCardView addSubview:self.p2CardTitleLabel];
+
+    self.p2CardSubLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.p2CardSubLabel.userInteractionEnabled = NO;
+    self.p2CardSubLabel.text = it
+        ? @"Inquadra il QR con Smartphone 2 (stesso Wi-Fi o Hotspot) o apri il link: include controller + video live!"
+        : @"Scan this QR on Smartphone 2 (same Wi-Fi or Hotspot) or open the link: includes controller + live video!";
+    self.p2CardSubLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
+    self.p2CardSubLabel.textColor = [UIColor colorWithRed:0.78 green:0.84 blue:0.94 alpha:1.0];
+    self.p2CardSubLabel.numberOfLines = 3;
+    [self.p2PairingCardView addSubview:self.p2CardSubLabel];
+
+    self.p2CardUrlLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.p2CardUrlLabel.userInteractionEnabled = NO;
+    self.p2CardUrlLabel.text = @"http://172.20.10.1:8765";
+    self.p2CardUrlLabel.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightBold];
+    self.p2CardUrlLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.38 alpha:1.0];
+    self.p2CardUrlLabel.backgroundColor = [UIColor colorWithRed:0.02 green:0.03 blue:0.06 alpha:0.95];
+    self.p2CardUrlLabel.textAlignment = NSTextAlignmentCenter;
+    self.p2CardUrlLabel.layer.cornerRadius = 8.0;
+    self.p2CardUrlLabel.layer.masksToBounds = YES;
+    self.p2CardUrlLabel.layer.borderWidth = 1.0;
+    self.p2CardUrlLabel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.p2CardUrlLabel.adjustsFontSizeToFitWidth = YES;
+    self.p2CardUrlLabel.minimumScaleFactor = 0.72;
+    [self.p2PairingCardView addSubview:self.p2CardUrlLabel];
+
+    self.p2CardCopyBtn = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.p2CardCopyBtn.userInteractionEnabled = NO;
+    self.p2CardCopyBtn.text = it ? @"Copia Link" : @"Copy Link";
+    self.p2CardCopyBtn.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+    self.p2CardCopyBtn.textColor = [UIColor whiteColor];
+    self.p2CardCopyBtn.textAlignment = NSTextAlignmentCenter;
+    self.p2CardCopyBtn.layer.cornerRadius = 9.0;
+    self.p2CardCopyBtn.layer.masksToBounds = YES;
+    [self.p2PairingCardView addSubview:self.p2CardCopyBtn];
+
+    self.p2CardCloseBtn = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.p2CardCloseBtn.userInteractionEnabled = NO;
+    self.p2CardCloseBtn.text = it ? @"Chiudi" : @"Close";
+    self.p2CardCloseBtn.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    self.p2CardCloseBtn.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    self.p2CardCloseBtn.textAlignment = NSTextAlignmentCenter;
+    self.p2CardCloseBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
+    self.p2CardCloseBtn.layer.cornerRadius = 9.0;
+    self.p2CardCloseBtn.layer.masksToBounds = YES;
+    [self.p2PairingCardView addSubview:self.p2CardCloseBtn];
+
+    // Sleek Toast Pill Banner (AirPlay / HDMI / Audio / 2P feedback)
     self.toastLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.toastLabel.textAlignment = NSTextAlignmentCenter;
     self.toastLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
@@ -2236,6 +2576,11 @@ struct TrackedTouchSlot {
         [self.audioModeButton applyThemePrimary:primary secondary:secondary];
         [self.audioDropdownView applyThemePrimary:primary secondary:secondary bg:barBg];
         [self.tvModeButton applyThemePrimary:primary secondary:secondary];
+        [self.twoPlayersButton applyThemePrimary:primary secondary:secondary];
+        self.p2PairingCardView.backgroundColor = [barBg colorWithAlphaComponent:0.97];
+        self.p2PairingCardView.layer.borderColor = [primary colorWithAlphaComponent:0.90].CGColor;
+        self.p2PairingCardView.layer.shadowColor = primary.CGColor;
+        self.p2CardCopyBtn.backgroundColor = [primary colorWithAlphaComponent:0.92];
         self.toastLabel.backgroundColor = barBg;
         self.toastLabel.layer.borderColor = [primary colorWithAlphaComponent:0.90].CGColor;
     };
@@ -2278,6 +2623,9 @@ struct TrackedTouchSlot {
 
     self.tvModeButton.available = self.tvDisplayAvailable;
     self.tvModeButton.active = self.tvGamepadMode;
+
+    self.twoPlayersButton.active = self.twoPlayerEnabled;
+    self.twoPlayersButton.connected = self.p2ClientConnected;
 }
 
 - (void)updateToastFrame {
@@ -2292,6 +2640,9 @@ struct TrackedTouchSlot {
         : ((self.quickBarOpen && !self.quickBarView.hidden)
             ? (CGRectGetMaxY(self.quickBarView.frame) + 10.0)
             : (CGRectGetMaxY(self.gearButton.frame) + 12.0));
+    if (!self.p2StatusPillView.hidden && self.p2StatusPillView.alpha > 0.25) {
+        toastY = MAX(toastY, CGRectGetMaxY(self.p2StatusPillView.frame) + 8.0);
+    }
     self.toastLabel.frame = CGRectMake(toastX, toastY, toastW, toastH);
     self.toastLabel.layer.cornerRadius = toastH * 0.5;
 }
@@ -2405,6 +2756,7 @@ struct TrackedTouchSlot {
         [self wakeControlsAnimated:YES];
         [self.idleFadeTimer invalidate];
         self.idleFadeTimer = nil;
+        [self cancelP2ConnectedPillAutoHide];
         [self refreshExternalDisplayAvailabilitySilent:YES];
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
@@ -2428,6 +2780,9 @@ struct TrackedTouchSlot {
                 CGAffineTransformMakeScale(0.90, 0.90),
                 CGAffineTransformMakeTranslation(0.0, -6.0)
             );
+        if (self.twoPlayerEnabled) {
+            [self updateP2FloatingFrames];
+        }
     };
     void (^doneBlock)(BOOL) = ^(BOOL finished) {
         (void)finished;
@@ -2435,6 +2790,9 @@ struct TrackedTouchSlot {
             self.quickBarView.hidden = YES;
             self.quickBarView.transform = CGAffineTransformIdentity;
             [self scheduleIdleFadeTimer];
+            if (self.twoPlayerEnabled && self.p2ClientConnected && !self.p2ConnectedPillDismissed) {
+                [self scheduleP2ConnectedPillAutoHideAfter:3.0];
+            }
         }
     };
 
@@ -2449,6 +2807,9 @@ struct TrackedTouchSlot {
     } else {
         animBlock();
         doneBlock(YES);
+    }
+    if (self.twoPlayerEnabled) {
+        [self refreshP2StatusPillAnimated:animated];
     }
     if (!self.toastLabel.hidden) {
         [self updateToastFrame];
@@ -2600,8 +2961,268 @@ struct TrackedTouchSlot {
     } else if (pillId == kQuickPillTVMode) {
         [self triggerFastTapHaptic:YES];
         [self toggleTVMode];
+    } else if (pillId == kQuickPillTwoPlayers) {
+        [self triggerFastTapHaptic:YES];
+        [self toggleTwoPlayerMode];
     }
     [self refreshQuickBarLabels];
+}
+
+// ============================================================================
+// Local 2-Player Wi-Fi / Hotspot Server UI ("Abbina" / "Connesso" + QR Modal)
+// ============================================================================
+- (void)cancelP2ConnectedPillAutoHide {
+    [self.p2ConnectedAutoHideTimer invalidate];
+    self.p2ConnectedAutoHideTimer = nil;
+}
+
+- (void)scheduleP2ConnectedPillAutoHideAfter:(NSTimeInterval)delay {
+    [self cancelP2ConnectedPillAutoHide];
+    if (!self.twoPlayerEnabled || !self.p2ClientConnected || self.quickBarOpen) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.p2ConnectedAutoHideTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.p2ConnectedAutoHideTimer = nil;
+        if (strongSelf.twoPlayerEnabled && strongSelf.p2ClientConnected && !strongSelf.quickBarOpen) {
+            strongSelf.p2ConnectedPillDismissed = YES;
+            [strongSelf refreshP2StatusPillAnimated:YES];
+        }
+    }];
+}
+
+- (void)updateP2FloatingFrames {
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (w <= 0.0 || h <= 0.0) return;
+
+    // 1. Floating "Abbina" / "Connesso" pill centered cleanly below Quick-HUD (or Gear when closed)
+    CGFloat pillW = self.isCompactLayout ? 114.0 : 124.0;
+    CGFloat pillH = self.isCompactLayout ? 28.0 : 30.0;
+    CGFloat pillX = (w - pillW) * 0.5;
+    CGFloat pillY = (self.quickBarOpen && !self.quickBarView.hidden)
+        ? (CGRectGetMaxY(self.quickBarView.frame) + 8.0)
+        : (CGRectGetMaxY(self.gearButton.frame) + 10.0);
+    CGAffineTransform prevPT = self.p2StatusPillView.transform;
+    self.p2StatusPillView.transform = CGAffineTransformIdentity;
+    self.p2StatusPillView.frame = CGRectMake(pillX, pillY, pillW, pillH);
+    self.p2StatusPillView.layer.cornerRadius = pillH * 0.5;
+    self.p2StatusDotView.frame = CGRectMake(12.0, (pillH - 8.0) * 0.5, 8.0, 8.0);
+    self.p2StatusLabel.frame = CGRectMake(24.0, 0.0, pillW - 32.0, pillH);
+    self.p2StatusPillView.transform = prevPT;
+
+    // 2. Centered QR Pairing Modal Card (Landscape-friendly horizontal split: QR left, info + buttons right)
+    self.p2PairingBackdropView.frame = self.bounds;
+    CGFloat cardW = MIN(w - 36.0, self.isCompactLayout ? 410.0 : 458.0);
+    CGFloat cardH = MIN(h - 36.0, self.isCompactLayout ? 202.0 : 220.0);
+    CGFloat cardX = (w - cardW) * 0.5;
+    CGFloat cardY = (h - cardH) * 0.5;
+    CGAffineTransform prevCT = self.p2PairingCardView.transform;
+    self.p2PairingCardView.transform = CGAffineTransformIdentity;
+    self.p2PairingCardView.frame = CGRectMake(cardX, cardY, cardW, cardH);
+
+    CGFloat pad = 16.0;
+    CGFloat qrSize = cardH - pad * 2.0;
+    self.p2QrFrameView.frame = CGRectMake(pad, pad, qrSize, qrSize);
+    self.p2QrImageView.frame = self.p2QrFrameView.bounds;
+
+    CGFloat rightX = pad + qrSize + 14.0;
+    CGFloat rightW = cardW - rightX - pad;
+    self.p2CardTitleLabel.frame = CGRectMake(rightX, pad, rightW, 20.0);
+    self.p2CardSubLabel.frame   = CGRectMake(rightX, pad + 22.0, rightW, 48.0);
+    self.p2CardUrlLabel.frame   = CGRectMake(rightX, pad + 76.0, rightW, 30.0);
+
+    CGFloat btnH = 34.0;
+    CGFloat btnY = cardH - pad - btnH;
+    CGFloat btnGap = 10.0;
+    CGFloat copyW = std::floor((rightW - btnGap) * 0.58);
+    CGFloat closeW = rightW - btnGap - copyW;
+    self.p2CardCopyBtn.frame  = CGRectMake(rightX, btnY, copyW, btnH);
+    self.p2CardCloseBtn.frame = CGRectMake(rightX + copyW + btnGap, btnY, closeW, btnH);
+    self.p2PairingCardView.transform = prevCT;
+}
+
+- (void)refreshP2PairingCardContent {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    char urlBuf[128] = {};
+    MarathonIOS_P2GetURL(urlBuf, sizeof(urlBuf));
+    if (urlBuf[0] != '\0') {
+        self.p2CurrentUrl = [NSString stringWithUTF8String:urlBuf];
+    }
+    NSString *url = self.p2CurrentUrl.length > 0 ? self.p2CurrentUrl : @"http://172.20.10.1:8765";
+    BOOL isHotspot = [url containsString:@"172.20.10."];
+    if (self.p2ClientConnected) {
+        self.p2CardTitleLabel.text = it ? @"CONTROLLER 2P • CONNESSO" : @"2P CONTROLLER • CONNECTED";
+    } else if (isHotspot) {
+        self.p2CardTitleLabel.text = it ? @"2P • HOTSPOT PRONTO" : @"2P • HOTSPOT READY";
+    } else {
+        self.p2CardTitleLabel.text = it ? @"2P • WI-FI LOCALE" : @"2P • LOCAL WI-FI";
+    }
+    self.p2CardUrlLabel.text = url;
+    self.p2QrImageView.image = GenerateQRCodeImage(url, 320.0);
+}
+
+- (void)refreshP2StatusPillAnimated:(BOOL)animated {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    BOOL shouldShow = self.twoPlayerEnabled && (!self.p2ClientConnected || !self.p2ConnectedPillDismissed || self.quickBarOpen);
+
+    if (self.p2ClientConnected) {
+        self.p2StatusLabel.text = it ? @"Connesso" : @"Connected";
+        self.p2StatusLabel.textColor = [UIColor colorWithRed:0.84 green:1.0 blue:0.90 alpha:1.0];
+        self.p2StatusDotView.backgroundColor = [UIColor colorWithRed:0.14 green:0.92 blue:0.48 alpha:1.0];
+        self.p2StatusPillView.backgroundColor = [UIColor colorWithRed:0.04 green:0.20 blue:0.11 alpha:0.94];
+        self.p2StatusPillView.layer.borderColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:0.95].CGColor;
+    } else {
+        self.p2StatusLabel.text = it ? @"Abbina" : @"Pairing";
+        self.p2StatusLabel.textColor = [UIColor whiteColor];
+        self.p2StatusDotView.backgroundColor = [UIColor colorWithRed:0.98 green:0.74 blue:0.14 alpha:1.0];
+        self.p2StatusPillView.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.15 alpha:0.94];
+        self.p2StatusPillView.layer.borderColor = [UIColor colorWithRed:0.98 green:0.74 blue:0.14 alpha:0.95].CGColor;
+    }
+    self.twoPlayersButton.active = self.twoPlayerEnabled;
+    self.twoPlayersButton.connected = self.p2ClientConnected;
+
+    if (shouldShow) {
+        self.p2StatusPillView.hidden = NO;
+        [self updateP2FloatingFrames];
+        [self bringSubviewToFront:self.p2StatusPillView];
+        if (self.p2PairingModalOpen) {
+            [self bringSubviewToFront:self.p2PairingBackdropView];
+        }
+        [self bringSubviewToFront:self.toastLabel];
+    }
+
+    NSTimeInterval dur = animated ? 0.20 : 0.0;
+    [UIView animateWithDuration:dur animations:^{
+        self.p2StatusPillView.alpha = shouldShow ? 1.0 : 0.0;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        BOOL stillShow = self.twoPlayerEnabled && (!self.p2ClientConnected || !self.p2ConnectedPillDismissed || self.quickBarOpen);
+        if (!stillShow) {
+            self.p2StatusPillView.hidden = YES;
+        }
+    }];
+}
+
+- (void)setP2PairingModalOpen:(BOOL)open animated:(BOOL)animated {
+    if (open) {
+        [self setAudioDropdownOpen:NO animated:NO];
+        [self refreshP2PairingCardContent];
+    }
+    self.p2PairingModalOpen = open;
+    if (open) {
+        self.p2PairingBackdropView.hidden = NO;
+        [self updateP2FloatingFrames];
+        [self bringSubviewToFront:self.p2PairingBackdropView];
+        [self bringSubviewToFront:self.toastLabel];
+        if (animated) {
+            self.p2PairingCardView.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        }
+    }
+    NSTimeInterval dur = animated ? 0.20 : 0.0;
+    [UIView animateWithDuration:dur
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.p2PairingBackdropView.alpha = open ? 1.0 : 0.0;
+        self.p2PairingCardView.transform = open ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.94, 0.94);
+    } completion:^(BOOL finished) {
+        (void)finished;
+        if (!self.p2PairingModalOpen) {
+            self.p2PairingBackdropView.hidden = YES;
+            self.p2PairingCardView.transform = CGAffineTransformIdentity;
+        }
+    }];
+}
+
+- (void)copyP2LinkToPasteboard {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    [self refreshP2PairingCardContent];
+    NSString *url = self.p2CurrentUrl.length > 0 ? self.p2CurrentUrl : @"http://172.20.10.1:8765";
+    [UIPasteboard generalPasteboard].string = url;
+    [self triggerFastTapHaptic:YES];
+    NSString *msg = self.p2ClientConnected
+        ? [NSString stringWithFormat:(it ? @"2P Connesso • Link copiato: %@" : @"2P Connected • Link copied: %@"), url]
+        : [NSString stringWithFormat:(it ? @"Link copiato: %@" : @"Link copied: %@"), url];
+    [self showToast:msg duration:2.8];
+}
+
+- (void)toggleTwoPlayerMode {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    if (self.twoPlayerEnabled) {
+        self.twoPlayerEnabled = NO;
+        self.p2ServerRunning = NO;
+        self.p2ClientConnected = NO;
+        self.p2VideoStreaming = NO;
+        self.p2ConnectedPillDismissed = NO;
+        [self cancelP2ConnectedPillAutoHide];
+        [self setP2PairingModalOpen:NO animated:YES];
+        MarathonIOS_P2StopServer();
+        [self refreshP2StatusPillAnimated:YES];
+        [self refreshQuickBarLabels];
+        [self showToast:(it ? @"Multiplayer 2P disattivato" : @"2P Multiplayer disabled") duration:2.2];
+        return;
+    }
+
+    BOOL ok = MarathonIOS_P2StartServer(8765) ? YES : NO;
+    if (!ok) {
+        [self showToast:(it ? @"Errore avvio server 2P — consenti Rete Locale in Impostazioni"
+                            : @"2P server error — allow Local Network in Settings")
+               duration:3.6];
+        return;
+    }
+
+    self.twoPlayerEnabled = YES;
+    self.p2ServerRunning = YES;
+    self.p2ConnectedPillDismissed = NO;
+    MarathonIOS_P2SetCharacterTheme(self.activeTheme);
+    [self refreshP2StatusPillAnimated:YES];
+    [self refreshQuickBarLabels];
+    [self setP2PairingModalOpen:YES animated:YES];
+}
+
+- (void)handleP2StateChangedRunning:(BOOL)running
+                          connected:(BOOL)connected
+                                url:(NSString *)url
+                     videoStreaming:(BOOL)streaming {
+    const BOOL it = MarathonIOSUseItalianLabels();
+    BOOL wasConnected = self.p2ClientConnected;
+    BOOL wasStreaming = self.p2VideoStreaming;
+    self.p2ServerRunning = running;
+    self.p2ClientConnected = connected;
+    self.p2VideoStreaming = streaming;
+    if (url.length > 0) {
+        self.p2CurrentUrl = url;
+    }
+
+    if (connected && !wasConnected) {
+        self.p2ConnectedPillDismissed = NO;
+        [self triggerFastTapHaptic:YES];
+        if (self.p2PairingModalOpen) {
+            [self setP2PairingModalOpen:NO animated:YES];
+        }
+        [self showToast:(it ? @"Controller 2P connesso!" : @"2P Controller connected!") duration:2.8];
+        [self scheduleP2ConnectedPillAutoHideAfter:kP2ConnectedPillAutoHideSeconds];
+    } else if (!connected && wasConnected && self.twoPlayerEnabled) {
+        self.p2ConnectedPillDismissed = NO;
+        [self cancelP2ConnectedPillAutoHide];
+        [self showToast:(it ? @"Controller 2P disconnesso — tocca Abbina per riconnettere"
+                            : @"2P Controller disconnected — tap Pairing to reconnect")
+               duration:3.2];
+    } else if (connected && streaming && !wasStreaming) {
+        [self showToast:(it ? @"Video Live 2P attivo su Smartphone 2"
+                            : @"2P Live Video active on Smartphone 2")
+               duration:2.6];
+    }
+
+    if (self.p2PairingModalOpen) {
+        [self refreshP2PairingCardContent];
+    }
+    [self refreshQuickBarLabels];
+    [self refreshP2StatusPillAnimated:YES];
 }
 
 // ============================================================================
@@ -3146,6 +3767,9 @@ struct TrackedTouchSlot {
 - (void)onAppDidEnterBackground:(NSNotification *)note {
     (void)note;
     [self resetAllInputs];
+    if (self.twoPlayerEnabled) {
+        MarathonIOS_P2SetAppInBackground(true);
+    }
     if (self.tvGamepadMode) {
         // CRITICAL: Tear down external TV UIWindow while keeping tvPhoneHostView intact so AirPlay/WindowServer
         // NEVER leaves a dead orphaned CAMetalLayer surface across screen lock or app switch!
@@ -3160,6 +3784,10 @@ struct TrackedTouchSlot {
 - (void)onAppDidBecomeActive:(NSNotification *)note {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.twoPlayerEnabled) {
+            MarathonIOS_P2SetAppInBackground(false);
+            MarathonIOS_P2EnsureAlive();
+        }
         if (self.tvGamepadMode) {
             self.tvResumeGeneration += 1;
             uint64_t gen = self.tvResumeGeneration;
@@ -3290,12 +3918,13 @@ struct TrackedTouchSlot {
     self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
 
     // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button
-    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ]
-    // TV Mode:  [ Aptica ] [ Sound Icon ] [ TV ]
+    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ] [ 2P ]
+    // TV Mode:  [ Aptica ] [ Sound Icon ] [ TV ] [ 2P ]
     CGFloat qbH       = isCompact ? 40.0 : 44.0;
     CGFloat qbPad     = 5.0;
     CGFloat itemH     = qbH - qbPad * 2.0;
     CGFloat tvBtnW    = isCompact ? 44.0 : 50.0;
+    CGFloat p2BtnW    = isCompact ? 44.0 : 50.0;
     CGFloat audioBtnW = tvMode ? (isCompact ? 46.0 : 52.0) : 0.0;
     NSMutableArray<Sonic06QuickBarPill *> *visiblePills = [NSMutableArray arrayWithCapacity:self.quickPills.count];
     for (Sonic06QuickBarPill *pill in self.quickPills) {
@@ -3305,9 +3934,9 @@ struct TrackedTouchSlot {
     }
     NSUInteger pillCount = visiblePills.count;
     CGFloat desiredW = tvMode
-        ? (isCompact ? 228.0 : 254.0)
-        : (isCompact ? 358.0 : 416.0);
-    CGFloat qbW    = MIN(w - 28.0, desiredW);
+        ? (isCompact ? 278.0 : 310.0)
+        : (isCompact ? 406.0 : 472.0);
+    CGFloat qbW    = MIN(w - 24.0, desiredW);
     CGFloat qbX    = centerX - qbW * 0.5;
     CGFloat qbY    = CGRectGetMaxY(self.gearButton.frame) + 8.0;
 
@@ -3317,10 +3946,10 @@ struct TrackedTouchSlot {
     self.quickBarView.layer.cornerRadius = qbH * 0.5;
     self.quickBarView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.quickBarView.bounds cornerRadius:qbH * 0.5].CGPath;
 
-    NSUInteger iconCount = tvMode ? 2 : 1;
-    CGFloat totalIconW = tvBtnW + audioBtnW;
+    NSUInteger iconCount = tvMode ? 3 : 2;
+    CGFloat totalIconW = tvBtnW + p2BtnW + audioBtnW;
     CGFloat totalPillSpace = qbW - qbPad * (pillCount + iconCount + 1) - totalIconW;
-    CGFloat itemW = (pillCount > 0) ? MAX(52.0, totalPillSpace / static_cast<CGFloat>(pillCount)) : 0.0;
+    CGFloat itemW = (pillCount > 0) ? MAX(48.0, totalPillSpace / static_cast<CGFloat>(pillCount)) : 0.0;
     CGFloat cursorX = qbPad;
     for (Sonic06QuickBarPill *pill in visiblePills) {
         pill.frame = CGRectMake(cursorX, qbPad, itemW, itemH);
@@ -3331,6 +3960,8 @@ struct TrackedTouchSlot {
         cursorX += audioBtnW + qbPad;
     }
     self.tvModeButton.frame = CGRectMake(cursorX, qbPad, tvBtnW, itemH);
+    cursorX += tvBtnW + qbPad;
+    self.twoPlayersButton.frame = CGRectMake(cursorX, qbPad, p2BtnW, itemH);
     self.quickBarView.transform = prevQbT;
 
     // 6b. Long-press Sound Dropdown ("tendina") aligned directly below audioModeButton
@@ -3344,6 +3975,9 @@ struct TrackedTouchSlot {
     self.audioDropdownView.frame = CGRectMake(ddX, ddY, ddW, ddH);
     self.audioDropdownView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.audioDropdownView.bounds cornerRadius:15.0].CGPath;
     self.audioDropdownView.transform = prevDdT;
+
+    // 6c. Local 2P floating "Abbina"/"Connesso" pill + QR Pairing Modal
+    [self updateP2FloatingFrames];
 
     if (!self.toastLabel.hidden) {
         [self updateToastFrame];
@@ -3385,6 +4019,9 @@ struct TrackedTouchSlot {
 - (NSInteger)hitQuickBarItemIdAtPoint:(CGPoint)pt {
     if (!self.quickBarOpen || self.quickBarView.hidden) return 0;
     CGPoint localPt = [self convertPoint:pt toView:self.quickBarView];
+    if (CGRectContainsPoint(CGRectInset(self.twoPlayersButton.frame, -4.0, -5.0), localPt)) {
+        return kQuickPillTwoPlayers;
+    }
     if (CGRectContainsPoint(CGRectInset(self.tvModeButton.frame, -4.0, -5.0), localPt)) {
         return kQuickPillTVMode;
     }
@@ -3650,6 +4287,7 @@ struct TrackedTouchSlot {
                 }
                 self.audioModeButton.pressedState = NO;
                 self.tvModeButton.pressedState = NO;
+                self.twoPlayersButton.pressedState = NO;
             } else if (role == kRoleAudioDropdown) {
                 self.audioDropdownView.hoveredRow = -1;
             }
@@ -3667,6 +4305,31 @@ struct TrackedTouchSlot {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
 
+        // -1. QR Pairing Modal captures all touches cleanly when open (Copy Link / Close / outside dismiss)
+        if (self.p2PairingModalOpen && !self.p2PairingBackdropView.hidden) {
+            [self allocSlotForTouch:t role:kRoleP2Modal button:nil];
+            CGPoint cardPt = [self convertPoint:pt toView:self.p2PairingCardView];
+            if (CGRectContainsPoint(CGRectInset(self.p2CardCopyBtn.frame, -8.0, -8.0), cardPt)) {
+                [self copyP2LinkToPasteboard];
+            } else if (CGRectContainsPoint(CGRectInset(self.p2CardCloseBtn.frame, -8.0, -8.0), cardPt)) {
+                [self triggerFastTapHaptic:NO];
+                [self setP2PairingModalOpen:NO animated:YES];
+            } else if (!CGRectContainsPoint(self.p2PairingCardView.frame, pt)) {
+                [self triggerFastTapHaptic:NO];
+                [self setP2PairingModalOpen:NO animated:YES];
+            }
+            continue;
+        }
+
+        // -0.5. Floating "Abbina" / "Connesso" Pill opens QR Pairing Modal on tap
+        if (self.twoPlayerEnabled && !self.p2StatusPillView.hidden && self.p2StatusPillView.alpha > 0.25 &&
+            CGRectContainsPoint(CGRectInset(self.p2StatusPillView.frame, -8.0, -8.0), pt)) {
+            [self allocSlotForTouch:t role:kRoleP2Pill button:nil];
+            [self triggerFastTapHaptic:YES];
+            [self setP2PairingModalOpen:YES animated:YES];
+            continue;
+        }
+
         // 0. Long-press Sound Dropdown menu rows (when open)
         if (self.audioDropdownOpen && !self.audioDropdownView.hidden &&
             CGRectContainsPoint(CGRectInset(self.audioDropdownView.frame, -8.0, -8.0), pt)) {
@@ -3681,7 +4344,7 @@ struct TrackedTouchSlot {
             continue;
         }
 
-        // 0a. Quick-HUD Drawer pills, Sound button & TV Mode icon button (when open)
+        // 0a. Quick-HUD Drawer pills, Sound button, TV Mode button & 2-Player button (when open)
         if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), pt)) {
             NSInteger itemId = [self hitQuickBarItemIdAtPoint:pt];
             int slot = [self allocSlotForTouch:t role:kRoleQuickBar button:nil];
@@ -3710,6 +4373,8 @@ struct TrackedTouchSlot {
                     }
                     if (itemId == kQuickPillTVMode) {
                         self.tvModeButton.pressedState = YES;
+                    } else if (itemId == kQuickPillTwoPlayers) {
+                        self.twoPlayersButton.pressedState = YES;
                     } else {
                         for (Sonic06QuickBarPill *pill in self.quickPills) {
                             if (pill.pillId == itemId) {
@@ -3966,6 +4631,9 @@ struct TrackedTouchSlot {
                 if (pillId == kQuickPillTVMode || self.tvModeButton.pressedState) {
                     self.tvModeButton.pressedState = NO;
                 }
+                if (pillId == kQuickPillTwoPlayers || self.twoPlayersButton.pressedState) {
+                    self.twoPlayersButton.pressedState = NO;
+                }
                 if (pillId == kQuickPillAudio) {
                     BOOL wasLongPress = self.audioLongPressTriggered;
                     [self.audioLongPressTimer invalidate];
@@ -4064,6 +4732,7 @@ struct TrackedTouchSlot {
     }
     self.audioModeButton.pressedState = NO;
     self.tvModeButton.pressedState = NO;
+    self.twoPlayersButton.pressedState = NO;
     [self scheduleIdleFadeTimer];
 }
 
@@ -4229,6 +4898,7 @@ void MarathonIOS_SetCharacterTheme(int theme) {
     }
     int prev = g_currentTheme.exchange(theme, std::memory_order_relaxed);
     if (prev == theme) return;
+    MarathonIOS_P2SetCharacterTheme(theme);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_overlayView) {
             [g_overlayView applyTheme:theme animated:YES];

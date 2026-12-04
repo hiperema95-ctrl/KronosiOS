@@ -794,12 +794,14 @@ cp "\${PORT_DIR}/ios/curl_ios_stub.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/c
 cp "\${PORT_DIR}/ios/ios_virtual_controller.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_virtual_controller.mm"
 cp "\${PORT_DIR}/ios/ios_mod_manager.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_mod_manager.mm"
 cp "\${PORT_DIR}/ios/ios_lossless_scaler.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_lossless_scaler.mm"
+cp "\${PORT_DIR}/ios/ios_p2_server.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_p2_server.mm"
 
 cp "\${PORT_DIR}/ios/include/nfd.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/nfd.h"
 cp "\${PORT_DIR}/ios/include/curl/curl.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/curl/curl.h"
 cp "\${PORT_DIR}/ios/include/ios_virtual_controller.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_virtual_controller.h"
 cp "\${PORT_DIR}/ios/include/ios_mod_manager.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_mod_manager.h"
 cp "\${PORT_DIR}/ios/include/ios_lossless_scaler.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_lossless_scaler.h"
+cp "\${PORT_DIR}/ios/include/ios_p2_server.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_p2_server.h"
 cp "\${PORT_DIR}/ios/include/ios_bc_decode.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_bc_decode.h"
 if [ -d "\${UPSTREAM_DIR}/thirdparty/plume" ]; then
     cp "\${PORT_DIR}/ios/include/ios_bc_decode.h" "\${UPSTREAM_DIR}/thirdparty/plume/ios_bc_decode.h"
@@ -1394,7 +1396,7 @@ if mw_c.exists():
         mw_c.write_text(msrc, encoding="utf-8")
         print("Patched message_window.cpp for direct 1-tap smartphone dialog confirmation.")
 
-# 5d. hid/hid.cpp: cabla il virtual controller Sonic '06 + rumble CoreHaptics e non blocca mai l'input su iOS
+# 5d. hid/hid.cpp: cabla il virtual controller Sonic '06 (P1 + P2 LAN) + rumble CoreHaptics/WS e non blocca mai l'input su iOS
 if hid_c.exists():
     hsrc = hid_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_VIRTUAL_GAMEPAD" not in hsrc:
@@ -1407,6 +1409,7 @@ if hid_c.exists():
             '#include <algorithm>\\n'
             '#include <cstdlib>\\n'
             '#include <ios_virtual_controller.h>\\n'
+            '#include <ios_p2_server.h>\\n'
             'static inline int16_t MergeTouchAxis(int16_t phys, int16_t virt)\\n'
             '{\\n'
             '    return (std::abs(static_cast<int>(virt)) > std::abs(static_cast<int>(phys))) ? virt : phys;\\n'
@@ -1456,6 +1459,19 @@ if hid_c.exists():
             gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, vpad.thumbRY);
             hasUser = true;
         }
+        else if (in_userIndex == 1 && MarathonIOS_P2IsConnected())
+        {
+            MarathonTouchGamepadState p2pad{};
+            MarathonIOS_P2GetState(&p2pad);
+            gamepad.wButtons |= static_cast<uint16_t>(p2pad.buttons & 0xFFFFu);
+            gamepad.bLeftTrigger = std::max(gamepad.bLeftTrigger, p2pad.leftTrigger);
+            gamepad.bRightTrigger = std::max(gamepad.bRightTrigger, p2pad.rightTrigger);
+            gamepad.sThumbLX = MergeTouchAxis(gamepad.sThumbLX, p2pad.thumbLX);
+            gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, p2pad.thumbLY);
+            gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, p2pad.thumbRX);
+            gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, p2pad.thumbRY);
+            hasUser = true;
+        }
 #else
         if (const auto pUser = GetManager()->GetUser(in_userIndex))
         {
@@ -1492,6 +1508,10 @@ if hid_c.exists():
         {
             MarathonIOS_TriggerHapticRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
         }
+        else if (in_userIndex == 1 && MarathonIOS_P2IsConnected())
+        {
+            MarathonIOS_P2SetRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+        }
 #endif
         if (const auto pUser = GetManager()->GetUser(in_userIndex))
         {
@@ -1500,12 +1520,67 @@ if hid_c.exists():
         }
 
 #if defined(MARATHON_IOS_PORT)
-        return (in_userIndex == 0);
+        return (in_userIndex == 0) || (in_userIndex == 1 && MarathonIOS_P2IsConnected());
 #else
         return false;
 #endif'''
         assert old_set_state in hsrc, "Failed to locate HID::SetState body in hid/hid.cpp"
         hsrc = hsrc.replace(old_set_state, new_set_state, 1)
+
+        old_get_caps = '''        if (const auto pUser = GetManager()->GetUser(in_userIndex))
+        {
+            XAMINPUT_CAPABILITIES capabilities
+            {
+                .Type = XAMINPUT_DEVTYPE_GAMEPAD,
+                .SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD,
+                .Flags = 0,
+                .Gamepad = pUser->GetState(),
+                .Vibration = pUser->GetVibration()
+            };
+
+            *out_pCapabilities = capabilities;
+
+            return true;
+        }
+
+        return false;'''
+        new_get_caps = '''        if (const auto pUser = GetManager()->GetUser(in_userIndex))
+        {
+            XAMINPUT_CAPABILITIES capabilities
+            {
+                .Type = XAMINPUT_DEVTYPE_GAMEPAD,
+                .SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD,
+                .Flags = 0,
+                .Gamepad = pUser->GetState(),
+                .Vibration = pUser->GetVibration()
+            };
+
+            *out_pCapabilities = capabilities;
+
+            return true;
+        }
+
+#if defined(MARATHON_IOS_PORT)
+        if (in_userIndex == 0 || (in_userIndex == 1 && MarathonIOS_P2IsConnected()))
+        {
+            XAMINPUT_CAPABILITIES capabilities
+            {
+                .Type = XAMINPUT_DEVTYPE_GAMEPAD,
+                .SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD,
+                .Flags = 0,
+                .Gamepad = {},
+                .Vibration = {}
+            };
+
+            *out_pCapabilities = capabilities;
+
+            return true;
+        }
+#endif
+
+        return false;'''
+        if old_get_caps in hsrc:
+            hsrc = hsrc.replace(old_get_caps, new_get_caps, 1)
 
         hsrc = hsrc.replace(
             "return GameWindow::s_isFocused || Config::AllowBackgroundInput;",
@@ -1513,7 +1588,7 @@ if hid_c.exists():
             1
         )
         hid_c.write_text(hsrc, encoding="utf-8")
-        print("Patched hid/hid.cpp: wired Sonic '06 virtual gamepad + CoreHaptics rumble + always-active iOS input.")
+        print("Patched hid/hid.cpp: wired Sonic '06 virtual gamepad (P1 + P2 LAN) + rumble + capabilities + always-active iOS input.")
 
 # 5e. kernel/memory.cpp: FIX CRASH IMMEDIATO SU FEATHER (mmap restituisce MAP_FAILED = (void*)-1, NON nullptr!)
 if mem_c.exists():
@@ -5655,6 +5730,7 @@ if vid_cpp.exists():
             "#include <pthread/qos.h>\\n"
             "#include <ios_virtual_controller.h>\\n"
             "#include <ios_lossless_scaler.h>\\n"
+            "#include <ios_p2_server.h>\\n"
             "static std::atomic<uint64_t> g_iosPerfLastEncodeUs{0};\\n"
             'extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float* outX, float* outY);\\n'
             'extern "C" void* objc_autoreleasePoolPush(void);\\n'
@@ -6390,6 +6466,17 @@ static void BeginCommandList()
                 commandList->setScissors(RenderRect(0, 0, g_swapChain->getWidth(), g_swapChain->getHeight()));
                 commandList->drawInstanced(3, 1, 0, 0);
             }
+#if defined(MARATHON_IOS_PORT)
+            if (g_backend == Backend::METAL && MarathonIOS_P2NeedsVideoCapture() && g_intermediaryBackBufferTexture != nullptr)
+            {
+                plume::flushIOSMetalCommandListEncoders(commandList.get());
+                MarathonIOS_P2CaptureMetalFrame(
+                    plume::getIOSMetalCommandBufferPtr(commandList.get()),
+                    plume::getIOSMetalTexturePtr(g_intermediaryBackBufferTexture.get()),
+                    (g_iosUiOverlayHasContent && g_iosUiOverlayTexture) ? plume::getIOSMetalTexturePtr(g_iosUiOverlayTexture.get()) : nullptr,
+                    constants.gamma);
+            }
+#endif
             commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));'''
         assert old_exec_gamma in vsrc, "Failed to locate gamma correction blit in ProcRenderCommand(ExecuteCommandList)"
         vsrc = vsrc.replace(old_exec_gamma, new_exec_gamma, 1)
@@ -6936,6 +7023,7 @@ if "os/ios/ios_platform.mm" not in asrc:
         '        "os/ios/ios_virtual_controller.mm"\\n'
         '        "os/ios/ios_mod_manager.mm"\\n'
         '        "os/ios/ios_lossless_scaler.mm"\\n'
+        '        "os/ios/ios_p2_server.mm"\\n'
         '    )\\n'
         '    set_source_files_properties(\${MARATHON_RECOMP_OS_CXX_SOURCES} PROPERTIES\\n'
         '        SKIP_PRECOMPILE_HEADERS ON\\n'

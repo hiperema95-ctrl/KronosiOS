@@ -48,6 +48,8 @@ test('generatePortRepository creates all required clean-room overlay files for M
     'ios/os/ios_platform.mm',
     'ios/ios_virtual_controller.mm',
     'ios/include/ios_virtual_controller.h',
+    'ios/ios_p2_server.mm',
+    'ios/include/ios_p2_server.h',
     'ios/ios_mod_manager.mm',
     'ios/include/ios_mod_manager.h',
     'ios/ios_lossless_scaler.mm',
@@ -1044,3 +1046,73 @@ test('TV Mode Sound button (TV / iPhone / 3D Split): 3 vector icons, tap-to-cycl
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR pairing modal, P2 HID hook, and Metal live MJPEG video stream', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const p2Header = files.find((f) => f.path === 'ios/include/ios_p2_server.h')!.content;
+  const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const iosCmake = files.find((f) => f.path === 'cmake/MarathonRecompIOS.cmake')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. C bridge API & permissions/frameworks
+  assert.match(p2Header, /bool MarathonIOS_P2StartServer\(uint16_t preferredPort\);/);
+  assert.match(p2Header, /void MarathonIOS_P2StopServer\(void\);/);
+  assert.match(p2Header, /bool MarathonIOS_P2IsConnected\(void\);/);
+  assert.match(p2Header, /bool MarathonIOS_P2GetState\(MarathonTouchGamepadState\* outState\);/);
+  assert.match(p2Header, /void MarathonIOS_P2SetRumble\(uint16_t lowFreqMotor, uint16_t highFreqMotor\);/);
+  assert.match(p2Header, /bool MarathonIOS_P2NeedsVideoCapture\(void\);/);
+  assert.match(p2Header, /void MarathonIOS_P2CaptureMetalFrame\(/);
+  assert.match(plist, /<key>NSLocalNetworkUsageDescription<\/key>/);
+  assert.match(iosCmake, /"-framework CoreImage"/);
+  assert.match(iosCmake, /"-framework ImageIO"/);
+  assert.match(iosCmake, /"-framework Network"/);
+
+  // 2. Embedded LAN/Hotspot HTTP + WebSocket + Live MJPEG Metal capture server & auto-morphing browser controller
+  assert.match(p2Mm, /#import <Network\/Network\.h>/);
+  assert.match(p2Mm, /#import <ImageIO\/ImageIO\.h>/);
+  assert.match(p2Mm, /UTTypeJPEG\.identifier/);
+  assert.match(p2Mm, /nw_listener_create/);
+  assert.match(p2Mm, /bridge100/);
+  assert.match(p2Mm, /\/stream\.mjpg/);
+  assert.match(p2Mm, /multipart\/x-mixed-replace; boundary=kronosframe/);
+  assert.match(p2Mm, /p2_stream_fs/);
+  assert.match(p2Mm, /class="mode-large"/);
+  assert.match(p2Mm, /mode-video/);
+  assert.match(p2Mm, /Video Live: ON/);
+  assert.match(p2Mm, /Solo Controller/);
+
+  // 3. Two-people Quick-HUD button, floating "Abbina"/"Connesso" pill, QR modal (Scan / Copy Link / Close)
+  assert.match(vcMm, /#import <CoreImage\/CoreImage\.h>/);
+  assert.match(vcMm, /#include <ios_p2_server\.h>/);
+  assert.match(vcMm, /kQuickPillTwoPlayers\s*=\s*6;/);
+  assert.match(vcMm, /@interface Sonic06TwoPlayersButton : UIView/);
+  assert.match(vcMm, /CIQRCodeGenerator/);
+  assert.match(vcMm, /@"Abbina"/);
+  assert.match(vcMm, /@"Connesso"/);
+  assert.match(vcMm, /@"Copia Link"/);
+  assert.match(vcMm, /@"Chiudi"/);
+  assert.match(vcMm, /MarathonIOS_P2StartServer\(8765\)/);
+  assert.match(vcMm, /MarathonIOS_P2SetCharacterTheme\(theme\)/);
+
+  // 4. Patcher copies ios_p2_server.mm/.h, compiles it with ARC, hooks HID P2 (GetState/SetState/GetCapabilities), and hooks Metal frame capture
+  assert.match(patcher, /ios\/ios_p2_server\.mm/);
+  assert.match(patcher, /ios\/include\/ios_p2_server\.h/);
+  assert.match(patcher, /"os\/ios\/ios_p2_server\.mm"/);
+  assert.match(patcher, /else if \(in_userIndex == 1 && MarathonIOS_P2IsConnected\(\)\)/);
+  assert.match(patcher, /MarathonIOS_P2GetState\(&p2pad\)/);
+  assert.match(patcher, /MarathonIOS_P2SetRumble\(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed\)/);
+  assert.match(patcher, /if \(in_userIndex == 0 \|\| \(in_userIndex == 1 && MarathonIOS_P2IsConnected\(\)\)\)/);
+  assert.match(patcher, /if \(g_backend == Backend::METAL && MarathonIOS_P2NeedsVideoCapture\(\) && g_intermediaryBackBufferTexture != nullptr\)/);
+  assert.match(patcher, /MarathonIOS_P2CaptureMetalFrame\(/);
+
+  // 5. Full byte-for-byte parity across ALL 23 generated repository files vs disk
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+

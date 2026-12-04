@@ -10,6 +10,8 @@ import {
   generateModManagerFiles,
   generateNfdHeader,
   generateNfdIosMm,
+  generateP2ServerHeader,
+  generateP2ServerMm,
   generateVirtualControllerHeader,
   generateVirtualControllerMm,
 } from './iosTemplates';
@@ -477,6 +479,23 @@ export function generatePortRepository(config: PortBuildConfig): GeneratedReposi
       language: 'cpp',
       description: 'Interfaccia C/C++ atomica per stato gamepad touch e forwarding rumble XInput.',
       content: generateVirtualControllerHeader(),
+    },
+    {
+      path: 'ios/ios_p2_server.mm',
+      title: 'Server Multiplayer Locale 2P + Video Live',
+      category: 'ios-native',
+      language: 'objc',
+      description:
+        'Server HTTP/WebSocket + streaming MJPEG Metal su Wi-Fi/Hotspot per controller Giocatore 2 da browser con passaggio automatico tra bottoni grandi e overlay classico su video live.',
+      content: generateP2ServerMm(),
+    },
+    {
+      path: 'ios/include/ios_p2_server.h',
+      title: 'Header Server Multiplayer 2P',
+      category: 'ios-native',
+      language: 'cpp',
+      description: 'Bridge C per server locale 2P, stato controller Giocatore 2, rumble WebSocket e cattura frame Metal.',
+      content: generateP2ServerHeader(),
     },
     {
       path: 'ios/ios_mod_manager.mm',
