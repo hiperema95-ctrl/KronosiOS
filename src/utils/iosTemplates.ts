@@ -702,6 +702,7 @@ export function generateIosPlatformMm(): string {
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <os/log.h>
 #include <dlfcn.h>
@@ -717,8 +718,10 @@ export function generateIosPlatformMm(): string {
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -857,7 +860,488 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "THERMAL") == 0 ||
            std::strcmp(tag, "AUTOCFG") == 0 ||
            std::strcmp(tag, "TERMINATE") == 0 ||
-           std::strcmp(tag, "NS_EXC") == 0;
+           std::strcmp(tag, "NS_EXC") == 0 ||
+           std::strcmp(tag, "TVAUDIO") == 0 ||
+           std::strcmp(tag, "TVMODE") == 0;
+}
+
+// ============================================================================
+// TV Mode Audio Router & 5.1 -> 3D Split DSP Engine
+// - Mode 0 (TV): All game audio on TV via AVAudioSessionCategoryPlayback (HDMI / AirPlay)
+// - Mode 1 (iPhone): Routes all game audio to iPhone built-in stereo speakers via MultiRoute
+//   (on AirPlay drops only AirPlay audio while keeping video alive, zero mic permission;
+//    on dual-port HDMI+Speaker mutes HDMI channels and drives built-in stereo speakers)
+// - Mode 2 (3D Split): Splits Sonic '06's native 6-channel 5.1 Xbox 360 surround mix in real time:
+//   * TV stream = wide stereo BGM music + bass/LFE + subtle rear ambience (vocals ducked)
+//   * iPhone stream = crisp Center dialogues/voices + positional 3D rear/transient SFX w/ ITD crossfeed
+//   * Drives both HDMI TV + iPhone stereo speakers simultaneously via CoreAudio RemoteIO MultiRoute
+//     when iOS exposes dual hardware ports, or applies 3D spatial widening on single-port AirPlay.
+// ============================================================================
+struct DualAudioQuadFrame {
+    float tvL;
+    float tvR;
+    float phL;
+    float phR;
+};
+
+static constexpr uint32_t kDualAudioRingCap  = 8192; // ~170ms @ 48kHz (power of 2)
+static constexpr uint32_t kDualAudioRingMask = kDualAudioRingCap - 1u;
+
+static DualAudioQuadFrame g_dualAudioRing[kDualAudioRingCap];
+static std::atomic<uint32_t> g_dualRingWrite{0};
+static std::atomic<uint32_t> g_dualRingRead{0};
+
+static std::mutex g_tvAudioMutex;
+static AudioUnit g_dualAudioUnit = nullptr;
+static bool g_dualAudioUnitRunning = false;
+static std::atomic<bool> g_tvAudioSelfReconfiguring{false};
+static std::atomic<int>  g_tvAudioMode{MARATHON_TV_AUDIO_TV};
+static std::atomic<bool> g_hasDualAudioPorts{false};
+static std::atomic<bool> g_multiRouteOwnsOutput{false};
+static std::atomic<bool> g_tvAudioRoutedToPhone{false};
+
+// Real-time channel topology read exclusively by RemoteIO callback via atomics
+static std::atomic<int> g_dualTotalCh{0};
+static std::atomic<int> g_dualTvChStart{-1};
+static std::atomic<int> g_dualTvChCount{0};
+static std::atomic<int> g_dualPhChStart{-1};
+static std::atomic<int> g_dualPhChCount{0};
+
+// Last-sample exponential decay on underflow so ring underruns never click/pop
+static float g_rtLastTvL = 0.0f;
+static float g_rtLastTvR = 0.0f;
+static float g_rtLastPhL = 0.0f;
+static float g_rtLastPhR = 0.0f;
+
+// Single-producer 5.1 -> 3D Split DSP state (accessed exclusively on AudioThread)
+struct Marathon3DSplitDSP {
+    // 1st-order HPF @ ~280 Hz & LPF @ ~3800 Hz for vocal-band isolation on Center/Mid
+    float midLowState = 0.0f;
+    float midVocalLpState = 0.0f;
+    // High-band (>1.4 kHz) transient detector for sharp SFX (rings, homing, jumps, impacts)
+    float hpPrevL = 0.0f, hpOutL = 0.0f;
+    float hpPrevR = 0.0f, hpOutR = 0.0f;
+    float envFastL = 0.0f, envSlowL = 0.001f;
+    float envFastR = 0.0f, envSlowR = 0.001f;
+    // 12-sample (~0.25 ms @ 48 kHz) ITD crossfeed micro-delay for Apple stereo near-field 3D depth
+    static constexpr uint32_t kDelayLen = 16;
+    static constexpr uint32_t kDelayMask = kDelayLen - 1u;
+    float delayBL[kDelayLen]{};
+    float delayBR[kDelayLen]{};
+    uint32_t delayIdx = 0;
+
+    static inline float SoftClip(float x) {
+        return std::tanh(x);
+    }
+
+    void ProcessFrame(const float* in6chPlanar,
+                      uint32_t frameCount,
+                      int mode,
+                      bool dualHardware,
+                      float* outStereoInterleaved) {
+        static constexpr float kAlphaLow280   = 0.0353f;
+        static constexpr float kAlphaVocal3k8 = 0.3320f;
+        static constexpr float kHpR1k4        = 0.8450f;
+        static constexpr float kEnvFast       = 0.0080f;  // ~2.6 ms
+        static constexpr float kEnvSlow       = 0.00045f; // ~46 ms
+
+        uint32_t wIdx = g_dualRingWrite.load(std::memory_order_relaxed);
+        const uint32_t rIdx = g_dualRingRead.load(std::memory_order_acquire);
+        // Cap ring backlog to ~95 ms (4608 frames) so dual-port lip-sync stays ultra-tight
+        if (dualHardware && (wIdx - rIdx) > 4608u) {
+            g_dualRingRead.store(wIdx - 1024u, std::memory_order_release);
+        }
+
+        for (uint32_t i = 0; i < frameCount; ++i) {
+            const float fl  = in6chPlanar[0 * frameCount + i];
+            const float fr  = in6chPlanar[1 * frameCount + i];
+            const float c   = in6chPlanar[2 * frameCount + i];
+            const float lfe = in6chPlanar[3 * frameCount + i];
+            const float bl  = in6chPlanar[4 * frameCount + i];
+            const float br  = in6chPlanar[5 * frameCount + i];
+
+            const float fullL = fl + c * 0.75f + bl + lfe * 0.25f;
+            const float fullR = fr + c * 0.75f + br + lfe * 0.25f;
+
+            if (mode == MARATHON_TV_AUDIO_PHONE) {
+                if (dualHardware) {
+                    g_dualAudioRing[wIdx & kDualAudioRingMask] = { 0.0f, 0.0f, SoftClip(fullL), SoftClip(fullR) };
+                    ++wIdx;
+                } else if (outStereoInterleaved) {
+                    outStereoInterleaved[i * 2 + 0] = fullL;
+                    outStereoInterleaved[i * 2 + 1] = fullR;
+                }
+                continue;
+            }
+
+            // MARATHON_TV_AUDIO_3D_SPLIT:
+            // 1. Mid/Side decomposition on Front L/R
+            const float mid  = 0.5f * (fl + fr);
+            const float side = 0.5f * (fl - fr);
+
+            // Split Mid into bass (<280 Hz), vocal/dialogue band (280..3800 Hz), and air (>3800 Hz)
+            midLowState += kAlphaLow280 * (mid - midLowState);
+            const float midAbove280 = mid - midLowState;
+            midVocalLpState += kAlphaVocal3k8 * (midAbove280 - midVocalLpState);
+            const float midVocal = midVocalLpState;
+            const float midAir   = midAbove280 - midVocal;
+
+            // 2. High-band (>1.4 kHz) transient SFX extraction on FL/FR
+            hpOutL = kHpR1k4 * (hpOutL + fl - hpPrevL);
+            hpPrevL = fl;
+            hpOutR = kHpR1k4 * (hpOutR + fr - hpPrevR);
+            hpPrevR = fr;
+
+            const float absHpL = std::fabs(hpOutL);
+            const float absHpR = std::fabs(hpOutR);
+            envFastL += kEnvFast * (absHpL - envFastL);
+            envSlowL += kEnvSlow * (absHpL - envSlowL);
+            envFastR += kEnvFast * (absHpR - envFastR);
+            envSlowR += kEnvSlow * (absHpR - envSlowR);
+
+            // Transient factor [0..1] spikes on sharp SFX (rings, jumps, hits) while staying low on steady music
+            const float ratioL = envFastL / (envSlowL + 0.004f);
+            const float ratioR = envFastR / (envSlowR + 0.004f);
+            const float transGainL = std::fmin(1.0f, std::fmax(0.0f, (ratioL - 1.35f) * 0.55f));
+            const float transGainR = std::fmin(1.0f, std::fmax(0.0f, (ratioR - 1.35f) * 0.55f));
+            const float transL = hpOutL * transGainL;
+            const float transR = hpOutR * transGainR;
+
+            // 3. 0.25 ms ITD micro-delay crossfeed on rear surrounds for tactile 3D positioning
+            delayBL[delayIdx & kDelayMask] = bl;
+            delayBR[delayIdx & kDelayMask] = br;
+            const float blDel = delayBL[(delayIdx - 12u) & kDelayMask];
+            const float brDel = delayBR[(delayIdx - 12u) & kDelayMask];
+            ++delayIdx;
+
+            // 4. TV Stream = Lush Wide Stereo Background Music Bed (voices & sharp foreground SFX ducked)
+            const float tvL = SoftClip((side * 1.05f + midLowState + midAir * 0.72f + midVocal * 0.20f + lfe * 0.45f + bl * 0.16f - transL * 0.45f) * 0.94f);
+            const float tvR = SoftClip((-side * 1.05f + midLowState + midAir * 0.72f + midVocal * 0.20f + lfe * 0.45f + br * 0.16f - transR * 0.45f) * 0.94f);
+
+            // 5. iPhone Stereo Speakers Stream = Crisp Voices/Dialogues + Positional 3D SFX
+            const float voiceCenter = c * 1.15f + midVocal * 0.68f;
+            const float sfx3DL = bl * 0.90f - brDel * 0.18f + transL * 0.85f;
+            const float sfx3DR = br * 0.90f - blDel * 0.18f + transR * 0.85f;
+            const float phL = SoftClip((voiceCenter + sfx3DL) * 0.90f);
+            const float phR = SoftClip((voiceCenter + sfx3DR) * 0.90f);
+
+            if (dualHardware) {
+                g_dualAudioRing[wIdx & kDualAudioRingMask] = { tvL, tvR, phL, phR };
+                ++wIdx;
+            } else if (outStereoInterleaved) {
+                // Single-port 3D Spatial Fallback (e.g. AirPlay where iOS forbids simultaneous MultiRoute):
+                // Wide stereo BGM bed + elevated center dialogue + ITD Haas 3D surround positioning
+                const float spL = SoftClip((side * 1.24f + midLowState + midAir * 0.92f + c * 1.08f + midVocal * 0.96f + bl * 0.95f - brDel * 0.22f + lfe * 0.30f) * 0.88f);
+                const float spR = SoftClip((-side * 1.24f + midLowState + midAir * 0.92f + c * 1.08f + midVocal * 0.96f + br * 0.95f - blDel * 0.22f + lfe * 0.30f) * 0.88f);
+                outStereoInterleaved[i * 2 + 0] = spL;
+                outStereoInterleaved[i * 2 + 1] = spR;
+            }
+        }
+
+        if (dualHardware) {
+            g_dualRingWrite.store(wIdx, std::memory_order_release);
+        }
+    }
+};
+
+static Marathon3DSplitDSP g_3dSplitDsp;
+
+static OSStatus DualRouteRenderCallback(void* inRefCon,
+                                        AudioUnitRenderActionFlags* ioActionFlags,
+                                        const AudioTimeStamp* inTimeStamp,
+                                        UInt32 inBusNumber,
+                                        UInt32 inNumberFrames,
+                                        AudioBufferList* ioData) {
+    (void)inRefCon;
+    (void)ioActionFlags;
+    (void)inTimeStamp;
+    (void)inBusNumber;
+    if (!ioData || ioData->mNumberBuffers == 0) return noErr;
+
+    const int numBufs  = static_cast<int>(ioData->mNumberBuffers);
+    const int tvStart  = g_dualTvChStart.load(std::memory_order_relaxed);
+    const int tvCount  = g_dualTvChCount.load(std::memory_order_relaxed);
+    const int phStart  = g_dualPhChStart.load(std::memory_order_relaxed);
+    const int phCount  = g_dualPhChCount.load(std::memory_order_relaxed);
+
+    // Zero all output buffers first (covers any unused surround/extra channels cleanly)
+    for (int b = 0; b < numBufs; ++b) {
+        if (ioData->mBuffers[b].mData && ioData->mBuffers[b].mDataByteSize > 0) {
+            std::memset(ioData->mBuffers[b].mData, 0, ioData->mBuffers[b].mDataByteSize);
+        }
+    }
+
+    float* tvBufL = (tvStart >= 0 && tvStart < numBufs) ? static_cast<float*>(ioData->mBuffers[tvStart].mData) : nullptr;
+    float* tvBufR = (tvStart >= 0 && tvCount >= 2 && (tvStart + 1) < numBufs) ? static_cast<float*>(ioData->mBuffers[tvStart + 1].mData) : nullptr;
+    float* phBufL = (phStart >= 0 && phStart < numBufs) ? static_cast<float*>(ioData->mBuffers[phStart].mData) : nullptr;
+    float* phBufR = (phStart >= 0 && phCount >= 2 && (phStart + 1) < numBufs) ? static_cast<float*>(ioData->mBuffers[phStart + 1].mData) : nullptr;
+
+    uint32_t rIdx = g_dualRingRead.load(std::memory_order_relaxed);
+    const uint32_t wIdx = g_dualRingWrite.load(std::memory_order_acquire);
+    const uint32_t avail = wIdx - rIdx;
+
+    for (UInt32 i = 0; i < inNumberFrames; ++i) {
+        float tvL, tvR, phL, phR;
+        if (i < avail) {
+            const DualAudioQuadFrame& f = g_dualAudioRing[(rIdx + i) & kDualAudioRingMask];
+            tvL = f.tvL;
+            tvR = f.tvR;
+            phL = f.phL;
+            phR = f.phR;
+            g_rtLastTvL = tvL;
+            g_rtLastTvR = tvR;
+            g_rtLastPhL = phL;
+            g_rtLastPhR = phR;
+        } else {
+            // Smooth exponential fade-out on underflow (zero digital click)
+            g_rtLastTvL *= 0.96f;
+            g_rtLastTvR *= 0.96f;
+            g_rtLastPhL *= 0.96f;
+            g_rtLastPhR *= 0.96f;
+            tvL = g_rtLastTvL;
+            tvR = g_rtLastTvR;
+            phL = g_rtLastPhL;
+            phR = g_rtLastPhR;
+        }
+
+        if (tvBufL) tvBufL[i] = tvBufR ? tvL : 0.5f * (tvL + tvR);
+        if (tvBufR) tvBufR[i] = tvR;
+        if (phBufL) phBufL[i] = phBufR ? phL : 0.5f * (phL + phR);
+        if (phBufR) phBufR[i] = phR;
+    }
+
+    const uint32_t consumed = (avail < inNumberFrames) ? avail : inNumberFrames;
+    g_dualRingRead.store(rIdx + consumed, std::memory_order_release);
+    return noErr;
+}
+
+static void StopDualAudioUnitLocked() {
+    g_multiRouteOwnsOutput.store(false, std::memory_order_release);
+    if (g_dualAudioUnit) {
+        if (g_dualAudioUnitRunning) {
+            AudioOutputUnitStop(g_dualAudioUnit);
+            g_dualAudioUnitRunning = false;
+        }
+        AudioUnitUninitialize(g_dualAudioUnit);
+        AudioComponentInstanceDispose(g_dualAudioUnit);
+        g_dualAudioUnit = nullptr;
+    }
+    g_dualRingRead.store(0, std::memory_order_relaxed);
+    g_dualRingWrite.store(0, std::memory_order_relaxed);
+    g_rtLastTvL = g_rtLastTvR = g_rtLastPhL = g_rtLastPhR = 0.0f;
+}
+
+static bool StartDualAudioUnitLocked(int totalChannels, int tvStart, int tvCount, int phStart, int phCount) {
+    StopDualAudioUnitLocked();
+    if (totalChannels < 2 || totalChannels > 16) return false;
+
+    AudioComponentDescription desc{};
+    desc.componentType         = kAudioUnitType_Output;
+    desc.componentSubType      = kAudioUnitSubType_RemoteIO;
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    desc.componentFlags        = 0;
+    desc.componentFlagsMask    = 0;
+
+    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+    if (!comp) return false;
+
+    AudioUnit au = nullptr;
+    if (AudioComponentInstanceNew(comp, &au) != noErr || !au) return false;
+
+    UInt32 enableOut = 1;
+    UInt32 disableIn = 0;
+    AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enableOut, sizeof(enableOut));
+    AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input,  1, &disableIn, sizeof(disableIn));
+
+    AudioStreamBasicDescription asbd{};
+    asbd.mSampleRate       = 48000.0;
+    asbd.mFormatID         = kAudioFormatLinearPCM;
+    asbd.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+    asbd.mFramesPerPacket  = 1;
+    asbd.mChannelsPerFrame = static_cast<UInt32>(totalChannels);
+    asbd.mBitsPerChannel   = 32;
+    asbd.mBytesPerPacket   = sizeof(float);
+    asbd.mBytesPerFrame    = sizeof(float);
+
+    OSStatus st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, sizeof(asbd));
+    if (st != noErr) {
+        AudioComponentInstanceDispose(au);
+        return false;
+    }
+
+    AURenderCallbackStruct cb{};
+    cb.inputProc       = DualRouteRenderCallback;
+    cb.inputProcRefCon = nullptr;
+    st = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
+    if (st != noErr) {
+        AudioComponentInstanceDispose(au);
+        return false;
+    }
+
+    g_dualTotalCh.store(totalChannels, std::memory_order_relaxed);
+    g_dualTvChStart.store(tvStart, std::memory_order_relaxed);
+    g_dualTvChCount.store(tvCount, std::memory_order_relaxed);
+    g_dualPhChStart.store(phStart, std::memory_order_relaxed);
+    g_dualPhChCount.store(phCount, std::memory_order_relaxed);
+
+    st = AudioUnitInitialize(au);
+    if (st != noErr) {
+        AudioComponentInstanceDispose(au);
+        return false;
+    }
+
+    st = AudioOutputUnitStart(au);
+    if (st != noErr) {
+        AudioUnitUninitialize(au);
+        AudioComponentInstanceDispose(au);
+        return false;
+    }
+
+    g_dualAudioUnit = au;
+    g_dualAudioUnitRunning = true;
+    g_multiRouteOwnsOutput.store(true, std::memory_order_release);
+    return true;
+}
+
+static bool IsExternalTVAudioPort(AVAudioSessionPort portType) {
+    if (!portType) return false;
+    return [portType isEqualToString:AVAudioSessionPortHDMI] ||
+           [portType isEqualToString:@"DisplayPort"] ||
+           [portType isEqualToString:AVAudioSessionPortAirPlay] ||
+           [portType isEqualToString:AVAudioSessionPortLineOut];
+}
+
+static bool IsLocalPhoneAudioPort(AVAudioSessionPort portType) {
+    if (!portType) return false;
+    return [portType isEqualToString:AVAudioSessionPortBuiltInSpeaker] ||
+           [portType isEqualToString:AVAudioSessionPortHeadphones];
+}
+
+static void ApplyTVAudioRoutingNow() {
+    std::lock_guard<std::mutex> lock(g_tvAudioMutex);
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    const bool tvActive  = g_tvModeActive.load(std::memory_order_acquire);
+    const bool suspended = g_appSuspended.load(std::memory_order_acquire);
+    const int  mode      = g_tvAudioMode.load(std::memory_order_acquire);
+
+    g_tvAudioSelfReconfiguring.store(true, std::memory_order_release);
+
+    if (suspended) {
+        StopDualAudioUnitLocked();
+        g_tvAudioSelfReconfiguring.store(false, std::memory_order_release);
+        return;
+    }
+
+    // Handheld mode or TV-Only audio mode: clean native AVAudioSessionCategoryPlayback
+    if (!tvActive || mode == MARATHON_TV_AUDIO_TV) {
+        StopDualAudioUnitLocked();
+        g_hasDualAudioPorts.store(false, std::memory_order_release);
+        g_tvAudioRoutedToPhone.store(false, std::memory_order_release);
+        NSError *err = nil;
+        [session setCategory:AVAudioSessionCategoryPlayback
+                        mode:AVAudioSessionModeDefault
+                     options:0
+                       error:&err];
+        [session setActive:YES error:&err];
+        if (tvActive) {
+            MarathonIOS_LogLine("TVAUDIO", "Mode=TV -> AVAudioSessionCategoryPlayback (full game audio on TV)");
+        }
+        g_tvAudioSelfReconfiguring.store(false, std::memory_order_release);
+        return;
+    }
+
+    // TV Mode with iPhone Audio or 3D Split Audio:
+    // Switch to AVAudioSessionCategoryMultiRoute (zero mic permission, zero orange dot!)
+    // - Over HDMI/wired MultiRoute: exposes both HDMI + Built-in Speaker/Headphones when supported by hardware
+    // - Over AirPlay mirroring: detaches AirPlay audio ONLY (keeping video alive) and routes audio to iPhone speakers!
+    NSError *err = nil;
+    BOOL catOk = [session setCategory:AVAudioSessionCategoryMultiRoute
+                                 mode:AVAudioSessionModeDefault
+                              options:0
+                                error:&err];
+    if (catOk) {
+        [session setActive:YES error:&err];
+    }
+
+    // Inspect flattened global output channel map across all active MultiRoute output ports
+    int offset = 0;
+    int tvStart = -1, tvCount = 0;
+    int phStart = -1, phCount = 0;
+    NSMutableString *routeDesc = [NSMutableString string];
+
+    NSArray<AVAudioSessionPortDescription *> *outputs = session.currentRoute.outputs;
+    for (AVAudioSessionPortDescription *outPort in outputs) {
+        int chCount = static_cast<int>(outPort.channels.count);
+        if (chCount <= 0) {
+            chCount = (outputs.count == 1) ? static_cast<int>(MAX(2, session.outputNumberOfChannels)) : 2;
+        }
+        if (routeDesc.length > 0) [routeDesc appendString:@", "];
+        [routeDesc appendFormat:@"%@(%d@%d)", outPort.portType ?: @"?", chCount, offset];
+
+        if (IsExternalTVAudioPort(outPort.portType) && tvStart < 0) {
+            tvStart = offset;
+            tvCount = chCount;
+        } else if (IsLocalPhoneAudioPort(outPort.portType) && phStart < 0) {
+            phStart = offset;
+            phCount = chCount;
+        } else if ([outPort.portType isEqualToString:AVAudioSessionPortUSBAudio]) {
+            if (tvStart >= 0 && phStart < 0) {
+                phStart = offset;
+                phCount = chCount;
+            } else if (tvStart < 0) {
+                tvStart = offset;
+                tvCount = chCount;
+            }
+        }
+        offset += chCount;
+    }
+
+    const int maxCh = static_cast<int>(MAX(offset, session.maximumOutputNumberOfChannels));
+    const bool dualPorts = (tvStart >= 0 && tvCount > 0 && phStart >= 0 && phCount > 0 && maxCh >= 2);
+    g_hasDualAudioPorts.store(dualPorts, std::memory_order_release);
+
+    if (dualPorts) {
+        [session setPreferredSampleRate:48000.0 error:nil];
+        [session setPreferredOutputNumberOfChannels:offset error:nil];
+        bool started = StartDualAudioUnitLocked(offset, tvStart, tvCount, phStart, phCount);
+        g_tvAudioRoutedToPhone.store(started, std::memory_order_release);
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "Mode=%s DualPort=YES started=%d totalCh=%d tv=[%d..%d] phone=[%d..%d] ports=[%s]",
+                      mode == MARATHON_TV_AUDIO_3D_SPLIT ? "3D_SPLIT" : "PHONE",
+                      started ? 1 : 0, offset,
+                      tvStart, tvStart + tvCount - 1,
+                      phStart, phStart + phCount - 1,
+                      routeDesc.UTF8String);
+        MarathonIOS_LogLine("TVAUDIO", buf);
+    } else {
+        StopDualAudioUnitLocked();
+        if (mode == MARATHON_TV_AUDIO_PHONE) {
+            const bool onPhone = (phStart >= 0 && phCount > 0);
+            g_tvAudioRoutedToPhone.store(onPhone, std::memory_order_release);
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "Mode=PHONE DualPort=NO onPhone=%d ports=[%s]",
+                          onPhone ? 1 : 0, routeDesc.UTF8String);
+            MarathonIOS_LogLine("TVAUDIO", buf);
+        } else {
+            // 3D Split requested on single-port route (e.g. AirPlay blocks MultiRoute per Apple QA1803):
+            // Keep Playback active on TV with real-time 5.1 -> 3D Spatial DSP active!
+            g_tvAudioRoutedToPhone.store(false, std::memory_order_release);
+            [session setCategory:AVAudioSessionCategoryPlayback
+                            mode:AVAudioSessionModeDefault
+                         options:0
+                           error:&err];
+            [session setActive:YES error:&err];
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "Mode=3D_SPLIT DualPort=NO -> 3D Spatial DSP on TV (AirPlay/single-port) ports=[%s]",
+                          routeDesc.UTF8String);
+            MarathonIOS_LogLine("TVAUDIO", buf);
+        }
+    }
+
+    g_tvAudioSelfReconfiguring.store(false, std::memory_order_release);
 }
 
 static void WriteRawLogLocked(const char* tag, const char* msg) {
@@ -1090,6 +1574,36 @@ static void RegisterIOSLifecycleObservers() {
                     : "Low Power Mode OFF — full iOS CPU/GPU clocks restored";
                 MarathonIOS_LogLine("POWER", msg);
                 MarathonIOS_PerfLogEvent("POWER", msg);
+            }
+        }];
+        [nc addObserverForName:AVAudioSessionInterruptionNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+            if (!typeNum) return;
+            if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
+                std::lock_guard<std::mutex> lock(g_tvAudioMutex);
+                StopDualAudioUnitLocked();
+            } else if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+                if (g_tvModeActive.load(std::memory_order_acquire) && !g_appSuspended.load(std::memory_order_acquire)) {
+                    ApplyTVAudioRoutingNow();
+                }
+            }
+        }];
+        [nc addObserverForName:AVAudioSessionRouteChangeNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            if (g_tvAudioSelfReconfiguring.load(std::memory_order_acquire)) return;
+            NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+            NSUInteger reason = reasonNum ? reasonNum.unsignedIntegerValue : 0;
+            if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
+                reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable ||
+                reason == AVAudioSessionRouteChangeReasonRouteConfigurationChange) {
+                if (g_tvModeActive.load(std::memory_order_acquire) && !g_appSuspended.load(std::memory_order_acquire)) {
+                    ApplyTVAudioRoutingNow();
+                }
             }
         }];
         RefreshThermalAndProMotion(false);
@@ -1405,7 +1919,46 @@ bool MarathonIOS_IsTVModeActive(void) {
 }
 
 void MarathonIOS_SetTVModeActive(bool active) {
-    g_tvModeActive.store(active, std::memory_order_release);
+    const bool prev = g_tvModeActive.exchange(active, std::memory_order_acq_rel);
+    if (prev != active) {
+        ApplyTVAudioRoutingNow();
+    }
+}
+
+void MarathonIOS_SetTVAudioMode(int mode) {
+    if (mode < MARATHON_TV_AUDIO_TV || mode > MARATHON_TV_AUDIO_3D_SPLIT) {
+        mode = MARATHON_TV_AUDIO_TV;
+    }
+    g_tvAudioMode.store(mode, std::memory_order_release);
+    if (g_tvModeActive.load(std::memory_order_acquire)) {
+        ApplyTVAudioRoutingNow();
+    }
+}
+
+int MarathonIOS_GetTVAudioMode(void) {
+    return g_tvAudioMode.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_HasSimultaneousDualAudioPorts(void) {
+    return g_hasDualAudioPorts.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_IsTVAudioRoutedToPhone(void) {
+    return g_tvAudioRoutedToPhone.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
+                                    uint32_t frameCount,
+                                    float* outStereoInterleaved) {
+    if (!in6chPlanar || frameCount == 0) return false;
+    if (!g_tvModeActive.load(std::memory_order_acquire)) return false;
+
+    const int mode = g_tvAudioMode.load(std::memory_order_acquire);
+    if (mode == MARATHON_TV_AUDIO_TV) return false;
+
+    const bool dualHardware = g_multiRouteOwnsOutput.load(std::memory_order_acquire);
+    g_3dSplitDsp.ProcessFrame(in6chPlanar, frameCount, mode, dualHardware, outStereoInterleaved);
+    return dualHardware;
 }
 
 void MarathonIOS_SetAppSuspended(bool suspended) {
@@ -1417,6 +1970,10 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
         MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
         MarathonIOS_ApplyProMotionRefreshRate(g_effectiveTargetFps.load(std::memory_order_acquire));
+        {
+            std::lock_guard<std::mutex> lock(g_tvAudioMutex);
+            StopDualAudioUnitLocked();
+        }
         // Drain any in-flight Metal command buffer on g_renderThread before iOS revokes GPU access!
         WaitForRenderThreadIdle(300);
         MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — pausing Metal submissions & ProMotion cleanly");
@@ -1437,6 +1994,9 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             }
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
+            if (g_tvModeActive.load(std::memory_order_acquire)) {
+                ApplyTVAudioRoutingNow();
+            }
         }
         MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
     }
@@ -1839,6 +2399,12 @@ typedef struct MarathonIOSHardwareProfile {
     bool supportsBC;           // True when MTLDevice supports hardware BC1-BC7 texture decompression
 } MarathonIOSHardwareProfile;
 
+typedef enum MarathonTVAudioMode {
+    MARATHON_TV_AUDIO_TV       = 0, // All game audio on TV (AirPlay / HDMI)
+    MARATHON_TV_AUDIO_PHONE    = 1, // All game audio on iPhone built-in stereo speakers
+    MARATHON_TV_AUDIO_3D_SPLIT = 2  // 3D Split: Background Music on TV + Voices/Dialogues/3D SFX on iPhone
+} MarathonTVAudioMode;
+
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
@@ -1848,7 +2414,7 @@ void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
 bool MarathonIOS_HasPhysicalController(void);
 
-// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian & hardware auto-config (ios/os/ios_platform.mm)
+// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, TV Audio Routing & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
 void MarathonIOS_PerfLogWriteRaw(const char* line);
 void MarathonIOS_Heartbeat(const char* phase);
@@ -1863,6 +2429,13 @@ void MarathonIOS_RequestSwapChainResync(void);
 bool MarathonIOS_ConsumeSwapChainResync(void);
 bool MarathonIOS_IsTVModeActive(void);
 void MarathonIOS_SetTVModeActive(bool active);
+void MarathonIOS_SetTVAudioMode(int mode);
+int MarathonIOS_GetTVAudioMode(void);
+bool MarathonIOS_HasSimultaneousDualAudioPorts(void);
+bool MarathonIOS_IsTVAudioRoutedToPhone(void);
+bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
+                                    uint32_t frameCount,
+                                    float* outStereoInterleaved);
 void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);
@@ -1940,10 +2513,12 @@ static constexpr NSInteger kQuickPillOpacity  = 1;
 static constexpr NSInteger kQuickPillHaptics  = 2;
 static constexpr NSInteger kQuickPillAutoFade = 3;
 static constexpr NSInteger kQuickPillTVMode   = 4;
+static constexpr NSInteger kQuickPillAudio    = 5;
 
 static NSString *const kPrefOverlayOpacity  = @"MarathonIOS_OverlayOpacity";
 static NSString *const kPrefHapticsEnabled  = @"MarathonIOS_HapticsOn";
 static NSString *const kPrefAutoFadeSeconds = @"MarathonIOS_AutoFadeSeconds";
+static NSString *const kPrefTVAudioMode     = @"MarathonIOS_TVAudioMode";
 static NSString *const kMarathonExternalDisplayChangedNotification = @"MarathonIOSExternalDisplayChanged";
 
 static constexpr int kMaxTrackedTouches = 10;
@@ -1956,7 +2531,8 @@ enum TouchRole : int {
     kRoleABXY,
     kRoleButton,
     kRoleGearMenu,
-    kRoleQuickBar
+    kRoleQuickBar,
+    kRoleAudioDropdown
 };
 
 static BOOL MarathonIOSUseItalianLabels() {
@@ -2977,6 +3553,451 @@ static void GetPaletteForTheme(int theme,
 @end
 
 // ============================================================================
+// TV Mode Audio Routing Vector Icon Renderer (3 Distinct Symbols)
+// - Mode 0 (TV): TV display + sound waves
+// - Mode 1 (iPhone): Smartphone + stereo sound waves
+// - Mode 2 (3D Split): TV (Music) + iPhone (Voices/SFX) linked by 3D spatial arcs
+// ============================================================================
+static void DrawTVAudioModeIconInRect(CGContextRef ctx,
+                                      CGRect rect,
+                                      NSInteger mode,
+                                      UIColor *strokeCol,
+                                      UIColor *accentCol,
+                                      BOOL highlighted) {
+    if (!ctx || rect.size.width <= 4.0 || rect.size.height <= 4.0) return;
+    CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    const CGFloat x0 = rect.origin.x;
+    const CGFloat y0 = rect.origin.y;
+    const CGFloat w  = rect.size.width;
+    const CGFloat h  = rect.size.height;
+    const CGFloat cy = y0 + h * 0.5;
+
+    if (mode == MARATHON_TV_AUDIO_PHONE) {
+        // Smartphone silhouette (left-center) + dual curved stereo sound waves (right)
+        CGFloat phH = h * 0.78;
+        CGFloat phW = phH * 0.54;
+        CGFloat phX = x0 + w * 0.20;
+        CGFloat phY = cy - phH * 0.5;
+        CGRect phRect = CGRectMake(phX, phY, phW, phH);
+        UIBezierPath *phone = [UIBezierPath bezierPathWithRoundedRect:phRect cornerRadius:2.4];
+        if (highlighted) {
+            [[accentCol colorWithAlphaComponent:0.26] setFill];
+            [phone fill];
+        }
+        [strokeCol setStroke];
+        phone.lineWidth = 1.45;
+        [phone stroke];
+
+        // Dynamic Island / top earpiece bar + bottom home bar
+        UIBezierPath *bars = [UIBezierPath bezierPath];
+        [bars moveToPoint:CGPointMake(phX + phW * 0.34, phY + 2.4)];
+        [bars addLineToPoint:CGPointMake(phX + phW * 0.66, phY + 2.4)];
+        [bars moveToPoint:CGPointMake(phX + phW * 0.30, phY + phH - 2.3)];
+        [bars addLineToPoint:CGPointMake(phX + phW * 0.70, phY + phH - 2.3)];
+        [[strokeCol colorWithAlphaComponent:0.85] setStroke];
+        bars.lineWidth = 1.1;
+        [bars stroke];
+
+        // Twin curved sound waves radiating from the iPhone speaker
+        CGPoint waveOrigin = CGPointMake(phX + phW + 1.5, cy);
+        for (int i = 0; i < 2; ++i) {
+            CGFloat rad = (i == 0) ? (h * 0.22) : (h * 0.37);
+            UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:waveOrigin
+                                                               radius:rad
+                                                           startAngle:(-M_PI * 0.34)
+                                                             endAngle:(M_PI * 0.34)
+                                                            clockwise:YES];
+            [(i == 0 ? strokeCol : accentCol) setStroke];
+            arc.lineWidth = (i == 0) ? 1.45 : 1.35;
+            [arc stroke];
+        }
+    } else if (mode == MARATHON_TV_AUDIO_3D_SPLIT) {
+        // 3D Split Symbol: Mini TV (top-left, music wave) + Mini iPhone (bottom-right) + 3D spatial arcs!
+        CGFloat tvW = w * 0.44;
+        CGFloat tvH = h * 0.42;
+        CGFloat tvX = x0 + w * 0.06;
+        CGFloat tvY = y0 + h * 0.12;
+        CGRect tvRect = CGRectMake(tvX, tvY, tvW, tvH);
+        UIBezierPath *tv = [UIBezierPath bezierPathWithRoundedRect:tvRect cornerRadius:2.0];
+        [[accentCol colorWithAlphaComponent:highlighted ? 0.34 : 0.20] setFill];
+        [tv fill];
+        [strokeCol setStroke];
+        tv.lineWidth = 1.35;
+        [tv stroke];
+
+        // Mini music note stem inside TV (BGM)
+        UIBezierPath *note = [UIBezierPath bezierPath];
+        CGFloat nx = tvX + tvW * 0.56;
+        CGFloat ny = tvY + tvH * 0.70;
+        [note moveToPoint:CGPointMake(nx, ny)];
+        [note addLineToPoint:CGPointMake(nx, tvY + tvH * 0.24)];
+        [note addLineToPoint:CGPointMake(nx + tvW * 0.22, tvY + tvH * 0.32)];
+        [accentCol setStroke];
+        note.lineWidth = 1.15;
+        [note stroke];
+
+        // Mini iPhone silhouette (bottom-right: voices & positional 3D SFX)
+        CGFloat phH = h * 0.50;
+        CGFloat phW = phH * 0.56;
+        CGFloat phX = x0 + w - phW - w * 0.08;
+        CGFloat phY = y0 + h - phH - h * 0.08;
+        CGRect phRect = CGRectMake(phX, phY, phW, phH);
+        UIBezierPath *phone = [UIBezierPath bezierPathWithRoundedRect:phRect cornerRadius:2.0];
+        [[accentCol colorWithAlphaComponent:highlighted ? 0.38 : 0.22] setFill];
+        [phone fill];
+        [strokeCol setStroke];
+        phone.lineWidth = 1.35;
+        [phone stroke];
+
+        // 3D spatial sound arcs bridging TV & iPhone (top-right & bottom-left concentric waves)
+        CGPoint arcCenter = CGPointMake(x0 + w * 0.50, cy);
+        UIBezierPath *arcTop = [UIBezierPath bezierPathWithArcCenter:arcCenter
+                                                              radius:h * 0.34
+                                                          startAngle:(-M_PI * 0.44)
+                                                            endAngle:(-M_PI * 0.08)
+                                                           clockwise:YES];
+        UIBezierPath *arcBot = [UIBezierPath bezierPathWithArcCenter:arcCenter
+                                                              radius:h * 0.34
+                                                          startAngle:(M_PI * 0.56)
+                                                            endAngle:(M_PI * 0.92)
+                                                           clockwise:YES];
+        [accentCol setStroke];
+        arcTop.lineWidth = 1.45;
+        arcBot.lineWidth = 1.45;
+        [arcTop stroke];
+        [arcBot stroke];
+
+        // Inner 3D pulse ring
+        UIBezierPath *arcMid = [UIBezierPath bezierPathWithArcCenter:arcCenter
+                                                              radius:h * 0.19
+                                                          startAngle:(-M_PI * 0.40)
+                                                            endAngle:(-M_PI * 0.08)
+                                                           clockwise:YES];
+        [strokeCol setStroke];
+        arcMid.lineWidth = 1.25;
+        [arcMid stroke];
+    } else {
+        // MARATHON_TV_AUDIO_TV: TV bezel (left) + twin curved sound waves (right)
+        CGFloat tvW = w * 0.50;
+        CGFloat tvH = tvW * 0.66;
+        CGFloat tvX = x0 + w * 0.08;
+        CGFloat tvY = cy - tvH * 0.5 - h * 0.06;
+        CGRect tvRect = CGRectMake(tvX, tvY, tvW, tvH);
+        UIBezierPath *tv = [UIBezierPath bezierPathWithRoundedRect:tvRect cornerRadius:2.2];
+        if (highlighted) {
+            [[accentCol colorWithAlphaComponent:0.24] setFill];
+            [tv fill];
+        }
+        [strokeCol setStroke];
+        tv.lineWidth = 1.45;
+        [tv stroke];
+
+        // Stand neck & base
+        CGFloat sTop = tvY + tvH + 1.0;
+        CGFloat sBot = sTop + MAX(2.2, h * 0.11);
+        UIBezierPath *stand = [UIBezierPath bezierPath];
+        [stand moveToPoint:CGPointMake(tvX + tvW * 0.5, sTop)];
+        [stand addLineToPoint:CGPointMake(tvX + tvW * 0.5, sBot)];
+        [stand moveToPoint:CGPointMake(tvX + tvW * 0.24, sBot)];
+        [stand addLineToPoint:CGPointMake(tvX + tvW * 0.76, sBot)];
+        stand.lineWidth = 1.35;
+        [stand stroke];
+
+        // Twin curved sound waves radiating from TV
+        CGPoint waveOrigin = CGPointMake(tvX + tvW + 1.2, tvY + tvH * 0.5);
+        for (int i = 0; i < 2; ++i) {
+            CGFloat rad = (i == 0) ? (h * 0.18) : (h * 0.32);
+            UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:waveOrigin
+                                                               radius:rad
+                                                           startAngle:(-M_PI * 0.34)
+                                                             endAngle:(M_PI * 0.34)
+                                                            clockwise:YES];
+            [(i == 0 ? strokeCol : accentCol) setStroke];
+            arc.lineWidth = (i == 0) ? 1.4 : 1.3;
+            [arc stroke];
+        }
+    }
+
+    CGContextRestoreGState(ctx);
+}
+
+// ============================================================================
+// TV Mode Sound Routing Button (Short Tap = Cycle Mode, Long Press = Dropdown)
+// ============================================================================
+@interface Sonic06AudioModeButton : UIView
+@property (nonatomic, assign) NSInteger audioMode; // 0=TV, 1=iPhone, 2=3D Split
+@property (nonatomic, assign) BOOL pressedState;
+@property (nonatomic, assign) BOOL dropdownOpen;
+@property (nonatomic, strong) UIColor *primaryColor;
+@property (nonatomic, strong) UIColor *secondaryColor;
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary;
+@end
+
+@implementation Sonic06AudioModeButton
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.layer.masksToBounds = YES;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.layer.cornerRadius = self.bounds.size.height * 0.48;
+    [self setNeedsDisplay];
+}
+
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary {
+    self.primaryColor = primary;
+    self.secondaryColor = secondary;
+    [self setNeedsDisplay];
+}
+
+- (void)setAudioMode:(NSInteger)audioMode {
+    if (_audioMode != audioMode) {
+        _audioMode = audioMode;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setPressedState:(BOOL)pressedState {
+    if (_pressedState != pressedState) {
+        _pressedState = pressedState;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setDropdownOpen:(BOOL)dropdownOpen {
+    if (_dropdownOpen != dropdownOpen) {
+        _dropdownOpen = dropdownOpen;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat corner = rect.size.height * 0.48;
+    CGRect box = CGRectInset(rect, 0.75, 0.75);
+    UIBezierPath *bg = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:MAX(6.0, corner - 0.75)];
+
+    UIColor *cyanAccent = [UIColor colorWithRed:0.220 green:0.741 blue:0.973 alpha:1.0]; // #38BDF8
+    UIColor *goldAccent = [UIColor colorWithRed:1.00 green:0.80 blue:0.28 alpha:1.0];
+    UIColor *pri = self.primaryColor ?: cyanAccent;
+    UIColor *modeAccent = (self.audioMode == MARATHON_TV_AUDIO_3D_SPLIT) ? goldAccent : cyanAccent;
+
+    if (self.pressedState) {
+        [[pri colorWithAlphaComponent:0.46] setFill];
+        [bg fill];
+        [[pri colorWithAlphaComponent:0.98] setStroke];
+        bg.lineWidth = 1.4;
+        [bg stroke];
+    } else if (self.dropdownOpen || self.audioMode != MARATHON_TV_AUDIO_TV) {
+        [[modeAccent colorWithAlphaComponent:0.26] setFill];
+        [bg fill];
+        [[modeAccent colorWithAlphaComponent:0.94] setStroke];
+        bg.lineWidth = 1.35;
+        [bg stroke];
+    } else {
+        [[pri colorWithAlphaComponent:0.20] setFill];
+        [bg fill];
+        [[pri colorWithAlphaComponent:0.76] setStroke];
+        bg.lineWidth = 1.15;
+        [bg stroke];
+    }
+
+    // Center vector icon (inset cleanly leaving subtle room for bottom-right long-press chevron)
+    CGFloat iconH = rect.size.height * 0.74;
+    CGFloat iconW = MIN(rect.size.width * 0.68, iconH * 1.28);
+    CGRect iconRect = CGRectMake((rect.size.width - iconW) * 0.5 - 2.0,
+                                 (rect.size.height - iconH) * 0.5,
+                                 iconW, iconH);
+    DrawTVAudioModeIconInRect(ctx, iconRect, self.audioMode,
+                              [UIColor colorWithWhite:0.98 alpha:1.0],
+                              modeAccent,
+                              self.audioMode != MARATHON_TV_AUDIO_TV || self.dropdownOpen);
+
+    // Subtle mini downward chevron in bottom-right corner hinting long-press dropdown
+    CGFloat cx = box.origin.x + box.size.width - 7.5;
+    CGFloat cy = box.origin.y + box.size.height - 6.0;
+    UIBezierPath *chev = [UIBezierPath bezierPath];
+    [chev moveToPoint:CGPointMake(cx - 2.4, cy - 1.2)];
+    [chev addLineToPoint:CGPointMake(cx, cy + 1.4)];
+    [chev addLineToPoint:CGPointMake(cx + 2.4, cy - 1.2)];
+    [[UIColor colorWithWhite:0.95 alpha:self.dropdownOpen ? 1.0 : 0.68] setStroke];
+    chev.lineWidth = 1.2;
+    chev.lineCapStyle = kCGLineCapRound;
+    chev.lineJoinStyle = kCGLineJoinRound;
+    [chev stroke];
+}
+
+@end
+
+// ============================================================================
+// TV Mode Long-Press Sound Dropdown Menu ("Tendina" with 3 Icon Rows)
+// ============================================================================
+@interface Sonic06AudioDropdownView : UIView
+@property (nonatomic, assign) NSInteger selectedMode; // 0=TV, 1=iPhone, 2=3D Split
+@property (nonatomic, assign) NSInteger hoveredRow;   // -1 = none, 0..2 = highlighted row
+@property (nonatomic, strong) UIColor *primaryColor;
+@property (nonatomic, strong) UIColor *secondaryColor;
+@property (nonatomic, strong) UIColor *cardBgColor;
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary bg:(UIColor *)bg;
+- (NSInteger)rowIndexAtLocalPoint:(CGPoint)localPt;
+@end
+
+@implementation Sonic06AudioDropdownView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.layer.shadowRadius = 12.0;
+        self.layer.shadowOpacity = 0.52;
+        self.layer.shadowOffset = CGSizeMake(0.0, 4.0);
+        _hoveredRow = -1;
+    }
+    return self;
+}
+
+- (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary bg:(UIColor *)bg {
+    self.primaryColor = primary;
+    self.secondaryColor = secondary;
+    self.cardBgColor = bg;
+    self.layer.shadowColor = primary.CGColor;
+    [self setNeedsDisplay];
+}
+
+- (void)setSelectedMode:(NSInteger)selectedMode {
+    if (_selectedMode != selectedMode) {
+        _selectedMode = selectedMode;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setHoveredRow:(NSInteger)hoveredRow {
+    if (_hoveredRow != hoveredRow) {
+        _hoveredRow = hoveredRow;
+        [self setNeedsDisplay];
+    }
+}
+
+- (NSInteger)rowIndexAtLocalPoint:(CGPoint)localPt {
+    CGFloat pad = 6.0;
+    CGFloat innerH = self.bounds.size.height - pad * 2.0;
+    if (innerH <= 0.0) return -1;
+    if (localPt.x < 0.0 || localPt.x > self.bounds.size.width ||
+        localPt.y < 0.0 || localPt.y > self.bounds.size.height) {
+        return -1;
+    }
+    CGFloat rowH = innerH / 3.0;
+    NSInteger idx = static_cast<NSInteger>(std::floor((localPt.y - pad) / rowH));
+    if (idx < 0) idx = 0;
+    if (idx > 2) idx = 2;
+    return idx;
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    UIColor *pri = self.primaryColor ?: [UIColor colorWithRed:0.16 green:0.56 blue:1.0 alpha:1.0];
+    UIColor *bg  = self.cardBgColor  ?: [UIColor colorWithRed:0.04 green:0.08 blue:0.18 alpha:0.94];
+    UIColor *cyanAccent = [UIColor colorWithRed:0.220 green:0.741 blue:0.973 alpha:1.0];
+    UIColor *goldAccent = [UIColor colorWithRed:1.00 green:0.80 blue:0.28 alpha:1.0];
+
+    // Rounded glass dropdown shell
+    CGRect shell = CGRectInset(rect, 0.75, 0.75);
+    UIBezierPath *shellPath = [UIBezierPath bezierPathWithRoundedRect:shell cornerRadius:15.0];
+    [[bg colorWithAlphaComponent:0.95] setFill];
+    [shellPath fill];
+    [[pri colorWithAlphaComponent:0.90] setStroke];
+    shellPath.lineWidth = 1.4;
+    [shellPath stroke];
+
+    const BOOL it = MarathonIOSUseItalianLabels();
+    NSArray<NSString *> *titles = it
+        ? @[ @"Audio TV", @"Audio iPhone", @"Suono 3D" ]
+        : @[ @"TV Audio", @"iPhone Audio", @"3D Sound" ];
+    NSArray<NSString *> *subtitles = it
+        ? @[ @"Tutto dalla TV", @"Tutto dallo smartphone", @"Musica TV • Voci/SFX iPhone" ]
+        : @[ @"All from TV", @"All from iPhone", @"TV Music • iPhone Voices/SFX" ];
+
+    CGFloat pad = 6.0;
+    CGFloat rowH = (rect.size.height - pad * 2.0) / 3.0;
+    UIFont *titleFont = [UIFont systemFontOfSize:12.5 weight:UIFontWeightBold];
+    UIFont *subFont   = [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium];
+
+    for (NSInteger i = 0; i < 3; ++i) {
+        CGRect rowRect = CGRectMake(pad, pad + i * rowH, rect.size.width - pad * 2.0, rowH);
+        CGRect pillRect = CGRectInset(rowRect, 0.0, 2.0);
+        BOOL isSelected = (self.selectedMode == i);
+        BOOL isHovered  = (self.hoveredRow == i);
+        UIColor *rowAccent = (i == MARATHON_TV_AUDIO_3D_SPLIT) ? goldAccent : cyanAccent;
+
+        if (isHovered || isSelected) {
+            UIBezierPath *rPath = [UIBezierPath bezierPathWithRoundedRect:pillRect cornerRadius:10.0];
+            [(isHovered ? [pri colorWithAlphaComponent:0.42] : [rowAccent colorWithAlphaComponent:0.20]) setFill];
+            [rPath fill];
+            [(isHovered ? [pri colorWithAlphaComponent:0.95] : [rowAccent colorWithAlphaComponent:0.78]) setStroke];
+            rPath.lineWidth = 1.1;
+            [rPath stroke];
+        }
+
+        // Left: Distinct vector symbol for this audio mode
+        CGRect iconRect = CGRectMake(pillRect.origin.x + 8.0,
+                                     CGRectGetMidY(pillRect) - 12.0,
+                                     30.0, 24.0);
+        DrawTVAudioModeIconInRect(ctx, iconRect, i,
+                                  [UIColor colorWithWhite:(isSelected || isHovered) ? 1.0 : 0.88 alpha:1.0],
+                                  rowAccent,
+                                  isSelected || isHovered);
+
+        // Middle: Title + subtitle
+        CGFloat textX = CGRectGetMaxX(iconRect) + 8.0;
+        CGFloat textW = pillRect.size.width - (textX - pillRect.origin.x) - 26.0;
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: titleFont,
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:(isSelected || isHovered) ? 1.0 : 0.92 alpha:1.0]
+        };
+        NSDictionary *subAttrs = @{
+            NSFontAttributeName: subFont,
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.76 alpha:0.92]
+        };
+        [titles[i] drawInRect:CGRectMake(textX, pillRect.origin.y + 5.0, textW, 16.0) withAttributes:titleAttrs];
+        [subtitles[i] drawInRect:CGRectMake(textX, pillRect.origin.y + 21.0, textW, 13.0) withAttributes:subAttrs];
+
+        // Right: Active checkmark
+        if (isSelected) {
+            CGFloat ckX = CGRectGetMaxX(pillRect) - 18.0;
+            CGFloat ckY = CGRectGetMidY(pillRect);
+            UIBezierPath *ck = [UIBezierPath bezierPath];
+            [ck moveToPoint:CGPointMake(ckX - 4.0, ckY + 0.5)];
+            [ck addLineToPoint:CGPointMake(ckX - 1.0, ckY + 3.5)];
+            [ck addLineToPoint:CGPointMake(ckX + 5.0, ckY - 3.5)];
+            [rowAccent setStroke];
+            ck.lineWidth = 2.0;
+            ck.lineCapStyle = kCGLineCapRound;
+            ck.lineJoinStyle = kCGLineJoinRound;
+            [ck stroke];
+        }
+    }
+}
+
+@end
+
+// ============================================================================
 // Dedicated Full-Screen Controller Backdrop for iPhone when TV Mode is Active
 // ============================================================================
 @interface Sonic06TVGamepadBackdropView : UIView
@@ -3239,6 +4260,7 @@ struct TrackedTouchSlot {
     TouchRole role;
     __unsafe_unretained Sonic06PadButton *activeButton;
     NSInteger quickPillId;
+    NSInteger dropdownRow;
 };
 
 // ============================================================================
@@ -3281,8 +4303,17 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) Sonic06QuickBarPill *pillOpacity;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillHaptics;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillAutoFade;
+@property (nonatomic, strong) Sonic06AudioModeButton *audioModeButton;
+@property (nonatomic, strong) Sonic06AudioDropdownView *audioDropdownView;
 @property (nonatomic, strong) Sonic06TVModeButton *tvModeButton;
 @property (nonatomic, strong) NSArray<Sonic06QuickBarPill *> *quickPills;
+
+// TV Mode Sound Routing & Long-Press Dropdown state
+@property (nonatomic, assign) NSInteger tvAudioMode; // 0=TV, 1=iPhone, 2=3D Split
+@property (nonatomic, assign) BOOL audioDropdownOpen;
+@property (nonatomic, assign) BOOL audioLongPressTriggered;
+@property (nonatomic, assign) CGPoint audioTouchStartPoint;
+@property (nonatomic, strong) NSTimer *audioLongPressTimer;
 
 // Sleek Toast Banner (AirPlay/HDMI feedback)
 @property (nonatomic, strong) UILabel *toastLabel;
@@ -3329,6 +4360,8 @@ struct TrackedTouchSlot {
 - (void)resetAllInputs;
 - (void)updateFPSOverlayAnchor;
 - (void)toggleQuickBarOpen:(BOOL)open animated:(BOOL)animated;
+- (void)setAudioDropdownOpen:(BOOL)open animated:(BOOL)animated;
+- (void)selectTVAudioMode:(NSInteger)mode showToast:(BOOL)showToast;
 - (void)wakeControlsAnimated:(BOOL)animated;
 - (void)scheduleIdleFadeTimer;
 - (void)showToast:(NSString *)message duration:(NSTimeInterval)seconds;
@@ -3349,7 +4382,7 @@ struct TrackedTouchSlot {
         self.layer.allowsGroupOpacity = NO;
         _activeTheme = g_currentTheme.load(std::memory_order_relaxed);
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
-            _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
+            _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
         }
 
         [self loadSavedPreferences];
@@ -3374,6 +4407,8 @@ struct TrackedTouchSlot {
     _idleFadeTimer = nil;
     [_toastTimer invalidate];
     _toastTimer = nil;
+    [_audioLongPressTimer invalidate];
+    _audioLongPressTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -3396,6 +4431,15 @@ struct TrackedTouchSlot {
     } else {
         self.autoFadeSeconds = 4;
     }
+    if ([ud objectForKey:kPrefTVAudioMode] != nil) {
+        NSInteger savedAudio = [ud integerForKey:kPrefTVAudioMode];
+        self.tvAudioMode = (savedAudio >= MARATHON_TV_AUDIO_TV && savedAudio <= MARATHON_TV_AUDIO_3D_SPLIT)
+            ? savedAudio
+            : MARATHON_TV_AUDIO_TV;
+    } else {
+        self.tvAudioMode = MARATHON_TV_AUDIO_TV;
+    }
+    MarathonIOS_SetTVAudioMode(static_cast<int>(self.tvAudioMode));
 }
 
 - (void)setupHaptics {
@@ -3576,10 +4620,22 @@ struct TrackedTouchSlot {
     self.pillAutoFade = [self makeQuickPillWithId:kQuickPillAutoFade];
     self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade ];
 
+    self.audioModeButton = [[Sonic06AudioModeButton alloc] initWithFrame:CGRectZero];
+    self.audioModeButton.audioMode = self.tvAudioMode;
+    self.audioModeButton.hidden = YES; // Shown exclusively when TV Mode is active
+    [self.quickBarView addSubview:self.audioModeButton];
+
     self.tvModeButton = [[Sonic06TVModeButton alloc] initWithFrame:CGRectZero];
     [self.quickBarView addSubview:self.tvModeButton];
 
-    // Sleek Toast Pill Banner (EdgyiOS-style status banner for AirPlay / HDMI feedback)
+    // Long-press Sound Dropdown ("tendina") mounted directly on self, directly below audioModeButton
+    self.audioDropdownView = [[Sonic06AudioDropdownView alloc] initWithFrame:CGRectZero];
+    self.audioDropdownView.selectedMode = self.tvAudioMode;
+    self.audioDropdownView.alpha = 0.0;
+    self.audioDropdownView.hidden = YES;
+    [self addSubview:self.audioDropdownView];
+
+    // Sleek Toast Pill Banner (EdgyiOS-style status banner for AirPlay / HDMI / Audio feedback)
     self.toastLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.toastLabel.textAlignment = NSTextAlignmentCenter;
     self.toastLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
@@ -3630,6 +4686,8 @@ struct TrackedTouchSlot {
         for (Sonic06QuickBarPill *pill in self.quickPills) {
             [pill applyThemePrimary:primary secondary:secondary];
         }
+        [self.audioModeButton applyThemePrimary:primary secondary:secondary];
+        [self.audioDropdownView applyThemePrimary:primary secondary:secondary bg:barBg];
         [self.tvModeButton applyThemePrimary:primary secondary:secondary];
         self.toastLabel.backgroundColor = barBg;
         self.toastLabel.layer.borderColor = [primary colorWithAlphaComponent:0.90].CGColor;
@@ -3646,9 +4704,10 @@ struct TrackedTouchSlot {
     const BOOL it = MarathonIOSUseItalianLabels();
     int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
 
-    // In TV Mode hide Opacity & Auto-Fade pills completely (controller is always 100% visible & fixed)
-    self.pillOpacity.hidden  = self.tvGamepadMode;
-    self.pillAutoFade.hidden = self.tvGamepadMode;
+    // In TV Mode hide Opacity & Auto-Fade pills and reveal the Sound Routing button
+    self.pillOpacity.hidden     = self.tvGamepadMode;
+    self.pillAutoFade.hidden    = self.tvGamepadMode;
+    self.audioModeButton.hidden = !self.tvGamepadMode;
 
     self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
     self.pillOpacity.activeHighlight = (pct >= 75);
@@ -3666,6 +4725,10 @@ struct TrackedTouchSlot {
         self.pillAutoFade.activeHighlight = NO;
     }
 
+    self.audioModeButton.audioMode = self.tvAudioMode;
+    self.audioModeButton.dropdownOpen = self.audioDropdownOpen;
+    self.audioDropdownView.selectedMode = self.tvAudioMode;
+
     self.tvModeButton.available = self.tvDisplayAvailable;
     self.tvModeButton.active = self.tvGamepadMode;
 }
@@ -3677,9 +4740,11 @@ struct TrackedTouchSlot {
     CGFloat toastW = MIN(w - 32.0, MAX(180.0, fit.width + 26.0));
     CGFloat toastH = self.isCompactLayout ? 30.0 : 34.0;
     CGFloat toastX = (w - toastW) * 0.5;
-    CGFloat toastY = (self.quickBarOpen && !self.quickBarView.hidden)
-        ? (CGRectGetMaxY(self.quickBarView.frame) + 10.0)
-        : (CGRectGetMaxY(self.gearButton.frame) + 12.0);
+    CGFloat toastY = (self.audioDropdownOpen && !self.audioDropdownView.hidden)
+        ? (CGRectGetMaxY(self.audioDropdownView.frame) + 10.0)
+        : ((self.quickBarOpen && !self.quickBarView.hidden)
+            ? (CGRectGetMaxY(self.quickBarView.frame) + 10.0)
+            : (CGRectGetMaxY(self.gearButton.frame) + 12.0));
     self.toastLabel.frame = CGRectMake(toastX, toastY, toastW, toastH);
     self.toastLabel.layer.cornerRadius = toastH * 0.5;
 }
@@ -3785,6 +4850,10 @@ struct TrackedTouchSlot {
     self.quickBarOpen = open;
     [self.gearButton setDrawerOpen:open animated:animated];
 
+    if (!open && self.audioDropdownOpen) {
+        [self setAudioDropdownOpen:NO animated:animated];
+    }
+
     if (open) {
         [self wakeControlsAnimated:YES];
         [self.idleFadeTimer invalidate];
@@ -3836,6 +4905,109 @@ struct TrackedTouchSlot {
     }
     if (!self.toastLabel.hidden) {
         [self updateToastFrame];
+    }
+}
+
+- (void)setAudioDropdownOpen:(BOOL)open animated:(BOOL)animated {
+    if (open && (!self.tvGamepadMode || !self.quickBarOpen)) {
+        open = NO;
+    }
+    if (self.audioDropdownOpen == open) return;
+    self.audioDropdownOpen = open;
+    self.audioModeButton.dropdownOpen = open;
+    self.audioDropdownView.hoveredRow = -1;
+
+    if (open) {
+        self.audioDropdownView.selectedMode = self.tvAudioMode;
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+        self.audioDropdownView.hidden = NO;
+        [self bringSubviewToFront:self.audioDropdownView];
+        if (!self.toastLabel.hidden) {
+            [self bringSubviewToFront:self.toastLabel];
+        }
+        if (animated) {
+            self.audioDropdownView.alpha = 0.0;
+            self.audioDropdownView.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.90, 0.90),
+                CGAffineTransformMakeTranslation(0.0, -8.0)
+            );
+        }
+    }
+
+    void (^animBlock)(void) = ^{
+        self.audioDropdownView.alpha = open ? 1.0 : 0.0;
+        self.audioDropdownView.transform = open
+            ? CGAffineTransformIdentity
+            : CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.92, 0.92),
+                CGAffineTransformMakeTranslation(0.0, -6.0)
+            );
+    };
+    void (^doneBlock)(BOOL) = ^(BOOL finished) {
+        (void)finished;
+        if (!self.audioDropdownOpen) {
+            self.audioDropdownView.hidden = YES;
+            self.audioDropdownView.transform = CGAffineTransformIdentity;
+            self.audioDropdownView.hoveredRow = -1;
+        }
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:open ? 0.22 : 0.14
+                              delay:0.0
+             usingSpringWithDamping:open ? 0.80 : 1.0
+              initialSpringVelocity:open ? 0.50 : 0.0
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                         animations:animBlock
+                         completion:doneBlock];
+    } else {
+        animBlock();
+        doneBlock(YES);
+    }
+    if (!self.toastLabel.hidden) {
+        [self updateToastFrame];
+    }
+}
+
+- (void)selectTVAudioMode:(NSInteger)mode showToast:(BOOL)showToast {
+    if (mode < MARATHON_TV_AUDIO_TV || mode > MARATHON_TV_AUDIO_3D_SPLIT) {
+        mode = MARATHON_TV_AUDIO_TV;
+    }
+    self.tvAudioMode = mode;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kPrefTVAudioMode];
+    MarathonIOS_SetTVAudioMode(static_cast<int>(mode));
+
+    self.audioModeButton.audioMode = mode;
+    self.audioDropdownView.selectedMode = mode;
+    [self refreshQuickBarLabels];
+
+    if (!showToast) return;
+    const BOOL it = MarathonIOSUseItalianLabels();
+    if (mode == MARATHON_TV_AUDIO_TV) {
+        [self showToast:(it ? @"Audio TV • Tutto l'audio sulla TV"
+                            : @"TV Audio • All audio on TV")
+               duration:2.4];
+    } else if (mode == MARATHON_TV_AUDIO_PHONE) {
+        if (MarathonIOS_IsTVAudioRoutedToPhone()) {
+            [self showToast:(it ? @"Audio iPhone • Tutto l'audio dallo smartphone"
+                                : @"iPhone Audio • All audio from iPhone")
+                   duration:2.6];
+        } else {
+            [self showToast:(it ? @"Audio iPhone attivo • Questo adattatore HDMI mantiene l'audio su TV"
+                                : @"iPhone Audio selected • HDMI adapter locks audio to TV")
+                   duration:3.4];
+        }
+    } else {
+        if (MarathonIOS_HasSimultaneousDualAudioPorts()) {
+            [self showToast:(it ? @"Suono 3D Split • Musica su TV, Voci & SFX su iPhone"
+                                : @"3D Split Sound • Music on TV, Voices & SFX on iPhone")
+                   duration:3.2];
+        } else {
+            [self showToast:(it ? @"Suono 3D attivo • Mix 3D su TV (usa HDMI per split TV+iPhone)"
+                                : @"3D Sound active • 3D mix on TV (use HDMI for TV+iPhone split)")
+                   duration:3.6];
+        }
     }
 }
 
@@ -4320,6 +5492,11 @@ struct TrackedTouchSlot {
     self.tvPhoneHostView = nil;
     self.tvGamepadMode = NO;
 
+    [self.audioLongPressTimer invalidate];
+    self.audioLongPressTimer = nil;
+    self.audioLongPressTriggered = NO;
+    [self setAudioDropdownOpen:NO animated:NO];
+
     self.tvBackdropView.alpha = 0.0;
     self.tvBackdropView.hidden = YES;
 
@@ -4566,11 +5743,13 @@ struct TrackedTouchSlot {
     self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
 
     // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button
-    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ]  |  TV Mode: [ Aptica ] [ TV ]
-    CGFloat qbH    = isCompact ? 40.0 : 44.0;
-    CGFloat qbPad  = 5.0;
-    CGFloat itemH  = qbH - qbPad * 2.0;
-    CGFloat tvBtnW = isCompact ? 44.0 : 50.0;
+    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ]
+    // TV Mode:  [ Aptica ] [ Sound Icon ] [ TV ]
+    CGFloat qbH       = isCompact ? 40.0 : 44.0;
+    CGFloat qbPad     = 5.0;
+    CGFloat itemH     = qbH - qbPad * 2.0;
+    CGFloat tvBtnW    = isCompact ? 44.0 : 50.0;
+    CGFloat audioBtnW = tvMode ? (isCompact ? 46.0 : 52.0) : 0.0;
     NSMutableArray<Sonic06QuickBarPill *> *visiblePills = [NSMutableArray arrayWithCapacity:self.quickPills.count];
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         if (!pill.hidden) {
@@ -4579,7 +5758,7 @@ struct TrackedTouchSlot {
     }
     NSUInteger pillCount = visiblePills.count;
     CGFloat desiredW = tvMode
-        ? (isCompact ? 176.0 : 196.0)
+        ? (isCompact ? 228.0 : 254.0)
         : (isCompact ? 358.0 : 416.0);
     CGFloat qbW    = MIN(w - 28.0, desiredW);
     CGFloat qbX    = centerX - qbW * 0.5;
@@ -4591,15 +5770,33 @@ struct TrackedTouchSlot {
     self.quickBarView.layer.cornerRadius = qbH * 0.5;
     self.quickBarView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.quickBarView.bounds cornerRadius:qbH * 0.5].CGPath;
 
-    CGFloat totalPillSpace = qbW - qbPad * (pillCount + 2) - tvBtnW;
+    NSUInteger iconCount = tvMode ? 2 : 1;
+    CGFloat totalIconW = tvBtnW + audioBtnW;
+    CGFloat totalPillSpace = qbW - qbPad * (pillCount + iconCount + 1) - totalIconW;
     CGFloat itemW = (pillCount > 0) ? MAX(52.0, totalPillSpace / static_cast<CGFloat>(pillCount)) : 0.0;
     CGFloat cursorX = qbPad;
     for (Sonic06QuickBarPill *pill in visiblePills) {
         pill.frame = CGRectMake(cursorX, qbPad, itemW, itemH);
         cursorX += itemW + qbPad;
     }
+    if (tvMode) {
+        self.audioModeButton.frame = CGRectMake(cursorX, qbPad, audioBtnW, itemH);
+        cursorX += audioBtnW + qbPad;
+    }
     self.tvModeButton.frame = CGRectMake(cursorX, qbPad, tvBtnW, itemH);
     self.quickBarView.transform = prevQbT;
+
+    // 6b. Long-press Sound Dropdown ("tendina") aligned directly below audioModeButton
+    CGFloat ddW = isCompact ? 236.0 : 260.0;
+    CGFloat ddH = 138.0; // 3 rows x 42pt + 12pt padding
+    CGFloat audioCenterX = qbX + CGRectGetMidX(self.audioModeButton.frame);
+    CGFloat ddX = std::fmax(14.0, std::fmin(w - ddW - 14.0, audioCenterX - ddW * 0.5));
+    CGFloat ddY = qbY + qbH + 7.0;
+    CGAffineTransform prevDdT = self.audioDropdownView.transform;
+    self.audioDropdownView.transform = CGAffineTransformIdentity;
+    self.audioDropdownView.frame = CGRectMake(ddX, ddY, ddW, ddH);
+    self.audioDropdownView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.audioDropdownView.bounds cornerRadius:15.0].CGPath;
+    self.audioDropdownView.transform = prevDdT;
 
     if (!self.toastLabel.hidden) {
         [self updateToastFrame];
@@ -4643,6 +5840,10 @@ struct TrackedTouchSlot {
     CGPoint localPt = [self convertPoint:pt toView:self.quickBarView];
     if (CGRectContainsPoint(CGRectInset(self.tvModeButton.frame, -4.0, -5.0), localPt)) {
         return kQuickPillTVMode;
+    }
+    if (!self.audioModeButton.hidden &&
+        CGRectContainsPoint(CGRectInset(self.audioModeButton.frame, -4.0, -5.0), localPt)) {
+        return kQuickPillAudio;
     }
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         if (pill.hidden) continue;
@@ -4689,12 +5890,19 @@ struct TrackedTouchSlot {
     // Any tap anywhere on screen immediately wakes faded controls (useful during/after cutscenes!)
     [self wakeControlsAnimated:YES];
 
-    // Quick-HUD Drawer & Center Clockwork Gear Button take top priority
+    // Long-press Sound Dropdown, Quick-HUD Drawer & Center Clockwork Gear Button take top priority
+    if (self.audioDropdownOpen && !self.audioDropdownView.hidden &&
+        CGRectContainsPoint(CGRectInset(self.audioDropdownView.frame, -8.0, -8.0), point)) {
+        return self;
+    }
     if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), point)) {
         return self;
     }
     if (CGRectContainsPoint(self.gearHitZone, point)) {
         return self;
+    }
+    if (self.audioDropdownOpen) {
+        [self setAudioDropdownOpen:NO animated:YES];
     }
     if ([self hitOtherButtonAtPoint:point] != nil ||
         [self hitABXYButtonAtPoint:point allowDiamondFallback:YES] != nil ||
@@ -4844,6 +6052,7 @@ struct TrackedTouchSlot {
             _slots[i].role = role;
             _slots[i].activeButton = btn;
             _slots[i].quickPillId = 0;
+            _slots[i].dropdownRow = -1;
             return i;
         }
     }
@@ -4869,7 +6078,7 @@ struct TrackedTouchSlot {
         const BOOL missingFromEvent = (allTouches != nil && ![allTouches containsObject:tracked]);
         if (stalePhase || missingFromEvent) {
             TouchRole role = _slots[i].role;
-            _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
+            _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
             if (role == kRoleLeftStick) {
                 g_lx.store(0, std::memory_order_release);
                 g_ly.store(0, std::memory_order_release);
@@ -4886,10 +6095,16 @@ struct TrackedTouchSlot {
             } else if (role == kRoleGearMenu) {
                 [self.gearButton setPressedVisual:NO];
             } else if (role == kRoleQuickBar) {
+                [self.audioLongPressTimer invalidate];
+                self.audioLongPressTimer = nil;
+                self.audioLongPressTriggered = NO;
                 for (Sonic06QuickBarPill *pill in self.quickPills) {
                     pill.pressedState = NO;
                 }
+                self.audioModeButton.pressedState = NO;
                 self.tvModeButton.pressedState = NO;
+            } else if (role == kRoleAudioDropdown) {
+                self.audioDropdownView.hoveredRow = -1;
             }
         }
     }
@@ -4905,23 +6120,59 @@ struct TrackedTouchSlot {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
 
-        // 0a. Quick-HUD Drawer pills & TV Mode icon button (when open)
+        // 0. Long-press Sound Dropdown menu rows (when open)
+        if (self.audioDropdownOpen && !self.audioDropdownView.hidden &&
+            CGRectContainsPoint(CGRectInset(self.audioDropdownView.frame, -8.0, -8.0), pt)) {
+            int slot = [self allocSlotForTouch:t role:kRoleAudioDropdown button:nil];
+            if (slot >= 0) {
+                CGPoint localPt = [self convertPoint:pt toView:self.audioDropdownView];
+                NSInteger row = [self.audioDropdownView rowIndexAtLocalPoint:localPt];
+                _slots[slot].dropdownRow = row;
+                self.audioDropdownView.hoveredRow = row;
+                if (pendingHaptic == 0) pendingHaptic = 1;
+            }
+            continue;
+        }
+
+        // 0a. Quick-HUD Drawer pills, Sound button & TV Mode icon button (when open)
         if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), pt)) {
             NSInteger itemId = [self hitQuickBarItemIdAtPoint:pt];
             int slot = [self allocSlotForTouch:t role:kRoleQuickBar button:nil];
             if (slot >= 0 && itemId != 0) {
                 _slots[slot].quickPillId = itemId;
-                if (itemId == kQuickPillTVMode) {
-                    self.tvModeButton.pressedState = YES;
+                if (itemId == kQuickPillAudio) {
+                    // Defer action until touchesEnded (short tap cycles mode) or 0.36s hold (long press opens dropdown!)
+                    self.audioModeButton.pressedState = YES;
+                    self.audioTouchStartPoint = pt;
+                    self.audioLongPressTriggered = NO;
+                    [self.audioLongPressTimer invalidate];
+                    __weak typeof(self) weakSelf = self;
+                    self.audioLongPressTimer = [NSTimer scheduledTimerWithTimeInterval:0.36
+                                                                               repeats:NO
+                                                                                 block:^(NSTimer * _Nonnull timer) {
+                        (void)timer;
+                        MarathonTouchOverlayView *strongSelf = weakSelf;
+                        if (!strongSelf || !strongSelf.tvGamepadMode || !strongSelf.quickBarOpen) return;
+                        strongSelf.audioLongPressTriggered = YES;
+                        [strongSelf triggerFastTapHaptic:YES];
+                        [strongSelf setAudioDropdownOpen:YES animated:YES];
+                    }];
                 } else {
-                    for (Sonic06QuickBarPill *pill in self.quickPills) {
-                        if (pill.pillId == itemId) {
-                            pill.pressedState = YES;
-                            break;
+                    if (self.audioDropdownOpen) {
+                        [self setAudioDropdownOpen:NO animated:YES];
+                    }
+                    if (itemId == kQuickPillTVMode) {
+                        self.tvModeButton.pressedState = YES;
+                    } else {
+                        for (Sonic06QuickBarPill *pill in self.quickPills) {
+                            if (pill.pillId == itemId) {
+                                pill.pressedState = YES;
+                                break;
+                            }
                         }
                     }
+                    [self handleQuickPillAction:itemId];
                 }
-                [self handleQuickPillAction:itemId];
             }
             continue;
         }
@@ -4934,6 +6185,11 @@ struct TrackedTouchSlot {
                 if (pendingHaptic == 0) pendingHaptic = 1;
             }
             continue;
+        }
+
+        // Tapping any control closes the open Sound dropdown cleanly
+        if (self.audioDropdownOpen) {
+            [self setAudioDropdownOpen:NO animated:YES];
         }
 
         // 1. Check shoulders / triggers / BACK / START (expanded +16pt hit rect)
@@ -5058,6 +6314,40 @@ struct TrackedTouchSlot {
                 break;
             }
 
+            case kRoleQuickBar: {
+                if (_slots[idx].quickPillId == kQuickPillAudio) {
+                    if (!self.audioLongPressTriggered) {
+                        CGFloat moved = std::hypot(pt.x - self.audioTouchStartPoint.x, pt.y - self.audioTouchStartPoint.y);
+                        if (moved > 28.0) {
+                            [self.audioLongPressTimer invalidate];
+                            self.audioLongPressTimer = nil;
+                            self.audioModeButton.pressedState = NO;
+                        }
+                    } else if (self.audioDropdownOpen && !self.audioDropdownView.hidden) {
+                        // Allow hold-and-slide directly into the 3 dropdown options (iOS context-menu feel!)
+                        CGPoint ddPt = [self convertPoint:pt toView:self.audioDropdownView];
+                        NSInteger row = [self.audioDropdownView rowIndexAtLocalPoint:ddPt];
+                        if (row != self.audioDropdownView.hoveredRow) {
+                            self.audioDropdownView.hoveredRow = row;
+                            _slots[idx].dropdownRow = row;
+                            if (row >= 0 && pendingHaptic == 0) pendingHaptic = 1;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case kRoleAudioDropdown: {
+                CGPoint ddPt = [self convertPoint:pt toView:self.audioDropdownView];
+                NSInteger row = [self.audioDropdownView rowIndexAtLocalPoint:ddPt];
+                if (row != _slots[idx].dropdownRow) {
+                    _slots[idx].dropdownRow = row;
+                    self.audioDropdownView.hoveredRow = row;
+                    if (row >= 0 && pendingHaptic == 0) pendingHaptic = 1;
+                }
+                break;
+            }
+
             case kRoleButton:
             default:
                 break;
@@ -5081,7 +6371,9 @@ struct TrackedTouchSlot {
 
         TouchRole role = _slots[idx].role;
         NSInteger pillId = _slots[idx].quickPillId;
-        _slots[idx] = { nullptr, kRoleNone, nullptr, 0 };
+        NSInteger ddRow  = _slots[idx].dropdownRow;
+        CGPoint endPt = [t locationInView:self];
+        _slots[idx] = { nullptr, kRoleNone, nullptr, 0, -1 };
 
         switch (role) {
             case kRoleLeftStick: {
@@ -5127,7 +6419,53 @@ struct TrackedTouchSlot {
                 if (pillId == kQuickPillTVMode || self.tvModeButton.pressedState) {
                     self.tvModeButton.pressedState = NO;
                 }
+                if (pillId == kQuickPillAudio) {
+                    BOOL wasLongPress = self.audioLongPressTriggered;
+                    [self.audioLongPressTimer invalidate];
+                    self.audioLongPressTimer = nil;
+                    self.audioLongPressTriggered = NO;
+                    self.audioModeButton.pressedState = NO;
+
+                    if (wasLongPress) {
+                        // If user slid down onto a row while holding, select it immediately; otherwise keep menu open!
+                        CGPoint ddPt = [self convertPoint:endPt toView:self.audioDropdownView];
+                        NSInteger picked = [self.audioDropdownView rowIndexAtLocalPoint:ddPt];
+                        if (picked >= 0 && picked <= 2) {
+                            [self triggerFastTapHaptic:YES];
+                            [self selectTVAudioMode:picked showToast:YES];
+                            [self setAudioDropdownOpen:NO animated:YES];
+                        } else {
+                            self.audioDropdownView.hoveredRow = -1;
+                        }
+                    } else {
+                        // Short tap (< 0.36s): close open dropdown OR cycle TV -> iPhone -> 3D Split -> TV
+                        CGFloat moved = std::hypot(endPt.x - self.audioTouchStartPoint.x, endPt.y - self.audioTouchStartPoint.y);
+                        if (moved <= 32.0) {
+                            if (self.audioDropdownOpen) {
+                                [self triggerFastTapHaptic:NO];
+                                [self setAudioDropdownOpen:NO animated:YES];
+                            } else {
+                                NSInteger nextMode = (self.tvAudioMode + 1) % 3;
+                                [self triggerFastTapHaptic:YES];
+                                [self selectTVAudioMode:nextMode showToast:YES];
+                            }
+                        }
+                    }
+                }
                 break;
+
+            case kRoleAudioDropdown: {
+                self.audioDropdownView.hoveredRow = -1;
+                CGPoint ddPt = [self convertPoint:endPt toView:self.audioDropdownView];
+                NSInteger picked = [self.audioDropdownView rowIndexAtLocalPoint:ddPt];
+                if (picked < 0) picked = ddRow;
+                if (picked >= 0 && picked <= 2) {
+                    [self triggerFastTapHaptic:YES];
+                    [self selectTVAudioMode:picked showToast:YES];
+                }
+                [self setAudioDropdownOpen:NO animated:YES];
+                break;
+            }
 
             default:
                 break;
@@ -5152,8 +6490,12 @@ struct TrackedTouchSlot {
 
 - (void)resetAllInputs {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
-        _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
+        _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
     }
+    [self.audioLongPressTimer invalidate];
+    self.audioLongPressTimer = nil;
+    self.audioLongPressTriggered = NO;
+    self.audioDropdownView.hoveredRow = -1;
     self.leftStickAtOuterRim = NO;
     g_buttons.store(0, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
@@ -5173,6 +6515,7 @@ struct TrackedTouchSlot {
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         pill.pressedState = NO;
     }
+    self.audioModeButton.pressedState = NO;
     self.tvModeButton.pressedState = NO;
     [self scheduleIdleFadeTimer];
 }

@@ -2553,8 +2553,155 @@ if aud_main_p.exists():
         assert old_main_spin in amsrc, "Failed to locate AudioThread busy-spin in apu/audio.cpp"
         amsrc = amsrc.replace(old_main_spin, new_main_spin, 1)
 
+        # Hook XAudioSubmitRenderDriverFrame so TV Mode Phone / 3D Split Audio receives native 6-channel 5.1 PCM
+        old_submit_2ch = '''    if (g_driver->m_channels == 2)
+    {
+        // 0: left 1.0f, right 0.0f
+        // 1: left 0.0f, right 1.0f
+        // 2: left 0.75f, right 0.75f
+        // 3: left 0.0f, right 0.0f
+        // 4: left 1.0f, right 0.0f
+        // 5: left 0.0f, right 1.0f
+        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
+
+        for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+        {
+            float ch0 = floatSamples[0 * XAUDIO_NUM_SAMPLES + i];
+            float ch1 = floatSamples[1 * XAUDIO_NUM_SAMPLES + i];
+            float ch2 = floatSamples[2 * XAUDIO_NUM_SAMPLES + i];
+            float ch3 = floatSamples[3 * XAUDIO_NUM_SAMPLES + i];
+            float ch4 = floatSamples[4 * XAUDIO_NUM_SAMPLES + i];
+            float ch5 = floatSamples[5 * XAUDIO_NUM_SAMPLES + i];
+
+            float samp0 = (ch0 + ch2 * 0.75f + ch4) * volume;
+            float samp1 = (ch1 + ch2 * 0.75f + ch5) * volume;
+
+            audioFrames[i * 2 + 0] = isnan(samp0) ? 0.0f : samp0;
+            audioFrames[i * 2 + 1] = isnan(samp1) ? 0.0f : samp1;
+        }
+
+        g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+    }'''
+        new_submit_2ch = '''    if (g_driver->m_channels == 2)
+    {
+        // 0: left 1.0f, right 0.0f
+        // 1: left 0.0f, right 1.0f
+        // 2: left 0.75f, right 0.75f
+        // 3: left 0.0f, right 0.0f
+        // 4: left 1.0f, right 0.0f
+        // 5: left 0.0f, right 1.0f
+        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
+        bool handledByIosAudio = false;
+
+#if defined(MARATHON_IOS_PORT)
+        if (MarathonIOS_IsTVModeActive() && MarathonIOS_GetTVAudioMode() != MARATHON_TV_AUDIO_TV)
+        {
+            std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> planar6;
+            for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
+            {
+                for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                {
+                    float raw = floatSamples[j * XAUDIO_NUM_SAMPLES + i];
+                    float s = raw * volume;
+                    planar6[j * XAUDIO_NUM_SAMPLES + i] = isnan(s) ? 0.0f : s;
+                }
+            }
+            if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, audioFrames.data()))
+            {
+                // Dual-port CoreAudio MultiRoute owns hardware output (HDMI + iPhone Speaker);
+                // feed silence to SDL3 so AudioThread queue pacing remains rock-solid with zero echo.
+                audioFrames.fill(0.0f);
+            }
+            g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+            handledByIosAudio = true;
+        }
+#endif
+
+        if (!handledByIosAudio)
+        {
+            for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+            {
+                float ch0 = floatSamples[0 * XAUDIO_NUM_SAMPLES + i];
+                float ch1 = floatSamples[1 * XAUDIO_NUM_SAMPLES + i];
+                float ch2 = floatSamples[2 * XAUDIO_NUM_SAMPLES + i];
+                float ch3 = floatSamples[3 * XAUDIO_NUM_SAMPLES + i];
+                float ch4 = floatSamples[4 * XAUDIO_NUM_SAMPLES + i];
+                float ch5 = floatSamples[5 * XAUDIO_NUM_SAMPLES + i];
+
+                float samp0 = (ch0 + ch2 * 0.75f + ch4) * volume;
+                float samp1 = (ch1 + ch2 * 0.75f + ch5) * volume;
+
+                audioFrames[i * 2 + 0] = isnan(samp0) ? 0.0f : samp0;
+                audioFrames[i * 2 + 1] = isnan(samp1) ? 0.0f : samp1;
+            }
+
+            g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+        }
+    }'''
+        assert old_submit_2ch in amsrc, "Failed to locate 2ch XAudioSubmitRenderDriverFrame block in apu/audio.cpp"
+        amsrc = amsrc.replace(old_submit_2ch, new_submit_2ch, 1)
+
+        old_submit_6ch = '''        std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> audioFrames;
+
+        for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+        {
+            for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
+            {
+                float samp = floatSamples[j * XAUDIO_NUM_SAMPLES + i] * volume;
+                audioFrames[i * XAUDIO_NUM_CHANNELS + j] = isnan(samp) ? 0.0f : samp;
+            }
+        }
+
+        g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);'''
+        new_submit_6ch = '''        std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> audioFrames;
+        bool handledByIosAudio = false;
+
+#if defined(MARATHON_IOS_PORT)
+        if (MarathonIOS_IsTVModeActive() && MarathonIOS_GetTVAudioMode() != MARATHON_TV_AUDIO_TV)
+        {
+            std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> planar6;
+            std::array<float, 2 * XAUDIO_NUM_SAMPLES> stereoOut{};
+            for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
+            {
+                for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                {
+                    float raw = floatSamples[j * XAUDIO_NUM_SAMPLES + i];
+                    float s = raw * volume;
+                    planar6[j * XAUDIO_NUM_SAMPLES + i] = isnan(s) ? 0.0f : s;
+                }
+            }
+            audioFrames.fill(0.0f);
+            if (!MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, stereoOut.data()))
+            {
+                for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                {
+                    audioFrames[i * XAUDIO_NUM_CHANNELS + 0] = stereoOut[i * 2 + 0];
+                    audioFrames[i * XAUDIO_NUM_CHANNELS + 1] = stereoOut[i * 2 + 1];
+                }
+            }
+            g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+            handledByIosAudio = true;
+        }
+#endif
+
+        if (!handledByIosAudio)
+        {
+            for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+            {
+                for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
+                {
+                    float samp = floatSamples[j * XAUDIO_NUM_SAMPLES + i] * volume;
+                    audioFrames[i * XAUDIO_NUM_CHANNELS + j] = isnan(samp) ? 0.0f : samp;
+                }
+            }
+
+            g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+        }'''
+        if old_submit_6ch in amsrc:
+            amsrc = amsrc.replace(old_submit_6ch, new_submit_6ch, 1)
+
         aud_main_p.write_text(amsrc, encoding="utf-8")
-        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard.")
+        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard + TV Mode 5.1->3D Split hook.")
 
 # 9. kernel/heap.cpp: return freed >=64KB interior pages back to iOS Jetsam via madvise(MADV_FREE) without touching o1heap headers
 heap_p = pathlib.Path(sys.argv[9])

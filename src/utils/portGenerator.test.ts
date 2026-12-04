@@ -988,6 +988,59 @@ test('Top-center clockwork gear button between BACK and START + crash-safe AirPl
   assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
 });
 
+test('TV Mode Sound button (TV / iPhone / 3D Split): 3 vector icons, tap-to-cycle, long-press dropdown, CoreAudio MultiRoute & 5.1->3D DSP', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
 
+  // 1. C bridge & 3 audio modes
+  assert.match(vcHeader, /MARATHON_TV_AUDIO_TV\s*=\s*0/);
+  assert.match(vcHeader, /MARATHON_TV_AUDIO_PHONE\s*=\s*1/);
+  assert.match(vcHeader, /MARATHON_TV_AUDIO_3D_SPLIT\s*=\s*2/);
+  assert.match(vcHeader, /void MarathonIOS_SetTVAudioMode\(int mode\);/);
+  assert.match(vcHeader, /int MarathonIOS_GetTVAudioMode\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_HasSimultaneousDualAudioPorts\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_IsTVAudioRoutedToPhone\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_ProcessXAudioFrame\(/);
 
+  // 2. Real-time 5.1 -> 3D Split DSP + CoreAudio RemoteIO MultiRoute + safe iOS 17 SDK port checks (no mic permission / no removed DisplayPort constant)
+  assert.match(platformMm, /#import <AudioToolbox\/AudioToolbox\.h>/);
+  assert.match(platformMm, /struct Marathon3DSplitDSP/);
+  assert.match(platformMm, /DualRouteRenderCallback/);
+  assert.match(platformMm, /kAudioUnitSubType_RemoteIO/);
+  assert.match(platformMm, /AVAudioSessionCategoryMultiRoute/);
+  assert.match(platformMm, /ApplyTVAudioRoutingNow\(\)/);
+  assert.match(platformMm, /\[portType isEqualToString:@"DisplayPort"\]/);
+  assert.doesNotMatch(platformMm, /AVAudioSessionPortDisplayPort/);
+  assert.doesNotMatch(platformMm, /AVAudioSessionCategoryPlayAndRecord/);
+  assert.match(platformMm, /AVAudioSessionInterruptionNotification/);
+  assert.match(platformMm, /AVAudioSessionRouteChangeNotification/);
 
+  // 3. MarathonRecomp APU 5.1 hook in XAudioSubmitRenderDriverFrame (2ch & 6ch, return-type-agnostic)
+  assert.match(patcher, /MarathonIOS_IsTVModeActive\(\) && MarathonIOS_GetTVAudioMode\(\) != MARATHON_TV_AUDIO_TV/);
+  assert.match(patcher, /MarathonIOS_ProcessXAudioFrame\(planar6\.data\(\), XAUDIO_NUM_SAMPLES, audioFrames\.data\(\)\)/);
+  assert.match(patcher, /MarathonIOS_ProcessXAudioFrame\(planar6\.data\(\), XAUDIO_NUM_SAMPLES, stereoOut\.data\(\)\)/);
+  assert.match(patcher, /bool handledByIosAudio = false;/);
+
+  // 4. Virtual controller Sound button (TV Mode only), 3 distinct vector icons, short-tap cycle & 0.36s long-press dropdown menu
+  assert.match(vcMm, /kQuickPillAudio\s*=\s*5;/);
+  assert.match(vcMm, /kPrefTVAudioMode\s*=\s*@"MarathonIOS_TVAudioMode";/);
+  assert.match(vcMm, /kRoleAudioDropdown/);
+  assert.match(vcMm, /static void DrawTVAudioModeIconInRect\(/);
+  assert.match(vcMm, /@interface Sonic06AudioModeButton : UIView/);
+  assert.match(vcMm, /@interface Sonic06AudioDropdownView : UIView/);
+  assert.match(vcMm, /self\.audioModeButton\.hidden = !self\.tvGamepadMode;/);
+  assert.match(vcMm, /scheduledTimerWithTimeInterval:0\.36/);
+  assert.match(vcMm, /selectTVAudioMode:\(NSInteger\)mode showToast:\(BOOL\)showToast/);
+  assert.match(vcMm, /Audio TV/);
+  assert.match(vcMm, /Audio iPhone/);
+  assert.match(vcMm, /Suono 3D/);
+
+  // 5. Full byte-for-byte parity across EVERY generated repository file vs disk
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

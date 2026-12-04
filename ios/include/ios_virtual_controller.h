@@ -41,6 +41,12 @@ typedef struct MarathonIOSHardwareProfile {
     bool supportsBC;           // True when MTLDevice supports hardware BC1-BC7 texture decompression
 } MarathonIOSHardwareProfile;
 
+typedef enum MarathonTVAudioMode {
+    MARATHON_TV_AUDIO_TV       = 0, // All game audio on TV (AirPlay / HDMI)
+    MARATHON_TV_AUDIO_PHONE    = 1, // All game audio on iPhone built-in stereo speakers
+    MARATHON_TV_AUDIO_3D_SPLIT = 2  // 3D Split: Background Music on TV + Voices/Dialogues/3D SFX on iPhone
+} MarathonTVAudioMode;
+
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
@@ -50,7 +56,7 @@ void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
 bool MarathonIOS_HasPhysicalController(void);
 
-// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian & hardware auto-config (ios/os/ios_platform.mm)
+// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, TV Audio Routing & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
 void MarathonIOS_PerfLogWriteRaw(const char* line);
 void MarathonIOS_Heartbeat(const char* phase);
@@ -65,6 +71,13 @@ void MarathonIOS_RequestSwapChainResync(void);
 bool MarathonIOS_ConsumeSwapChainResync(void);
 bool MarathonIOS_IsTVModeActive(void);
 void MarathonIOS_SetTVModeActive(bool active);
+void MarathonIOS_SetTVAudioMode(int mode);
+int MarathonIOS_GetTVAudioMode(void);
+bool MarathonIOS_HasSimultaneousDualAudioPorts(void);
+bool MarathonIOS_IsTVAudioRoutedToPhone(void);
+bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
+                                    uint32_t frameCount,
+                                    float* outStereoInterleaved);
 void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);
