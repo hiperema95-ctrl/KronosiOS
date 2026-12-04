@@ -3178,6 +3178,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.twoPlayerEnabled = YES;
     self.p2ServerRunning = YES;
     self.p2ConnectedPillDismissed = NO;
+    MarathonIOS_P2SetTVModeActive(self.tvGamepadMode ? true : false);
     MarathonIOS_P2SetCharacterTheme(self.activeTheme);
     [self refreshP2StatusPillAnimated:YES];
     [self refreshQuickBarLabels];
@@ -3204,7 +3205,17 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.p2PairingModalOpen) {
             [self setP2PairingModalOpen:NO animated:YES];
         }
-        [self showToast:(it ? @"Controller 2P connesso!" : @"2P Controller connected!") duration:2.8];
+        NSString *connectMsg = nil;
+        if (self.tvGamepadMode) {
+            connectMsg = it
+                ? @"Controller 2P connesso (TV • Solo Controller) • Eco 60 FPS attivo"
+                : @"2P Controller connected (TV • Controller Only) • Eco 60 FPS active";
+        } else {
+            connectMsg = it
+                ? @"Controller 2P connesso • Eco 60 FPS attivo"
+                : @"2P Controller connected • Eco 60 FPS active";
+        }
+        [self showToast:connectMsg duration:3.2];
         [self scheduleP2ConnectedPillAutoHideAfter:kP2ConnectedPillAutoHideSeconds];
     } else if (!connected && wasConnected && self.twoPlayerEnabled) {
         self.p2ConnectedPillDismissed = NO;
@@ -3213,9 +3224,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                             : @"2P Controller disconnected — tap Pairing to reconnect")
                duration:3.2];
     } else if (connected && streaming && !wasStreaming) {
-        [self showToast:(it ? @"Video Live 2P attivo su Smartphone 2"
-                            : @"2P Live Video active on Smartphone 2")
-               duration:2.6];
+        const BOOL dedicated = MarathonIOS_P2GetDedicatedScreenEnabled();
+        NSString *streamMsg = dedicated
+            ? (it ? @"Video Live 2P attivo (Schermo Dedicato)" : @"2P Live Video active (Dedicated Screen)")
+            : (it ? @"Video Live 2P attivo su Smartphone 2" : @"2P Live Video active on Smartphone 2");
+        [self showToast:streamMsg duration:2.6];
     }
 
     if (self.p2PairingModalOpen) {
@@ -3555,6 +3568,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     self.tvGamepadMode = YES;
+    MarathonIOS_P2SetTVModeActive(true);
     self.tvModeSuspendedForBackground = NO;
     self.tvResumeGeneration += 1;
     uint64_t gen = self.tvResumeGeneration;
@@ -3659,6 +3673,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvOriginalMetalSuperview = nil;
     self.tvPhoneHostView = nil;
     self.tvGamepadMode = NO;
+    MarathonIOS_P2SetTVModeActive(false);
 
     [self.audioLongPressTimer invalidate];
     self.audioLongPressTimer = nil;

@@ -48,6 +48,7 @@
 
 #include <ios_lossless_scaler.h>
 #include <ios_virtual_controller.h>
+#include <ios_p2_server.h>
 
 #if !MARATHON_HAS_METALFX_FI_HEADERS
 @protocol MarathonMTLFXFrameInterpolatorProto <NSObject>
@@ -129,6 +130,10 @@ struct MfxCompositeParams {
     uint32_t flowH;
     float interpT;
     uint32_t hasPrev;
+    float sceneCropX;
+    float sceneCropY;
+    float sceneCropW;
+    float sceneCropH;
 };
 
 // Ultra-lightweight native Apple Silicon Metal shaders (<0.4ms Plume overhead + zero-write fused Pacer Frame A!)
@@ -184,6 +189,10 @@ struct MfxCompositeParams {
     uint flowH;
     float interpT;
     uint hasPrev;
+    float sceneCropX;
+    float sceneCropY;
+    float sceneCropW;
+    float sceneCropH;
 };
 
 struct MfxVSOut {
@@ -491,20 +500,28 @@ fragment half4 mfx_interp_composite_fs(
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
 
-    half3 cCurrRaw = currScene.sample(linSamp, vpUv).rgb;
+    float2 cropMin = float2(p.sceneCropX, p.sceneCropY);
+    float2 cropSize = float2((p.sceneCropW > 0.01f) ? p.sceneCropW : 1.0f,
+                             (p.sceneCropH > 0.01f) ? p.sceneCropH : 1.0f);
+    float2 texelSz = float2(1.0f / float(currScene.get_width()), 1.0f / float(currScene.get_height()));
+    float2 safeMin = cropMin + texelSz * 0.5f;
+    float2 safeMax = cropMin + cropSize - texelSz * 0.5f;
+    float2 sceneUv = clamp(cropMin + vpUv * cropSize, safeMin, safeMax);
+
+    half3 cCurrRaw = currScene.sample(linSamp, sceneUv).rgb;
     half3 col = cCurrRaw;
 
     if (p.hasPrev != 0u) {
-        half3 cPrevRaw = prevScene.sample(linSamp, vpUv).rgb;
+        half3 cPrevRaw = prevScene.sample(linSamp, sceneUv).rgb;
         half staticDiff = dot(abs(cCurrRaw - cPrevRaw), half3(0.299h, 0.587h, 0.114h));
         if (staticDiff >= 0.014h) {
-            float2 mv4 = float2(flow4.sample(linSamp, vpUv).rg);
+            float2 mv4 = float2(flow4.sample(linSamp, sceneUv).rg);
             if (fabs(mv4.x) < 0.04f && fabs(mv4.y) < 0.04f) {
                 col = mix(cPrevRaw, cCurrRaw, half(p.interpT));
             } else if (dot(mv4, mv4) <= 324.0f) {
                 float2 mvUV = mv4 / float2(float(p.flowW), float(p.flowH));
-                float2 uvPrev = clamp(vpUv + mvUV * (1.0f - p.interpT), float2(0.0f), float2(1.0f));
-                float2 uvCurr = clamp(vpUv - mvUV * p.interpT,          float2(0.0f), float2(1.0f));
+                float2 uvPrev = clamp(sceneUv + mvUV * (1.0f - p.interpT), safeMin, safeMax);
+                float2 uvCurr = clamp(sceneUv - mvUV * p.interpT,          safeMin, safeMax);
 
                 half3 wPrev = prevScene.sample(linSamp, uvPrev).rgb;
                 half3 wCurr = currScene.sample(linSamp, uvCurr).rgb;
@@ -548,15 +565,22 @@ fragment half4 mfx_composite_fs(
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
 
-    half3 col = sceneTex.sample(linSamp, vpUv).rgb;
+    float2 cropMin = float2(p.sceneCropX, p.sceneCropY);
+    float2 cropSize = float2((p.sceneCropW > 0.01f) ? p.sceneCropW : 1.0f,
+                             (p.sceneCropH > 0.01f) ? p.sceneCropH : 1.0f);
+    float2 texel = float2(1.0f / float(sceneTex.get_width()), 1.0f / float(sceneTex.get_height()));
+    float2 safeMin = cropMin + texel * 0.5f;
+    float2 safeMax = cropMin + cropSize - texel * 0.5f;
+    float2 sceneUv = clamp(cropMin + vpUv * cropSize, safeMin, safeMax);
 
-    // Optional lightweight 5-tap Contrast-Adaptive Sharpening (zero ringing, zero downscale blur!)
+    half3 col = sceneTex.sample(linSamp, sceneUv).rgb;
+
+    // Optional lightweight 5-tap Contrast-Adaptive Sharpening (zero ringing, zero downscale blur, seam-clamped!)
     if (p.sharpenStrength > 0.01f) {
-        float2 texel = float2(1.0f / float(sceneTex.get_width()), 1.0f / float(sceneTex.get_height()));
-        half3 n = sceneTex.sample(linSamp, vpUv + float2(0.0f, -texel.y)).rgb;
-        half3 s = sceneTex.sample(linSamp, vpUv + float2(0.0f,  texel.y)).rgb;
-        half3 w = sceneTex.sample(linSamp, vpUv + float2(-texel.x, 0.0f)).rgb;
-        half3 e = sceneTex.sample(linSamp, vpUv + float2( texel.x, 0.0f)).rgb;
+        half3 n = sceneTex.sample(linSamp, clamp(sceneUv + float2(0.0f, -texel.y), safeMin, safeMax)).rgb;
+        half3 s = sceneTex.sample(linSamp, clamp(sceneUv + float2(0.0f,  texel.y), safeMin, safeMax)).rgb;
+        half3 w = sceneTex.sample(linSamp, clamp(sceneUv + float2(-texel.x, 0.0f), safeMin, safeMax)).rgb;
+        half3 e = sceneTex.sample(linSamp, clamp(sceneUv + float2( texel.x, 0.0f), safeMin, safeMax)).rgb;
         half3 mn = min(col, min(min(n, s), min(w, e)));
         half3 mx = max(col, max(max(n, s), max(w, e)));
         half3 avg = (n + s + w + e) * 0.25h;
@@ -2019,16 +2043,17 @@ bool MarathonIOS_GetUnrestrictedThermalEnabled(void) {
 bool MarathonIOS_IsMetalFXActive(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
     return g_upscaleMode.load(std::memory_order_acquire) != MARATHON_IOS_MFX_OFF ||
-           g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF;
+           g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF ||
+           MarathonIOS_P2IsDedicatedSplitActive();
 }
 
 bool MarathonIOS_NeedsSeparateUiOverlay(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
-    // Separate premultiplied UI render pass is ONLY needed when Temporal upscaling or 2x FrameGen is active
-    // (to prevent motion-vector warping/ghosting on HUD/text). In Spatial/Native + FG=Off (all 60Hz devices),
-    // drawing ImGui directly onto g_backBuffer saves 1 full-res render pass + ~24 MB/frame DRAM bandwidth!
+    // Separate premultiplied UI render pass is ONLY needed when Temporal upscaling, 2x FrameGen,
+    // or Dedicated 2P Split-Screen is active (keeps ImGui/FPS badge 100% uncropped on Host and off Client!).
     return g_upscaleMode.load(std::memory_order_acquire) == MARATHON_IOS_MFX_TEMPORAL ||
-           g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF;
+           g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF ||
+           MarathonIOS_P2IsDedicatedSplitActive();
 }
 
 bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled) {
@@ -2527,6 +2552,10 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         cp.sharpenStrength = 0.0f;
         cp.applyGamma = 1u;
         cp.hasUi = (uiTex != nil) ? 1u : 0u;
+        cp.sceneCropX = in->sceneCropX;
+        cp.sceneCropY = in->sceneCropY;
+        cp.sceneCropW = (in->sceneCropW > 0.01f) ? in->sceneCropW : 1.0f;
+        cp.sceneCropH = (in->sceneCropH > 0.01f) ? in->sceneCropH : 1.0f;
         if (drawableTex) {
             EncodeCompositeToDrawable(cmdBuf, drawableTex, compPSO, sceneTex, uiTex, cp);
             g_activeBackendCode.store(0, std::memory_order_relaxed);
@@ -2669,6 +2698,10 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     cp.flowH = l4H;
     cp.interpT = 0.5f;
     cp.hasPrev = shouldReset ? 0u : 1u;
+    cp.sceneCropX = in->sceneCropX;
+    cp.sceneCropY = in->sceneCropY;
+    cp.sceneCropW = (in->sceneCropW > 0.01f) ? in->sceneCropW : 1.0f;
+    cp.sceneCropH = (in->sceneCropH > 0.01f) ? in->sceneCropH : 1.0f;
 
     auto registerSignalAndEnqueue = [&](id<MTLTexture> frameA, id<MTLTexture> frameB, bool hasB, bool useFusedA, id<MTLTexture> pacerUi) {
         if (sharedEvent && signalVal > 0) {

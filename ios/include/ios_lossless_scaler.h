@@ -69,6 +69,10 @@ typedef struct MarathonIOSMetalFXFrameInput {
     float jitterOffsetY;            // Exact sub-pixel Halton Y offset applied to projection (0 if unjittered)
     float currViewProj[16];         // Optional current frame column-major View-Projection matrix
     float prevViewProj[16];         // Optional previous frame column-major View-Projection matrix
+    float sceneCropX;               // Optional normalized scene UV crop origin X (0.0 for full frame)
+    float sceneCropY;               // Optional normalized scene UV crop origin Y (0.0 for full frame / P1 top half)
+    float sceneCropW;               // Optional normalized scene UV crop width (<=0 or 1.0 for full frame)
+    float sceneCropH;               // Optional normalized scene UV crop height (<=0 or 1.0 for full frame; 0.5 for P1 top half)
 } MarathonIOSMetalFXFrameInput;
 
 // Runtime configuration setters & getters

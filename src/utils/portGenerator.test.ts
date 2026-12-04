@@ -363,7 +363,7 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(patcher, /Config::FPS = 60;\\n"\n\s+"    MarathonIOS_SetTargetFPS\(60\);/);
   assert.match(patcher, /"Ultra \(120 FPS HD\)"/);
   assert.doesNotMatch(patcher, /setVal\(Config::FPS, 120\)/);
-  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, true\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, !MarathonIOS_P2IsConnected\(\), cmnReason\);/);
   assert.match(patcher, /if \(Config::PerformanceMode == EPerformanceMode::Advanced\)/);
   assert.match(patcher, /if \(g_optionCount > 0 && g_optionIndex >= g_optionCount\)/);
 
@@ -548,7 +548,7 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(ThermalScaling\)/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(MetalFXUpscaling\)/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(OutputResolutionScale\)/);
-  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, true\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, !MarathonIOS_P2IsConnected\(\), cmnReason\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::ThermalScaling, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::MetalFXUpscaling, true\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::FrameGeneration, iosCan120Hz, &Localise\("Options_Desc_NotAvailableHardware"\)\);/);
@@ -1115,4 +1115,74 @@ test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR p
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller-Only lockout & Mandatory 60 FPS Eco lock', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const p2Header = files.find((f) => f.path === 'ios/include/ios_p2_server.h')!.content;
+  const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. System Settings (Dedicated 2P Screen + Video Quality) & 6-language localizations
+  assert.match(patcher, /enum class EMultiplayerVideoQuality : uint32_t/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("System", bool, MultiplayerSplitScreen, false, false\);/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("System", EMultiplayerVideoQuality, MultiplayerVideoQuality, EMultiplayerVideoQuality::Balanced, false\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::MultiplayerSplitScreen, !MarathonIOS_IsTVModeActive\(\), cmnReason\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::MultiplayerVideoQuality, !MarathonIOS_IsTVModeActive\(\), cmnReason\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(MultiplayerSplitScreen\)/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(MultiplayerVideoQuality\)/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALE\(EMultiplayerVideoQuality\)/);
+  assert.match(patcher, /Schermo Dedicato 2P/);
+  assert.match(patcher, /Qualità Video 2P/);
+
+  // 2. Mandatory 60 FPS Eco enforcement when 2P paired + clean restore on disconnect
+  assert.match(patcher, /extern "C" bool MarathonIOS_EnforceMultiplayerEco\(bool active\)/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, !MarathonIOS_P2IsConnected\(\), cmnReason\);/);
+  assert.match(patcher, /if \(MarathonIOS_EnforceMultiplayerEco\(p2Connected\)\)/);
+  assert.match(patcher, /Config::PerformanceMode\.InaccessibleValues\.insert\(EPerformanceMode::Normal\);/);
+  assert.match(patcher, /Config::PerformanceMode\.InaccessibleValues\.insert\(EPerformanceMode::Advanced\);/);
+  assert.match(vcMm, /Eco 60 FPS attivo/);
+
+  // 3. Strict Smartphone-Only / TV Mode Lockout (TV Mode => Controller-Only with large buttons, zero video stream)
+  assert.match(p2Header, /void MarathonIOS_P2SetTVModeActive\(bool tvMode\);/);
+  assert.match(p2Header, /bool MarathonIOS_P2IsTVModeLocked\(void\);/);
+  assert.match(p2Mm, /HTTP\/1\.1 204 No Content/);
+  assert.match(p2Mm, /body\.tv-locked/);
+  assert.match(p2Mm, /TV • Solo Controller/);
+  assert.match(vcMm, /MarathonIOS_P2SetTVModeActive\(true\);/);
+  assert.match(vcMm, /MarathonIOS_P2SetTVModeActive\(false\);/);
+  assert.match(vcMm, /MarathonIOS_P2SetTVModeActive\(self\.tvGamepadMode \? true : false\);/);
+
+  // 4. Hotspot low-latency streaming (TCP_NODELAY + interactive video QoS + 3 quality tiers)
+  assert.match(p2Mm, /nw_tcp_options_set_no_delay\(tcpOptions, true\)/);
+  assert.match(p2Mm, /nw_parameters_set_service_class\(params, nw_service_class_interactive_video\)/);
+  assert.match(p2Mm, /\{ 480u, 270u, 0\.42f, 0\.025 \}/);
+  assert.match(p2Mm, /\{ 640u, 360u, 0\.56f, 0\.030 \}/);
+  assert.match(p2Mm, /\{ 854u, 480u, 0\.72f, 0\.032 \}/);
+  assert.match(p2Mm, /const qualityLabels = \['Fluida', 'Bilanciata', 'Alta'\];/);
+
+  // 5. Dual-fullscreen GPU split-screen detector, seam-clamped P1/P2 crops, and Anamorphic 1:1 3D camera aspect ratio
+  assert.match(lsHeader, /float sceneCropX;/);
+  assert.match(lsHeader, /float sceneCropH;/);
+  assert.match(lsMm, /MarathonIOS_P2IsDedicatedSplitActive\(\)/);
+  assert.match(lsMm, /float2 safeMin = cropMin \+ texelSz \* 0\.5f;/);
+  assert.match(p2Mm, /2P • Schermo Dedicato/);
+  assert.match(patcher, /MARATHON_IOS_P2_SPLIT_DETECT/);
+  assert.match(patcher, /if \(App::s_isLoading \|\| App::s_isPaused \|\| OptionsMenu::s_isVisible\)/);
+  assert.match(patcher, /MarathonIOS_P2SetDetectedSplitLayout\(effectiveSplit\);/);
+  assert.match(patcher, /mfxIn\.sceneCropH = 0\.5f;/);
+  assert.match(patcher, /pCamImp->SetAspectRatio\(vpW, vpH\);/);
+  assert.match(patcher, /pCamImp->SetAspectRatio\(vpW, vpH \* 0\.5f\);/);
+
+  // 6. Full byte-for-byte parity across ALL 23 generated repository files vs disk
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 

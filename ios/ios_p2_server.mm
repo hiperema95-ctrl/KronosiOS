@@ -59,9 +59,24 @@
 
 namespace {
 
-static constexpr uint32_t kStreamWidth  = 640u;
-static constexpr uint32_t kStreamHeight = 360u;
-static constexpr double   kStreamMinIntervalSec = 0.041; // ~24 FPS smooth low-latency LAN stream
+struct P2StreamQualitySpec {
+    uint32_t width;
+    uint32_t height;
+    float jpegQuality;
+    double minIntervalSec;
+};
+
+static inline P2StreamQualitySpec GetStreamQualitySpec(int quality) {
+    switch (quality) {
+        case MARATHON_P2_QUALITY_SMOOTH:
+            return { 480u, 270u, 0.42f, 0.025 }; // ~40 FPS cap, ~9-13 KB/frame (Hotspot optimal)
+        case MARATHON_P2_QUALITY_HIGH:
+            return { 854u, 480u, 0.72f, 0.032 }; // ~31 FPS cap, crisp HD (Wi-Fi)
+        case MARATHON_P2_QUALITY_BALANCED:
+        default:
+            return { 640u, 360u, 0.56f, 0.030 }; // ~33 FPS cap, balanced clarity & FPS
+    }
+}
 
 static const char * const kP2StreamMSL = R"MSL(
 #include <metal_stdlib>
@@ -74,6 +89,10 @@ struct P2StreamOut {
 
 struct P2StreamUniforms {
     float gamma;
+    float cropX;
+    float cropY;
+    float cropW;
+    float cropH;
     uint hasUi;
     uint _pad0;
     uint _pad1;
@@ -93,12 +112,20 @@ fragment float4 p2_stream_fs(P2StreamOut in [[stage_in]],
                              texture2d<float> uiTex [[texture(1)]],
                              constant P2StreamUniforms &u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float4 c = sceneTex.sample(s, in.uv);
-    float invGamma = (u.gamma > 0.05 && u.gamma < 6.0) ? (1.0 / u.gamma) : 1.0;
-    float3 rgb = pow(max(c.rgb, float3(0.0)), float3(invGamma));
+    float2 cropMin = float2(u.cropX, u.cropY);
+    float2 cropSize = float2((u.cropW > 0.01f) ? u.cropW : 1.0f,
+                             (u.cropH > 0.01f) ? u.cropH : 1.0f);
+    float2 texel = float2(1.0f / float(sceneTex.get_width()), 1.0f / float(sceneTex.get_height()));
+    float2 safeMin = cropMin + texel * 0.5f;
+    float2 safeMax = cropMin + cropSize - texel * 0.5f;
+    float2 sampleUv = clamp(cropMin + in.uv * cropSize, safeMin, safeMax);
+
+    float4 c = sceneTex.sample(s, sampleUv);
+    float g = (u.gamma > 0.05 && u.gamma < 6.0) ? u.gamma : 1.0;
+    float3 rgb = pow(max(c.rgb, float3(0.0)), float3(g));
     if (u.hasUi != 0u) {
         float4 ui = uiTex.sample(s, in.uv);
-        rgb = mix(rgb, ui.rgb, clamp(ui.a, 0.0, 1.0));
+        rgb = ui.rgb + rgb * (1.0 - clamp(ui.a, 0.0, 1.0));
     }
     return float4(clamp(rgb, 0.0, 1.0), 1.0);
 }
@@ -213,6 +240,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     display: block;
     background: #000;
   }
+  body.dedicated-2p #liveVideo {
+    object-fit: fill;
+  }
 
   #pad {
     position: fixed;
@@ -279,8 +309,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     background: #2ee07e;
     box-shadow: 0 0 8px #2ee07e;
   }
-  #opBtn { display: none; }
-  body.mode-video #opBtn { display: inline-flex; }
+  #opBtn, #qualBtn { display: none; }
+  body.mode-video #opBtn, body.mode-video #qualBtn { display: inline-flex; }
+  body.tv-locked #videoBtn, body.tv-locked #qualBtn, body.tv-locked #opBtn { display: none !important; }
 
   /* Shoulders & Triggers */
   .sh {
@@ -489,6 +520,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   <div id="hud">
     <div id="statusPill" class="pill"><span class="dot"></span><span id="statusTxt">Connessione...</span></div>
     <button id="videoBtn" class="pill active" type="button">Video Live: ON</button>
+    <button id="qualBtn" class="pill" type="button">Qualità: Bilanciata</button>
     <button id="opBtn" class="pill" type="button">Opacità 62%</button>
     <button id="fsBtn" class="pill" type="button">⛶</button>
   </div>
@@ -538,6 +570,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   const statusPill = document.getElementById('statusPill');
   const statusTxt = document.getElementById('statusTxt');
   const videoBtn = document.getElementById('videoBtn');
+  const qualBtn = document.getElementById('qualBtn');
   const opBtn = document.getElementById('opBtn');
   const fsBtn = document.getElementById('fsBtn');
   const liveVideo = document.getElementById('liveVideo');
@@ -559,6 +592,10 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   // State
   let ws = null;
   let wsConnected = false;
+  let hostTvLocked = false;
+  let dedicated2P = false;
+  let qualityIdx = 1;
+  const qualityLabels = ['Fluida', 'Bilanciata', 'Alta'];
   let videoWanted = true;
   let videoLiveReady = false;
   let opLevels = [
@@ -575,15 +612,23 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   let rumbleTimer = null;
 
   function applyLayoutMode() {
-    const showVideo = videoWanted && videoLiveReady;
+    const showVideo = !hostTvLocked && videoWanted && videoLiveReady;
+    document.body.classList.toggle('tv-locked', hostTvLocked);
+    document.body.classList.toggle('dedicated-2p', !hostTvLocked && dedicated2P);
     document.body.classList.toggle('mode-video', showVideo);
     document.body.classList.toggle('mode-large', !showVideo);
-    videoBtn.classList.toggle('active', videoWanted);
+    videoBtn.classList.toggle('active', !hostTvLocked && videoWanted);
     videoBtn.textContent = videoWanted ? (videoLiveReady ? 'Video Live: ON' : 'Video: Attesa...') : 'Solo Controller';
+    qualBtn.textContent = 'Qualità: ' + (qualityLabels[qualityIdx] || 'Bilanciata');
+    if (wsConnected) {
+      if (hostTvLocked) statusTxt.textContent = 'TV • Solo Controller';
+      else if (dedicated2P) statusTxt.textContent = '2P • Schermo Dedicato';
+      else statusTxt.textContent = '2P Connesso';
+    }
   }
 
   function startVideoStream() {
-    if (!videoWanted) return;
+    if (hostTvLocked || !videoWanted) return;
     liveVideo.src = '/stream.mjpg?t=' + Date.now();
   }
 
@@ -595,27 +640,38 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   }
 
   liveVideo.addEventListener('load', () => {
-    if (!videoWanted) return;
+    if (hostTvLocked || !videoWanted) return;
     if (!videoLiveReady) {
       videoLiveReady = true;
       applyLayoutMode();
     }
   });
   liveVideo.addEventListener('error', () => {
-    if (!videoWanted) return;
+    if (hostTvLocked || !videoWanted) return;
     videoLiveReady = false;
     applyLayoutMode();
-    setTimeout(() => { if (videoWanted && wsConnected) startVideoStream(); }, 1200);
+    setTimeout(() => { if (!hostTvLocked && videoWanted && wsConnected) startVideoStream(); }, 1200);
   });
 
   videoBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (hostTvLocked) return;
     videoWanted = !videoWanted;
     if (videoWanted) {
       applyLayoutMode();
       startVideoStream();
     } else {
       stopVideoStream();
+    }
+  });
+
+  qualBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (hostTvLocked) return;
+    qualityIdx = (qualityIdx + 1) % 3;
+    applyLayoutMode();
+    if (ws && ws.readyState === 1) {
+      try { ws.send('Q,' + qualityIdx); } catch (_) {}
     }
   });
 
@@ -854,9 +910,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     ws.onopen = () => {
       wsConnected = true;
       statusPill.classList.add('ok');
-      statusTxt.textContent = '2P Connesso';
+      applyLayoutMode();
       sendState(true);
-      if (videoWanted) startVideoStream();
+      if (!hostTvLocked && videoWanted) startVideoStream();
     };
     ws.onmessage = (ev) => {
       const t = String(ev.data || '');
@@ -872,6 +928,19 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
         const idx = Number(t.slice(2));
         const names = ['sonic', 'shadow', 'silver'];
         document.body.setAttribute('data-theme', names[idx] || 'sonic');
+      } else if (t.startsWith('M,')) {
+        const parts = t.split(',');
+        const prevTv = hostTvLocked;
+        hostTvLocked = Number(parts[1] || 0) !== 0;
+        dedicated2P = Number(parts[2] || 0) !== 0;
+        const q = Number(parts[3]);
+        if (!Number.isNaN(q) && q >= 0 && q <= 2) qualityIdx = q;
+        if (hostTvLocked) {
+          stopVideoStream();
+        } else if (prevTv && videoWanted && wsConnected) {
+          startVideoStream();
+        }
+        applyLayoutMode();
       }
     };
     ws.onclose = () => {
@@ -900,6 +969,10 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
 MarathonTouchGamepadState g_p2Slots[4]{};
 std::atomic<uint32_t> g_p2ActiveSlot{0};
 std::atomic<int> g_p2Theme{MARATHON_THEME_SONIC};
+std::atomic<bool> g_p2DedicatedEnabled{false};
+std::atomic<int> g_p2VideoQuality{MARATHON_P2_QUALITY_BALANCED};
+std::atomic<bool> g_p2TvModeActive{false};
+std::atomic<int> g_p2DetectedSplitLayout{MARATHON_P2_SPLIT_NONE};
 
 std::mutex g_p2NetMutex;
 std::string g_p2Url = "http://172.20.10.1:8765";
@@ -928,6 +1001,8 @@ static std::mutex g_captureInitMutex;
 static id<MTLDevice> g_captureDevice = nil;
 static id<MTLRenderPipelineState> g_capturePSO = nil;
 static id<MTLTexture> g_captureTex[2] = { nil, nil };
+static uint32_t g_captureTexW = 0u;
+static uint32_t g_captureTexH = 0u;
 static std::atomic<bool> g_captureSlotBusy[2] = { false, false };
 static std::atomic<uint32_t> g_captureNextSlot{0};
 static std::atomic<double> g_lastCaptureTimeSec{0.0};
@@ -935,6 +1010,10 @@ static std::vector<uint8_t> g_jpegScratchRgb;
 
 struct P2StreamUniforms {
     float gamma;
+    float cropX;
+    float cropY;
+    float cropW;
+    float cropH;
     uint32_t hasUi;
     uint32_t pad0;
     uint32_t pad1;
@@ -1048,7 +1127,16 @@ static void ResetP2Snapshot() {
     PublishP2Snapshot(empty);
 }
 
+static void PushModeStateToClientAsync();
+
 static void ParseP2StateMessage(const std::string& msg) {
+    if (msg.size() >= 3 && msg[0] == 'Q' && msg[1] == ',') {
+        int q = std::atoi(msg.c_str() + 2);
+        q = std::clamp(q, static_cast<int>(MARATHON_P2_QUALITY_SMOOTH), static_cast<int>(MARATHON_P2_QUALITY_HIGH));
+        g_p2VideoQuality.store(q, std::memory_order_release);
+        PushModeStateToClientAsync();
+        return;
+    }
     if (msg.size() < 3 || msg[0] != 'S' || msg[1] != ',') return;
     int buttons = 0, lt = 0, rt = 0, lx = 0, ly = 0, rx = 0, ry = 0;
     int parsed = std::sscanf(msg.c_str(), "S,%d,%d,%d,%d,%d,%d,%d",
@@ -1143,6 +1231,36 @@ static void SendWsFrameOnQueue(KronosP2Conn *wrapper, uint8_t opcode, const void
         frame.insert(frame.end(), bytes, bytes + len);
     }
     SendRawOnQueue(wrapper, frame.data(), frame.size(), NO);
+}
+
+static void SendModeStateToConnOnQueue(KronosP2Conn *wrapper) {
+    if (!wrapper || wrapper.closed || !wrapper.conn) return;
+    const int tv = g_p2TvModeActive.load(std::memory_order_acquire) ? 1 : 0;
+    const int dedicated = (!tv && MarathonIOS_P2IsDedicatedSplitActive()) ? 1 : 0;
+    const int qual = g_p2VideoQuality.load(std::memory_order_acquire);
+    char msg[32];
+    int len = std::snprintf(msg, sizeof(msg), "M,%d,%d,%d", tv, dedicated, qual);
+    if (len > 0) {
+        SendWsFrameOnQueue(wrapper, 0x1, msg, static_cast<size_t>(len));
+    }
+}
+
+static void PushModeStateToClientAsync() {
+    if (!g_p2Connected.load(std::memory_order_acquire)) return;
+    dispatch_async(GetP2Queue(), ^{
+        if (g_wsConn && !g_wsConn.closed) {
+            SendModeStateToConnOnQueue(g_wsConn);
+        }
+    });
+}
+
+static void CloseAllVideoStreamsOnQueue() {
+    if (g_videoConns.count == 0) return;
+    NSArray<KronosP2Conn *> *vids = [g_videoConns allObjects];
+    for (KronosP2Conn *c in vids) {
+        CloseConnOnQueue(c);
+    }
+    g_lastJpegFrame = nil;
 }
 
 static void SendMjpegFrameToConnOnQueue(KronosP2Conn *wrapper, NSData *jpegData) {
@@ -1288,19 +1406,25 @@ static void HandleHttpRequestOnQueue(KronosP2Conn *wrapper) {
         g_p2Connected.store(true, std::memory_order_release);
 
         SendRawOnQueue(wrapper, resp.data(), resp.size(), NO);
-        // Immediately sync current Sonic / Shadow / Silver character theme to Smartphone 2
+        // Immediately sync current Sonic / Shadow / Silver character theme + TV/Dedicated/Quality state to Smartphone 2
         char themeMsg[16];
         int tLen = std::snprintf(themeMsg, sizeof(themeMsg), "T,%d", g_p2Theme.load(std::memory_order_acquire));
         if (tLen > 0) {
             SendWsFrameOnQueue(wrapper, 0x1, themeMsg, static_cast<size_t>(tLen));
         }
+        SendModeStateToConnOnQueue(wrapper);
         NotifyStateChanged();
         DrainWebSocketFramesOnQueue(wrapper);
         return;
     }
 
-    // 2. Live MJPEG Video Stream (/stream.mjpg)
+    // 2. Live MJPEG Video Stream (/stream.mjpg) — strictly blocked in TV Mode (P2 = Controller-Only on TV!)
     if (path == "/stream.mjpg") {
+        if (g_p2TvModeActive.load(std::memory_order_acquire)) {
+            static const char* kTvBlocked = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            SendRawOnQueue(wrapper, kTvBlocked, std::strlen(kTvBlocked), YES);
+            return;
+        }
         // Keep max 2 concurrent video streams so host bandwidth stays silky smooth
         while (g_videoConns.count >= 2) {
             KronosP2Conn *oldest = [g_videoConns anyObject];
@@ -1448,10 +1572,14 @@ static bool StartNWListenerInternal(uint16_t preferredPort) {
 
         nw_parameters_t params = nw_parameters_create_secure_tcp(
             NW_PARAMETERS_DISABLE_PROTOCOL,
-            NW_PARAMETERS_DEFAULT_CONFIGURATION
+            ^(nw_protocol_options_t tcpOptions) {
+                // Disable Nagle's algorithm so Hotspot MJPEG frames & WS controller packets flush immediately!
+                nw_tcp_options_set_no_delay(tcpOptions, true);
+            }
         );
         if (!params) continue;
         nw_parameters_set_reuse_local_address(params, true);
+        nw_parameters_set_service_class(params, nw_service_class_interactive_video);
 
         nw_listener_t listener = nw_listener_create_with_port(portStr, params);
         if (!listener) continue;
@@ -1563,33 +1691,39 @@ static bool StartNWListenerInternal(uint16_t preferredPort) {
     return false;
 }
 
-static bool EnsureCapturePipelineForDevice(id<MTLDevice> device) {
-    if (!device) return false;
+static bool EnsureCapturePipelineForDevice(id<MTLDevice> device, uint32_t targetW, uint32_t targetH) {
+    if (!device || targetW == 0u || targetH == 0u) return false;
     std::lock_guard<std::mutex> lock(g_captureInitMutex);
-    if (g_captureDevice == device && g_capturePSO && g_captureTex[0] && g_captureTex[1]) {
+    if (g_captureDevice == device && g_capturePSO && g_captureTex[0] && g_captureTex[1] &&
+        g_captureTexW == targetW && g_captureTexH == targetH) {
         return true;
     }
 
-    NSError *err = nil;
-    NSString *src = [NSString stringWithUTF8String:kP2StreamMSL];
-    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-    if (!lib) return false;
+    if (g_captureDevice != device || !g_capturePSO) {
+        NSError *err = nil;
+        NSString *src = [NSString stringWithUTF8String:kP2StreamMSL];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) return false;
 
-    id<MTLFunction> vs = [lib newFunctionWithName:@"p2_stream_vs"];
-    id<MTLFunction> fs = [lib newFunctionWithName:@"p2_stream_fs"];
-    if (!vs || !fs) return false;
+        id<MTLFunction> vs = [lib newFunctionWithName:@"p2_stream_vs"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"p2_stream_fs"];
+        if (!vs || !fs) return false;
 
-    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-    desc.vertexFunction = vs;
-    desc.fragmentFunction = fs;
-    desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs;
+        desc.fragmentFunction = fs;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
 
-    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:desc error:&err];
-    if (!pso) return false;
+        id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!pso) return false;
+        g_captureDevice = device;
+        g_capturePSO = pso;
+    }
 
+    // Reallocate ping-pong capture targets cleanly when quality preset resolution changes
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:kStreamWidth
-                                                                                 height:kStreamHeight
+                                                                                  width:targetW
+                                                                                 height:targetH
                                                                               mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -1598,66 +1732,69 @@ static bool EnsureCapturePipelineForDevice(id<MTLDevice> device) {
     id<MTLTexture> t1 = [device newTextureWithDescriptor:td];
     if (!t0 || !t1) return false;
 
-    g_captureDevice = device;
-    g_capturePSO = pso;
     g_captureTex[0] = t0;
     g_captureTex[1] = t1;
-    g_captureSlotBusy[0].store(false, std::memory_order_release);
-    g_captureSlotBusy[1].store(false, std::memory_order_release);
+    g_captureTexW = targetW;
+    g_captureTexH = targetH;
     return true;
 }
 
-static void EncodeSharedTextureToJpegAndBroadcast(id<MTLTexture> tex, uint32_t slot) {
+static void EncodeSharedTextureToJpegAndBroadcast(id<MTLTexture> tex, uint32_t slot, float jpegQuality) {
     @autoreleasepool {
-        if (tex && g_videoClientCount.load(std::memory_order_acquire) > 0) {
-            const size_t rowBytes = static_cast<size_t>(kStreamWidth) * 4u;
-            const size_t totalBytes = rowBytes * static_cast<size_t>(kStreamHeight);
-            if (g_jpegScratchRgb.size() != totalBytes) {
-                g_jpegScratchRgb.resize(totalBytes);
-            }
-            [tex getBytes:g_jpegScratchRgb.data()
-              bytesPerRow:rowBytes
-               fromRegion:MTLRegionMake2D(0, 0, kStreamWidth, kStreamHeight)
-              mipmapLevel:0];
+        if (tex && !g_p2TvModeActive.load(std::memory_order_acquire) &&
+            g_videoClientCount.load(std::memory_order_acquire) > 0) {
+            const uint32_t w = static_cast<uint32_t>(tex.width);
+            const uint32_t h = static_cast<uint32_t>(tex.height);
+            const size_t rowBytes = static_cast<size_t>(w) * 4u;
+            const size_t totalBytes = rowBytes * static_cast<size_t>(h);
+            if (w > 0u && h > 0u) {
+                if (g_jpegScratchRgb.size() != totalBytes) {
+                    g_jpegScratchRgb.resize(totalBytes);
+                }
+                [tex getBytes:g_jpegScratchRgb.data()
+                  bytesPerRow:rowBytes
+                   fromRegion:MTLRegionMake2D(0, 0, w, h)
+                  mipmapLevel:0];
 
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, g_jpegScratchRgb.data(), totalBytes, nullptr);
-            CGImageRef img = (cs && provider)
-                ? CGImageCreate(kStreamWidth, kStreamHeight, 8, 32, rowBytes, cs,
-                                static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst),
-                                provider, nullptr, false, kCGRenderingIntentDefault)
-                : nullptr;
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, g_jpegScratchRgb.data(), totalBytes, nullptr);
+                CGImageRef img = (cs && provider)
+                    ? CGImageCreate(w, h, 8, 32, rowBytes, cs,
+                                    static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst),
+                                    provider, nullptr, false, kCGRenderingIntentDefault)
+                    : nullptr;
 
-            NSMutableData *jpegOut = nil;
-            if (img) {
-                jpegOut = [[NSMutableData alloc] initWithCapacity:32768];
-                CGImageDestinationRef dst = CGImageDestinationCreateWithData(
-                    (__bridge CFMutableDataRef)jpegOut,
-                    (__bridge CFStringRef)UTTypeJPEG.identifier,
-                    1,
-                    nullptr
-                );
-                if (dst) {
-                    NSDictionary *opts = @{
-                        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(0.55)
-                    };
-                    CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)opts);
-                    if (!CGImageDestinationFinalize(dst)) {
+                NSMutableData *jpegOut = nil;
+                if (img) {
+                    jpegOut = [[NSMutableData alloc] initWithCapacity:32768];
+                    CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+                        (__bridge CFMutableDataRef)jpegOut,
+                        (__bridge CFStringRef)UTTypeJPEG.identifier,
+                        1,
+                        nullptr
+                    );
+                    if (dst) {
+                        NSDictionary *opts = @{
+                            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(jpegQuality)
+                        };
+                        CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)opts);
+                        if (!CGImageDestinationFinalize(dst)) {
+                            jpegOut = nil;
+                        }
+                        CFRelease(dst);
+                    } else {
                         jpegOut = nil;
                     }
-                    CFRelease(dst);
-                } else {
-                    jpegOut = nil;
+                    CGImageRelease(img);
                 }
-                CGImageRelease(img);
-            }
-            if (provider) CFRelease(provider);
-            if (cs) CGColorSpaceRelease(cs);
+                if (provider) CFRelease(provider);
+                if (cs) CGColorSpaceRelease(cs);
 
-            if (jpegOut && jpegOut.length > 0) {
-                dispatch_async(GetP2Queue(), ^{
-                    BroadcastJpegFrameOnQueue(jpegOut);
-                });
+                if (jpegOut && jpegOut.length > 0) {
+                    dispatch_async(GetP2Queue(), ^{
+                        BroadcastJpegFrameOnQueue(jpegOut);
+                    });
+                }
             }
         }
     }
@@ -1816,11 +1953,83 @@ void MarathonIOS_P2SetCharacterTheme(int theme) {
     });
 }
 
+void MarathonIOS_P2SetDedicatedScreenEnabled(bool enabled) {
+    bool prev = g_p2DedicatedEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        PushModeStateToClientAsync();
+    }
+}
+
+bool MarathonIOS_P2GetDedicatedScreenEnabled(void) {
+    return g_p2DedicatedEnabled.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_P2SetVideoQuality(int quality) {
+    quality = std::clamp(quality, static_cast<int>(MARATHON_P2_QUALITY_SMOOTH), static_cast<int>(MARATHON_P2_QUALITY_HIGH));
+    int prev = g_p2VideoQuality.exchange(quality, std::memory_order_acq_rel);
+    if (prev != quality) {
+        PushModeStateToClientAsync();
+    }
+}
+
+int MarathonIOS_P2GetVideoQuality(void) {
+    return g_p2VideoQuality.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_P2SetTVModeActive(bool tvMode) {
+    bool prev = g_p2TvModeActive.exchange(tvMode, std::memory_order_acq_rel);
+    if (prev != tvMode) {
+        if (tvMode) {
+            dispatch_async(GetP2Queue(), ^{
+                CloseAllVideoStreamsOnQueue();
+                if (g_wsConn && !g_wsConn.closed) {
+                    SendModeStateToConnOnQueue(g_wsConn);
+                }
+            });
+        } else {
+            PushModeStateToClientAsync();
+        }
+    }
+}
+
+bool MarathonIOS_P2IsTVModeLocked(void) {
+    return g_p2TvModeActive.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_P2SetDetectedSplitLayout(int layout) {
+    if (layout < MARATHON_P2_SPLIT_NONE || layout > MARATHON_P2_SPLIT_VERTICAL) {
+        layout = MARATHON_P2_SPLIT_NONE;
+    }
+    const bool prevActive = MarathonIOS_P2IsDedicatedSplitActive();
+    g_p2DetectedSplitLayout.store(layout, std::memory_order_release);
+    const bool nowActive = MarathonIOS_P2IsDedicatedSplitActive();
+    if (prevActive != nowActive) {
+        PushModeStateToClientAsync();
+    }
+}
+
+int MarathonIOS_P2GetDetectedSplitLayout(void) {
+    return g_p2DetectedSplitLayout.load(std::memory_order_acquire);
+}
+
+int MarathonIOS_P2GetActiveSplitLayout(void) {
+    // Strictly active ONLY in Smartphone Mode (!TV), when System Setting is ON, P2 is paired, and split-screen is detected!
+    if (g_p2TvModeActive.load(std::memory_order_acquire)) return MARATHON_P2_SPLIT_NONE;
+    if (!g_p2DedicatedEnabled.load(std::memory_order_acquire)) return MARATHON_P2_SPLIT_NONE;
+    if (!g_p2Connected.load(std::memory_order_acquire)) return MARATHON_P2_SPLIT_NONE;
+    return g_p2DetectedSplitLayout.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_P2IsDedicatedSplitActive(void) {
+    return MarathonIOS_P2GetActiveSplitLayout() != MARATHON_P2_SPLIT_NONE;
+}
+
 void MarathonIOS_P2SetStateCallback(MarathonP2StateCallback cb) {
     g_stateCallback.store(cb, std::memory_order_release);
 }
 
 bool MarathonIOS_P2NeedsVideoCapture(void) {
+    if (g_p2TvModeActive.load(std::memory_order_acquire)) return false;
     return g_serverRunning.load(std::memory_order_acquire) &&
            (g_videoClientCount.load(std::memory_order_acquire) > 0);
 }
@@ -1832,9 +2041,12 @@ void MarathonIOS_P2CaptureMetalFrame(void* commandBufferMtl,
     if (!commandBufferMtl || !sceneColorTexMtl) return;
     if (!MarathonIOS_P2NeedsVideoCapture()) return;
 
+    const int qIdx = g_p2VideoQuality.load(std::memory_order_acquire);
+    const P2StreamQualitySpec qSpec = GetStreamQualitySpec(qIdx);
+
     const double nowSec = CFAbsoluteTimeGetCurrent();
     const double prevSec = g_lastCaptureTimeSec.load(std::memory_order_relaxed);
-    if ((nowSec - prevSec) < kStreamMinIntervalSec) return;
+    if ((nowSec - prevSec) < qSpec.minIntervalSec) return;
 
     uint32_t slot = g_captureNextSlot.load(std::memory_order_relaxed) & 1u;
     bool expected = false;
@@ -1854,7 +2066,7 @@ void MarathonIOS_P2CaptureMetalFrame(void* commandBufferMtl,
         id<MTLTexture> uiTex = uiOverlayTexMtl ? (__bridge id<MTLTexture>)uiOverlayTexMtl : nil;
         id<MTLDevice> dev = cmdBuf.device;
 
-        if (!dev || !EnsureCapturePipelineForDevice(dev)) {
+        if (!dev || !EnsureCapturePipelineForDevice(dev, qSpec.width, qSpec.height)) {
             g_captureSlotBusy[slot].store(false, std::memory_order_release);
             return;
         }
@@ -1882,12 +2094,35 @@ void MarathonIOS_P2CaptureMetalFrame(void* commandBufferMtl,
             return;
         }
 
+        const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
         P2StreamUniforms uniforms{};
         uniforms.gamma = (gamma > 0.05f && gamma < 6.0f) ? gamma : 1.0f;
-        uniforms.hasUi = (uiTex != nil) ? 1u : 0u;
+        if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL) {
+            // Player 2 gets Bottom Half stretched seamlessly to full screen!
+            uniforms.cropX = 0.0f;
+            uniforms.cropY = 0.5f;
+            uniforms.cropW = 1.0f;
+            uniforms.cropH = 0.5f;
+            uniforms.hasUi = 0u; // Never leak Host's FPS badge/HUD onto Player 2's dedicated screen
+        } else if (activeSplit == MARATHON_P2_SPLIT_VERTICAL) {
+            // Player 2 gets Right Half stretched seamlessly to full screen!
+            uniforms.cropX = 0.5f;
+            uniforms.cropY = 0.0f;
+            uniforms.cropW = 0.5f;
+            uniforms.cropH = 1.0f;
+            uniforms.hasUi = 0u;
+        } else {
+            uniforms.cropX = 0.0f;
+            uniforms.cropY = 0.0f;
+            uniforms.cropW = 1.0f;
+            uniforms.cropH = 1.0f;
+            uniforms.hasUi = (uiTex != nil) ? 1u : 0u;
+        }
 
+        const double vpW = static_cast<double>(dstTex.width);
+        const double vpH = static_cast<double>(dstTex.height);
         [enc setRenderPipelineState:pso];
-        [enc setViewport:(MTLViewport){ 0.0, 0.0, static_cast<double>(kStreamWidth), static_cast<double>(kStreamHeight), 0.0, 1.0 }];
+        [enc setViewport:(MTLViewport){ 0.0, 0.0, vpW, vpH, 0.0, 1.0 }];
         [enc setFragmentTexture:sceneTex atIndex:0];
         [enc setFragmentTexture:(uiTex ? uiTex : sceneTex) atIndex:1];
         [enc setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
@@ -1896,6 +2131,7 @@ void MarathonIOS_P2CaptureMetalFrame(void* commandBufferMtl,
 
         // Zero GPU wait on render thread: encode JPEG on E-cores once GPU finishes this command buffer!
         dispatch_queue_t jq = g_jpegQueue;
+        const float jpegQ = qSpec.jpegQuality;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> completedBuf) {
             (void)completedBuf;
             if (!jq) {
@@ -1903,7 +2139,7 @@ void MarathonIOS_P2CaptureMetalFrame(void* commandBufferMtl,
                 return;
             }
             dispatch_async(jq, ^{
-                EncodeSharedTextureToJpegAndBroadcast(dstTex, slot);
+                EncodeSharedTextureToJpegAndBroadcast(dstTex, slot, jpegQ);
             });
         }];
     }

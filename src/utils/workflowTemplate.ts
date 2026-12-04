@@ -1740,9 +1740,35 @@ if opt_c.exists():
             '#define MARATHON_IOS_FPS_SELECTOR 1\\n'
             '#include <ios_virtual_controller.h>\\n'
             '#include <ios_lossless_scaler.h>\\n'
+            '#include <ios_p2_server.h>\\n'
             '#endif',
             1
         )
+        old_sys_case = '''        case OptionsMenuCategory::System:
+            DrawOption(rowCount++, &Config::Language, !OptionsMenu::s_isPause, cmnReason);
+            DrawOption(rowCount++, &Config::VoiceLanguage, !OptionsMenu::s_isPause, cmnReason);
+            DrawOption(rowCount++, &Config::Subtitles, true);
+            DrawOption(rowCount++, &Config::Hints, true);
+            DrawOption(rowCount++, &Config::ControlTutorial, true);
+            DrawOption(rowCount++, &Config::Autosave, true);
+            DrawOption(rowCount++, &Config::AchievementNotifications, true);
+            break;'''
+        new_sys_case = '''        case OptionsMenuCategory::System:
+            DrawOption(rowCount++, &Config::Language, !OptionsMenu::s_isPause, cmnReason);
+            DrawOption(rowCount++, &Config::VoiceLanguage, !OptionsMenu::s_isPause, cmnReason);
+            DrawOption(rowCount++, &Config::Subtitles, true);
+            DrawOption(rowCount++, &Config::Hints, true);
+            DrawOption(rowCount++, &Config::ControlTutorial, true);
+            DrawOption(rowCount++, &Config::Autosave, true);
+            DrawOption(rowCount++, &Config::AchievementNotifications, true);
+#if defined(MARATHON_IOS_PORT)
+            DrawOption(rowCount++, &Config::MultiplayerSplitScreen, !MarathonIOS_IsTVModeActive(), cmnReason);
+            DrawOption(rowCount++, &Config::MultiplayerVideoQuality, !MarathonIOS_IsTVModeActive(), cmnReason);
+#endif
+            break;'''
+        assert old_sys_case in osrc, "Failed to locate System case DrawOption block in ui/options_menu.cpp"
+        osrc = osrc.replace(old_sys_case, new_sys_case, 1)
+
         old_vid_case = '''        case OptionsMenuCategory::Video:
         {
             DrawOption(rowCount++, &Config::WindowSize, !Config::Fullscreen,
@@ -1776,7 +1802,7 @@ if opt_c.exists():
         new_vid_case = '''        case OptionsMenuCategory::Video:
         {
 #if defined(MARATHON_IOS_PORT)
-            DrawOption(rowCount++, &Config::PerformanceMode, true);
+            DrawOption(rowCount++, &Config::PerformanceMode, !MarathonIOS_P2IsConnected(), cmnReason);
             DrawOption(rowCount++, &Config::ShowFPS, true);
             if (Config::PerformanceMode == EPerformanceMode::Advanced)
             {
@@ -1957,17 +1983,26 @@ enum class EOutputResolutionScale : uint32_t
     Scale75,
     Scale85,
     Scale100
+};
+
+enum class EMultiplayerVideoQuality : uint32_t
+{
+    Smooth,
+    Balanced,
+    High
 };'''
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
         chsrc = chsrc.replace(old_ui_enum, new_ui_enum, 1)
         cfg_h.write_text(chsrc, encoding="utf-8")
-        print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration and 5-step EOutputResolutionScale enums.")
+        print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration, EOutputResolutionScale & EMultiplayerVideoQuality enums.")
 
-# 5j. user/config_def.h: promuovi Config::ShowFPS + aggiungi PerformanceMode, ThermalScaling, MetalFXUpscaling, FrameGeneration & OutputResolutionScale
+# 5j. user/config_def.h: promuovi Config::ShowFPS + aggiungi PerformanceMode, ThermalScaling, MetalFXUpscaling, FrameGeneration, OutputResolutionScale & Multiplayer 2P
 if cfg_def_h.exists():
     dsrc = cfg_def_h.read_text(encoding="utf-8")
     old_showfps_def = 'CONFIG_DEFINE("Video", bool, ShowFPS, false, false);'
     new_showfps_def = (
+        'CONFIG_DEFINE_LOCALISED("System", bool, MultiplayerSplitScreen, false, false);\\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("System", EMultiplayerVideoQuality, MultiplayerVideoQuality, EMultiplayerVideoQuality::Balanced, false);\\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EPerformanceMode, PerformanceMode, EPerformanceMode::Normal, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ShowFPS, false, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ThermalScaling, true, false);\\n'
@@ -1980,7 +2015,7 @@ if cfg_def_h.exists():
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
         dsrc = dsrc.replace(old_showfps_def, new_showfps_def, 1)
         cfg_def_h.write_text(dsrc, encoding="utf-8")
-        print("Patched user/config_def.h: added PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
+        print("Patched user/config_def.h: added MultiplayerSplitScreen, MultiplayerVideoQuality, PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
 
 # 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
 if cfg_loc_c.exists():
@@ -2283,11 +2318,83 @@ CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)
     }
 };
 
+CONFIG_DEFINE_LOCALE(MultiplayerSplitScreen)
+{
+    { ELanguage::English,  { "2P Dedicated Screen", "Smartphone Mode only: displays Player 1 full-screen on Host and Player 2 full-screen on the paired device instead of split-screen. Disabled in TV Mode." } },
+    { ELanguage::Japanese, { "2P専用フルスクリーン", "スマホモード専用: 画面分割の代わりにホストは1P全画面、接続端末は2P全画面で表示します（TVモードでは無効）" } },
+    { ELanguage::German,   { "2P Eigener Vollbildschirm", "Nur Smartphone-Modus: Zeigt Spieler 1 im Vollbild auf dem Host und Spieler 2 im Vollbild auf dem verbundenen Gerät. Im TV-Modus deaktiviert." } },
+    { ELanguage::French,   { "Écran dédié 2J", "Mode Smartphone uniquement : affiche le Joueur 1 en plein écran sur l'hôte et le Joueur 2 en plein écran sur l'appareil jumelé. Désactivé en mode TV." } },
+    { ELanguage::Spanish,  { "Pantalla dedicada 2J", "Solo modo Smartphone: muestra al Jugador 1 a pantalla completa en el host y al Jugador 2 en el dispositivo vinculado. Desactivado en modo TV." } },
+    { ELanguage::Italian,  { "Schermo Dedicato 2P", "Solo modalità Smartphone: mostra 1P a schermo intero sull'host e 2P a schermo intero sul dispositivo abbinato invece dello split-screen. Disattivo in modalità TV." } }
+};
+
+CONFIG_DEFINE_LOCALE(MultiplayerVideoQuality)
+{
+    { ELanguage::English,  { "2P Video Quality", "Adjusts live 2P stream resolution and framerate. Smooth is recommended on Personal Hotspot; High is ideal on fast Wi-Fi." } },
+    { ELanguage::Japanese, { "2P映像品質", "2Pライブ映像の解像度とフレームレートを調整します。テザリング時は「スムーズ」、高速Wi-Fi時は「高画質」を推奨します" } },
+    { ELanguage::German,   { "2P-Videoqualität", "Passt Auflösung und Bildrate des 2P-Streams an. Flüssig empfohlen für Hotspot; Hoch für schnelles WLAN." } },
+    { ELanguage::French,   { "Qualité vidéo 2J", "Règle la résolution et la fluidité du flux 2J. Fluide recommandé sur partage de connexion ; Élevée en Wi-Fi rapide." } },
+    { ELanguage::Spanish,  { "Calidad de vídeo 2J", "Ajusta resolución y fluidez del vídeo 2J. Fluida recomendada en Hotspot; Alta para Wi-Fi rápido." } },
+    { ELanguage::Italian,  { "Qualità Video 2P", "Regola risoluzione e fluidità del video live 2P. Fluida è consigliata su Hotspot; Alta è ideale su Wi-Fi veloce." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EMultiplayerVideoQuality)
+{
+    {
+        ELanguage::English,
+        {
+            { EMultiplayerVideoQuality::Smooth,   { "Smooth (Hotspot)", "480x270 low-latency stream tuned for maximum FPS over Personal Hotspot." } },
+            { EMultiplayerVideoQuality::Balanced, { "Balanced", "640x360 balanced clarity and framerate for Wi-Fi or strong Hotspot." } },
+            { EMultiplayerVideoQuality::High,     { "High (Wi-Fi)", "854x480 crisp HD stream for fast local Wi-Fi networks." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EMultiplayerVideoQuality::Smooth,   { "スムーズ (テザリング)", "480x270低遅延ストリーム（テザリングでの高FPS向け）" } },
+            { EMultiplayerVideoQuality::Balanced, { "バランス", "640x360で画質と滑らかさを両立します" } },
+            { EMultiplayerVideoQuality::High,     { "高画質 (Wi-Fi)", "854x480の高精細ストリーム（高速Wi-Fi向け）" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EMultiplayerVideoQuality::Smooth,   { "Flüssig (Hotspot)", "480x270 Stream mit minimaler Latenz für maximale FPS über Hotspot." } },
+            { EMultiplayerVideoQuality::Balanced, { "Ausgewogen", "640x360 ausgewogene Schärfe und Bildrate für WLAN oder Hotspot." } },
+            { EMultiplayerVideoQuality::High,     { "Hoch (WLAN)", "854x480 scharfer HD-Stream für schnelle lokale WLAN-Netze." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EMultiplayerVideoQuality::Smooth,   { "Fluide (Hotspot)", "Flux 480x270 basse latence optimisé pour un maximum d'IPS en partage de connexion." } },
+            { EMultiplayerVideoQuality::Balanced, { "Équilibrée", "Flux 640x360 équilibrant netteté et fluidité." } },
+            { EMultiplayerVideoQuality::High,     { "Élevée (Wi-Fi)", "Flux HD 854x480 très net pour réseaux Wi-Fi locaux rapides." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EMultiplayerVideoQuality::Smooth,   { "Fluida (Hotspot)", "Flujo 480x270 de baja latencia optimizado para máximos FPS en Hotspot." } },
+            { EMultiplayerVideoQuality::Balanced, { "Equilibrada", "Flujo 640x360 equilibrado entre nitidez y fluidez." } },
+            { EMultiplayerVideoQuality::High,     { "Alta (Wi-Fi)", "Flujo HD 854x480 nítido para redes Wi-Fi rápidas." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EMultiplayerVideoQuality::Smooth,   { "Fluida (Hotspot)", "Stream 480x270 a bassissima latenza per massimi FPS su Hotspot personale." } },
+            { EMultiplayerVideoQuality::Balanced, { "Bilanciata", "Stream 640x360 equilibrato tra nitidezza e fluidità." } },
+            { EMultiplayerVideoQuality::High,     { "Alta (Wi-Fi)", "Stream HD 854x480 nitido per reti Wi-Fi locali veloci." } }
+        }
+    }
+};
+
 CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
-        print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & 5-step OutputResolutionScale.")
+        print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration, OutputResolutionScale & Multiplayer 2P.")
 PY_WIZ
 
 echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
@@ -2338,6 +2445,7 @@ if cfg_p.exists():
             '#include <cmath>\\n'
             '#include <ios_virtual_controller.h>\\n'
             '#include <ios_lossless_scaler.h>\\n'
+            '#include <ios_p2_server.h>\\n'
             'static float OutputScaleEnumToFloat(EOutputResolutionScale s)\\n'
             '{\\n'
             '    switch (s)\\n'
@@ -2365,6 +2473,8 @@ if cfg_p.exists():
             '    MarathonIOS_SetBaseFpsLimit(Config::FPS.Value);\\n'
             '    MarathonIOS_SetOutputResolutionScale(OutputScaleEnumToFloat(Config::OutputResolutionScale.Value));\\n'
             '    MarathonIOS_SetTargetFPS(Config::FPS.Value);\\n'
+            '    MarathonIOS_P2SetDedicatedScreenEnabled(Config::MultiplayerSplitScreen.Value);\\n'
+            '    MarathonIOS_P2SetVideoQuality(static_cast<int>(Config::MultiplayerVideoQuality.Value));\\n'
             '    MarathonIOS_NotifyFrameGenChanged();\\n'
             '}\\n'
             'static void ApplyIOSPerformanceModePreset(EPerformanceMode mode, bool applyValues)\\n'
@@ -2490,6 +2600,73 @@ if cfg_p.exists():
             '    }\\n'
             '    ApplyIOSPerformanceModePreset(EPerformanceMode::Normal, applyValues);\\n'
             '}\\n'
+            'static bool g_iosP2EcoLockActive = false;\\n'
+            'static EPerformanceMode g_iosP2SavedMode = EPerformanceMode::Normal;\\n'
+            'static EFrameGeneration g_iosP2SavedFrameGen = EFrameGeneration::Off;\\n'
+            'static EMetalFXUpscaling g_iosP2SavedUpscale = EMetalFXUpscaling::Spatial;\\n'
+            'static EOutputResolutionScale g_iosP2SavedOutScale = EOutputResolutionScale::Scale75;\\n'
+            'static float g_iosP2SavedResScale = 0.75f;\\n'
+            'static EShadowResolution g_iosP2SavedShadow = EShadowResolution::x512;\\n'
+            'static EReflectionResolution g_iosP2SavedRefl = EReflectionResolution::Quarter;\\n'
+            'static uint32_t g_iosP2SavedAniso = 4u;\\n'
+            'static bool g_iosP2SavedThermal = true;\\n'
+            'static bool g_iosP2SavedUnrestricted = false;\\n'
+            'extern "C" bool MarathonIOS_EnforceMultiplayerEco(bool active)\\n'
+            '{\\n'
+            '    if (active && !g_iosP2EcoLockActive)\\n'
+            '    {\\n'
+            '        g_iosP2EcoLockActive = true;\\n'
+            '        g_iosP2SavedMode = Config::PerformanceMode.Value;\\n'
+            '        g_iosP2SavedFrameGen = Config::FrameGeneration.Value;\\n'
+            '        g_iosP2SavedUpscale = Config::MetalFXUpscaling.Value;\\n'
+            '        g_iosP2SavedOutScale = Config::OutputResolutionScale.Value;\\n'
+            '        g_iosP2SavedResScale = Config::ResolutionScale.Value;\\n'
+            '        g_iosP2SavedShadow = Config::ShadowResolution.Value;\\n'
+            '        g_iosP2SavedRefl = Config::ReflectionResolution.Value;\\n'
+            '        g_iosP2SavedAniso = Config::AnisotropicFiltering.Value;\\n'
+            '        g_iosP2SavedThermal = Config::ThermalScaling.Value;\\n'
+            '        g_iosP2SavedUnrestricted = Config::UnrestrictedThermal.Value;\\n'
+            '        Config::PerformanceMode.Value = EPerformanceMode::Eco;\\n'
+            '        Config::UnrestrictedThermal.Value = false;\\n'
+            '        ApplyIOSPerformanceModePreset(EPerformanceMode::Eco, true);\\n'
+            '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Normal);\\n'
+            '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Boost);\\n'
+            '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Ultra);\\n'
+            '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Advanced);\\n'
+            '        Config::FrameGeneration.InaccessibleValues.insert(EFrameGeneration::On);\\n'
+            '        SyncIOSMetalFXFromConfig();\\n'
+            '        MarathonIOS_PerfLogEvent("P2", "Mandatory Eco 60 FPS ENABLED while 2P paired");\\n'
+            '        return true;\\n'
+            '    }\\n'
+            '    else if (!active && g_iosP2EcoLockActive)\\n'
+            '    {\\n'
+            '        g_iosP2EcoLockActive = false;\\n'
+            '        const EPerformanceMode restoreMode = g_iosP2SavedMode;\\n'
+            '        Config::PerformanceMode.Value = restoreMode;\\n'
+            '        Config::UnrestrictedThermal.Value = g_iosP2SavedUnrestricted;\\n'
+            '        ApplyIOSPerformanceModePreset(EPerformanceMode::Normal, false);\\n'
+            '        if (restoreMode == EPerformanceMode::Advanced)\\n'
+            '        {\\n'
+            '            Config::FPS.Value = 60;\\n'
+            '            Config::FrameGeneration.Value = g_iosP2SavedFrameGen;\\n'
+            '            Config::MetalFXUpscaling.Value = g_iosP2SavedUpscale;\\n'
+            '            Config::OutputResolutionScale.Value = g_iosP2SavedOutScale;\\n'
+            '            Config::ResolutionScale.Value = g_iosP2SavedResScale;\\n'
+            '            Config::ShadowResolution.Value = g_iosP2SavedShadow;\\n'
+            '            Config::ReflectionResolution.Value = g_iosP2SavedRefl;\\n'
+            '            Config::AnisotropicFiltering.Value = g_iosP2SavedAniso;\\n'
+            '            Config::ThermalScaling.Value = g_iosP2SavedThermal;\\n'
+            '        }\\n'
+            '        else\\n'
+            '        {\\n'
+            '            ApplyIOSPerformanceModePreset(restoreMode, true);\\n'
+            '        }\\n'
+            '        SyncIOSMetalFXFromConfig();\\n'
+            '        MarathonIOS_PerfLogEvent("P2", "Restored previous PerformanceMode after 2P disconnect");\\n'
+            '        return true;\\n'
+            '    }\\n'
+            '    return false;\\n'
+            '}\\n'
             '#endif',
             1
         )
@@ -2535,6 +2712,13 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
     { "75%",  EOutputResolutionScale::Scale75 },
     { "85%",  EOutputResolutionScale::Scale85 },
     { "100%", EOutputResolutionScale::Scale100 }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EMultiplayerVideoQuality)
+{
+    { "Smooth",   EMultiplayerVideoQuality::Smooth },
+    { "Balanced", EMultiplayerVideoQuality::Balanced },
+    { "High",     EMultiplayerVideoQuality::High }
 };'''
         assert old_enum_tpl in csrc, "Failed to locate EUIAlignmentMode enum template in user/config.cpp"
         csrc = csrc.replace(old_enum_tpl, new_enum_tpl, 1)
@@ -2572,11 +2756,33 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EOutputResolutionScale)
     Config::PerformanceMode.Callback = [](ConfigDef<EPerformanceMode>* def)
     {
         if (!def) return;
+        if (MarathonIOS_P2IsConnected())
+        {
+            def->Value = EPerformanceMode::Eco;
+            ApplyIOSPerformanceModePreset(EPerformanceMode::Eco, true);
+            Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Normal);
+            Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Boost);
+            Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Ultra);
+            Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Advanced);
+            Config::FrameGeneration.InaccessibleValues.insert(EFrameGeneration::On);
+            SyncIOSMetalFXFromConfig();
+            return;
+        }
         if (def->Value != EPerformanceMode::Advanced)
         {
             ApplyIOSPerformanceModePreset(def->Value, true);
         }
         SyncIOSMetalFXFromConfig();
+    };
+    Config::MultiplayerSplitScreen.Callback = [](ConfigDef<bool>* def)
+    {
+        if (!def) return;
+        MarathonIOS_P2SetDedicatedScreenEnabled(def->Value);
+    };
+    Config::MultiplayerVideoQuality.Callback = [](ConfigDef<EMultiplayerVideoQuality>* def)
+    {
+        if (!def) return;
+        MarathonIOS_P2SetVideoQuality(static_cast<int>(def->Value));
     };
     Config::ThermalScaling.Callback = [](ConfigDef<bool>* def)
     {
@@ -2989,6 +3195,8 @@ if app_p.exists():
             '#define MARATHON_IOS_CHARACTER_THEME 1\\n'
             '#include <string_view>\\n'
             '#include <ios_virtual_controller.h>\\n'
+            '#include <ios_p2_server.h>\\n'
+            'extern "C" bool MarathonIOS_EnforceMultiplayerEco(bool active);\\n'
             '#endif',
             1
         )
@@ -3005,6 +3213,30 @@ if app_p.exists():
 {
 #if defined(MARATHON_IOS_PORT)
     MarathonIOS_Heartbeat("App::Update");
+    {
+        // Mandatory Eco 60 FPS lock whenever Local 2P Multiplayer is paired (prevents overheating)
+        // + bidirectional sync of live P2 browser Video Quality selector back to System Settings
+        static bool s_iosP2WasConnected = false;
+        const bool p2Connected = MarathonIOS_P2IsConnected();
+        if (p2Connected != s_iosP2WasConnected)
+        {
+            s_iosP2WasConnected = p2Connected;
+            if (MarathonIOS_EnforceMultiplayerEco(p2Connected))
+            {
+                Video::s_needsResize = true;
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+        if (p2Connected)
+        {
+            const int liveQual = MarathonIOS_P2GetVideoQuality();
+            if (liveQual >= 0 && liveQual <= 2 &&
+                static_cast<int>(Config::MultiplayerVideoQuality.Value) != liveQual)
+            {
+                Config::MultiplayerVideoQuality.Value = static_cast<EMultiplayerVideoQuality>(liveQual);
+            }
+        }
+    }
 #endif
     if (HostThread::GetCurrentID() == g_mainThreadId)
     {
@@ -3076,13 +3308,56 @@ if app_p.exists():
                     MarathonIOS_SetCharacterTheme(theme);
                 }
             }
+
+            // Dedicated Fullscreen 2P (Smartphone Mode only): Anamorphic 1:1 3D camera aspect ratio!
+            // When each player's half-screen viewport is expanded to full screen on their respective phone,
+            // setting each camera's aspect to full (vpW, vpH) eliminates 2x vertical/horizontal stretching.
+            if (pGame->m_Screens.size() >= 2 && Video::s_viewportWidth > 0 && Video::s_viewportHeight > 0)
+            {
+                const int activeSplit = MarathonIOS_P2GetActiveSplitLayout();
+                const int detectedSplit = MarathonIOS_P2GetDetectedSplitLayout();
+                const float vpW = static_cast<float>(Video::s_viewportWidth);
+                const float vpH = static_cast<float>(Video::s_viewportHeight);
+                const float screenAspect = vpW / vpH;
+                for (size_t si = 0; si < 2; ++si)
+                {
+                    for (auto& spCam : pGame->m_Screens[si])
+                    {
+                        auto* pCamImp = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(spCam.get());
+                        if (!pCamImp || pCamImp->m_pVftable.get() == nullptr)
+                            continue;
+                        const float curW = pCamImp->m_AspectRatio.X.get();
+                        const float curH = pCamImp->m_AspectRatio.Y.get();
+                        if (curW <= 1.0f || curH <= 1.0f)
+                            continue;
+                        const float camRatio = curW / curH;
+                        if (activeSplit == MARATHON_P2_SPLIT_HORIZONTAL)
+                        {
+                            if (camRatio > screenAspect * 1.45f)
+                                pCamImp->SetAspectRatio(vpW, vpH);
+                        }
+                        else if (activeSplit == MARATHON_P2_SPLIT_VERTICAL)
+                        {
+                            if (camRatio < screenAspect * 0.72f)
+                                pCamImp->SetAspectRatio(vpW, vpH);
+                        }
+                        else if (activeSplit == MARATHON_P2_SPLIT_NONE)
+                        {
+                            if (detectedSplit == MARATHON_P2_SPLIT_HORIZONTAL && camRatio < screenAspect * 1.35f)
+                                pCamImp->SetAspectRatio(vpW, vpH * 0.5f);
+                            else if (detectedSplit == MARATHON_P2_SPLIT_VERTICAL && camRatio > screenAspect * 0.75f)
+                                pCamImp->SetAspectRatio(vpW * 0.5f, vpH);
+                        }
+                    }
+                }
+            }
         }
 #endif
         switch (pGameMode->GetGame()->m_State)'''
         assert old_gamemode in asrc, "Failed to locate GameMode block in app.cpp"
         asrc = asrc.replace(old_gamemode, new_gamemode, 1)
         app_p.write_text(asrc, encoding="utf-8")
-        print("Patched app.cpp: added Freeze Watchdog heartbeat + dynamic Sonic/Shadow/Silver controller theming.")
+        print("Patched app.cpp: added Freeze Watchdog, dynamic character theming, mandatory 2P Eco 60 FPS lock & Dedicated 2P anamorphic camera.")
 
 sa = pathlib.Path(sys.argv[2])
 if sa.exists():
@@ -6258,6 +6533,12 @@ static uint32_t g_iosUiOverlayWidth = 0;
 static uint32_t g_iosUiOverlayHeight = 0;
 static bool g_iosUiOverlayHasContent = false;
 static RenderTexture* g_iosFrameDepthTexture = nullptr;
+static bool g_iosFrameSawTopHalf = false;
+static bool g_iosFrameSawBottomHalf = false;
+static bool g_iosFrameSawLeftHalf = false;
+static bool g_iosFrameSawRightHalf = false;
+static int g_iosLastSplitLayout = 0;
+static int g_iosSplitGraceFrames = 0;
 #endif
 
 static void BeginCommandList()
@@ -6265,6 +6546,10 @@ static void BeginCommandList()
 #if defined(MARATHON_IOS_PORT)
     g_iosUiOverlayHasContent = false;
     g_iosFrameDepthTexture = nullptr;
+    g_iosFrameSawTopHalf = false;
+    g_iosFrameSawBottomHalf = false;
+    g_iosFrameSawLeftHalf = false;
+    g_iosFrameSawRightHalf = false;
 #endif
     g_renderTarget = g_backBuffer;
     g_depthStencil = nullptr;
@@ -6404,6 +6689,40 @@ static void BeginCommandList()
             bool iosMetalFXEncoded = false;
             bool iosHasDrawable = true;
 #if defined(MARATHON_IOS_PORT)
+            {
+                // Per-frame 2P split-screen detector with 8-frame hysteresis (instantly cleared on pause/loading/options)
+                int rawSplit = MARATHON_P2_SPLIT_NONE;
+                if (g_iosFrameSawTopHalf && g_iosFrameSawBottomHalf)
+                    rawSplit = MARATHON_P2_SPLIT_HORIZONTAL;
+                else if (g_iosFrameSawLeftHalf && g_iosFrameSawRightHalf)
+                    rawSplit = MARATHON_P2_SPLIT_VERTICAL;
+
+                int effectiveSplit = MARATHON_P2_SPLIT_NONE;
+                if (App::s_isLoading || App::s_isPaused || OptionsMenu::s_isVisible)
+                {
+                    g_iosLastSplitLayout = MARATHON_P2_SPLIT_NONE;
+                    g_iosSplitGraceFrames = 0;
+                    effectiveSplit = MARATHON_P2_SPLIT_NONE;
+                }
+                else if (rawSplit != MARATHON_P2_SPLIT_NONE)
+                {
+                    g_iosLastSplitLayout = rawSplit;
+                    g_iosSplitGraceFrames = 8;
+                    effectiveSplit = rawSplit;
+                }
+                else if (g_iosSplitGraceFrames > 0)
+                {
+                    --g_iosSplitGraceFrames;
+                    effectiveSplit = g_iosLastSplitLayout;
+                }
+                else
+                {
+                    g_iosLastSplitLayout = MARATHON_P2_SPLIT_NONE;
+                    effectiveSplit = MARATHON_P2_SPLIT_NONE;
+                }
+                MarathonIOS_P2SetDetectedSplitLayout(effectiveSplit);
+            }
+            const int activeP2Split = MarathonIOS_P2GetActiveSplitLayout();
             void* iosDrawableTex = (g_backend == Backend::METAL)
                 ? plume::getIOSMetalDrawableTexturePtr(g_swapChain.get(), g_backBufferIndex)
                 : nullptr;
@@ -6446,6 +6765,29 @@ static void BeginCommandList()
                 mfxIn.cameraJitterApplied = false;
                 mfxIn.jitterOffsetX = 0.0f;
                 mfxIn.jitterOffsetY = 0.0f;
+                if (activeP2Split == MARATHON_P2_SPLIT_HORIZONTAL)
+                {
+                    // Dedicated 2P Host: Player 1 full-screen (Top half of split-screen)
+                    mfxIn.sceneCropX = 0.0f;
+                    mfxIn.sceneCropY = 0.0f;
+                    mfxIn.sceneCropW = 1.0f;
+                    mfxIn.sceneCropH = 0.5f;
+                }
+                else if (activeP2Split == MARATHON_P2_SPLIT_VERTICAL)
+                {
+                    // Dedicated 2P Host: Player 1 full-screen (Left half of split-screen)
+                    mfxIn.sceneCropX = 0.0f;
+                    mfxIn.sceneCropY = 0.0f;
+                    mfxIn.sceneCropW = 0.5f;
+                    mfxIn.sceneCropH = 1.0f;
+                }
+                else
+                {
+                    mfxIn.sceneCropX = 0.0f;
+                    mfxIn.sceneCropY = 0.0f;
+                    mfxIn.sceneCropW = 1.0f;
+                    mfxIn.sceneCropH = 1.0f;
+                }
 
                 const auto tEnc0 = std::chrono::steady_clock::now();
                 iosMetalFXEncoded = MarathonIOS_MetalFXEncodeFrame(&mfxIn);
@@ -7685,6 +8027,31 @@ if video_cpp.exists():
                 vpW = rtW;
                 vpH = rtH;
             }
+        }
+    }
+    // MARATHON_IOS_P2_SPLIT_DETECT: Track per-frame half-screen viewports (Top+Bottom or Left+Right)
+    // on full-resolution scene render targets so Dedicated Fullscreen 2P activates ONLY in actual 2P gameplay!
+    if (g_renderTarget != nullptr && g_renderTarget->width >= 640 && g_renderTarget->height >= 360)
+    {
+        const float rtW = static_cast<float>(g_renderTarget->width);
+        const float rtH = static_cast<float>(g_renderTarget->height);
+        const bool fullW = (vpX <= 4.0f && vpW >= rtW * 0.90f);
+        const bool halfH = (vpH >= rtH * 0.40f && vpH <= rtH * 0.58f);
+        if (fullW && halfH)
+        {
+            if (vpY <= rtH * 0.08f)
+                g_iosFrameSawTopHalf = true;
+            else if (vpY >= rtH * 0.42f && vpY <= rtH * 0.58f)
+                g_iosFrameSawBottomHalf = true;
+        }
+        const bool fullH = (vpY <= 4.0f && vpH >= rtH * 0.90f);
+        const bool halfW = (vpW >= rtW * 0.40f && vpW <= rtW * 0.58f);
+        if (fullH && halfW)
+        {
+            if (vpX <= rtW * 0.08f)
+                g_iosFrameSawLeftHalf = true;
+            else if (vpX >= rtW * 0.42f && vpX <= rtW * 0.58f)
+                g_iosFrameSawRightHalf = true;
         }
     }
 #endif
