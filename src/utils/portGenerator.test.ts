@@ -1096,7 +1096,7 @@ test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR p
   assert.match(vcMm, /@"Copia Link"/);
   assert.match(vcMm, /@"Chiudi"/);
   assert.match(vcMm, /MarathonIOS_P2StartServer\(8765\)/);
-  assert.match(vcMm, /MarathonIOS_P2SetCharacterTheme\(theme\)/);
+  assert.match(patcher, /MarathonIOS_P2SetCharacterTheme\(p2Theme\)/);
 
   // 4. Patcher copies ios_p2_server.mm/.h, compiles it with ARC, hooks HID P2 (GetState/SetState/GetCapabilities), and hooks Metal frame capture
   assert.match(patcher, /ios\/ios_p2_server\.mm/);
@@ -1142,7 +1142,8 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
   // 2. Mandatory 60 FPS Eco enforcement when 2P paired + clean restore on disconnect
   assert.match(patcher, /extern "C" bool MarathonIOS_EnforceMultiplayerEco\(bool active\)/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::PerformanceMode, !MarathonIOS_P2IsConnected\(\), cmnReason\);/);
-  assert.match(patcher, /if \(MarathonIOS_EnforceMultiplayerEco\(p2Connected\)\)/);
+  assert.match(patcher, /if \(MarathonIOS_EnforceMultiplayerEco\(true\)\)/);
+  assert.match(patcher, /if \(MarathonIOS_EnforceMultiplayerEco\(false\)\)/);
   assert.match(patcher, /Config::PerformanceMode\.InaccessibleValues\.insert\(EPerformanceMode::Normal\);/);
   assert.match(patcher, /Config::PerformanceMode\.InaccessibleValues\.insert\(EPerformanceMode::Advanced\);/);
   assert.match(vcMm, /Eco 60 FPS attivo/);
@@ -1205,5 +1206,59 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('TV Mode + 2P crash fixes, P1-identical elevated P2 controller, dynamic P2 character theme, and iOS Safari anti-zoom', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. TV Mode + 2P crash prevention: software CIContext QR, async non-blocking NWListener/stop, one-shot local-net prompt, safe Eco no-op + TV resync guard
+  assert.match(vcMm, /kCIContextUseSoftwareRenderer:\s*@YES/);
+  assert.doesNotMatch(vcMm, /\[CIContext contextWithOptions:nil\]/);
+  assert.match(p2Mm, /static void TryStartPortOnQueue\(/);
+  assert.match(p2Mm, /g_startGeneration\.fetch_add\(1/);
+  assert.match(p2Mm, /static std::atomic<bool> s_localNetPrompted\{false\};/);
+  assert.doesNotMatch(p2Mm, /dispatch_semaphore_wait/);
+  assert.doesNotMatch(p2Mm, /dispatch_sync\(q,/);
+  assert.match(patcher, /const bool renderChanged = \(prevMode != Config::PerformanceMode\.Value\)/);
+  assert.match(patcher, /if \(s_iosP2DisconnectSec >= 1\.5\)/);
+  assert.match(patcher, /if \(!MarathonIOS_IsTVModeActive\(\)\)\s*MarathonIOS_RequestSwapChainResync\(\);/);
+
+  // 2. Dynamic P2 independent character theme (P2 reads Player 2 actor/info; P1 setter never clobbers P2)
+  assert.match(patcher, /const std::string_view p2Name = readPlayerCharName\(1\);/);
+  assert.match(patcher, /const int p2Theme = !p2Name\.empty\(\) \? resolveThemeFromName\(p2Name\) : theme;/);
+  assert.match(patcher, /MarathonIOS_P2SetCharacterTheme\(p2Theme\);/);
+  assert.doesNotMatch(vcMm, /MarathonIOS_P2SetCharacterTheme\(theme\);/);
+
+  // 3. P1-matched Sonic '06 Action-Gauge browser controller + lifted ergonomic layout + Clockwork Gear drawer
+  assert.match(p2Mm, /--bottom-lift:\s*max\(36px, calc\(env\(safe-area-inset-bottom\) \+ 12dvh\)\);/);
+  assert.match(p2Mm, /--bottom-lift:\s*max\(28px, calc\(env\(safe-area-inset-bottom\) \+ 9\.5dvh\)\);/);
+  assert.match(p2Mm, /id="stickRingSvg"/);
+  assert.match(p2Mm, /id="dpadSvg"/);
+  assert.match(p2Mm, /id="gearBtn"/);
+  assert.match(p2Mm, /emblem-sonic/);
+  assert.match(p2Mm, /emblem-shadow/);
+  assert.match(p2Mm, /emblem-silver/);
+  assert.match(p2Mm, /\.sh::before, \.menuBtn::before/);
+  assert.match(p2Mm, /\.face::before/);
+
+  // 4. Bulletproof iOS Safari anti-zoom lockout + visualViewport auto-recovery
+  assert.match(p2Mm, /id="vpMeta"/);
+  assert.match(p2Mm, /document\.addEventListener\('gesturestart'/);
+  assert.match(p2Mm, /document\.addEventListener\('dblclick'/);
+  assert.match(p2Mm, /function recoverSafariZoom\(\)/);
+  assert.match(p2Mm, /window\.visualViewport\.scale > 1\.01/);
+  assert.match(p2Mm, /function bindInstantTap\(/);
+
+  // 5. Full byte-for-byte parity across ALL 23 generated repository files vs disk
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 

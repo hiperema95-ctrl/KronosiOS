@@ -2638,6 +2638,11 @@ if cfg_p.exists():
             '        g_iosP2SavedAniso = Config::AnisotropicFiltering.Value;\\n'
             '        g_iosP2SavedThermal = Config::ThermalScaling.Value;\\n'
             '        g_iosP2SavedUnrestricted = Config::UnrestrictedThermal.Value;\\n'
+            '        const EPerformanceMode prevMode = Config::PerformanceMode.Value;\\n'
+            '        const EFrameGeneration prevFg = Config::FrameGeneration.Value;\\n'
+            '        const EMetalFXUpscaling prevUpscale = Config::MetalFXUpscaling.Value;\\n'
+            '        const EOutputResolutionScale prevOutScale = Config::OutputResolutionScale.Value;\\n'
+            '        const float prevResScale = Config::ResolutionScale.Value;\\n'
             '        Config::PerformanceMode.Value = EPerformanceMode::Eco;\\n'
             '        Config::UnrestrictedThermal.Value = false;\\n'
             '        ApplyIOSPerformanceModePreset(EPerformanceMode::Eco, true);\\n'
@@ -2647,12 +2652,22 @@ if cfg_p.exists():
             '        Config::PerformanceMode.InaccessibleValues.insert(EPerformanceMode::Advanced);\\n'
             '        Config::FrameGeneration.InaccessibleValues.insert(EFrameGeneration::On);\\n'
             '        SyncIOSMetalFXFromConfig();\\n'
-            '        MarathonIOS_PerfLogEvent("P2", "Mandatory Eco 60 FPS ENABLED while 2P paired");\\n'
-            '        return true;\\n'
+            '        const bool renderChanged = (prevMode != Config::PerformanceMode.Value) ||\\n'
+            '                                   (prevFg != Config::FrameGeneration.Value) ||\\n'
+            '                                   (prevUpscale != Config::MetalFXUpscaling.Value) ||\\n'
+            '                                   (prevOutScale != Config::OutputResolutionScale.Value) ||\\n'
+            '                                   (std::fabs(prevResScale - Config::ResolutionScale.Value) > 0.001f);\\n'
+            '        MarathonIOS_PerfLogEvent("P2", renderChanged ? "Mandatory Eco 60 FPS ENABLED while 2P paired" : "Mandatory Eco 60 FPS LOCKED (already in Eco)");\\n'
+            '        return renderChanged;\\n'
             '    }\\n'
             '    else if (!active && g_iosP2EcoLockActive)\\n'
             '    {\\n'
             '        g_iosP2EcoLockActive = false;\\n'
+            '        const EPerformanceMode prevMode = Config::PerformanceMode.Value;\\n'
+            '        const EFrameGeneration prevFg = Config::FrameGeneration.Value;\\n'
+            '        const EMetalFXUpscaling prevUpscale = Config::MetalFXUpscaling.Value;\\n'
+            '        const EOutputResolutionScale prevOutScale = Config::OutputResolutionScale.Value;\\n'
+            '        const float prevResScale = Config::ResolutionScale.Value;\\n'
             '        const EPerformanceMode restoreMode = g_iosP2SavedMode;\\n'
             '        Config::PerformanceMode.Value = restoreMode;\\n'
             '        Config::UnrestrictedThermal.Value = g_iosP2SavedUnrestricted;\\n'
@@ -2674,8 +2689,13 @@ if cfg_p.exists():
             '            ApplyIOSPerformanceModePreset(restoreMode, true);\\n'
             '        }\\n'
             '        SyncIOSMetalFXFromConfig();\\n'
-            '        MarathonIOS_PerfLogEvent("P2", "Restored previous PerformanceMode after 2P disconnect");\\n'
-            '        return true;\\n'
+            '        const bool renderChanged = (prevMode != Config::PerformanceMode.Value) ||\\n'
+            '                                   (prevFg != Config::FrameGeneration.Value) ||\\n'
+            '                                   (prevUpscale != Config::MetalFXUpscaling.Value) ||\\n'
+            '                                   (prevOutScale != Config::OutputResolutionScale.Value) ||\\n'
+            '                                   (std::fabs(prevResScale - Config::ResolutionScale.Value) > 0.001f);\\n'
+            '        MarathonIOS_PerfLogEvent("P2", renderChanged ? "Restored previous PerformanceMode after 2P disconnect" : "Unlocked Eco 60 FPS after 2P disconnect (already Eco)");\\n'
+            '        return renderChanged;\\n'
             '    }\\n'
             '    return false;\\n'
             '}\\n'
@@ -3301,16 +3321,37 @@ if app_p.exists():
         // Mandatory Eco 60 FPS lock whenever Local 2P Multiplayer is paired (prevents overheating)
         // + full-widescreen coframebuffer0/1 resize sync when Dedicated 2P activates/deactivates
         // + bidirectional sync of live P2 browser Video Quality selector back to System Settings
-        static bool s_iosP2WasConnected = false;
+        static bool s_iosP2EcoApplied = false;
+        static double s_iosP2DisconnectSec = 0.0;
         static bool s_iosLastCoFboFull = false;
         const bool p2Connected = MarathonIOS_P2IsConnected();
-        if (p2Connected != s_iosP2WasConnected)
+        if (p2Connected)
         {
-            s_iosP2WasConnected = p2Connected;
-            if (MarathonIOS_EnforceMultiplayerEco(p2Connected))
+            s_iosP2DisconnectSec = 0.0;
+            if (!s_iosP2EcoApplied)
             {
-                Video::s_needsResize = true;
-                MarathonIOS_RequestSwapChainResync();
+                s_iosP2EcoApplied = true;
+                if (MarathonIOS_EnforceMultiplayerEco(true))
+                {
+                    Video::s_needsResize = true;
+                    if (!MarathonIOS_IsTVModeActive())
+                        MarathonIOS_RequestSwapChainResync();
+                }
+            }
+        }
+        else if (s_iosP2EcoApplied)
+        {
+            s_iosP2DisconnectSec += std::clamp(in_deltaTime, 0.0, 0.25);
+            if (s_iosP2DisconnectSec >= 1.5)
+            {
+                s_iosP2EcoApplied = false;
+                s_iosP2DisconnectSec = 0.0;
+                if (MarathonIOS_EnforceMultiplayerEco(false))
+                {
+                    Video::s_needsResize = true;
+                    if (!MarathonIOS_IsTVModeActive())
+                        MarathonIOS_RequestSwapChainResync();
+                }
             }
         }
         const bool wantCoFboFull = !MarathonIOS_P2IsTVModeLocked() &&
@@ -3753,40 +3794,58 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
 #if defined(MARATHON_IOS_PORT)
         if (const auto pGame = pGameMode->GetGame())
         {
-            std::string_view charName;
-            if (pGame->m_spActorManager.get() != nullptr && pGame->m_PlayerData[0].ActorID != 0)
-            {
-                if (const auto pPlayer = pGame->GetPlayer(0))
+            auto resolveThemeFromName = [](std::string_view name) -> int {
+                if (name.find("shadow") != std::string_view::npos ||
+                    name.find("rouge") != std::string_view::npos ||
+                    name.find("omega") != std::string_view::npos)
                 {
-                    if (!pPlayer->m_Name.empty())
-                        charName = pPlayer->m_Name.c_str();
+                    return MARATHON_THEME_SHADOW;
                 }
-            }
-            if (charName.empty() && !pGame->m_PlayerInfo[0].StartPlayer.empty())
-            {
-                charName = pGame->m_PlayerInfo[0].StartPlayer.c_str();
-            }
-            if (!charName.empty())
-            {
-                int theme = MARATHON_THEME_SONIC;
-                if (charName.find("shadow") != std::string_view::npos ||
-                    charName.find("rouge") != std::string_view::npos ||
-                    charName.find("omega") != std::string_view::npos)
+                if (name.find("silver") != std::string_view::npos ||
+                    name.find("blaze") != std::string_view::npos ||
+                    name.find("amy") != std::string_view::npos)
                 {
-                    theme = MARATHON_THEME_SHADOW;
+                    return MARATHON_THEME_SILVER;
                 }
-                else if (charName.find("silver") != std::string_view::npos ||
-                         charName.find("blaze") != std::string_view::npos ||
-                         charName.find("amy") != std::string_view::npos)
+                return MARATHON_THEME_SONIC;
+            };
+            auto readPlayerCharName = [&](uint32_t playerIdx) -> std::string_view {
+                if (pGame->m_spActorManager.get() != nullptr && pGame->m_PlayerData[playerIdx].ActorID != 0)
                 {
-                    theme = MARATHON_THEME_SILVER;
+                    if (const auto pPlayer = pGame->GetPlayer(playerIdx))
+                    {
+                        if (!pPlayer->m_Name.empty())
+                            return pPlayer->m_Name.c_str();
+                    }
                 }
+                if (!pGame->m_PlayerInfo[playerIdx].StartPlayer.empty())
+                {
+                    return pGame->m_PlayerInfo[playerIdx].StartPlayer.c_str();
+                }
+                return {};
+            };
+
+            const std::string_view p1Name = readPlayerCharName(0);
+            int theme = MARATHON_THEME_SONIC;
+            if (!p1Name.empty())
+            {
+                theme = resolveThemeFromName(p1Name);
                 static int s_lastIOSTheme = -1;
                 if (theme != s_lastIOSTheme)
                 {
                     s_lastIOSTheme = theme;
                     MarathonIOS_SetCharacterTheme(theme);
                 }
+            }
+
+            // Player 2 gets its own active character theme (Sonic / Shadow / Silver), falling back to P1 in menus/1P
+            const std::string_view p2Name = readPlayerCharName(1);
+            const int p2Theme = !p2Name.empty() ? resolveThemeFromName(p2Name) : theme;
+            static int s_lastIOSP2Theme = -1;
+            if (p2Theme != s_lastIOSP2Theme)
+            {
+                s_lastIOSP2Theme = p2Theme;
+                MarathonIOS_P2SetCharacterTheme(p2Theme);
             }
         }
 #endif

@@ -4140,8 +4140,15 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
     CIImage *ciImage = filter.outputImage;
     if (!ciImage) return nil;
 
-    CIContext *ciCtx = [CIContext contextWithOptions:nil];
-    CGImageRef cgImg = [ciCtx createCGImage:ciImage fromRect:ciImage.extent];
+    static CIContext *s_qrSoftwareCtx = nil;
+    static dispatch_once_t qrCtxOnce;
+    dispatch_once(&qrCtxOnce, ^{
+        s_qrSoftwareCtx = [CIContext contextWithOptions:@{
+            kCIContextUseSoftwareRenderer: @YES,
+            kCIContextPriorityRequestLow: @YES
+        }];
+    });
+    CGImageRef cgImg = [s_qrSoftwareCtx createCGImage:ciImage fromRect:ciImage.extent];
     if (!cgImg) return nil;
 
     CGSize sz = CGSizeMake(sizePx, sizePx);
@@ -5516,8 +5523,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else {
         self.p2CardTitleLabel.text = it ? @"2P • WI-FI LOCALE" : @"2P • LOCAL WI-FI";
     }
+    const BOOL urlChanged = (self.p2QrImageView.image == nil) || ![self.p2CardUrlLabel.text isEqualToString:url];
     self.p2CardUrlLabel.text = url;
-    self.p2QrImageView.image = GenerateQRCodeImage(url, 320.0);
+    if (urlChanged) {
+        self.p2QrImageView.image = GenerateQRCodeImage(url, 320.0);
+    }
 }
 
 - (void)refreshP2StatusPillAnimated:(BOOL)animated {
@@ -5634,7 +5644,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.p2ServerRunning = YES;
     self.p2ConnectedPillDismissed = NO;
     MarathonIOS_P2SetTVModeActive(self.tvGamepadMode ? true : false);
-    MarathonIOS_P2SetCharacterTheme(self.activeTheme);
     [self refreshP2StatusPillAnimated:YES];
     [self refreshQuickBarLabels];
     [self setP2PairingModalOpen:YES animated:YES];
@@ -7368,7 +7377,6 @@ void MarathonIOS_SetCharacterTheme(int theme) {
     }
     int prev = g_currentTheme.exchange(theme, std::memory_order_relaxed);
     if (prev == theme) return;
-    MarathonIOS_P2SetCharacterTheme(theme);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_overlayView) {
             [g_overlayView applyTheme:theme animated:YES];
@@ -12406,82 +12414,118 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta id="vpMeta" name="viewport" content="width=device-width,initial-scale=1.0,minimum-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#050814">
 <title>KronosiOS — Controller 2P</title>
 <style>
+  /* Exact P1 Sonic '06 Action-Gauge Theme Palettes (Sonic / Shadow / Silver) */
   :root {
-    --accent: #1d8bff;
-    --accent-soft: rgba(29, 139, 255, 0.48);
-    --accent-glow: rgba(58, 174, 255, 0.85);
+    --primary: #1a7aff;
+    --primary-soft: rgba(26, 122, 255, 0.52);
+    --primary-glow: rgba(31, 134, 255, 0.78);
+    --secondary: #f5faff;
+    --secondary-ring: rgba(245, 250, 255, 0.44);
+    --fill: rgba(10, 28, 66, 0.68);
+    --fill-pressed: rgba(41, 148, 255, 0.74);
+    --knob-fill: rgba(31, 117, 250, 0.94);
+    --gear-rim: #c4a46b;
+    --gear-bg: rgba(10, 24, 56, 0.86);
     --bg-a: #0a1738;
     --bg-b: #040814;
-    --shell: rgba(11, 18, 36, 0.84);
-    --ctrl-opacity: 0.94;
-    --stick-size: 164px;
-    --knob-size: 72px;
-    --dpad-size: 124px;
-    --face-size: 68px;
-    --face-spread: 60px;
-    --sh-w: 88px;
-    --sh-h: 40px;
-    --menu-w: 76px;
-    --menu-h: 34px;
+
+    /* Large / TV Controller-Only ergonomic sizing (lifted comfortably off bottom edge) */
+    --ctrl-opacity: 0.96;
+    --stick-size: clamp(144px, 40dvh, 188px);
+    --knob-size: clamp(60px, 16.8dvh, 80px);
+    --dpad-size: clamp(98px, 27.5dvh, 128px);
+    --face-size: clamp(60px, 16.8dvh, 78px);
+    --face-spread: clamp(54px, 15.0dvh, 70px);
+    --sh-w: clamp(78px, 12.2vw, 102px);
+    --sh-h: clamp(36px, 9.8dvh, 44px);
+    --menu-w: clamp(70px, 10.2vw, 86px);
+    --menu-h: clamp(32px, 8.8dvh, 38px);
+    --gear-size: clamp(42px, 11.2dvh, 50px);
+    --bottom-lift: max(36px, calc(env(safe-area-inset-bottom) + 12dvh));
+    --side-pad-l: max(34px, calc(env(safe-area-inset-left) + 16px));
+    --side-pad-r: max(32px, calc(env(safe-area-inset-right) + 16px));
   }
   body[data-theme="shadow"] {
-    --accent: #ef233c;
-    --accent-soft: rgba(239, 35, 60, 0.50);
-    --accent-glow: rgba(255, 68, 92, 0.88);
-    --bg-a: #280a12;
-    --bg-b: #090508;
-    --shell: rgba(24, 11, 16, 0.86);
+    --primary: #eb1c2e;
+    --primary-soft: rgba(235, 28, 46, 0.56);
+    --primary-glow: rgba(255, 42, 62, 0.84);
+    --secondary: #ffc73d;
+    --secondary-ring: rgba(255, 199, 61, 0.48);
+    --fill: rgba(13, 10, 13, 0.76);
+    --fill-pressed: rgba(219, 26, 41, 0.76);
+    --knob-fill: rgba(36, 8, 13, 0.95);
+    --gear-rim: #d9a73a;
+    --gear-bg: rgba(24, 8, 12, 0.90);
+    --bg-a: #260911;
+    --bg-b: #080407;
   }
   body[data-theme="silver"] {
-    --accent: #38e8ff;
-    --accent-soft: rgba(56, 232, 255, 0.50);
-    --accent-glow: rgba(132, 245, 255, 0.90);
+    --primary: #3ddbff;
+    --primary-soft: rgba(61, 219, 255, 0.56);
+    --primary-glow: rgba(92, 232, 255, 0.86);
+    --secondary: #f5fcff;
+    --secondary-ring: rgba(245, 252, 255, 0.52);
+    --fill: rgba(23, 56, 77, 0.60);
+    --fill-pressed: rgba(82, 230, 255, 0.70);
+    --knob-fill: rgba(235, 250, 255, 0.92);
+    --gear-rim: #b8e8f5;
+    --gear-bg: rgba(14, 38, 52, 0.88);
     --bg-a: #0a2530;
     --bg-b: #040c12;
-    --shell: rgba(11, 24, 32, 0.84);
   }
-  /* Classic handheld overlay sizing automatically enabled when Live Video is visible */
+
+  /* Handheld Live-Video overlay sizing matching P1's exact on-screen Sonic '06 proportions */
   body.mode-video {
-    --ctrl-opacity: 0.62;
-    --stick-size: 118px;
-    --knob-size: 50px;
-    --dpad-size: 92px;
-    --face-size: 50px;
-    --face-spread: 44px;
-    --sh-w: 68px;
-    --sh-h: 30px;
-    --menu-w: 62px;
-    --menu-h: 28px;
+    --ctrl-opacity: 0.78;
+    --stick-size: clamp(118px, 31.5dvh, 148px);
+    --knob-size: clamp(50px, 13.4dvh, 63px);
+    --dpad-size: clamp(82px, 22dvh, 104px);
+    --face-size: clamp(50px, 13.6dvh, 62px);
+    --face-spread: clamp(46px, 12.2dvh, 56px);
+    --sh-w: clamp(68px, 10.6vw, 84px);
+    --sh-h: clamp(32px, 8.6dvh, 38px);
+    --menu-w: clamp(64px, 9.2vw, 76px);
+    --menu-h: clamp(29px, 7.8dvh, 34px);
+    --gear-size: clamp(38px, 10.2dvh, 44px);
+    --bottom-lift: max(28px, calc(env(safe-area-inset-bottom) + 9.5dvh));
+    --side-pad-l: max(42px, calc(env(safe-area-inset-left) + 22px));
+    --side-pad-r: max(36px, calc(env(safe-area-inset-right) + 18px));
   }
-  body.mode-video[data-op="low"]  { --ctrl-opacity: 0.40; }
-  body.mode-video[data-op="high"] { --ctrl-opacity: 0.84; }
+  body.mode-video[data-op="low"]  { --ctrl-opacity: 0.48; }
+  body.mode-video[data-op="high"] { --ctrl-opacity: 0.94; }
 
   * {
     box-sizing: border-box;
     margin: 0;
     padding: 0;
+    touch-action: none;
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     -webkit-tap-highlight-color: transparent;
   }
   html, body {
+    position: fixed;
+    inset: 0;
     width: 100%;
     height: 100%;
     height: 100dvh;
     overflow: hidden;
+    overscroll-behavior: none;
     touch-action: none;
+    -webkit-text-size-adjust: 100%;
     background: radial-gradient(circle at 50% 42%, var(--bg-a) 0%, var(--bg-b) 72%, #020308 100%);
     color: #fff;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
   }
+
   /* Full-screen Live Video layer behind controls */
   #videoWrap {
     position: fixed;
@@ -12495,9 +12539,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     transition: opacity 220ms ease;
     z-index: 1;
   }
-  body.mode-video #videoWrap {
-    opacity: 1;
-  }
+  body.mode-video #videoWrap { opacity: 1; }
   #liveVideo {
     width: 100%;
     height: 100%;
@@ -12518,7 +12560,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     touch-action: none;
   }
   #pad.rumble {
-    box-shadow: inset 0 0 42px var(--accent-glow);
+    box-shadow: inset 0 0 42px var(--primary-glow);
   }
   #controlsLayer {
     position: absolute;
@@ -12527,42 +12569,108 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     transition: opacity 180ms ease;
   }
 
-  /* Compact top HUD bar */
-  #hud {
+  /* Top-center Clockwork Gear button (exact P1 placement between BACK and START) */
+  #gearBtn {
     position: fixed;
-    top: max(6px, env(safe-area-inset-top));
+    top: max(8px, env(safe-area-inset-top));
     left: 50%;
     transform: translateX(-50%);
+    width: var(--gear-size);
+    height: var(--gear-size);
+    border-radius: 50%;
+    background: transparent;
+    border: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 32;
+    cursor: pointer;
+    padding: 0;
+    filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.55));
+  }
+  #gearBtn svg {
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
+  }
+  #gearBtn .gear-teeth {
+    transform-origin: 32px 32px;
+    transition: transform 240ms ease;
+  }
+  #gearBtn.open .gear-teeth {
+    transform: rotate(45deg);
+  }
+  #gearBtn .emblem { display: none; }
+  body[data-theme="sonic"]  #gearBtn .emblem-sonic  { display: block; }
+  body[data-theme="shadow"] #gearBtn .emblem-shadow { display: block; }
+  body[data-theme="silver"] #gearBtn .emblem-silver { display: block; }
+  #gearDot {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #f59e0b;
+    border: 1.5px solid #050814;
+    box-shadow: 0 0 7px #f59e0b;
+    pointer-events: none;
+  }
+  #gearBtn.ok #gearDot {
+    background: #2ee07e;
+    box-shadow: 0 0 7px #2ee07e;
+  }
+
+  /* Compact downward Quick-HUD drawer below Gear (matches P1 Quick-HUD bar) */
+  #hud {
+    position: fixed;
+    top: calc(max(8px, env(safe-area-inset-top)) + var(--gear-size) + 8px);
+    left: 50%;
+    transform: translateX(-50%) translateY(-8px);
     display: flex;
     align-items: center;
     gap: 6px;
-    z-index: 30;
+    padding: 5px 7px;
+    border-radius: 999px;
+    background: rgba(6, 10, 22, 0.90);
+    border: 1.5px solid var(--primary-soft);
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.62), 0 0 14px var(--primary-glow);
+    z-index: 35;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 180ms ease;
+    max-width: calc(100vw - 24px);
+    flex-wrap: nowrap;
+  }
+  #hud.open {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
     pointer-events: auto;
   }
   .pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
+    gap: 5px;
+    padding: 5px 10px;
     border-radius: 999px;
-    background: rgba(8, 12, 24, 0.86);
-    border: 1.5px solid var(--accent-soft);
+    background: rgba(12, 20, 42, 0.92);
+    border: 1.5px solid var(--primary-soft);
     font-size: 11px;
     font-weight: 800;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.25px;
     color: #fff;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
     cursor: pointer;
     white-space: nowrap;
   }
   .pill.ok {
     border-color: rgba(46, 224, 126, 0.85);
-    background: rgba(10, 32, 20, 0.88);
+    background: rgba(10, 32, 20, 0.92);
   }
   .pill.active {
-    border-color: var(--accent);
-    background: rgba(16, 36, 72, 0.90);
-    box-shadow: 0 0 12px var(--accent-soft);
+    border-color: var(--primary);
+    background: var(--fill-pressed);
+    box-shadow: 0 0 10px var(--primary-glow);
   }
   .dot {
     width: 7px;
@@ -12579,125 +12687,126 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   body.mode-video #opBtn, body.mode-video #qualBtn { display: inline-flex; }
   body.tv-locked #videoBtn, body.tv-locked #qualBtn, body.tv-locked #opBtn { display: none !important; }
 
-  /* Shoulders & Triggers */
-  .sh {
+  /* Bevel-glass double-ring P1 Shoulders, Triggers & Menu pills */
+  .sh, .menuBtn {
     position: absolute;
-    width: var(--sh-w);
-    height: var(--sh-h);
     border-radius: 999px;
-    background: var(--shell);
-    border: 2px solid var(--accent-soft);
+    background: linear-gradient(180deg, rgba(255,255,255,0.14) 0%, var(--fill) 48%, rgba(4,8,20,0.82) 100%);
+    border: 2.2px solid var(--primary);
     color: #fff;
-    font-size: 13px;
     font-weight: 800;
     letter-spacing: 0.6px;
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 0 14px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.16);
+    box-shadow: 0 0 14px var(--primary-soft), inset 0 1px 0 rgba(255,255,255,0.22);
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.72);
     transition: transform 40ms ease, border-color 40ms ease, background 40ms ease;
+  }
+  .sh::before, .menuBtn::before {
+    content: "";
+    position: absolute;
+    inset: 3.5px;
+    border-radius: 999px;
+    border: 1.25px solid var(--secondary-ring);
+    pointer-events: none;
+  }
+  .sh {
+    width: var(--sh-w);
+    height: var(--sh-h);
+    font-size: 13px;
+  }
+  .menuBtn {
+    width: var(--menu-w);
+    height: var(--menu-h);
+    font-size: 11px;
+    letter-spacing: 0.75px;
+    top: calc(max(8px, env(safe-area-inset-top)) + (var(--gear-size) - var(--menu-h)) * 0.5);
   }
   .sh.pressed, .menuBtn.pressed, .face.pressed {
     transform: scale(0.93);
-    border-color: #fff;
-    background: var(--accent);
-    box-shadow: 0 0 18px var(--accent-glow);
+    border-color: var(--secondary);
+    background: var(--fill-pressed);
+    box-shadow: 0 0 20px var(--primary-glow);
   }
-  #btnLB { top: max(10px, env(safe-area-inset-top)); left: max(14px, env(safe-area-inset-left)); }
-  #btnLT { top: max(10px, env(safe-area-inset-top)); left: calc(max(14px, env(safe-area-inset-left)) + var(--sh-w) + 10px); }
-  #btnRB { top: max(10px, env(safe-area-inset-top)); right: max(14px, env(safe-area-inset-right)); }
-  #btnRT { top: max(10px, env(safe-area-inset-top)); right: calc(max(14px, env(safe-area-inset-right)) + var(--sh-w) + 10px); }
+  #btnLB { top: max(10px, env(safe-area-inset-top)); left: var(--side-pad-l); }
+  #btnLT { top: max(10px, env(safe-area-inset-top)); left: calc(var(--side-pad-l) + var(--sh-w) + 10px); }
+  #btnRB { top: max(10px, env(safe-area-inset-top)); right: var(--side-pad-r); }
+  #btnRT { top: max(10px, env(safe-area-inset-top)); right: calc(var(--side-pad-r) + var(--sh-w) + 10px); }
 
-  /* BACK & START below HUD */
-  .menuBtn {
-    position: absolute;
-    top: calc(max(10px, env(safe-area-inset-top)) + 34px);
-    width: var(--menu-w);
-    height: var(--menu-h);
-    border-radius: 999px;
-    background: var(--shell);
-    border: 1.8px solid var(--accent-soft);
-    color: rgba(255,255,255,0.92);
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: 0.8px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.45);
-  }
-  #btnBack  { left: calc(50% - var(--menu-w) - 10px); }
-  #btnStart { left: calc(50% + 10px); }
+  /* Exact P1 top-center symmetry: [ BACK ]  (Gear)  [ START ] */
+  #btnBack  { left: calc(50% - var(--gear-size) * 0.5 - var(--menu-w) - 10px); }
+  #btnStart { left: calc(50% + var(--gear-size) * 0.5 + 10px); }
 
-  /* Left Analog Stick */
+  /* P1 Sonic '06 Action-Gauge Left Analog Stick (lifted ergonomically off bottom) */
   #stickBase {
     position: absolute;
-    left: max(20px, env(safe-area-inset-left));
-    bottom: max(22px, env(safe-area-inset-bottom));
+    left: var(--side-pad-l);
+    bottom: var(--bottom-lift);
     width: var(--stick-size);
     height: var(--stick-size);
     border-radius: 50%;
-    background: radial-gradient(circle at 50% 50%, rgba(255,255,255,0.06) 0%, var(--shell) 72%);
-    border: 2.5px solid var(--accent-soft);
-    box-shadow: 0 0 22px rgba(0,0,0,0.5), inset 0 0 18px rgba(0,0,0,0.55);
+    background: radial-gradient(circle at 50% 45%, rgba(255,255,255,0.08) 0%, var(--fill) 70%, rgba(4,10,24,0.82) 100%);
+    box-shadow: 0 0 20px rgba(0, 0, 0, 0.45), 0 0 14px var(--primary-soft);
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  #stickBase::after {
-    content: "";
+  #stickRingSvg {
     position: absolute;
-    inset: 10px;
-    border-radius: 50%;
-    border: 1.5px dashed rgba(255,255,255,0.16);
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
   }
   #stickKnob {
+    position: relative;
     width: var(--knob-size);
     height: var(--knob-size);
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #ffffff 0%, var(--accent) 46%, rgba(8,14,28,0.96) 100%);
-    border: 2.5px solid rgba(255,255,255,0.88);
-    box-shadow: 0 0 18px var(--accent-glow);
+    background: radial-gradient(circle at 38% 32%, rgba(255,255,255,0.28) 0%, var(--knob-fill) 52%, var(--primary) 100%);
+    border: 2.5px solid var(--secondary);
+    box-shadow: 0 0 18px var(--primary-glow), inset 0 2px 5px rgba(255,255,255,0.28);
     will-change: transform;
-  }
-
-  /* D-Pad right next to Left Stick */
-  #dpad {
-    position: absolute;
-    left: calc(max(20px, env(safe-area-inset-left)) + var(--stick-size) + 18px);
-    bottom: max(22px, env(safe-area-inset-bottom));
-    width: var(--dpad-size);
-    height: var(--dpad-size);
-  }
-  .darm {
-    position: absolute;
-    background: var(--shell);
-    border: 2px solid var(--accent-soft);
-    border-radius: 8px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 13px;
-    color: rgba(255,255,255,0.72);
     pointer-events: none;
   }
-  .darm.lit {
-    background: var(--accent);
-    border-color: #fff;
-    color: #fff;
-    box-shadow: 0 0 14px var(--accent-glow);
+  #stickKnob::after {
+    content: "";
+    position: absolute;
+    inset: 6px;
+    border-radius: 50%;
+    border: 1.25px solid rgba(255,255,255,0.28);
   }
-  #dUp    { left: 33%; top: 0;     width: 34%; height: 37%; }
-  #dDown  { left: 33%; bottom: 0;  width: 34%; height: 37%; }
-  #dLeft  { left: 0;   top: 33%;   width: 37%; height: 34%; }
-  #dRight { right: 0;  top: 33%;   width: 37%; height: 34%; }
-  #dMid   { left: 33%; top: 33%;   width: 34%; height: 34%; border: none; background: var(--shell); border-radius: 4px; }
 
-  /* ABXY Diamond (Xbox 360 colors + thumb slide!) */
+  /* P1 Seamless 12-Vertex Cross D-Pad (elevated beside Left Stick) */
+  #dpad {
+    position: absolute;
+    left: calc(var(--side-pad-l) + var(--stick-size) + clamp(14px, 2.4vw, 24px));
+    bottom: var(--bottom-lift);
+    width: var(--dpad-size);
+    height: var(--dpad-size);
+    filter: drop-shadow(0 0 10px var(--primary-soft));
+  }
+  #dpadSvg {
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+  .darm-hi {
+    fill: var(--fill-pressed);
+    opacity: 0;
+    transition: opacity 45ms ease;
+  }
+  .darm-hi.lit {
+    opacity: 0.92;
+  }
+
+  /* P1 Double-Ring Bevel ABXY Diamond (Xbox 360 colored dots + thumb slide) */
   #abxy {
     position: absolute;
-    right: max(22px, env(safe-area-inset-right));
-    bottom: max(24px, env(safe-area-inset-bottom));
+    right: var(--side-pad-r);
+    bottom: var(--bottom-lift);
     width: calc(var(--face-spread) * 2 + var(--face-size));
     height: calc(var(--face-spread) * 2 + var(--face-size));
   }
@@ -12706,8 +12815,8 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     width: var(--face-size);
     height: var(--face-size);
     border-radius: 50%;
-    background: var(--shell);
-    border: 2.5px solid var(--accent-soft);
+    background: linear-gradient(180deg, rgba(255,255,255,0.14) 0%, var(--fill) 52%, rgba(4,8,20,0.82) 100%);
+    border: 2.2px solid var(--primary);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -12715,15 +12824,26 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     font-size: 20px;
     font-weight: 900;
     color: #fff;
-    box-shadow: 0 0 16px rgba(0,0,0,0.52), inset 0 1px 0 rgba(255,255,255,0.2);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
+    box-shadow: 0 0 16px var(--primary-soft), inset 0 1px 0 rgba(255,255,255,0.22);
+    pointer-events: none;
+    transition: transform 40ms ease, border-color 40ms ease, background 40ms ease;
+  }
+  .face::before {
+    content: "";
+    position: absolute;
+    inset: 4px;
+    border-radius: 50%;
+    border: 1.25px solid var(--secondary-ring);
     pointer-events: none;
   }
-  body.mode-video .face { font-size: 16px; }
+  body.mode-video .face { font-size: 17px; }
   .face .pip {
-    width: 7px;
-    height: 7px;
+    width: 6.5px;
+    height: 6.5px;
     border-radius: 50%;
-    margin-top: 2px;
+    position: absolute;
+    bottom: 6px;
   }
   #btnY { left: var(--face-spread); top: 0; }
   #btnA { left: var(--face-spread); bottom: 0; }
@@ -12739,7 +12859,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     position: absolute;
     left: 44%;
     right: 0;
-    top: 48px;
+    top: 52px;
     bottom: 0;
     z-index: 2;
   }
@@ -12750,8 +12870,8 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     margin-left: -34px;
     margin-top: -34px;
     border-radius: 50%;
-    border: 2px solid var(--accent);
-    box-shadow: 0 0 14px var(--accent-glow);
+    border: 2px solid var(--primary);
+    box-shadow: 0 0 14px var(--primary-glow);
     opacity: 0;
     pointer-events: none;
     z-index: 6;
@@ -12783,11 +12903,39 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     <img id="liveVideo" alt="" decoding="async">
   </div>
 
+  <!-- Top-center Clockwork Gear button with live Sonic/Shadow/Silver character emblem -->
+  <button id="gearBtn" type="button" aria-label="Impostazioni 2P">
+    <svg viewBox="0 0 64 64" aria-hidden="true">
+      <g class="gear-teeth" fill="var(--gear-rim)" stroke="rgba(255,255,255,0.35)" stroke-width="1">
+        <path d="M29 3h6l1.5 6.4a23 23 0 0 1 5.3 2.2l5.6-3.4 4.2 4.2-3.4 5.6a23 23 0 0 1 2.2 5.3L57 24.8v6.4l-6.6 1.5a23 23 0 0 1-2.2 5.3l3.4 5.6-4.2 4.2-5.6-3.4a23 23 0 0 1-5.3 2.2L35 53h-6l-1.5-6.4a23 23 0 0 1-5.3-2.2l-5.6 3.4-4.2-4.2 3.4-5.6a23 23 0 0 1-2.2-5.3L7 31.2v-6.4l6.6-1.5a23 23 0 0 1 2.2-5.3l-3.4-5.6 4.2-4.2 5.6 3.4a23 23 0 0 1 5.3-2.2L29 3z" transform="translate(0 4)"/>
+      </g>
+      <circle cx="32" cy="32" r="20.5" fill="var(--gear-bg)" stroke="var(--primary)" stroke-width="2.4"/>
+      <circle cx="32" cy="32" r="16.5" fill="none" stroke="var(--secondary-ring)" stroke-width="1.2"/>
+      <!-- Sonic speed quills emblem -->
+      <g class="emblem emblem-sonic" fill="none" stroke="var(--primary)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M22 25c6-5 14-5 19 0-3 1.5-6 3-10 3.5 4 1.5 7 3.5 10 6.5-6 3-13 2-19-2 3-1 5.5-2.5 7-4-2.5-1-5-2.5-7-4z" fill="rgba(26,122,255,0.34)"/>
+        <path d="M35 28l-5 4h6l-4 5" stroke="var(--secondary)" stroke-width="2"/>
+      </g>
+      <!-- Shadow Chaos star crest emblem -->
+      <g class="emblem emblem-shadow" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linejoin="round">
+        <polygon points="32,18 35.5,27.5 45.5,28.5 37.5,34.5 40,44 32,38.5 24,44 26.5,34.5 18.5,28.5 28.5,27.5" fill="rgba(235,28,46,0.35)"/>
+        <circle cx="32" cy="32" r="4.2" fill="var(--secondary)" stroke="none"/>
+      </g>
+      <!-- Silver psychokinetic wave rings emblem -->
+      <g class="emblem emblem-silver" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linecap="round">
+        <circle cx="32" cy="32" r="10.5" stroke-dasharray="10 6"/>
+        <circle cx="32" cy="32" r="5.5" stroke="var(--secondary)" fill="rgba(61,219,255,0.34)"/>
+        <path d="M24 24l16 16M40 24L24 40" stroke="rgba(245,252,255,0.5)" stroke-width="1.4"/>
+      </g>
+    </svg>
+    <span id="gearDot"></span>
+  </button>
+
   <div id="hud">
     <div id="statusPill" class="pill"><span class="dot"></span><span id="statusTxt">Connessione...</span></div>
     <button id="videoBtn" class="pill active" type="button">Video Live: ON</button>
     <button id="qualBtn" class="pill" type="button">Qualità: Bilanciata</button>
-    <button id="opBtn" class="pill" type="button">Opacità 62%</button>
+    <button id="opBtn" class="pill" type="button">Opacità 78%</button>
     <button id="fsBtn" class="pill" type="button">⛶</button>
   </div>
 
@@ -12803,14 +12951,34 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
       <div id="btnBack" class="menuBtn" data-bit="32">BACK</div>
       <div id="btnStart" class="menuBtn" data-bit="16">START</div>
 
-      <div id="stickBase"><div id="stickKnob"></div></div>
+      <div id="stickBase">
+        <svg id="stickRingSvg" viewBox="0 0 120 120" aria-hidden="true">
+          <!-- Outer primary ring matching P1 Sonic06StickView -->
+          <circle cx="60" cy="60" r="57.5" fill="none" stroke="var(--primary)" stroke-width="2.8"/>
+          <!-- Twin curved top & bottom Action-Gauge arcs -->
+          <path d="M 21.8 28.0 A 50 50 0 0 1 98.2 28.0" fill="none" stroke="var(--secondary)" stroke-opacity="0.82" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M 98.2 92.0 A 50 50 0 0 1 21.8 92.0" fill="none" stroke="var(--secondary)" stroke-opacity="0.82" stroke-width="2.6" stroke-linecap="round"/>
+          <!-- 4 cardinal tick notches (N/S/E/W) -->
+          <g stroke="var(--secondary)" stroke-opacity="0.52" stroke-width="1.6" stroke-linecap="round">
+            <line x1="60" y1="6.5" x2="60" y2="14.5"/>
+            <line x1="60" y1="105.5" x2="60" y2="113.5"/>
+            <line x1="6.5" y1="60" x2="14.5" y2="60"/>
+            <line x1="105.5" y1="60" x2="113.5" y2="60"/>
+          </g>
+        </svg>
+        <div id="stickKnob"></div>
+      </div>
 
       <div id="dpad">
-        <div id="dUp" class="darm">▲</div>
-        <div id="dDown" class="darm">▼</div>
-        <div id="dLeft" class="darm">◀</div>
-        <div id="dRight" class="darm">▶</div>
-        <div id="dMid" class="darm"></div>
+        <svg id="dpadSvg" viewBox="0 0 100 100" aria-hidden="true">
+          <!-- Seamless 12-vertex cross silhouette matching P1 Sonic06DPadView -->
+          <polygon points="34,3 66,3 66,34 97,34 97,66 66,66 66,97 34,97 34,66 3,66 3,34 34,34"
+                   fill="var(--fill)" stroke="var(--primary)" stroke-width="2.4" stroke-linejoin="round"/>
+          <rect id="dUp"    class="darm-hi" x="36.5" y="5.5"  width="27" height="30" rx="5"/>
+          <rect id="dDown"  class="darm-hi" x="36.5" y="64.5" width="27" height="30" rx="5"/>
+          <rect id="dLeft"  class="darm-hi" x="5.5"  y="36.5" width="30" height="27" rx="5"/>
+          <rect id="dRight" class="darm-hi" x="64.5" y="36.5" width="30" height="27" rx="5"/>
+        </svg>
       </div>
 
       <div id="abxy">
@@ -12832,7 +13000,10 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   const BIT_UP = 0x0001, BIT_DOWN = 0x0002, BIT_LEFT = 0x0004, BIT_RIGHT = 0x0008;
   const BIT_A = 0x1000, BIT_B = 0x2000, BIT_X = 0x4000, BIT_Y = 0x8000;
 
+  const vpMeta = document.getElementById('vpMeta');
   const pad = document.getElementById('pad');
+  const gearBtn = document.getElementById('gearBtn');
+  const hud = document.getElementById('hud');
   const statusPill = document.getElementById('statusPill');
   const statusTxt = document.getElementById('statusTxt');
   const videoBtn = document.getElementById('videoBtn');
@@ -12855,6 +13026,43 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   const camZone = document.getElementById('camZone');
   const camRing = document.getElementById('camRing');
 
+  // Bulletproof iOS Safari anti-zoom lockout + visualViewport auto-recovery
+  const kViewportLock = 'width=device-width,initial-scale=1.0,minimum-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover';
+  let lastTouchEndAt = 0;
+  document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+  document.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
+  document.addEventListener('gestureend', (e) => e.preventDefault(), { passive: false });
+  document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
+  document.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
+  document.addEventListener('touchend', (e) => {
+    const now = Date.now();
+    if (now - lastTouchEndAt <= 380) {
+      e.preventDefault();
+    }
+    lastTouchEndAt = now;
+  }, { passive: false });
+
+  function recoverSafariZoom() {
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+    if (window.visualViewport && window.visualViewport.scale > 1.01) {
+      window.scrollTo(0, 0);
+      if (vpMeta) {
+        vpMeta.setAttribute('content', 'width=device-width,initial-scale=1.0,minimum-scale=1.0,maximum-scale=1.0001,user-scalable=no,viewport-fit=cover');
+        requestAnimationFrame(() => {
+          vpMeta.setAttribute('content', kViewportLock);
+          window.scrollTo(0, 0);
+        });
+      }
+    }
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', recoverSafariZoom);
+    window.visualViewport.addEventListener('scroll', recoverSafariZoom);
+  }
+  setInterval(recoverSafariZoom, 800);
+
   // State
   let ws = null;
   let wsConnected = false;
@@ -12864,10 +13072,12 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   const qualityLabels = ['Fluida', 'Bilanciata', 'Alta'];
   let videoWanted = true;
   let videoLiveReady = false;
+  let hudOpen = false;
+  let hudAutoCloseTimer = null;
   let opLevels = [
-    { key: 'mid', label: 'Opacità 62%' },
-    { key: 'low', label: 'Opacità 40%' },
-    { key: 'high', label: 'Opacità 84%' }
+    { key: 'mid', label: 'Opacità 78%' },
+    { key: 'low', label: 'Opacità 48%' },
+    { key: 'high', label: 'Opacità 94%' }
   ];
   let opIdx = 0;
 
@@ -12877,12 +13087,23 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   let lastSent = '';
   let rumbleTimer = null;
 
+  function setHudOpen(open, autoCloseMs) {
+    hudOpen = open;
+    hud.classList.toggle('open', open);
+    gearBtn.classList.toggle('open', open);
+    clearTimeout(hudAutoCloseTimer);
+    if (open && autoCloseMs > 0) {
+      hudAutoCloseTimer = setTimeout(() => setHudOpen(false, 0), autoCloseMs);
+    }
+  }
+
   function applyLayoutMode() {
     const showVideo = !hostTvLocked && videoWanted && videoLiveReady;
     document.body.classList.toggle('tv-locked', hostTvLocked);
     document.body.classList.toggle('dedicated-2p', !hostTvLocked && dedicated2P);
     document.body.classList.toggle('mode-video', showVideo);
     document.body.classList.toggle('mode-large', !showVideo);
+    gearBtn.classList.toggle('ok', wsConnected);
     videoBtn.classList.toggle('active', !hostTvLocked && videoWanted);
     videoBtn.textContent = videoWanted ? (videoLiveReady ? 'Video Live: ON' : 'Video: Attesa...') : 'Solo Controller';
     qualBtn.textContent = 'Qualità: ' + (qualityLabels[qualityIdx] || 'Bilanciata');
@@ -12919,8 +13140,20 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     setTimeout(() => { if (!hostTvLocked && videoWanted && wsConnected) startVideoStream(); }, 1200);
   });
 
-  videoBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
+  // Instant pointerdown bindings on HUD buttons (eliminates Safari click/double-tap zoom!)
+  function bindInstantTap(el, fn) {
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      fn(e);
+    }, { passive: false });
+  }
+
+  bindInstantTap(gearBtn, () => {
+    setHudOpen(!hudOpen, hudOpen ? 0 : 7500);
+  });
+
+  bindInstantTap(videoBtn, () => {
     if (hostTvLocked) return;
     videoWanted = !videoWanted;
     if (videoWanted) {
@@ -12929,27 +13162,27 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     } else {
       stopVideoStream();
     }
+    setHudOpen(true, 4500);
   });
 
-  qualBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
+  bindInstantTap(qualBtn, () => {
     if (hostTvLocked) return;
     qualityIdx = (qualityIdx + 1) % 3;
     applyLayoutMode();
     if (ws && ws.readyState === 1) {
       try { ws.send('Q,' + qualityIdx); } catch (_) {}
     }
+    setHudOpen(true, 4500);
   });
 
-  opBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
+  bindInstantTap(opBtn, () => {
     opIdx = (opIdx + 1) % opLevels.length;
     document.body.setAttribute('data-op', opLevels[opIdx].key);
     opBtn.textContent = opLevels[opIdx].label;
+    setHudOpen(true, 4500);
   });
 
-  fsBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
+  bindInstantTap(fsBtn, () => {
     const el = document.documentElement;
     if (!document.fullscreenElement) {
       if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
@@ -12957,6 +13190,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     } else {
       if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
     }
+    setHudOpen(false, 0);
   });
 
   function sendState(force) {
@@ -13090,7 +13324,8 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   }
 
   pad.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('#hud')) return;
+    if (e.target.closest('#hud') || e.target.closest('#gearBtn')) return;
+    if (hudOpen) setHudOpen(false, 0);
     e.preventDefault();
     try { pad.setPointerCapture(e.pointerId); } catch (_) {}
     const cx = e.clientX, cy = e.clientY;
@@ -13106,18 +13341,18 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
       recomputeButtons();
       return;
     }
-    if (inRect(stickBase, cx, cy, 18)) {
+    if (inRect(stickBase, cx, cy, 20)) {
       pointers.set(e.pointerId, { role: 'stick' });
       evalStick(cx, cy);
       return;
     }
-    if (inRect(dpad, cx, cy, 14)) {
+    if (inRect(dpad, cx, cy, 16)) {
       pointers.set(e.pointerId, { role: 'dpad', dmask: evalDPad(cx, cy) });
       if (navigator.vibrate) navigator.vibrate(8);
       recomputeButtons();
       return;
     }
-    if (inRect(abxy, cx, cy, 16)) {
+    if (inRect(abxy, cx, cy, 18)) {
       const fb = evalABXY(cx, cy);
       if (fb) {
         pointers.set(e.pointerId, { role: 'abxy', faceBit: fb });
@@ -13177,6 +13412,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
       wsConnected = true;
       statusPill.classList.add('ok');
       applyLayoutMode();
+      setHudOpen(true, 2400);
       sendState(true);
       if (!hostTvLocked && videoWanted) startVideoStream();
     };
@@ -13212,7 +13448,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     ws.onclose = () => {
       wsConnected = false;
       statusPill.classList.remove('ok');
+      gearBtn.classList.remove('ok');
       statusTxt.textContent = 'Riconnessione...';
+      setHudOpen(true, 0);
       setTimeout(connectWS, 900);
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
@@ -13314,8 +13552,10 @@ static void NotifyStateChanged() {
     });
 }
 
-// Triggers iOS Local Network permission dialog promptly on sideloaded apps (Feather)
+// Triggers iOS Local Network permission dialog at most once per app launch (prevents repeated AirPlay/TV interruptions)
 static void TriggerLocalNetworkPromptAsync() {
+    static std::atomic<bool> s_localNetPrompted{false};
+    if (s_localNetPrompted.exchange(true, std::memory_order_acq_rel)) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         if (s < 0) return;
@@ -13823,138 +14063,127 @@ static void StartWatchdogOnQueue() {
     dispatch_resume(g_watchdogTimer);
 }
 
-static bool StartNWListenerInternal(uint16_t preferredPort) {
-    if (preferredPort == 0) preferredPort = 8765;
-    g_preferredPort = preferredPort;
-    g_serverWanted.store(true, std::memory_order_release);
+static std::atomic<uint64_t> g_startGeneration{0};
 
-    TriggerLocalNetworkPromptAsync();
+static void TryStartPortOnQueue(uint16_t preferredPort, uint16_t offset, uint64_t generation) {
+    if (!g_serverWanted.load(std::memory_order_acquire) ||
+        g_startGeneration.load(std::memory_order_acquire) != generation) {
+        return;
+    }
+    if (offset >= 6) {
+        g_serverRunning.store(false, std::memory_order_release);
+        g_listenerReady.store(false, std::memory_order_release);
+        NotifyStateChanged();
+        return;
+    }
+
+    const uint16_t tryPort = static_cast<uint16_t>(preferredPort + offset);
+    char portStr[16];
+    std::snprintf(portStr, sizeof(portStr), "%u", tryPort);
+
+    nw_parameters_t params = nw_parameters_create_secure_tcp(
+        NW_PARAMETERS_DISABLE_PROTOCOL,
+        ^(nw_protocol_options_t tcpOptions) {
+            // Disable Nagle's algorithm so Hotspot MJPEG frames & WS controller packets flush immediately!
+            nw_tcp_options_set_no_delay(tcpOptions, true);
+        }
+    );
+    if (!params) {
+        TryStartPortOnQueue(preferredPort, static_cast<uint16_t>(offset + 1), generation);
+        return;
+    }
+    nw_parameters_set_reuse_local_address(params, true);
+    nw_parameters_set_service_class(params, nw_service_class_interactive_video);
+
+    nw_listener_t listener = nw_listener_create_with_port(portStr, params);
+    if (!listener) {
+        TryStartPortOnQueue(preferredPort, static_cast<uint16_t>(offset + 1), generation);
+        return;
+    }
+
     dispatch_queue_t q = GetP2Queue();
-
-    for (uint16_t offset = 0; offset < 6; ++offset) {
-        uint16_t tryPort = static_cast<uint16_t>(preferredPort + offset);
-        char portStr[16];
-        std::snprintf(portStr, sizeof(portStr), "%u", tryPort);
-
-        nw_parameters_t params = nw_parameters_create_secure_tcp(
-            NW_PARAMETERS_DISABLE_PROTOCOL,
-            ^(nw_protocol_options_t tcpOptions) {
-                // Disable Nagle's algorithm so Hotspot MJPEG frames & WS controller packets flush immediately!
-                nw_tcp_options_set_no_delay(tcpOptions, true);
-            }
-        );
-        if (!params) continue;
-        nw_parameters_set_reuse_local_address(params, true);
-        nw_parameters_set_service_class(params, nw_service_class_interactive_video);
-
-        nw_listener_t listener = nw_listener_create_with_port(portStr, params);
-        if (!listener) continue;
-
-        nw_listener_set_queue(listener, q);
-        nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
-            KronosP2Conn *wrapper = [[KronosP2Conn alloc] initWithConnection:connection];
-            [g_activeConns addObject:wrapper];
-            nw_connection_set_queue(connection, q);
-            nw_connection_set_state_changed_handler(connection, ^(nw_connection_state_t state, nw_error_t error) {
-                (void)error;
-                if (state == nw_connection_state_ready) {
-                    ScheduleReceiveOnQueue(wrapper);
-                } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
-                    CloseConnOnQueue(wrapper);
-                }
-            });
-            nw_connection_start(connection);
-        });
-
-        dispatch_semaphore_t readySem = dispatch_semaphore_create(0);
-        __block BOOL startedOk = NO;
-        __block BOOL signaled = NO;
-        __block uint16_t boundPort = tryPort;
-
-        nw_listener_set_state_changed_handler(listener, ^(nw_listener_state_t state, nw_error_t error) {
+    nw_listener_set_queue(listener, q);
+    nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
+        KronosP2Conn *wrapper = [[KronosP2Conn alloc] initWithConnection:connection];
+        [g_activeConns addObject:wrapper];
+        nw_connection_set_queue(connection, q);
+        nw_connection_set_state_changed_handler(connection, ^(nw_connection_state_t state, nw_error_t error) {
             (void)error;
-            if (state == nw_listener_state_ready) {
-                uint16_t actualPort = nw_listener_get_port(listener);
-                if (actualPort > 0) boundPort = actualPort;
-                std::string ip = DetectBestHostIPv4();
-                {
-                    std::lock_guard<std::mutex> lock(g_p2NetMutex);
-                    g_p2Port = boundPort;
-                    g_p2Url = "http://" + ip + ":" + std::to_string(boundPort);
-                }
-                g_listenerReady.store(true, std::memory_order_release);
-                g_serverRunning.store(true, std::memory_order_release);
-                startedOk = YES;
-                if (!signaled) {
-                    signaled = YES;
-                    dispatch_semaphore_signal(readySem);
-                }
-                NotifyStateChanged();
-            } else if (state == nw_listener_state_waiting) {
-                g_listenerReady.store(false, std::memory_order_release);
-                startedOk = YES;
-                if (!signaled) {
-                    signaled = YES;
-                    dispatch_semaphore_signal(readySem);
-                }
-            } else if (state == nw_listener_state_failed) {
-                g_listenerReady.store(false, std::memory_order_release);
-                if (g_listener == listener) {
-                    g_listener = nil;
-                    g_serverRunning.store(false, std::memory_order_release);
-                    NotifyStateChanged();
-                }
-                if (!signaled) {
-                    signaled = YES;
-                    dispatch_semaphore_signal(readySem);
-                }
-            } else if (state == nw_listener_state_cancelled) {
-                g_listenerReady.store(false, std::memory_order_release);
-                if (!signaled) {
-                    signaled = YES;
-                    dispatch_semaphore_signal(readySem);
-                }
+            if (state == nw_connection_state_ready) {
+                ScheduleReceiveOnQueue(wrapper);
+            } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
+                CloseConnOnQueue(wrapper);
             }
         });
+        nw_connection_start(connection);
+    });
 
-        dispatch_sync(q, ^{
-            CancelListenerAndConnsOnQueue();
-            g_listener = listener;
-            nw_listener_start(listener);
-        });
-
-        dispatch_semaphore_wait(readySem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)));
-
-        if (startedOk) {
+    nw_listener_set_state_changed_handler(listener, ^(nw_listener_state_t state, nw_error_t error) {
+        (void)error;
+        if (g_startGeneration.load(std::memory_order_acquire) != generation) {
+            if (state != nw_listener_state_cancelled) {
+                nw_listener_cancel(listener);
+            }
+            return;
+        }
+        if (state == nw_listener_state_ready) {
+            uint16_t actualPort = nw_listener_get_port(listener);
+            uint16_t boundPort = (actualPort > 0) ? actualPort : tryPort;
             std::string ip = DetectBestHostIPv4();
             {
                 std::lock_guard<std::mutex> lock(g_p2NetMutex);
                 g_p2Port = boundPort;
                 g_p2Url = "http://" + ip + ":" + std::to_string(boundPort);
             }
-            ResetP2Snapshot();
-            g_p2Connected.store(false, std::memory_order_release);
+            g_listenerReady.store(true, std::memory_order_release);
             g_serverRunning.store(true, std::memory_order_release);
-            dispatch_async(q, ^{
-                StartWatchdogOnQueue();
-            });
+            StartWatchdogOnQueue();
             NotifyStateChanged();
-            return true;
-        }
-
-        dispatch_sync(q, ^{
+        } else if (state == nw_listener_state_waiting) {
+            g_listenerReady.store(false, std::memory_order_release);
+        } else if (state == nw_listener_state_failed) {
+            g_listenerReady.store(false, std::memory_order_release);
             if (g_listener == listener) {
-                CancelListenerAndConnsOnQueue();
-            } else {
                 nw_listener_cancel(listener);
+                g_listener = nil;
+                TryStartPortOnQueue(preferredPort, static_cast<uint16_t>(offset + 1), generation);
             }
-        });
-    }
+        } else if (state == nw_listener_state_cancelled) {
+            g_listenerReady.store(false, std::memory_order_release);
+        }
+    });
 
-    g_serverRunning.store(false, std::memory_order_release);
+    CancelListenerAndConnsOnQueue();
+    g_listener = listener;
+    nw_listener_start(listener);
+}
+
+static bool StartNWListenerInternal(uint16_t preferredPort) {
+    if (preferredPort == 0) preferredPort = 8765;
+    g_preferredPort = preferredPort;
+    g_serverWanted.store(true, std::memory_order_release);
+    const uint64_t gen = g_startGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    TriggerLocalNetworkPromptAsync();
+
+    // Publish optimistic LAN/Hotspot URL immediately without blocking UIKit main thread (critical for AirPlay/TV Mode!)
+    std::string ip = DetectBestHostIPv4();
+    {
+        std::lock_guard<std::mutex> lock(g_p2NetMutex);
+        g_p2Port = preferredPort;
+        g_p2Url = "http://" + ip + ":" + std::to_string(preferredPort);
+    }
+    ResetP2Snapshot();
+    g_p2Connected.store(false, std::memory_order_release);
     g_listenerReady.store(false, std::memory_order_release);
+    g_serverRunning.store(true, std::memory_order_release);
+
+    dispatch_queue_t q = GetP2Queue();
+    dispatch_async(q, ^{
+        TryStartPortOnQueue(preferredPort, 0, gen);
+    });
     NotifyStateChanged();
-    return false;
+    return true;
 }
 
 static bool EnsureCapturePipelineForDevice(id<MTLDevice> device, uint32_t targetW, uint32_t targetH) {
@@ -14097,15 +14326,17 @@ bool MarathonIOS_P2StartServer(uint16_t preferredPort) {
 
 void MarathonIOS_P2StopServer(void) {
     g_serverWanted.store(false, std::memory_order_release);
+    g_startGeneration.fetch_add(1, std::memory_order_acq_rel);
     EndBackgroundTaskOnMain();
-    dispatch_queue_t q = GetP2Queue();
-    dispatch_sync(q, ^{
-        CancelListenerAndConnsOnQueue();
-    });
-    ReleaseCaptureResources();
     ResetP2Snapshot();
     g_p2Connected.store(false, std::memory_order_release);
+    g_listenerReady.store(false, std::memory_order_release);
     g_serverRunning.store(false, std::memory_order_release);
+    dispatch_queue_t q = GetP2Queue();
+    dispatch_async(q, ^{
+        CancelListenerAndConnsOnQueue();
+        ReleaseCaptureResources();
+    });
     NotifyStateChanged();
 }
 

@@ -1685,8 +1685,15 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
     CIImage *ciImage = filter.outputImage;
     if (!ciImage) return nil;
 
-    CIContext *ciCtx = [CIContext contextWithOptions:nil];
-    CGImageRef cgImg = [ciCtx createCGImage:ciImage fromRect:ciImage.extent];
+    static CIContext *s_qrSoftwareCtx = nil;
+    static dispatch_once_t qrCtxOnce;
+    dispatch_once(&qrCtxOnce, ^{
+        s_qrSoftwareCtx = [CIContext contextWithOptions:@{
+            kCIContextUseSoftwareRenderer: @YES,
+            kCIContextPriorityRequestLow: @YES
+        }];
+    });
+    CGImageRef cgImg = [s_qrSoftwareCtx createCGImage:ciImage fromRect:ciImage.extent];
     if (!cgImg) return nil;
 
     CGSize sz = CGSizeMake(sizePx, sizePx);
@@ -3061,8 +3068,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else {
         self.p2CardTitleLabel.text = it ? @"2P • WI-FI LOCALE" : @"2P • LOCAL WI-FI";
     }
+    const BOOL urlChanged = (self.p2QrImageView.image == nil) || ![self.p2CardUrlLabel.text isEqualToString:url];
     self.p2CardUrlLabel.text = url;
-    self.p2QrImageView.image = GenerateQRCodeImage(url, 320.0);
+    if (urlChanged) {
+        self.p2QrImageView.image = GenerateQRCodeImage(url, 320.0);
+    }
 }
 
 - (void)refreshP2StatusPillAnimated:(BOOL)animated {
@@ -3179,7 +3189,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.p2ServerRunning = YES;
     self.p2ConnectedPillDismissed = NO;
     MarathonIOS_P2SetTVModeActive(self.tvGamepadMode ? true : false);
-    MarathonIOS_P2SetCharacterTheme(self.activeTheme);
     [self refreshP2StatusPillAnimated:YES];
     [self refreshQuickBarLabels];
     [self setP2PairingModalOpen:YES animated:YES];
@@ -4913,7 +4922,6 @@ void MarathonIOS_SetCharacterTheme(int theme) {
     }
     int prev = g_currentTheme.exchange(theme, std::memory_order_relaxed);
     if (prev == theme) return;
-    MarathonIOS_P2SetCharacterTheme(theme);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_overlayView) {
             [g_overlayView applyTheme:theme animated:YES];
