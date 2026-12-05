@@ -4548,6 +4548,8 @@ struct TrackedTouchSlot {
 @property (nonatomic, assign) CGRect gearHitZone;
 @property (nonatomic, assign) BOOL isCompactLayout;
 @property (nonatomic, assign) int activeTheme;
+@property (nonatomic, strong) NSMutableSet<UITouch *> *retainedTouches;
+@property (nonatomic, assign) CGSize lastConfiguredBoundsSize;
 
 - (void)applyTheme:(int)theme animated:(BOOL)animated;
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness;
@@ -4571,6 +4573,7 @@ struct TrackedTouchSlot {
 - (void)toggleTVMode;
 @end
 
+static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView);
 static __weak MarathonTouchOverlayView *g_p2CallbackOverlay = nil;
 
 static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const char *url, bool videoStreaming) {
@@ -4594,6 +4597,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.layer.allowsGroupOpacity = NO;
         _activeTheme = g_currentTheme.load(std::memory_order_relaxed);
         _p2CurrentUrl = @"http://172.20.10.1:8765";
+        _retainedTouches = [NSMutableSet setWithCapacity:kMaxTrackedTouches];
+        _lastConfiguredBoundsSize = CGSizeZero;
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
             _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
         }
@@ -6288,6 +6293,19 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat h = self.bounds.size.height;
     if (w <= 0 || h <= 0) return;
 
+    // Re-apply instant touch delivery & edge-gesture deferral after orientation/bounds changes
+    // (e.g. startup portrait 603x1311 -> landscape 1311x603 transition under LiveContainer/iOS 27)
+    if (std::fabs(w - self.lastConfiguredBoundsSize.width) > 1.0 ||
+        std::fabs(h - self.lastConfiguredBoundsSize.height) > 1.0) {
+        self.lastConfiguredBoundsSize = CGSizeMake(w, h);
+        if (self.window) {
+            ConfigureInstantTouchDelivery(self.window, self.superview);
+        }
+        if (self.superview) {
+            [self.superview bringSubviewToFront:self];
+        }
+    }
+
     self.tvBackdropView.frame = self.bounds;
 
     UIEdgeInsets safe = self.safeAreaInsets;
@@ -6356,10 +6374,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + dpadGap;
     CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
     self.dpadView.frame = CGRectMake(dpadX, dpadY, dpadSize, dpadSize);
-    CGFloat dpadHitPad = tvMode ? -18.0 : -14.0;
-    self.dpadHitZone = CGRectInset(self.dpadView.frame, dpadHitPad, dpadHitPad);
+    // Keep D-Pad's LEFT hit expansion tight (-4pt) so right-side left-stick drags NEVER get stolen by D-Pad!
+    CGFloat dpadOuterPad = tvMode ? 18.0 : 14.0;
+    self.dpadHitZone = CGRectMake(
+        CGRectGetMinX(self.dpadView.frame) - 4.0,
+        CGRectGetMinY(self.dpadView.frame) - dpadOuterPad,
+        dpadSize + 4.0 + dpadOuterPad,
+        dpadSize + dpadOuterPad * 2.0
+    );
 
-    // Left stick capture zone covers the full left thumb region below LB/LT up to the D-Pad edge
+    // Left stick capture zone covers the full left thumb region below LB/LT cleanly past the stick's right rim
     CGFloat stickZoneTop = topPad + shH + 4.0;
     self.leftStickZone = CGRectMake(0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), h - stickZoneTop);
 
@@ -6483,11 +6507,18 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     g_fpsAnchorWinY.store(static_cast<float>(anchorY), std::memory_order_release);
 }
 
-// Find expanded hit on shoulder/menu buttons (+12pt horizontal / +16pt vertical so BACK/START never steal Gear taps!)
+// Find expanded hit on shoulder/menu buttons (tighter bottom pad on LB/LT so high left-stick drags aren't stolen!)
 - (Sonic06PadButton *)hitOtherButtonAtPoint:(CGPoint)pt {
     for (Sonic06PadButton *btn in self.otherButtons) {
-        CGFloat xPad = (btn == self.btnBack || btn == self.btnStart) ? -6.0 : -16.0;
-        CGRect hitRect = CGRectInset(btn.frame, xPad, -16.0);
+        CGFloat xPad = (btn == self.btnBack || btn == self.btnStart) ? 6.0 : 14.0;
+        CGFloat topPad = 16.0;
+        CGFloat botPad = (btn == self.btnLB || btn == self.btnLT) ? 8.0 : 14.0;
+        CGRect hitRect = CGRectMake(
+            CGRectGetMinX(btn.frame) - xPad,
+            CGRectGetMinY(btn.frame) - topPad,
+            CGRectGetWidth(btn.frame) + xPad * 2.0,
+            CGRectGetHeight(btn.frame) + topPad + botPad
+        );
         if (CGRectContainsPoint(hitRect, pt)) {
             return btn;
         }
@@ -6553,6 +6584,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     // Any tap anywhere on screen immediately wakes faded controls (useful during/after cutscenes!)
     [self wakeControlsAnimated:YES];
 
+    // QR Pairing Modal & Floating 2P Pill take top priority when visible
+    if (self.p2PairingModalOpen && !self.p2PairingBackdropView.hidden) {
+        return self;
+    }
+    if (self.twoPlayerEnabled && !self.p2StatusPillView.hidden && self.p2StatusPillView.alpha > 0.25 &&
+        CGRectContainsPoint(CGRectInset(self.p2StatusPillView.frame, -8.0, -8.0), point)) {
+        return self;
+    }
+
     // Long-press Sound Dropdown, Quick-HUD Drawer & Center Clockwork Gear Button take top priority
     if (self.audioDropdownOpen && !self.audioDropdownView.hidden &&
         CGRectContainsPoint(CGRectInset(self.audioDropdownView.frame, -8.0, -8.0), point)) {
@@ -6617,6 +6657,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+- (BOOL)isPointNearLeftStickRing:(CGPoint)pt {
+    CGPoint center = self.leftStickView.center;
+    CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
+    if (stickRadius < 10.0) return NO;
+    return std::hypot(pt.x - center.x, pt.y - center.y) <= (stickRadius + 14.0);
+}
+
+- (BOOL)beginLeftStickForTouch:(UITouch *)t atPoint:(CGPoint)pt {
+    if ([self hasActiveRole:kRoleLeftStick]) return NO;
+    if ([self allocSlotForTouch:t role:kRoleLeftStick button:nil] < 0) return NO;
+    CGPoint center = self.leftStickView.center;
+    CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
+    CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
+    if (distFromCenter <= stickRadius * 1.10) {
+        // Direct tap inside/around stick ring: anchor to ring center for immediate directional throw!
+        self.leftStickOrigin = center;
+    } else {
+        // Outer floating tap in leftStickZone: anchor cleanly at thumb landing point (zero wrong-way bias!)
+        self.leftStickOrigin = pt;
+    }
+    [self updateLeftStickForPoint:pt];
+    return YES;
+}
+
 - (void)updateLeftStickForPoint:(CGPoint)pt {
     // Tighter throw radius in handheld mode, proportionally wider ergonomic throw in TV Mode
     const CGFloat maxR = self.tvGamepadMode
@@ -6625,6 +6689,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat dx = pt.x - self.leftStickOrigin.x;
     CGFloat dy = -(pt.y - self.leftStickOrigin.y); // Xbox 360 +Y is Up
     CGFloat dist = std::hypot(dx, dy);
+
+    // Soft-leashed dynamic stick origin: when the thumb drags past the rim, gently pull the origin along
+    // (clamped around stick center) so fast left<->right or up<->down reversals respond immediately!
+    const CGFloat leashR = maxR * 1.18;
+    if (dist > leashR && dist > 0.001) {
+        CGFloat pull = dist - leashR;
+        CGFloat ux = dx / dist;
+        CGFloat uy = (pt.y - self.leftStickOrigin.y) / dist;
+        CGPoint nextOrigin = CGPointMake(self.leftStickOrigin.x + ux * pull,
+                                         self.leftStickOrigin.y + uy * pull);
+        CGPoint baseCenter = self.leftStickView.center;
+        CGFloat anchorMaxR = self.leftStickView.bounds.size.width * 0.5 * 0.95;
+        CGFloat adx = nextOrigin.x - baseCenter.x;
+        CGFloat ady = nextOrigin.y - baseCenter.y;
+        CGFloat adist = std::hypot(adx, ady);
+        if (adist > anchorMaxR && adist > 0.001) {
+            nextOrigin = CGPointMake(baseCenter.x + (adx / adist) * anchorMaxR,
+                                     baseCenter.y + (ady / adist) * anchorMaxR);
+        }
+        self.leftStickOrigin = nextOrigin;
+        dx = pt.x - self.leftStickOrigin.x;
+        dy = -(pt.y - self.leftStickOrigin.y);
+        dist = std::hypot(dx, dy);
+    }
 
     CGFloat nx = 0.0;
     CGFloat ny = 0.0;
@@ -6648,12 +6736,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
         }
 
-        // 4% radial deadzone, saturating to full speed at 85% throw with snappy responsiveness curve
+        // 4% micro-deadzone + Xbox 360 deadzone floor (0.24) so subtle thumb tilts move Sonic immediately
         constexpr CGFloat kDead = 0.04;
         constexpr CGFloat kSat  = 0.85;
+        constexpr CGFloat kMinActiveOut = 0.24;
         if (rawMag > kDead) {
             CGFloat remapped = std::fmin(1.0, (rawMag - kDead) / (kSat - kDead));
-            CGFloat curved = std::pow(remapped, 0.80);
+            CGFloat curved = kMinActiveOut + (1.0 - kMinActiveOut) * std::pow(remapped, 0.78);
             nx = dirX * curved;
             ny = dirY * curved;
         }
@@ -6711,6 +6800,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (int)allocSlotForTouch:(UITouch *)t role:(TouchRole)role button:(Sonic06PadButton *)btn {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         if (_slots[i].touch == nullptr) {
+            if (t) [self.retainedTouches addObject:t];
             _slots[i].touch = t;
             _slots[i].role = role;
             _slots[i].activeButton = btn;
@@ -6722,6 +6812,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return -1;
 }
 
+- (void)clearSlotAtIndex:(int)idx {
+    if (idx < 0 || idx >= kMaxTrackedTouches) return;
+    UITouch *tracked = _slots[idx].touch;
+    _slots[idx] = { nullptr, kRoleNone, nullptr, 0, -1 };
+    if (tracked) {
+        [self.retainedTouches removeObject:tracked];
+    }
+}
+
 - (BOOL)hasActiveRole:(TouchRole)role {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         if (_slots[i].touch != nullptr && _slots[i].role == role) return YES;
@@ -6729,7 +6828,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return NO;
 }
 
-// Automatically release any touch slot whose UITouch ended/cancelled or vanished (e.g. interrupted by iOS notification banner)
+// Automatically release any touch slot whose UITouch ended/cancelled or detached from window,
+// WITHOUT ever falsely pruning a live stationary/moving left-stick thumb during multi-touch!
 - (BOOL)pruneStaleTouchSlotsWithEvent:(UIEvent *)event {
     NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
     BOOL needButtonRecompute = NO;
@@ -6738,11 +6838,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (tracked == nullptr) continue;
         const UITouchPhase phase = tracked.phase;
         const BOOL stalePhase = (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled);
-        const BOOL missingFromEvent = (allTouches != nil && ![allTouches containsObject:tracked]);
-        if (stalePhase || missingFromEvent) {
+        const BOOL detachedFromWindow = (tracked.window == nil);
+        const BOOL missingAndStolen = (allTouches != nil && ![allTouches containsObject:tracked] && tracked.view != self);
+        if (stalePhase || detachedFromWindow || missingAndStolen) {
             TouchRole role = _slots[i].role;
-            _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
+            [self clearSlotAtIndex:i];
             if (role == kRoleLeftStick) {
+                self.leftStickAtOuterRim = NO;
                 g_lx.store(0, std::memory_order_release);
                 g_ly.store(0, std::memory_order_release);
                 [self.leftStickView setStickVectorX:0 y:0 animated:NO];
@@ -6907,7 +7009,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             continue;
         }
 
-        // 3. Check 8-way D-Pad (expanded +14pt hit zone)
+        // 2b. Prioritize direct touches on/around the Left Analog Stick ring BEFORE D-Pad
+        // so pushing right on the joystick NEVER gets accidentally captured as D-Pad!
+        if (![self hasActiveRole:kRoleLeftStick] && [self isPointNearLeftStickRing:pt]) {
+            if ([self beginLeftStickForTouch:t atPoint:pt]) {
+                if (pendingHaptic == 0) pendingHaptic = 1;
+            }
+            continue;
+        }
+
+        // 3. Check 8-way D-Pad (tight left edge so stick never loses right-side touches)
         if (![self hasActiveRole:kRoleDPad] && CGRectContainsPoint(self.dpadHitZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleDPad button:nil] >= 0) {
                 CGPoint localPt = [self convertPoint:pt toView:self.dpadView];
@@ -6919,24 +7030,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             continue;
         }
 
-        // 4. Check Left Analog Stick zone (instant directional response + subtle haptic detent!)
+        // 4. Check Left Analog Stick outer floating capture zone (instant directional response!)
         if (![self hasActiveRole:kRoleLeftStick] && CGRectContainsPoint(self.leftStickZone, pt)) {
-            if ([self allocSlotForTouch:t role:kRoleLeftStick button:nil] >= 0) {
-                CGPoint center = self.leftStickView.center;
-                CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
-                CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
-                if (distFromCenter <= stickRadius * 1.25) {
-                    // Direct tap inside/around stick: anchor to ring center for immediate directional throw!
-                    self.leftStickOrigin = center;
-                } else {
-                    // Outer floating tap: bias origin slightly toward center so initial press already nudges cleanly
-                    CGFloat pull = MIN(distFromCenter - stickRadius * 0.5, 24.0);
-                    self.leftStickOrigin = CGPointMake(
-                        pt.x - ((pt.x - center.x) / distFromCenter) * pull,
-                        pt.y - ((pt.y - center.y) / distFromCenter) * pull
-                    );
-                }
-                [self updateLeftStickForPoint:pt];
+            if ([self beginLeftStickForTouch:t atPoint:pt]) {
                 if (pendingHaptic == 0) pendingHaptic = 1;
             }
             continue;
@@ -6969,9 +7065,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     int pendingHaptic = 0;
 
     for (UITouch *t in touches) {
-        int idx = [self findSlotForTouch:t];
-        if (idx < 0) continue;
         CGPoint pt = [t locationInView:self];
+        int idx = [self findSlotForTouch:t];
+        if (idx < 0) {
+            // Seamless left-stick drag adoption: if a quick thumb re-press overlapped a previous touch
+            // or recovered from a screen-edge gesture, adopt the drag immediately instead of dropping it!
+            if (!self.p2PairingModalOpen && !self.audioDropdownOpen &&
+                ![self hasActiveRole:kRoleLeftStick] &&
+                ([self isPointNearLeftStickRing:pt] || CGRectContainsPoint(self.leftStickZone, pt)) &&
+                !CGRectContainsPoint(self.gearHitZone, pt) &&
+                !CGRectContainsPoint(self.dpadHitZone, pt) &&
+                [self hitOtherButtonAtPoint:pt] == nil) {
+                [self beginLeftStickForTouch:t atPoint:pt];
+            }
+            continue;
+        }
 
         switch (_slots[idx].role) {
             case kRoleLeftStick:
@@ -7064,7 +7172,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         NSInteger pillId = _slots[idx].quickPillId;
         NSInteger ddRow  = _slots[idx].dropdownRow;
         CGPoint endPt = [t locationInView:self];
-        _slots[idx] = { nullptr, kRoleNone, nullptr, 0, -1 };
+        [self clearSlotAtIndex:idx];
 
         switch (role) {
             case kRoleLeftStick: {
@@ -7186,6 +7294,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
     }
+    [self.retainedTouches removeAllObjects];
     [self.audioLongPressTimer invalidate];
     self.audioLongPressTimer = nil;
     self.audioLongPressTriggered = NO;
@@ -7257,30 +7366,50 @@ static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
     return UIRectEdgeAll;
 }
 
+static void InstallEdgeDeferralOnVC(UIViewController *vc, NSMutableSet<NSString *> *swizzledClasses) {
+    if (!vc) return;
+    Class vcCls = [vc class];
+    if (vcCls) {
+        NSString *clsName = NSStringFromClass(vcCls);
+        if (clsName && ![swizzledClasses containsObject:clsName]) {
+            [swizzledClasses addObject:clsName];
+            class_replaceMethod(
+                vcCls,
+                @selector(preferredScreenEdgesDeferringSystemGestures),
+                (IMP)MarathonIOSDeferAllEdgesIMP,
+                "Q@:"
+            );
+        }
+    }
+    [vc setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    for (UIViewController *child in vc.childViewControllers) {
+        InstallEdgeDeferralOnVC(child, swizzledClasses);
+    }
+}
+
 static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView) {
     if (!keyWin) return;
+    static NSMutableSet<NSString *> *s_swizzledVCClasses = nil;
+    if (!s_swizzledVCClasses) {
+        s_swizzledVCClasses = [NSMutableSet set];
+    }
     UIViewController *rootVC = keyWin.rootViewController;
     if (rootVC) {
-        bool expected = false;
-        if (g_edgeDeferralInstalled.compare_exchange_strong(expected, true)) {
-            Class vcCls = [rootVC class];
-            if (vcCls) {
-                class_replaceMethod(
-                    vcCls,
-                    @selector(preferredScreenEdgesDeferringSystemGestures),
-                    (IMP)MarathonIOSDeferAllEdgesIMP,
-                    "Q@:"
-                );
-            }
-        }
-        [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+        g_edgeDeferralInstalled.store(true, std::memory_order_relaxed);
+        InstallEdgeDeferralOnVC(rootVC, s_swizzledVCClasses);
     }
     for (UIGestureRecognizer *gr in keyWin.gestureRecognizers) {
         gr.delaysTouchesBegan = NO;
+        gr.delaysTouchesEnded = NO;
     }
     if (hostView) {
         for (UIGestureRecognizer *gr in hostView.gestureRecognizers) {
             gr.delaysTouchesBegan = NO;
+            gr.delaysTouchesEnded = NO;
+            NSString *grName = NSStringFromClass([gr class]) ?: @"";
+            if (![grName hasPrefix:@"_UI"]) {
+                gr.cancelsTouchesInView = NO;
+            }
         }
     }
 }
@@ -12432,7 +12561,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     --fill-pressed: rgba(41, 148, 255, 0.74);
     --knob-fill: rgba(31, 117, 250, 0.94);
     --gear-rim: #c4a46b;
-    --gear-bg: rgba(10, 24, 56, 0.86);
+    --gear-rim-light: #fae075;
+    --gear-rim-dark: #2480fa;
+    --gear-bg: rgba(10, 23, 54, 0.88);
     --bg-a: #0a1738;
     --bg-b: #040814;
 
@@ -12462,7 +12593,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     --fill-pressed: rgba(219, 26, 41, 0.76);
     --knob-fill: rgba(36, 8, 13, 0.95);
     --gear-rim: #d9a73a;
-    --gear-bg: rgba(24, 8, 12, 0.90);
+    --gear-rim-light: #ffc252;
+    --gear-rim-dark: #c71f2e;
+    --gear-bg: rgba(15, 8, 13, 0.88);
     --bg-a: #260911;
     --bg-b: #080407;
   }
@@ -12476,7 +12609,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     --fill-pressed: rgba(82, 230, 255, 0.70);
     --knob-fill: rgba(235, 250, 255, 0.92);
     --gear-rim: #b8e8f5;
-    --gear-bg: rgba(14, 38, 52, 0.88);
+    --gear-rim-light: #f0fcff;
+    --gear-rim-dark: #33c2f5;
+    --gear-bg: rgba(15, 41, 56, 0.86);
     --bg-a: #0a2530;
     --bg-b: #040c12;
   }
@@ -12601,10 +12736,12 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   #gearBtn.open .gear-teeth {
     transform: rotate(45deg);
   }
+  #gearBtn .gear-stop-a { stop-color: var(--gear-rim-light); }
+  #gearBtn .gear-stop-b { stop-color: var(--gear-rim-dark); }
   #gearBtn .emblem { display: none; }
-  body[data-theme="sonic"]  #gearBtn .emblem-sonic  { display: block; }
-  body[data-theme="shadow"] #gearBtn .emblem-shadow { display: block; }
-  body[data-theme="silver"] #gearBtn .emblem-silver { display: block; }
+  body[data-theme="sonic"]  #gearBtn .emblem-sonic  { display: block; filter: drop-shadow(0 0 3.5px rgba(31, 143, 255, 0.95)); }
+  body[data-theme="shadow"] #gearBtn .emblem-shadow { display: block; filter: drop-shadow(0 0 3.5px rgba(255, 36, 51, 0.95)); }
+  body[data-theme="silver"] #gearBtn .emblem-silver { display: block; filter: drop-shadow(0 0 3.5px rgba(56, 230, 255, 0.95)); }
   #gearDot {
     position: absolute;
     top: 2px;
@@ -12903,29 +13040,37 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     <img id="liveVideo" alt="" decoding="async">
   </div>
 
-  <!-- Top-center Clockwork Gear button with live Sonic/Shadow/Silver character emblem -->
+  <!-- Top-center Clockwork Gear button with exact P1 12-tooth cogwheel & Sonic/Shadow/Silver emblems -->
   <button id="gearBtn" type="button" aria-label="Impostazioni 2P">
     <svg viewBox="0 0 64 64" aria-hidden="true">
-      <g class="gear-teeth" fill="var(--gear-rim)" stroke="rgba(255,255,255,0.35)" stroke-width="1">
-        <path d="M29 3h6l1.5 6.4a23 23 0 0 1 5.3 2.2l5.6-3.4 4.2 4.2-3.4 5.6a23 23 0 0 1 2.2 5.3L57 24.8v6.4l-6.6 1.5a23 23 0 0 1-2.2 5.3l3.4 5.6-4.2 4.2-5.6-3.4a23 23 0 0 1-5.3 2.2L35 53h-6l-1.5-6.4a23 23 0 0 1-5.3-2.2l-5.6 3.4-4.2-4.2 3.4-5.6a23 23 0 0 1-2.2-5.3L7 31.2v-6.4l6.6-1.5a23 23 0 0 1 2.2-5.3l-3.4-5.6 4.2-4.2 5.6 3.4a23 23 0 0 1 5.3-2.2L29 3z" transform="translate(0 4)"/>
+      <defs>
+        <linearGradient id="p2GearGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" class="gear-stop-a"/>
+          <stop offset="100%" class="gear-stop-b"/>
+        </linearGradient>
+      </defs>
+      <!-- 12-tooth bevelled trapezoid clockwork cogwheel + 12 clock-dial ticks matching P1 Sonic06GearRingView -->
+      <g class="gear-teeth">
+        <path d="M28.83,7.91 L29.85,2.68 L34.15,2.68 L35.17,7.91 L41.3,9.55 L44.8,5.53 L48.53,7.68 L46.79,12.72 L51.28,17.21 L56.32,15.47 L58.47,19.2 L54.45,22.7 L56.09,28.83 L61.32,29.85 L61.32,34.15 L56.09,35.17 L54.45,41.3 L58.47,44.8 L56.32,48.53 L51.28,46.79 L46.79,51.28 L48.53,56.32 L44.8,58.47 L41.3,54.45 L35.17,56.09 L34.15,61.32 L29.85,61.32 L28.83,56.09 L22.7,54.45 L19.2,58.47 L15.47,56.32 L17.21,51.28 L12.72,46.79 L7.68,48.53 L5.53,44.8 L9.55,41.3 L7.91,35.17 L2.68,34.15 L2.68,29.85 L7.91,28.83 L9.55,22.7 L5.53,19.2 L7.68,15.47 L12.72,17.21 L17.21,12.72 L15.47,7.68 L19.2,5.53 L22.7,9.55 Z" fill="url(#p2GearGrad)" stroke="var(--gear-rim-light)" stroke-opacity="0.85" stroke-width="1.15" stroke-linejoin="round"/>
+        <circle cx="32" cy="32" r="21.6" fill="var(--gear-bg)" stroke="var(--primary)" stroke-opacity="0.82" stroke-width="1.5"/>
+        <path d="M32 15.6L32 12.4 M48.4 32L51.6 32 M32 48.4L32 51.6 M15.6 32L12.4 32" fill="none" stroke="var(--gear-rim-light)" stroke-opacity="0.85" stroke-width="1.35" stroke-linecap="round"/>
+        <path d="M41 16.41L41.8 15.03 M47.59 23L48.97 22.2 M47.59 41L48.97 41.8 M41 47.59L41.8 48.97 M23 47.59L22.2 48.97 M16.41 41L15.03 41.8 M16.41 23L15.03 22.2 M23 16.41L22.2 15.03" fill="none" stroke="var(--secondary)" stroke-opacity="0.45" stroke-width="0.9" stroke-linecap="round"/>
       </g>
-      <circle cx="32" cy="32" r="20.5" fill="var(--gear-bg)" stroke="var(--primary)" stroke-width="2.4"/>
-      <circle cx="32" cy="32" r="16.5" fill="none" stroke="var(--secondary-ring)" stroke-width="1.2"/>
-      <!-- Sonic speed quills emblem -->
-      <g class="emblem emblem-sonic" fill="none" stroke="var(--primary)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M22 25c6-5 14-5 19 0-3 1.5-6 3-10 3.5 4 1.5 7 3.5 10 6.5-6 3-13 2-19-2 3-1 5.5-2.5 7-4-2.5-1-5-2.5-7-4z" fill="rgba(26,122,255,0.34)"/>
-        <path d="M35 28l-5 4h6l-4 5" stroke="var(--secondary)" stroke-width="2"/>
+      <!-- Exact P1 Sonic emblem: glowing cobalt/cyan 3 swept-back left-pointing quills + inner speed-line glint -->
+      <g class="emblem emblem-sonic" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M44.4 21.42 Q37.11 15.95 28.72 16.68 Q20.69 17.77 15.22 23.97 Q20.69 26.16 26.16 27.26 Q18.5 28.72 14.12 33.46 Q20.69 34.92 27.62 36.38 Q21.79 40.03 20.33 45.86 Q28.35 45.86 35.28 41.12" stroke="#52c7ff" stroke-width="2.35"/>
+        <path d="M40.39 25.8 Q41.85 31.64 34.19 34.92 Q37.84 36.74 42.21 36.38" stroke="rgba(230,247,255,0.95)" stroke-width="1.65"/>
       </g>
-      <!-- Shadow Chaos star crest emblem -->
-      <g class="emblem emblem-shadow" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linejoin="round">
-        <polygon points="32,18 35.5,27.5 45.5,28.5 37.5,34.5 40,44 32,38.5 24,44 26.5,34.5 18.5,28.5 28.5,27.5" fill="rgba(235,28,46,0.35)"/>
-        <circle cx="32" cy="32" r="4.2" fill="var(--secondary)" stroke="none"/>
+      <!-- Exact P1 Shadow emblem: glowing crimson/amber upturned quills + sharp ear + signature brow stripe -->
+      <g class="emblem emblem-shadow" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M17.77 21.42 Q27.99 15.95 35.28 17.04 L39.66 14.49 L40.39 21.79 Q45.86 20.33 49.51 23.97 Q45.86 29.45 40.76 30.18 Q46.23 31.64 48.78 34.55 Q44.77 37.84 38.57 38.2 Q42.58 41.48 44.4 44.4 Q37.47 46.23 30.54 43.31 Q24.34 39.3 25.8 34.19" stroke="#ff4d3d" stroke-width="2.3"/>
+        <path d="M21.79 25.8 Q31.27 21.79 38.2 25.8 Q38.2 30.91 34.19 34.55" stroke="rgba(255,199,71,0.96)" stroke-width="1.65"/>
       </g>
-      <!-- Silver psychokinetic wave rings emblem -->
-      <g class="emblem emblem-silver" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linecap="round">
-        <circle cx="32" cy="32" r="10.5" stroke-dasharray="10 6"/>
-        <circle cx="32" cy="32" r="5.5" stroke="var(--secondary)" fill="rgba(61,219,255,0.34)"/>
-        <path d="M24 24l16 16M40 24L24 40" stroke="rgba(245,252,255,0.5)" stroke-width="1.4"/>
+      <!-- Exact P1 Silver emblem: 5-spike flared forehead quills + twin glowing cyan eyes + nose dot -->
+      <g class="emblem emblem-silver" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M24.34 36.38 Q18.14 35.28 14.49 31.27 Q18.87 27.99 24.34 28.72 Q21.42 23.97 21.06 19.23 Q25.8 22.52 28.72 26.16 L32 14.85 L35.28 26.16 Q38.2 22.52 42.94 19.23 Q42.58 23.97 39.66 28.72 Q45.13 27.99 49.51 31.27 Q45.86 35.28 39.66 36.38 Q36.01 36.74 32 39.66 Q27.99 36.74 24.34 36.38" stroke="#f0fcff" stroke-width="2.1"/>
+        <path d="M23.97 42.21 Q26.53 39.66 29.45 43.31 M40.03 42.21 Q37.47 39.66 34.55 43.31" stroke="#3debff" stroke-width="1.95"/>
+        <circle cx="32" cy="45.5" r="1.82" fill="#f0fcff" stroke="none"/>
       </g>
     </svg>
     <span id="gearDot"></span>
@@ -13083,9 +13228,49 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
 
   // Per-pointer tracking for rock-solid multi-touch
   const pointers = new Map();
+  let stickPointerId = null;
+  let stickOriginX = 0, stickOriginY = 0;
   let state = { buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
   let lastSent = '';
+  let wsFlushTimer = null;
   let rumbleTimer = null;
+  let cachedGeo = null;
+
+  function refreshLayoutCache() {
+    const sr = stickBase.getBoundingClientRect();
+    const dr = dpad.getBoundingClientRect();
+    const ar = abxy.getBoundingClientRect();
+    const cr = camZone.getBoundingClientRect();
+    const lbR = document.getElementById('btnLB').getBoundingClientRect();
+    const btns = Array.from(document.querySelectorAll('.sh, .menuBtn')).map((el) => ({
+      el,
+      rect: el.getBoundingClientRect(),
+      isShoulder: el.classList.contains('sh')
+    }));
+    const faces = Object.entries(faceEls).map(([bit, el]) => {
+      const r = el.getBoundingClientRect();
+      return { bit: Number(bit), cx: r.left + r.width * 0.5, cy: r.top + r.height * 0.5 };
+    });
+    cachedGeo = {
+      stick: sr,
+      stickCX: sr.left + sr.width * 0.5,
+      stickCY: sr.top + sr.height * 0.5,
+      stickR: sr.width * 0.5,
+      stickZoneTop: lbR.bottom + 4,
+      stickZoneRight: Math.max(sr.right + 14, dr.left - 4),
+      dpad: dr,
+      abxy: ar,
+      cam: cr,
+      btns,
+      faces
+    };
+  }
+  function getGeo() {
+    if (!cachedGeo || cachedGeo.stick.width < 10) refreshLayoutCache();
+    return cachedGeo;
+  }
+  window.addEventListener('resize', () => { cachedGeo = null; requestAnimationFrame(refreshLayoutCache); });
+  window.addEventListener('orientationchange', () => { cachedGeo = null; setTimeout(refreshLayoutCache, 120); });
 
   function setHudOpen(open, autoCloseMs) {
     hudOpen = open;
@@ -13112,6 +13297,8 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
       else if (dedicated2P) statusTxt.textContent = '2P • Schermo Dedicato';
       else statusTxt.textContent = '2P Connesso';
     }
+    cachedGeo = null;
+    requestAnimationFrame(refreshLayoutCache);
   }
 
   function startVideoStream() {
@@ -13193,10 +13380,21 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     setHudOpen(false, 0);
   });
 
-  function sendState(force) {
+  function sendState(force, urgent) {
     if (!ws || ws.readyState !== 1) return;
     const msg = \`S,\${state.buttons},\${state.lt},\${state.rt},\${state.lx},\${state.ly},\${state.rx},\${state.ry}\`;
     if (!force && msg === lastSent) return;
+    // Prevent Hotspot/Wi-Fi TCP queue bloat during rapid analog drags while never delaying button presses/releases
+    if (!force && !urgent && ws.bufferedAmount > 512) {
+      if (!wsFlushTimer) {
+        wsFlushTimer = setTimeout(() => {
+          wsFlushTimer = null;
+          sendState(false, true);
+        }, 12);
+      }
+      return;
+    }
+    if (wsFlushTimer) { clearTimeout(wsFlushTimer); wsFlushTimer = null; }
     lastSent = msg;
     try { ws.send(msg); } catch (_) {}
   }
@@ -13233,26 +13431,65 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     state.buttons = bits;
     state.lt = lt;
     state.rt = rt;
-    sendState(false);
+    sendState(false, true);
+  }
+
+  function beginStickAt(pointerId, cx, cy) {
+    const g = getGeo();
+    const distFromCenter = Math.hypot(cx - g.stickCX, cy - g.stickCY);
+    if (distFromCenter <= g.stickR * 1.10) {
+      stickOriginX = g.stickCX;
+      stickOriginY = g.stickCY;
+    } else {
+      stickOriginX = cx;
+      stickOriginY = cy;
+    }
+    stickPointerId = pointerId;
+    pointers.set(pointerId, { role: 'stick' });
+    evalStick(cx, cy);
   }
 
   function evalStick(cx, cy) {
-    const r = stickBase.getBoundingClientRect();
-    const ox = r.left + r.width * 0.5;
-    const oy = r.top + r.height * 0.5;
-    const maxR = r.width * 0.34;
-    const dx = cx - ox;
-    const dy = -(cy - oy);
-    const dist = Math.hypot(dx, dy);
+    const g = getGeo();
+    const maxR = Math.max(26, g.stick.width * 0.30);
+    let dx = cx - stickOriginX;
+    let dy = -(cy - stickOriginY);
+    let dist = Math.hypot(dx, dy);
+
+    // Soft-leashed dynamic stick origin so fast direction reversals respond instantly
+    const leashR = maxR * 1.18;
+    if (dist > leashR && dist > 0.5) {
+      const pull = dist - leashR;
+      const ux = dx / dist;
+      const uy = (cy - stickOriginY) / dist;
+      let nextOX = stickOriginX + ux * pull;
+      let nextOY = stickOriginY + uy * pull;
+      const anchorDX = nextOX - g.stickCX;
+      const anchorDY = nextOY - g.stickCY;
+      const anchorDist = Math.hypot(anchorDX, anchorDY);
+      const anchorMax = g.stickR * 0.95;
+      if (anchorDist > anchorMax && anchorDist > 0.5) {
+        nextOX = g.stickCX + (anchorDX / anchorDist) * anchorMax;
+        nextOY = g.stickCY + (anchorDY / anchorDist) * anchorMax;
+      }
+      stickOriginX = nextOX;
+      stickOriginY = nextOY;
+      dx = cx - stickOriginX;
+      dy = -(cy - stickOriginY);
+      dist = Math.hypot(dx, dy);
+    }
+
     let nx = 0, ny = 0, vx = 0, vy = 0;
     if (dist > 0.5) {
       const mag = Math.min(1, dist / maxR);
       const ux = dx / dist, uy = dy / dist;
       vx = ux * mag * maxR;
       vy = -uy * mag * maxR;
-      if (mag > 0.05) {
-        const rem = Math.min(1, (mag - 0.05) / 0.82);
-        const curv = Math.pow(rem, 0.82);
+      // 4% micro-deadzone + Xbox 360 deadzone floor (0.24) so subtle tilts move Sonic immediately
+      const kDead = 0.04, kSat = 0.85, kMinActiveOut = 0.24;
+      if (mag > kDead) {
+        const rem = Math.min(1, (mag - kDead) / (kSat - kDead));
+        const curv = kMinActiveOut + (1 - kMinActiveOut) * Math.pow(rem, 0.78);
         nx = ux * curv;
         ny = uy * curv;
       }
@@ -13260,11 +13497,11 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     stickKnob.style.transform = \`translate3d(\${vx.toFixed(1)}px, \${vy.toFixed(1)}px, 0)\`;
     state.lx = Math.round(nx * 32767);
     state.ly = Math.round(ny * 32767);
-    sendState(false);
+    sendState(false, false);
   }
 
   function evalDPad(cx, cy) {
-    const r = dpad.getBoundingClientRect();
+    const r = getGeo().dpad;
     const dx = cx - (r.left + r.width * 0.5);
     const dy = cy - (r.top + r.height * 0.5);
     const dead = r.width * 0.12;
@@ -13280,10 +13517,9 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
 
   function evalABXY(cx, cy) {
     let bestBit = 0, bestD = 1e9;
-    for (const [b, el] of Object.entries(faceEls)) {
-      const r = el.getBoundingClientRect();
-      const d = Math.hypot(cx - (r.left + r.width * 0.5), cy - (r.top + r.height * 0.5));
-      if (d < bestD) { bestD = d; bestBit = Number(b); }
+    for (const f of getGeo().faces) {
+      const d = Math.hypot(cx - f.cx, cy - f.cy);
+      if (d < bestD) { bestD = d; bestBit = f.bit; }
     }
     return bestD <= 68 ? bestBit : 0;
   }
@@ -13304,23 +13540,32 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     camRing.style.opacity = '0.72';
     state.rx = Math.round(nx * 32767);
     state.ry = Math.round(ny * 32767);
-    sendState(false);
+    sendState(false, false);
   }
 
   function hitStaticBtn(cx, cy) {
-    const btns = document.querySelectorAll('.sh, .menuBtn');
-    for (const el of btns) {
-      const r = el.getBoundingClientRect();
-      if (cx >= r.left - 12 && cx <= r.right + 12 && cy >= r.top - 12 && cy <= r.bottom + 12) {
-        return el;
+    for (const item of getGeo().btns) {
+      const r = item.rect;
+      const botPad = item.isShoulder ? 8 : 12;
+      if (cx >= r.left - 12 && cx <= r.right + 12 && cy >= r.top - 12 && cy <= r.bottom + botPad) {
+        return item.el;
       }
     }
     return null;
   }
 
-  function inRect(el, cx, cy, margin) {
-    const r = el.getBoundingClientRect();
-    return cx >= r.left - margin && cx <= r.right + margin && cy >= r.top - margin && cy <= r.bottom + margin;
+  function inRectObj(r, cx, cy, marginL, marginT, marginR, marginB) {
+    return cx >= r.left - marginL && cx <= r.right + marginR && cy >= r.top - marginT && cy <= r.bottom + marginB;
+  }
+
+  function inLeftStickZone(cx, cy) {
+    const g = getGeo();
+    return cx >= 0 && cx <= g.stickZoneRight && cy >= g.stickZoneTop;
+  }
+
+  function isDirectStickHit(cx, cy) {
+    const g = getGeo();
+    return Math.hypot(cx - g.stickCX, cy - g.stickCY) <= g.stickR + 14;
   }
 
   pad.addEventListener('pointerdown', (e) => {
@@ -13329,6 +13574,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     e.preventDefault();
     try { pad.setPointerCapture(e.pointerId); } catch (_) {}
     const cx = e.clientX, cy = e.clientY;
+    const g = getGeo();
 
     const btn = hitStaticBtn(cx, cy);
     if (btn) {
@@ -13341,18 +13587,22 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
       recomputeButtons();
       return;
     }
-    if (inRect(stickBase, cx, cy, 20)) {
-      pointers.set(e.pointerId, { role: 'stick' });
-      evalStick(cx, cy);
+    // Prioritize direct hits on/around the analog stick BEFORE D-Pad so right-edge drags never trigger D-Pad
+    if (stickPointerId === null && isDirectStickHit(cx, cy)) {
+      beginStickAt(e.pointerId, cx, cy);
       return;
     }
-    if (inRect(dpad, cx, cy, 16)) {
+    if (inRectObj(g.dpad, cx, cy, 4, 14, 14, 14)) {
       pointers.set(e.pointerId, { role: 'dpad', dmask: evalDPad(cx, cy) });
       if (navigator.vibrate) navigator.vibrate(8);
       recomputeButtons();
       return;
     }
-    if (inRect(abxy, cx, cy, 18)) {
+    if (stickPointerId === null && inLeftStickZone(cx, cy)) {
+      beginStickAt(e.pointerId, cx, cy);
+      return;
+    }
+    if (inRectObj(g.abxy, cx, cy, 18, 18, 18, 18)) {
       const fb = evalABXY(cx, cy);
       if (fb) {
         pointers.set(e.pointerId, { role: 'abxy', faceBit: fb });
@@ -13361,7 +13611,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
         return;
       }
     }
-    if (inRect(camZone, cx, cy, 0)) {
+    if (inRectObj(g.cam, cx, cy, 0, 0, 0, 0)) {
       const rec = { role: 'cam', ox: cx, oy: cy };
       pointers.set(e.pointerId, rec);
       evalCam(rec, cx, cy);
@@ -13369,12 +13619,19 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   }, { passive: false });
 
   pad.addEventListener('pointermove', (e) => {
-    const p = pointers.get(e.pointerId);
-    if (!p) return;
-    e.preventDefault();
+    let p = pointers.get(e.pointerId);
     const cx = e.clientX, cy = e.clientY;
+    if (!p) {
+      // Seamless drag adoption if a thumb started during a quick handoff and is now moving in left-stick zone
+      if (stickPointerId === null && e.buttons !== 0 && inLeftStickZone(cx, cy)) {
+        e.preventDefault();
+        beginStickAt(e.pointerId, cx, cy);
+      }
+      return;
+    }
+    e.preventDefault();
     if (p.role === 'stick') {
-      evalStick(cx, cy);
+      if (e.pointerId === stickPointerId) evalStick(cx, cy);
     } else if (p.role === 'dpad') {
       const m = evalDPad(cx, cy);
       if (m !== p.dmask) { p.dmask = m; recomputeButtons(); }
@@ -13391,19 +13648,32 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     if (!p) return;
     pointers.delete(e.pointerId);
     if (p.role === 'stick') {
-      stickKnob.style.transform = 'translate3d(0,0,0)';
-      state.lx = 0; state.ly = 0;
-      sendState(false);
+      if (e.pointerId === stickPointerId) {
+        stickPointerId = null;
+        stickKnob.style.transform = 'translate3d(0,0,0)';
+        state.lx = 0; state.ly = 0;
+        sendState(false, true);
+      }
     } else if (p.role === 'cam') {
       camRing.style.opacity = '0';
       state.rx = 0; state.ry = 0;
-      sendState(false);
+      sendState(false, true);
     } else {
       recomputeButtons();
     }
   }
   pad.addEventListener('pointerup', endPointer);
   pad.addEventListener('pointercancel', endPointer);
+  pad.addEventListener('lostpointercapture', endPointer);
+  window.addEventListener('blur', () => {
+    pointers.clear();
+    stickPointerId = null;
+    stickKnob.style.transform = 'translate3d(0,0,0)';
+    camRing.style.opacity = '0';
+    state = { buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
+    recomputeButtons();
+    sendState(true, true);
+  });
 
   function connectWS() {
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';

@@ -2093,6 +2093,8 @@ struct TrackedTouchSlot {
 @property (nonatomic, assign) CGRect gearHitZone;
 @property (nonatomic, assign) BOOL isCompactLayout;
 @property (nonatomic, assign) int activeTheme;
+@property (nonatomic, strong) NSMutableSet<UITouch *> *retainedTouches;
+@property (nonatomic, assign) CGSize lastConfiguredBoundsSize;
 
 - (void)applyTheme:(int)theme animated:(BOOL)animated;
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness;
@@ -2116,6 +2118,7 @@ struct TrackedTouchSlot {
 - (void)toggleTVMode;
 @end
 
+static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView);
 static __weak MarathonTouchOverlayView *g_p2CallbackOverlay = nil;
 
 static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const char *url, bool videoStreaming) {
@@ -2139,6 +2142,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.layer.allowsGroupOpacity = NO;
         _activeTheme = g_currentTheme.load(std::memory_order_relaxed);
         _p2CurrentUrl = @"http://172.20.10.1:8765";
+        _retainedTouches = [NSMutableSet setWithCapacity:kMaxTrackedTouches];
+        _lastConfiguredBoundsSize = CGSizeZero;
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
             _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
         }
@@ -3833,6 +3838,19 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat h = self.bounds.size.height;
     if (w <= 0 || h <= 0) return;
 
+    // Re-apply instant touch delivery & edge-gesture deferral after orientation/bounds changes
+    // (e.g. startup portrait 603x1311 -> landscape 1311x603 transition under LiveContainer/iOS 27)
+    if (std::fabs(w - self.lastConfiguredBoundsSize.width) > 1.0 ||
+        std::fabs(h - self.lastConfiguredBoundsSize.height) > 1.0) {
+        self.lastConfiguredBoundsSize = CGSizeMake(w, h);
+        if (self.window) {
+            ConfigureInstantTouchDelivery(self.window, self.superview);
+        }
+        if (self.superview) {
+            [self.superview bringSubviewToFront:self];
+        }
+    }
+
     self.tvBackdropView.frame = self.bounds;
 
     UIEdgeInsets safe = self.safeAreaInsets;
@@ -3901,10 +3919,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + dpadGap;
     CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
     self.dpadView.frame = CGRectMake(dpadX, dpadY, dpadSize, dpadSize);
-    CGFloat dpadHitPad = tvMode ? -18.0 : -14.0;
-    self.dpadHitZone = CGRectInset(self.dpadView.frame, dpadHitPad, dpadHitPad);
+    // Keep D-Pad's LEFT hit expansion tight (-4pt) so right-side left-stick drags NEVER get stolen by D-Pad!
+    CGFloat dpadOuterPad = tvMode ? 18.0 : 14.0;
+    self.dpadHitZone = CGRectMake(
+        CGRectGetMinX(self.dpadView.frame) - 4.0,
+        CGRectGetMinY(self.dpadView.frame) - dpadOuterPad,
+        dpadSize + 4.0 + dpadOuterPad,
+        dpadSize + dpadOuterPad * 2.0
+    );
 
-    // Left stick capture zone covers the full left thumb region below LB/LT up to the D-Pad edge
+    // Left stick capture zone covers the full left thumb region below LB/LT cleanly past the stick's right rim
     CGFloat stickZoneTop = topPad + shH + 4.0;
     self.leftStickZone = CGRectMake(0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), h - stickZoneTop);
 
@@ -4028,11 +4052,18 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     g_fpsAnchorWinY.store(static_cast<float>(anchorY), std::memory_order_release);
 }
 
-// Find expanded hit on shoulder/menu buttons (+12pt horizontal / +16pt vertical so BACK/START never steal Gear taps!)
+// Find expanded hit on shoulder/menu buttons (tighter bottom pad on LB/LT so high left-stick drags aren't stolen!)
 - (Sonic06PadButton *)hitOtherButtonAtPoint:(CGPoint)pt {
     for (Sonic06PadButton *btn in self.otherButtons) {
-        CGFloat xPad = (btn == self.btnBack || btn == self.btnStart) ? -6.0 : -16.0;
-        CGRect hitRect = CGRectInset(btn.frame, xPad, -16.0);
+        CGFloat xPad = (btn == self.btnBack || btn == self.btnStart) ? 6.0 : 14.0;
+        CGFloat topPad = 16.0;
+        CGFloat botPad = (btn == self.btnLB || btn == self.btnLT) ? 8.0 : 14.0;
+        CGRect hitRect = CGRectMake(
+            CGRectGetMinX(btn.frame) - xPad,
+            CGRectGetMinY(btn.frame) - topPad,
+            CGRectGetWidth(btn.frame) + xPad * 2.0,
+            CGRectGetHeight(btn.frame) + topPad + botPad
+        );
         if (CGRectContainsPoint(hitRect, pt)) {
             return btn;
         }
@@ -4098,6 +4129,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     // Any tap anywhere on screen immediately wakes faded controls (useful during/after cutscenes!)
     [self wakeControlsAnimated:YES];
 
+    // QR Pairing Modal & Floating 2P Pill take top priority when visible
+    if (self.p2PairingModalOpen && !self.p2PairingBackdropView.hidden) {
+        return self;
+    }
+    if (self.twoPlayerEnabled && !self.p2StatusPillView.hidden && self.p2StatusPillView.alpha > 0.25 &&
+        CGRectContainsPoint(CGRectInset(self.p2StatusPillView.frame, -8.0, -8.0), point)) {
+        return self;
+    }
+
     // Long-press Sound Dropdown, Quick-HUD Drawer & Center Clockwork Gear Button take top priority
     if (self.audioDropdownOpen && !self.audioDropdownView.hidden &&
         CGRectContainsPoint(CGRectInset(self.audioDropdownView.frame, -8.0, -8.0), point)) {
@@ -4162,6 +4202,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+- (BOOL)isPointNearLeftStickRing:(CGPoint)pt {
+    CGPoint center = self.leftStickView.center;
+    CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
+    if (stickRadius < 10.0) return NO;
+    return std::hypot(pt.x - center.x, pt.y - center.y) <= (stickRadius + 14.0);
+}
+
+- (BOOL)beginLeftStickForTouch:(UITouch *)t atPoint:(CGPoint)pt {
+    if ([self hasActiveRole:kRoleLeftStick]) return NO;
+    if ([self allocSlotForTouch:t role:kRoleLeftStick button:nil] < 0) return NO;
+    CGPoint center = self.leftStickView.center;
+    CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
+    CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
+    if (distFromCenter <= stickRadius * 1.10) {
+        // Direct tap inside/around stick ring: anchor to ring center for immediate directional throw!
+        self.leftStickOrigin = center;
+    } else {
+        // Outer floating tap in leftStickZone: anchor cleanly at thumb landing point (zero wrong-way bias!)
+        self.leftStickOrigin = pt;
+    }
+    [self updateLeftStickForPoint:pt];
+    return YES;
+}
+
 - (void)updateLeftStickForPoint:(CGPoint)pt {
     // Tighter throw radius in handheld mode, proportionally wider ergonomic throw in TV Mode
     const CGFloat maxR = self.tvGamepadMode
@@ -4170,6 +4234,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat dx = pt.x - self.leftStickOrigin.x;
     CGFloat dy = -(pt.y - self.leftStickOrigin.y); // Xbox 360 +Y is Up
     CGFloat dist = std::hypot(dx, dy);
+
+    // Soft-leashed dynamic stick origin: when the thumb drags past the rim, gently pull the origin along
+    // (clamped around stick center) so fast left<->right or up<->down reversals respond immediately!
+    const CGFloat leashR = maxR * 1.18;
+    if (dist > leashR && dist > 0.001) {
+        CGFloat pull = dist - leashR;
+        CGFloat ux = dx / dist;
+        CGFloat uy = (pt.y - self.leftStickOrigin.y) / dist;
+        CGPoint nextOrigin = CGPointMake(self.leftStickOrigin.x + ux * pull,
+                                         self.leftStickOrigin.y + uy * pull);
+        CGPoint baseCenter = self.leftStickView.center;
+        CGFloat anchorMaxR = self.leftStickView.bounds.size.width * 0.5 * 0.95;
+        CGFloat adx = nextOrigin.x - baseCenter.x;
+        CGFloat ady = nextOrigin.y - baseCenter.y;
+        CGFloat adist = std::hypot(adx, ady);
+        if (adist > anchorMaxR && adist > 0.001) {
+            nextOrigin = CGPointMake(baseCenter.x + (adx / adist) * anchorMaxR,
+                                     baseCenter.y + (ady / adist) * anchorMaxR);
+        }
+        self.leftStickOrigin = nextOrigin;
+        dx = pt.x - self.leftStickOrigin.x;
+        dy = -(pt.y - self.leftStickOrigin.y);
+        dist = std::hypot(dx, dy);
+    }
 
     CGFloat nx = 0.0;
     CGFloat ny = 0.0;
@@ -4193,12 +4281,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
         }
 
-        // 4% radial deadzone, saturating to full speed at 85% throw with snappy responsiveness curve
+        // 4% micro-deadzone + Xbox 360 deadzone floor (0.24) so subtle thumb tilts move Sonic immediately
         constexpr CGFloat kDead = 0.04;
         constexpr CGFloat kSat  = 0.85;
+        constexpr CGFloat kMinActiveOut = 0.24;
         if (rawMag > kDead) {
             CGFloat remapped = std::fmin(1.0, (rawMag - kDead) / (kSat - kDead));
-            CGFloat curved = std::pow(remapped, 0.80);
+            CGFloat curved = kMinActiveOut + (1.0 - kMinActiveOut) * std::pow(remapped, 0.78);
             nx = dirX * curved;
             ny = dirY * curved;
         }
@@ -4256,6 +4345,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (int)allocSlotForTouch:(UITouch *)t role:(TouchRole)role button:(Sonic06PadButton *)btn {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         if (_slots[i].touch == nullptr) {
+            if (t) [self.retainedTouches addObject:t];
             _slots[i].touch = t;
             _slots[i].role = role;
             _slots[i].activeButton = btn;
@@ -4267,6 +4357,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return -1;
 }
 
+- (void)clearSlotAtIndex:(int)idx {
+    if (idx < 0 || idx >= kMaxTrackedTouches) return;
+    UITouch *tracked = _slots[idx].touch;
+    _slots[idx] = { nullptr, kRoleNone, nullptr, 0, -1 };
+    if (tracked) {
+        [self.retainedTouches removeObject:tracked];
+    }
+}
+
 - (BOOL)hasActiveRole:(TouchRole)role {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         if (_slots[i].touch != nullptr && _slots[i].role == role) return YES;
@@ -4274,7 +4373,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return NO;
 }
 
-// Automatically release any touch slot whose UITouch ended/cancelled or vanished (e.g. interrupted by iOS notification banner)
+// Automatically release any touch slot whose UITouch ended/cancelled or detached from window,
+// WITHOUT ever falsely pruning a live stationary/moving left-stick thumb during multi-touch!
 - (BOOL)pruneStaleTouchSlotsWithEvent:(UIEvent *)event {
     NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
     BOOL needButtonRecompute = NO;
@@ -4283,11 +4383,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (tracked == nullptr) continue;
         const UITouchPhase phase = tracked.phase;
         const BOOL stalePhase = (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled);
-        const BOOL missingFromEvent = (allTouches != nil && ![allTouches containsObject:tracked]);
-        if (stalePhase || missingFromEvent) {
+        const BOOL detachedFromWindow = (tracked.window == nil);
+        const BOOL missingAndStolen = (allTouches != nil && ![allTouches containsObject:tracked] && tracked.view != self);
+        if (stalePhase || detachedFromWindow || missingAndStolen) {
             TouchRole role = _slots[i].role;
-            _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
+            [self clearSlotAtIndex:i];
             if (role == kRoleLeftStick) {
+                self.leftStickAtOuterRim = NO;
                 g_lx.store(0, std::memory_order_release);
                 g_ly.store(0, std::memory_order_release);
                 [self.leftStickView setStickVectorX:0 y:0 animated:NO];
@@ -4452,7 +4554,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             continue;
         }
 
-        // 3. Check 8-way D-Pad (expanded +14pt hit zone)
+        // 2b. Prioritize direct touches on/around the Left Analog Stick ring BEFORE D-Pad
+        // so pushing right on the joystick NEVER gets accidentally captured as D-Pad!
+        if (![self hasActiveRole:kRoleLeftStick] && [self isPointNearLeftStickRing:pt]) {
+            if ([self beginLeftStickForTouch:t atPoint:pt]) {
+                if (pendingHaptic == 0) pendingHaptic = 1;
+            }
+            continue;
+        }
+
+        // 3. Check 8-way D-Pad (tight left edge so stick never loses right-side touches)
         if (![self hasActiveRole:kRoleDPad] && CGRectContainsPoint(self.dpadHitZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleDPad button:nil] >= 0) {
                 CGPoint localPt = [self convertPoint:pt toView:self.dpadView];
@@ -4464,24 +4575,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             continue;
         }
 
-        // 4. Check Left Analog Stick zone (instant directional response + subtle haptic detent!)
+        // 4. Check Left Analog Stick outer floating capture zone (instant directional response!)
         if (![self hasActiveRole:kRoleLeftStick] && CGRectContainsPoint(self.leftStickZone, pt)) {
-            if ([self allocSlotForTouch:t role:kRoleLeftStick button:nil] >= 0) {
-                CGPoint center = self.leftStickView.center;
-                CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
-                CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
-                if (distFromCenter <= stickRadius * 1.25) {
-                    // Direct tap inside/around stick: anchor to ring center for immediate directional throw!
-                    self.leftStickOrigin = center;
-                } else {
-                    // Outer floating tap: bias origin slightly toward center so initial press already nudges cleanly
-                    CGFloat pull = MIN(distFromCenter - stickRadius * 0.5, 24.0);
-                    self.leftStickOrigin = CGPointMake(
-                        pt.x - ((pt.x - center.x) / distFromCenter) * pull,
-                        pt.y - ((pt.y - center.y) / distFromCenter) * pull
-                    );
-                }
-                [self updateLeftStickForPoint:pt];
+            if ([self beginLeftStickForTouch:t atPoint:pt]) {
                 if (pendingHaptic == 0) pendingHaptic = 1;
             }
             continue;
@@ -4514,9 +4610,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     int pendingHaptic = 0;
 
     for (UITouch *t in touches) {
-        int idx = [self findSlotForTouch:t];
-        if (idx < 0) continue;
         CGPoint pt = [t locationInView:self];
+        int idx = [self findSlotForTouch:t];
+        if (idx < 0) {
+            // Seamless left-stick drag adoption: if a quick thumb re-press overlapped a previous touch
+            // or recovered from a screen-edge gesture, adopt the drag immediately instead of dropping it!
+            if (!self.p2PairingModalOpen && !self.audioDropdownOpen &&
+                ![self hasActiveRole:kRoleLeftStick] &&
+                ([self isPointNearLeftStickRing:pt] || CGRectContainsPoint(self.leftStickZone, pt)) &&
+                !CGRectContainsPoint(self.gearHitZone, pt) &&
+                !CGRectContainsPoint(self.dpadHitZone, pt) &&
+                [self hitOtherButtonAtPoint:pt] == nil) {
+                [self beginLeftStickForTouch:t atPoint:pt];
+            }
+            continue;
+        }
 
         switch (_slots[idx].role) {
             case kRoleLeftStick:
@@ -4609,7 +4717,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         NSInteger pillId = _slots[idx].quickPillId;
         NSInteger ddRow  = _slots[idx].dropdownRow;
         CGPoint endPt = [t locationInView:self];
-        _slots[idx] = { nullptr, kRoleNone, nullptr, 0, -1 };
+        [self clearSlotAtIndex:idx];
 
         switch (role) {
             case kRoleLeftStick: {
@@ -4731,6 +4839,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         _slots[i] = { nullptr, kRoleNone, nullptr, 0, -1 };
     }
+    [self.retainedTouches removeAllObjects];
     [self.audioLongPressTimer invalidate];
     self.audioLongPressTimer = nil;
     self.audioLongPressTriggered = NO;
@@ -4802,30 +4911,50 @@ static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
     return UIRectEdgeAll;
 }
 
+static void InstallEdgeDeferralOnVC(UIViewController *vc, NSMutableSet<NSString *> *swizzledClasses) {
+    if (!vc) return;
+    Class vcCls = [vc class];
+    if (vcCls) {
+        NSString *clsName = NSStringFromClass(vcCls);
+        if (clsName && ![swizzledClasses containsObject:clsName]) {
+            [swizzledClasses addObject:clsName];
+            class_replaceMethod(
+                vcCls,
+                @selector(preferredScreenEdgesDeferringSystemGestures),
+                (IMP)MarathonIOSDeferAllEdgesIMP,
+                "Q@:"
+            );
+        }
+    }
+    [vc setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    for (UIViewController *child in vc.childViewControllers) {
+        InstallEdgeDeferralOnVC(child, swizzledClasses);
+    }
+}
+
 static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView) {
     if (!keyWin) return;
+    static NSMutableSet<NSString *> *s_swizzledVCClasses = nil;
+    if (!s_swizzledVCClasses) {
+        s_swizzledVCClasses = [NSMutableSet set];
+    }
     UIViewController *rootVC = keyWin.rootViewController;
     if (rootVC) {
-        bool expected = false;
-        if (g_edgeDeferralInstalled.compare_exchange_strong(expected, true)) {
-            Class vcCls = [rootVC class];
-            if (vcCls) {
-                class_replaceMethod(
-                    vcCls,
-                    @selector(preferredScreenEdgesDeferringSystemGestures),
-                    (IMP)MarathonIOSDeferAllEdgesIMP,
-                    "Q@:"
-                );
-            }
-        }
-        [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+        g_edgeDeferralInstalled.store(true, std::memory_order_relaxed);
+        InstallEdgeDeferralOnVC(rootVC, s_swizzledVCClasses);
     }
     for (UIGestureRecognizer *gr in keyWin.gestureRecognizers) {
         gr.delaysTouchesBegan = NO;
+        gr.delaysTouchesEnded = NO;
     }
     if (hostView) {
         for (UIGestureRecognizer *gr in hostView.gestureRecognizers) {
             gr.delaysTouchesBegan = NO;
+            gr.delaysTouchesEnded = NO;
+            NSString *grName = NSStringFromClass([gr class]) ?: @"";
+            if (![grName hasPrefix:@"_UI"]) {
+                gr.cancelsTouchesInView = NO;
+            }
         }
     }
 }

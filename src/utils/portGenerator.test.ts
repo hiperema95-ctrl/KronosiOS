@@ -1116,6 +1116,59 @@ test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR p
   }
 });
 
+test('P2 gear button matches P1 exact 12-tooth cogwheel & Sonic/Shadow/Silver emblems + P1/P2 virtual joystick responsiveness fixes', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. P2 top-center gear reuses P1 exact 12-tooth bevelled cogwheel, metallic gradient, 12 dial ticks, and exact Sonic/Shadow/Silver Bezier emblems
+  assert.match(p2Mm, /--gear-rim-light:\s*#fae075;/);
+  assert.match(p2Mm, /--gear-rim-dark:\s*#2480fa;/);
+  assert.match(p2Mm, /--gear-rim-light:\s*#ffc252;/);
+  assert.match(p2Mm, /--gear-rim-dark:\s*#c71f2e;/);
+  assert.match(p2Mm, /--gear-rim-light:\s*#f0fcff;/);
+  assert.match(p2Mm, /--gear-rim-dark:\s*#33c2f5;/);
+  assert.match(p2Mm, /id="p2GearGrad"/);
+  assert.match(p2Mm, /M28\.83,7\.91 L29\.85,2\.68 L34\.15,2\.68/);
+  assert.match(p2Mm, /M44\.4 21\.42 Q37\.11 15\.95 28\.72 16\.68/);
+  assert.match(p2Mm, /M17\.77 21\.42 Q27\.99 15\.95 35\.28 17\.04 L39\.66 14\.49/);
+  assert.match(p2Mm, /M24\.34 36\.38 Q18\.14 35\.28 14\.49 31\.27/);
+  assert.match(p2Mm, /<circle cx="32" cy="45\.5" r="1\.82"/);
+  assert.doesNotMatch(p2Mm, /points="32,18 35\.5,27\.5/);
+  assert.doesNotMatch(p2Mm, /stroke-dasharray="10 6"/);
+
+  // 2. P1 virtual joystick responsiveness fixes (D-pad non-stealing, soft-leashed origin, Xbox 360 deadzone floor, safe touch retention, drag adoption, rotation/child-VC edge deferral)
+  assert.match(vcMm, /isPointNearLeftStickRing:/);
+  assert.match(vcMm, /beginLeftStickForTouch:/);
+  assert.match(vcMm, /const CGFloat leashR = maxR \* 1\.18;/);
+  assert.match(vcMm, /constexpr CGFloat kMinActiveOut = 0\.24;/);
+  assert.match(vcMm, /retainedTouches/);
+  assert.match(vcMm, /clearSlotAtIndex:/);
+  assert.match(vcMm, /const BOOL detachedFromWindow = \(tracked\.window == nil\);/);
+  assert.match(vcMm, /const BOOL missingAndStolen = \(allTouches != nil && !\[allTouches containsObject:tracked\] && tracked\.view != self\);/);
+  assert.match(vcMm, /InstallEdgeDeferralOnVC\(rootVC, s_swizzledVCClasses\);/);
+  assert.match(vcMm, /lastConfiguredBoundsSize/);
+  assert.match(vcMm, /CGRectGetMinX\(self\.dpadView\.frame\) - 4\.0/);
+
+  // 3. P2 virtual joystick responsiveness fixes (cached rects, full left-thumb zone, stick priority, single-stick pointer guard, soft leash, deadzone floor, WS backpressure coalescing)
+  assert.match(p2Mm, /let stickPointerId = null;/);
+  assert.match(p2Mm, /function refreshLayoutCache\(\)/);
+  assert.match(p2Mm, /function isDirectStickHit\(cx, cy\)/);
+  assert.match(p2Mm, /function inLeftStickZone\(cx, cy\)/);
+  assert.match(p2Mm, /const leashR = maxR \* 1\.18;/);
+  assert.match(p2Mm, /const kDead = 0\.04, kSat = 0\.85, kMinActiveOut = 0\.24;/);
+  assert.match(p2Mm, /ws\.bufferedAmount > 512/);
+  assert.match(p2Mm, /lostpointercapture/);
+
+  // 4. Full byte-for-byte parity across ALL 23 generated repository files vs disk
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller-Only lockout & Mandatory 60 FPS Eco lock', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
