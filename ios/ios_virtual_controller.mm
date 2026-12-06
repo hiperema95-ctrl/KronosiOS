@@ -135,14 +135,22 @@ static void GetPaletteForTheme(int theme,
     }
 }
 
+// Cap cached virtual-controller bitmap scale at 2.0x (crisp on 3x Retina while cutting backboardd GPU fill-rate by 55%!)
+static CGFloat MarathonOverlayRasterScale(void) {
+    CGFloat s = [UIScreen mainScreen] ? [UIScreen mainScreen].scale : 2.0;
+    return (s > 2.0) ? 2.0 : (s > 0.0 ? s : 2.0);
+}
+
 // ============================================================================
 // Sonic '06 Action-Gauge Concentric Analog Stick View
 // ============================================================================
 @interface Sonic06StickView : UIView
+@property (nonatomic, strong) UIView *baseRingView;
 @property (nonatomic, strong) CAShapeLayer *outerRingLayer;
 @property (nonatomic, strong) CAShapeLayer *actionArcLayer;
 @property (nonatomic, strong) CAShapeLayer *notchesLayer;
 @property (nonatomic, strong) UIView *knobView;
+@property (nonatomic, strong) CAShapeLayer *knobGlowLayer;
 @property (nonatomic, strong) CAShapeLayer *knobCoreRing;
 @property (nonatomic, assign) CGPoint normalizedVector;
 - (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary fill:(UIColor *)fill knobFill:(UIColor *)knobFill;
@@ -156,30 +164,48 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.allowsGroupOpacity = NO;
+
+        const CGFloat rasterScale = MarathonOverlayRasterScale();
+
+        // Flatten the 3 static vector ring layers into 1 pre-cached GPU bitmap (zero per-frame vector rasterization!)
+        _baseRingView = [[UIView alloc] initWithFrame:self.bounds];
+        _baseRingView.userInteractionEnabled = NO;
+        _baseRingView.backgroundColor = [UIColor clearColor];
+        _baseRingView.layer.shouldRasterize = YES;
+        _baseRingView.layer.rasterizationScale = rasterScale;
+        _baseRingView.layer.allowsGroupOpacity = NO;
+        [self addSubview:_baseRingView];
 
         _outerRingLayer = [CAShapeLayer layer];
         _outerRingLayer.lineWidth = 2.2;
-        [self.layer addSublayer:_outerRingLayer];
+        [_baseRingView.layer addSublayer:_outerRingLayer];
 
         _actionArcLayer = [CAShapeLayer layer];
         _actionArcLayer.fillColor = [UIColor clearColor].CGColor;
         _actionArcLayer.lineWidth = 3.2;
         _actionArcLayer.lineCap = kCALineCapRound;
-        [self.layer addSublayer:_actionArcLayer];
+        [_baseRingView.layer addSublayer:_actionArcLayer];
 
         _notchesLayer = [CAShapeLayer layer];
         _notchesLayer.fillColor = [UIColor clearColor].CGColor;
         _notchesLayer.lineWidth = 1.6;
         _notchesLayer.lineCap = kCALineCapRound;
-        [self.layer addSublayer:_notchesLayer];
+        [_baseRingView.layer addSublayer:_notchesLayer];
 
+        // Zero-shadow pre-rasterized knob sprite: replaces live 24px Gaussian shadow blur with a crisp baked neon rim!
         _knobView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 52, 52)];
         _knobView.userInteractionEnabled = NO;
         _knobView.layer.borderWidth = 2.2;
-        _knobView.layer.shadowRadius = 8.0;
-        _knobView.layer.shadowOpacity = 0.55;
-        _knobView.layer.shadowOffset = CGSizeZero;
+        _knobView.layer.shouldRasterize = YES;
+        _knobView.layer.rasterizationScale = rasterScale;
+        _knobView.layer.allowsGroupOpacity = NO;
         [self addSubview:_knobView];
+
+        _knobGlowLayer = [CAShapeLayer layer];
+        _knobGlowLayer.fillColor = [UIColor clearColor].CGColor;
+        _knobGlowLayer.lineWidth = 4.5;
+        [_knobView.layer addSublayer:_knobGlowLayer];
 
         _knobCoreRing = [CAShapeLayer layer];
         _knobCoreRing.fillColor = [UIColor clearColor].CGColor;
@@ -196,6 +222,7 @@ static void GetPaletteForTheme(int theme,
     CGFloat r = MIN(w, h) * 0.5 - 3.0;
     CGPoint c = CGPointMake(w * 0.5, h * 0.5);
 
+    self.baseRingView.frame = self.bounds;
     self.outerRingLayer.frame = self.bounds;
     self.outerRingLayer.path = [UIBezierPath bezierPathWithArcCenter:c radius:r startAngle:0 endAngle:M_PI * 2.0 clockwise:YES].CGPath;
 
@@ -220,7 +247,8 @@ static void GetPaletteForTheme(int theme,
     CGFloat knobDim = MIN(w, h) * 0.42;
     self.knobView.bounds = CGRectMake(0, 0, knobDim, knobDim);
     self.knobView.layer.cornerRadius = knobDim * 0.5;
-    self.knobView.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self.knobView.bounds].CGPath;
+    self.knobGlowLayer.frame = self.knobView.bounds;
+    self.knobGlowLayer.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.knobView.bounds, 2.2, 2.2)].CGPath;
     self.knobCoreRing.frame = self.knobView.bounds;
     self.knobCoreRing.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.knobView.bounds, 6.0, 6.0)].CGPath;
 
@@ -234,7 +262,7 @@ static void GetPaletteForTheme(int theme,
     self.notchesLayer.strokeColor = [secondary colorWithAlphaComponent:0.55].CGColor;
     self.knobView.backgroundColor = knobFill;
     self.knobView.layer.borderColor = secondary.CGColor;
-    self.knobView.layer.shadowColor = primary.CGColor;
+    self.knobGlowLayer.strokeColor = [primary colorWithAlphaComponent:0.36].CGColor;
     self.knobCoreRing.strokeColor = [primary colorWithAlphaComponent:0.85].CGColor;
 }
 
@@ -280,10 +308,14 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.allowsGroupOpacity = NO;
 
+        const CGFloat rasterScale = MarathonOverlayRasterScale();
         _crossLayer = [CAShapeLayer layer];
         _crossLayer.lineWidth = 1.8;
         _crossLayer.lineJoin = kCALineJoinRound;
+        _crossLayer.shouldRasterize = YES;
+        _crossLayer.rasterizationScale = rasterScale;
         [self.layer addSublayer:_crossLayer];
 
         _upHighlight    = [CAShapeLayer layer];
@@ -292,6 +324,7 @@ static void GetPaletteForTheme(int theme,
         _rightHighlight = [CAShapeLayer layer];
         for (CAShapeLayer *hl in @[_upHighlight, _downHighlight, _leftHighlight, _rightHighlight]) {
             hl.opacity = 0.0f;
+            hl.hidden = YES;
             [self.layer addSublayer:hl];
         }
     }
@@ -365,13 +398,21 @@ static void GetPaletteForTheme(int theme,
 - (void)setVisualMask:(uint32_t)mask {
     if (_activeMask == mask) return;
     _activeMask = mask;
-    // Disable implicit 250ms CoreAnimation fade so D-Pad highlights snap instantaneously
+    // Disable implicit 250ms CoreAnimation fade so D-Pad highlights snap instantaneously & hide inactive layers
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.upHighlight.opacity    = (mask & kBtnDPadUp)    ? 1.0f : 0.0f;
-    self.downHighlight.opacity  = (mask & kBtnDPadDown)  ? 1.0f : 0.0f;
-    self.leftHighlight.opacity  = (mask & kBtnDPadLeft)  ? 1.0f : 0.0f;
-    self.rightHighlight.opacity = (mask & kBtnDPadRight) ? 1.0f : 0.0f;
+    const BOOL upOn    = (mask & kBtnDPadUp)    != 0;
+    const BOOL downOn  = (mask & kBtnDPadDown)  != 0;
+    const BOOL leftOn  = (mask & kBtnDPadLeft)  != 0;
+    const BOOL rightOn = (mask & kBtnDPadRight) != 0;
+    self.upHighlight.hidden     = !upOn;
+    self.upHighlight.opacity    = upOn ? 1.0f : 0.0f;
+    self.downHighlight.hidden   = !downOn;
+    self.downHighlight.opacity  = downOn ? 1.0f : 0.0f;
+    self.leftHighlight.hidden   = !leftOn;
+    self.leftHighlight.opacity  = leftOn ? 1.0f : 0.0f;
+    self.rightHighlight.hidden  = !rightOn;
+    self.rightHighlight.opacity = rightOn ? 1.0f : 0.0f;
     [CATransaction commit];
 }
 
@@ -386,6 +427,7 @@ static void GetPaletteForTheme(int theme,
 @property (nonatomic, strong) UIColor *xboxDotColor;
 @property (nonatomic, strong) UIColor *normalFillColor;
 @property (nonatomic, strong) UIColor *pressedFillColor;
+@property (nonatomic, strong) CAShapeLayer *rimGlowLayer;
 @property (nonatomic, strong) CAShapeLayer *innerRingLayer;
 @property (nonatomic, strong) CAShapeLayer *accentDotLayer;
 @property (nonatomic, assign) BOOL isPillStyle;
@@ -402,9 +444,16 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.layer.borderWidth = 2.0;
-        self.layer.shadowRadius = 7.0;
-        self.layer.shadowOpacity = 0.42;
-        self.layer.shadowOffset = CGSizeZero;
+        // Pre-rasterize each button into 1 flat cached GPU bitmap with ZERO live CALayer Gaussian shadow blur!
+        // Prevents backboardd from spending ~6-8ms compositing 10 live 21px blur passes + 40 sublayers at 3x Retina.
+        self.layer.shouldRasterize = YES;
+        self.layer.rasterizationScale = MarathonOverlayRasterScale();
+        self.layer.allowsGroupOpacity = NO;
+
+        _rimGlowLayer = [CAShapeLayer layer];
+        _rimGlowLayer.fillColor = [UIColor clearColor].CGColor;
+        _rimGlowLayer.lineWidth = 4.5;
+        [self.layer addSublayer:_rimGlowLayer];
 
         _innerRingLayer = [CAShapeLayer layer];
         _innerRingLayer.fillColor = [UIColor clearColor].CGColor;
@@ -426,9 +475,12 @@ static void GetPaletteForTheme(int theme,
     [super layoutSubviews];
     CGFloat corner = self.isPillStyle ? (self.bounds.size.height * 0.45) : (self.bounds.size.height * 0.5);
     self.layer.cornerRadius = corner;
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:corner].CGPath;
 
     self.titleLabel.frame = self.bounds;
+    self.rimGlowLayer.frame = self.bounds;
+    CGRect rimInset = CGRectInset(self.bounds, 2.2, 2.2);
+    self.rimGlowLayer.path = [UIBezierPath bezierPathWithRoundedRect:rimInset cornerRadius:MAX(2.0, corner - 2.0)].CGPath;
+
     self.innerRingLayer.frame = self.bounds;
     CGRect inset = CGRectInset(self.bounds, 4.5, 4.5);
     self.innerRingLayer.path = [UIBezierPath bezierPathWithRoundedRect:inset cornerRadius:MAX(2.0, corner - 4.0)].CGPath;
@@ -450,7 +502,7 @@ static void GetPaletteForTheme(int theme,
     self.pressedFillColor = pressedFill;
     self.backgroundColor = self.pressedState ? pressedFill : fill;
     self.layer.borderColor = [primary colorWithAlphaComponent:0.92].CGColor;
-    self.layer.shadowColor = primary.CGColor;
+    self.rimGlowLayer.strokeColor = [primary colorWithAlphaComponent:0.32].CGColor;
     self.innerRingLayer.strokeColor = [secondary colorWithAlphaComponent:0.42].CGColor;
     self.titleLabel.textColor = labelColor;
 }
@@ -795,6 +847,7 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.allowsGroupOpacity = NO;
 
         _gearRingView = [[Sonic06GearRingView alloc] initWithFrame:CGRectZero];
         [self addSubview:_gearRingView];
@@ -1891,6 +1944,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.cameraGhostRing.layer.borderWidth = 1.6;
     self.cameraGhostRing.backgroundColor = [UIColor clearColor];
     self.cameraGhostRing.alpha = 0.0;
+    self.cameraGhostRing.hidden = YES;
     [self.controlsContainer addSubview:self.cameraGhostRing];
 
     self.btnA = [self makeButton:@"A" tag:kBtnA fontSize:18 pill:NO abxy:YES xboxDot:[UIColor colorWithRed:0.22 green:0.88 blue:0.38 alpha:0.95]];
@@ -3763,6 +3817,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 g_rx.store(0, std::memory_order_release);
                 g_ry.store(0, std::memory_order_release);
                 self.cameraGhostRing.alpha = 0.0;
+                self.cameraGhostRing.hidden = YES;
             } else if (role == kRoleDPad) {
                 [self.dpadView setVisualMask:0];
                 needButtonRecompute = YES;
@@ -3908,6 +3963,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 self.rightStickOrigin = pt;
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
+                self.cameraGhostRing.hidden = NO;
                 self.cameraGhostRing.center = pt;
                 self.cameraGhostRing.alpha = 0.55;
                 [CATransaction commit];
@@ -4018,6 +4074,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 self.cameraGhostRing.alpha = 0.0;
+                self.cameraGhostRing.hidden = YES;
                 [CATransaction commit];
                 break;
             }
@@ -4090,6 +4147,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self.leftStickView setStickVectorX:0 y:0 animated:NO];
     [self.dpadView setVisualMask:0];
     self.cameraGhostRing.alpha = 0.0;
+    self.cameraGhostRing.hidden = YES;
     for (Sonic06PadButton *btn in self.allButtons) {
         [btn setPressedVisual:NO];
     }

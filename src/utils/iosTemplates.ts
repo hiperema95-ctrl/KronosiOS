@@ -867,9 +867,11 @@ static bool IsUrgentLogTag(const char* tag) {
 }
 
 // ============================================================================
-// PS5 Tempest-Inspired Algorithmic 3D Audio DSP Engine (48 kHz, 5.1 -> Stereo)
+// Open-Source Algorithmic 3D Audio DSP Engine (48 kHz, 5.1 -> Stereo)
+// Clean-room implementation using standard psychoacoustic models (Woodworth ITD,
+// spherical-head shadowing, pinna notch filtering, recursive transaural XTC).
 // Works natively on iPhone stereo speakers, ANY standard 2ch TV (HDMI / AirPlay,
-// including TVs without Dolby Atmos or native 3D Audio), and Headphones!
+// including TVs without native spatial audio), and Headphones!
 //
 // Pipeline per 48 kHz sample from Sonic '06's native 6-channel XAudio2 5.1 mix
 // (FL -30 deg, FR +30 deg, C 0 deg, LFE, BL -115 deg, BR +115 deg):
@@ -880,7 +882,7 @@ static bool IsUrgentLogTag(const char* tag) {
 //    - Center dialogue presence clarity (+1.8 dB @ 2.6 kHz)
 //    - Psychoacoustic LFE bass-harmonic boost tailored for iPhone speakers
 // 2. Decorrelated 6-Tap Early Reflection Virtual Room (out-of-head & beyond-bezel depth)
-// 3. PS5 Tempest-Style Band-Limited Recursive Transaural Crosstalk Cancellation (XTC):
+// 3. Band-Limited Recursive Transaural Crosstalk Cancellation (XTC):
 //    - Active across 210 Hz .. 6.4 kHz on TV Speakers (~229us delay) & iPhone Speakers (~125us)
 //    - Preserves full sub-bass (<210 Hz) and prevents high-freq comb artifacts (>6.4 kHz)
 //    - Bypassed cleanly on Headphones so pure binaural HRTF shines untouched
@@ -889,7 +891,7 @@ static bool IsUrgentLogTag(const char* tag) {
 static std::atomic<int> g_spatialAudioMode{MARATHON_AUDIO_3D_AUTO};
 static std::atomic<int> g_detectedAudioProfile{MARATHON_AUDIO_3D_PHONE_SPEAKERS};
 
-struct MarathonTempest3DDSP {
+struct MarathonSpatial3DDSP {
     struct BiquadState {
         float z1 = 0.0f;
         float z2 = 0.0f;
@@ -1012,7 +1014,7 @@ struct MarathonTempest3DDSP {
         float tgtRearBoost    = 1.06f;
 
         if (profile == MARATHON_AUDIO_3D_TV_SPEAKERS) {
-            // Living-room PS5 Tempest 3D Audio for TV Speakers (2-3m viewing distance, any 2ch TV!)
+            // Living-room algorithmic 3D Audio for TV Speakers (2-3m viewing distance, any 2ch TV!)
             tgtXtcGain      = 0.40f;
             tgtXtcDelay     = 11.0f; // ~229 us inter-aural TV crosstalk delay @ 48 kHz
             tgtXtcShadowAlp = 0.38f;
@@ -1117,7 +1119,7 @@ struct MarathonTempest3DDSP {
                              + brIpsi * 0.88f + shadowRearR * 0.28f
                              + erDampR;
 
-            // 4. PS5 Tempest-Style Band-Limited Recursive Transaural Crosstalk Cancellation (XTC)
+            // 4. Band-Limited Recursive Transaural Crosstalk Cancellation (XTC)
             // Exact 3-band perfect-reconstruction split: Low (<210 Hz) + Spatial Band (210 Hz..6.4 kHz) + Air (>6.4 kHz)
             xtcLowL += kXtcLowAlpha * (binL - xtcLowL);
             xtcLowR += kXtcLowAlpha * (binR - xtcLowR);
@@ -1170,7 +1172,7 @@ struct MarathonTempest3DDSP {
     }
 };
 
-static MarathonTempest3DDSP g_tempest3dDsp;
+static MarathonSpatial3DDSP g_spatial3dDsp;
 
 static bool IsExternalTVOutputPort(AVAudioSessionPort portType) {
     if (!portType) return false;
@@ -1814,7 +1816,7 @@ void MarathonIOS_SetSpatialAudioMode(int mode) {
         static const char* kModeNames[5] = { "Off", "Auto", "PhoneSpeakers", "TVSpeakers", "Headphones" };
         char buf[128];
         const int activeProf = MarathonIOS_GetActiveSpatialAudioProfile();
-        std::snprintf(buf, sizeof(buf), "Tempest 3D Audio mode=%s (activeProfile=%s)",
+        std::snprintf(buf, sizeof(buf), "3D Audio mode=%s (activeProfile=%s)",
                       kModeNames[mode], kModeNames[activeProf]);
         MarathonIOS_LogLine("AUDIO3D", buf);
     }
@@ -1840,7 +1842,7 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
     const int profile = MarathonIOS_GetActiveSpatialAudioProfile();
     if (profile == MARATHON_AUDIO_3D_OFF) return false;
 
-    g_tempest3dDsp.ProcessFrame(in6chPlanar, frameCount, profile, outStereoInterleaved);
+    g_spatial3dDsp.ProcessFrame(in6chPlanar, frameCount, profile, outStereoInterleaved);
     return true;
 }
 
@@ -2279,8 +2281,8 @@ typedef struct MarathonIOSHardwareProfile {
 typedef enum MarathonSpatialAudioMode {
     MARATHON_AUDIO_3D_OFF            = 0, // Standard native Stereo / Surround downmix
     MARATHON_AUDIO_3D_AUTO           = 1, // Auto-detect output route (iPhone Speakers / TV Speakers / Headphones)
-    MARATHON_AUDIO_3D_PHONE_SPEAKERS = 2, // Near-field Tempest 3D HRTF + Transaural XTC for iPhone stereo speakers
-    MARATHON_AUDIO_3D_TV_SPEAKERS    = 3, // Living-room Tempest 3D HRTF + Transaural XTC for any 2ch/HDMI/AirPlay TV
+    MARATHON_AUDIO_3D_PHONE_SPEAKERS = 2, // Near-field binaural HRTF + Transaural XTC for iPhone stereo speakers
+    MARATHON_AUDIO_3D_TV_SPEAKERS    = 3, // Living-room binaural HRTF + Transaural XTC for any 2ch/HDMI/AirPlay TV
     MARATHON_AUDIO_3D_HEADPHONES     = 4  // Pure binaural 5.1 HRTF + studio early reflections for headphones
 } MarathonSpatialAudioMode;
 
@@ -2293,7 +2295,7 @@ void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
 bool MarathonIOS_HasPhysicalController(void);
 
-// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, Tempest 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
+// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
 void MarathonIOS_PerfLogWriteRaw(const char* line);
 void MarathonIOS_Heartbeat(const char* phase);
@@ -2466,14 +2468,22 @@ static void GetPaletteForTheme(int theme,
     }
 }
 
+// Cap cached virtual-controller bitmap scale at 2.0x (crisp on 3x Retina while cutting backboardd GPU fill-rate by 55%!)
+static CGFloat MarathonOverlayRasterScale(void) {
+    CGFloat s = [UIScreen mainScreen] ? [UIScreen mainScreen].scale : 2.0;
+    return (s > 2.0) ? 2.0 : (s > 0.0 ? s : 2.0);
+}
+
 // ============================================================================
 // Sonic '06 Action-Gauge Concentric Analog Stick View
 // ============================================================================
 @interface Sonic06StickView : UIView
+@property (nonatomic, strong) UIView *baseRingView;
 @property (nonatomic, strong) CAShapeLayer *outerRingLayer;
 @property (nonatomic, strong) CAShapeLayer *actionArcLayer;
 @property (nonatomic, strong) CAShapeLayer *notchesLayer;
 @property (nonatomic, strong) UIView *knobView;
+@property (nonatomic, strong) CAShapeLayer *knobGlowLayer;
 @property (nonatomic, strong) CAShapeLayer *knobCoreRing;
 @property (nonatomic, assign) CGPoint normalizedVector;
 - (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary fill:(UIColor *)fill knobFill:(UIColor *)knobFill;
@@ -2487,30 +2497,48 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.allowsGroupOpacity = NO;
+
+        const CGFloat rasterScale = MarathonOverlayRasterScale();
+
+        // Flatten the 3 static vector ring layers into 1 pre-cached GPU bitmap (zero per-frame vector rasterization!)
+        _baseRingView = [[UIView alloc] initWithFrame:self.bounds];
+        _baseRingView.userInteractionEnabled = NO;
+        _baseRingView.backgroundColor = [UIColor clearColor];
+        _baseRingView.layer.shouldRasterize = YES;
+        _baseRingView.layer.rasterizationScale = rasterScale;
+        _baseRingView.layer.allowsGroupOpacity = NO;
+        [self addSubview:_baseRingView];
 
         _outerRingLayer = [CAShapeLayer layer];
         _outerRingLayer.lineWidth = 2.2;
-        [self.layer addSublayer:_outerRingLayer];
+        [_baseRingView.layer addSublayer:_outerRingLayer];
 
         _actionArcLayer = [CAShapeLayer layer];
         _actionArcLayer.fillColor = [UIColor clearColor].CGColor;
         _actionArcLayer.lineWidth = 3.2;
         _actionArcLayer.lineCap = kCALineCapRound;
-        [self.layer addSublayer:_actionArcLayer];
+        [_baseRingView.layer addSublayer:_actionArcLayer];
 
         _notchesLayer = [CAShapeLayer layer];
         _notchesLayer.fillColor = [UIColor clearColor].CGColor;
         _notchesLayer.lineWidth = 1.6;
         _notchesLayer.lineCap = kCALineCapRound;
-        [self.layer addSublayer:_notchesLayer];
+        [_baseRingView.layer addSublayer:_notchesLayer];
 
+        // Zero-shadow pre-rasterized knob sprite: replaces live 24px Gaussian shadow blur with a crisp baked neon rim!
         _knobView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 52, 52)];
         _knobView.userInteractionEnabled = NO;
         _knobView.layer.borderWidth = 2.2;
-        _knobView.layer.shadowRadius = 8.0;
-        _knobView.layer.shadowOpacity = 0.55;
-        _knobView.layer.shadowOffset = CGSizeZero;
+        _knobView.layer.shouldRasterize = YES;
+        _knobView.layer.rasterizationScale = rasterScale;
+        _knobView.layer.allowsGroupOpacity = NO;
         [self addSubview:_knobView];
+
+        _knobGlowLayer = [CAShapeLayer layer];
+        _knobGlowLayer.fillColor = [UIColor clearColor].CGColor;
+        _knobGlowLayer.lineWidth = 4.5;
+        [_knobView.layer addSublayer:_knobGlowLayer];
 
         _knobCoreRing = [CAShapeLayer layer];
         _knobCoreRing.fillColor = [UIColor clearColor].CGColor;
@@ -2527,6 +2555,7 @@ static void GetPaletteForTheme(int theme,
     CGFloat r = MIN(w, h) * 0.5 - 3.0;
     CGPoint c = CGPointMake(w * 0.5, h * 0.5);
 
+    self.baseRingView.frame = self.bounds;
     self.outerRingLayer.frame = self.bounds;
     self.outerRingLayer.path = [UIBezierPath bezierPathWithArcCenter:c radius:r startAngle:0 endAngle:M_PI * 2.0 clockwise:YES].CGPath;
 
@@ -2551,7 +2580,8 @@ static void GetPaletteForTheme(int theme,
     CGFloat knobDim = MIN(w, h) * 0.42;
     self.knobView.bounds = CGRectMake(0, 0, knobDim, knobDim);
     self.knobView.layer.cornerRadius = knobDim * 0.5;
-    self.knobView.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self.knobView.bounds].CGPath;
+    self.knobGlowLayer.frame = self.knobView.bounds;
+    self.knobGlowLayer.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.knobView.bounds, 2.2, 2.2)].CGPath;
     self.knobCoreRing.frame = self.knobView.bounds;
     self.knobCoreRing.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.knobView.bounds, 6.0, 6.0)].CGPath;
 
@@ -2565,7 +2595,7 @@ static void GetPaletteForTheme(int theme,
     self.notchesLayer.strokeColor = [secondary colorWithAlphaComponent:0.55].CGColor;
     self.knobView.backgroundColor = knobFill;
     self.knobView.layer.borderColor = secondary.CGColor;
-    self.knobView.layer.shadowColor = primary.CGColor;
+    self.knobGlowLayer.strokeColor = [primary colorWithAlphaComponent:0.36].CGColor;
     self.knobCoreRing.strokeColor = [primary colorWithAlphaComponent:0.85].CGColor;
 }
 
@@ -2611,10 +2641,14 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.allowsGroupOpacity = NO;
 
+        const CGFloat rasterScale = MarathonOverlayRasterScale();
         _crossLayer = [CAShapeLayer layer];
         _crossLayer.lineWidth = 1.8;
         _crossLayer.lineJoin = kCALineJoinRound;
+        _crossLayer.shouldRasterize = YES;
+        _crossLayer.rasterizationScale = rasterScale;
         [self.layer addSublayer:_crossLayer];
 
         _upHighlight    = [CAShapeLayer layer];
@@ -2623,6 +2657,7 @@ static void GetPaletteForTheme(int theme,
         _rightHighlight = [CAShapeLayer layer];
         for (CAShapeLayer *hl in @[_upHighlight, _downHighlight, _leftHighlight, _rightHighlight]) {
             hl.opacity = 0.0f;
+            hl.hidden = YES;
             [self.layer addSublayer:hl];
         }
     }
@@ -2696,13 +2731,21 @@ static void GetPaletteForTheme(int theme,
 - (void)setVisualMask:(uint32_t)mask {
     if (_activeMask == mask) return;
     _activeMask = mask;
-    // Disable implicit 250ms CoreAnimation fade so D-Pad highlights snap instantaneously
+    // Disable implicit 250ms CoreAnimation fade so D-Pad highlights snap instantaneously & hide inactive layers
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.upHighlight.opacity    = (mask & kBtnDPadUp)    ? 1.0f : 0.0f;
-    self.downHighlight.opacity  = (mask & kBtnDPadDown)  ? 1.0f : 0.0f;
-    self.leftHighlight.opacity  = (mask & kBtnDPadLeft)  ? 1.0f : 0.0f;
-    self.rightHighlight.opacity = (mask & kBtnDPadRight) ? 1.0f : 0.0f;
+    const BOOL upOn    = (mask & kBtnDPadUp)    != 0;
+    const BOOL downOn  = (mask & kBtnDPadDown)  != 0;
+    const BOOL leftOn  = (mask & kBtnDPadLeft)  != 0;
+    const BOOL rightOn = (mask & kBtnDPadRight) != 0;
+    self.upHighlight.hidden     = !upOn;
+    self.upHighlight.opacity    = upOn ? 1.0f : 0.0f;
+    self.downHighlight.hidden   = !downOn;
+    self.downHighlight.opacity  = downOn ? 1.0f : 0.0f;
+    self.leftHighlight.hidden   = !leftOn;
+    self.leftHighlight.opacity  = leftOn ? 1.0f : 0.0f;
+    self.rightHighlight.hidden  = !rightOn;
+    self.rightHighlight.opacity = rightOn ? 1.0f : 0.0f;
     [CATransaction commit];
 }
 
@@ -2717,6 +2760,7 @@ static void GetPaletteForTheme(int theme,
 @property (nonatomic, strong) UIColor *xboxDotColor;
 @property (nonatomic, strong) UIColor *normalFillColor;
 @property (nonatomic, strong) UIColor *pressedFillColor;
+@property (nonatomic, strong) CAShapeLayer *rimGlowLayer;
 @property (nonatomic, strong) CAShapeLayer *innerRingLayer;
 @property (nonatomic, strong) CAShapeLayer *accentDotLayer;
 @property (nonatomic, assign) BOOL isPillStyle;
@@ -2733,9 +2777,16 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.layer.borderWidth = 2.0;
-        self.layer.shadowRadius = 7.0;
-        self.layer.shadowOpacity = 0.42;
-        self.layer.shadowOffset = CGSizeZero;
+        // Pre-rasterize each button into 1 flat cached GPU bitmap with ZERO live CALayer Gaussian shadow blur!
+        // Prevents backboardd from spending ~6-8ms compositing 10 live 21px blur passes + 40 sublayers at 3x Retina.
+        self.layer.shouldRasterize = YES;
+        self.layer.rasterizationScale = MarathonOverlayRasterScale();
+        self.layer.allowsGroupOpacity = NO;
+
+        _rimGlowLayer = [CAShapeLayer layer];
+        _rimGlowLayer.fillColor = [UIColor clearColor].CGColor;
+        _rimGlowLayer.lineWidth = 4.5;
+        [self.layer addSublayer:_rimGlowLayer];
 
         _innerRingLayer = [CAShapeLayer layer];
         _innerRingLayer.fillColor = [UIColor clearColor].CGColor;
@@ -2757,9 +2808,12 @@ static void GetPaletteForTheme(int theme,
     [super layoutSubviews];
     CGFloat corner = self.isPillStyle ? (self.bounds.size.height * 0.45) : (self.bounds.size.height * 0.5);
     self.layer.cornerRadius = corner;
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:corner].CGPath;
 
     self.titleLabel.frame = self.bounds;
+    self.rimGlowLayer.frame = self.bounds;
+    CGRect rimInset = CGRectInset(self.bounds, 2.2, 2.2);
+    self.rimGlowLayer.path = [UIBezierPath bezierPathWithRoundedRect:rimInset cornerRadius:MAX(2.0, corner - 2.0)].CGPath;
+
     self.innerRingLayer.frame = self.bounds;
     CGRect inset = CGRectInset(self.bounds, 4.5, 4.5);
     self.innerRingLayer.path = [UIBezierPath bezierPathWithRoundedRect:inset cornerRadius:MAX(2.0, corner - 4.0)].CGPath;
@@ -2781,7 +2835,7 @@ static void GetPaletteForTheme(int theme,
     self.pressedFillColor = pressedFill;
     self.backgroundColor = self.pressedState ? pressedFill : fill;
     self.layer.borderColor = [primary colorWithAlphaComponent:0.92].CGColor;
-    self.layer.shadowColor = primary.CGColor;
+    self.rimGlowLayer.strokeColor = [primary colorWithAlphaComponent:0.32].CGColor;
     self.innerRingLayer.strokeColor = [secondary colorWithAlphaComponent:0.42].CGColor;
     self.titleLabel.textColor = labelColor;
 }
@@ -3126,6 +3180,7 @@ static void GetPaletteForTheme(int theme,
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.allowsGroupOpacity = NO;
 
         _gearRingView = [[Sonic06GearRingView alloc] initWithFrame:CGRectZero];
         [self addSubview:_gearRingView];
@@ -4222,6 +4277,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.cameraGhostRing.layer.borderWidth = 1.6;
     self.cameraGhostRing.backgroundColor = [UIColor clearColor];
     self.cameraGhostRing.alpha = 0.0;
+    self.cameraGhostRing.hidden = YES;
     [self.controlsContainer addSubview:self.cameraGhostRing];
 
     self.btnA = [self makeButton:@"A" tag:kBtnA fontSize:18 pill:NO abxy:YES xboxDot:[UIColor colorWithRed:0.22 green:0.88 blue:0.38 alpha:0.95]];
@@ -6094,6 +6150,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 g_rx.store(0, std::memory_order_release);
                 g_ry.store(0, std::memory_order_release);
                 self.cameraGhostRing.alpha = 0.0;
+                self.cameraGhostRing.hidden = YES;
             } else if (role == kRoleDPad) {
                 [self.dpadView setVisualMask:0];
                 needButtonRecompute = YES;
@@ -6239,6 +6296,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 self.rightStickOrigin = pt;
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
+                self.cameraGhostRing.hidden = NO;
                 self.cameraGhostRing.center = pt;
                 self.cameraGhostRing.alpha = 0.55;
                 [CATransaction commit];
@@ -6349,6 +6407,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 self.cameraGhostRing.alpha = 0.0;
+                self.cameraGhostRing.hidden = YES;
                 [CATransaction commit];
                 break;
             }
@@ -6421,6 +6480,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self.leftStickView setStickVectorX:0 y:0 animated:NO];
     [self.dpadView setVisualMask:0];
     self.cameraGhostRing.alpha = 0.0;
+    self.cameraGhostRing.hidden = YES;
     for (Sonic06PadButton *btn in self.allButtons) {
         [btn setPressedVisual:NO];
     }

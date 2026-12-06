@@ -891,11 +891,17 @@ test('v0.8.1 60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: no 60Hz C
   assert.match(patcher, /const double intervalSec = hasLandscapeCache \? 2\.0 : 0\.25;/);
   assert.match(patcher, /extern double MarathonIOS_GetEffectiveContentScale\(double nativeScale\) __attribute__\(\(weak\)\);/);
 
-  // 6. v0.8.1: Cached shadowPaths on virtual controller + hidden=YES on idle auto-fade for Direct-to-Display scanout
-  assert.match(vcMm, /self\.knobView\.layer\.shadowPath = \[UIBezierPath bezierPathWithOvalInRect:self\.knobView\.bounds\]\.CGPath;/);
-  assert.match(vcMm, /self\.layer\.shadowPath = \[UIBezierPath bezierPathWithRoundedRect:self\.bounds cornerRadius:corner\]\.CGPath;/);
+  // 6. v0.8.1+: Zero-live-shadow pre-rasterized gameplay controls (2x max raster scale) + hidden=YES on idle auto-fade & inactive highlights
+  assert.match(vcMm, /static CGFloat MarathonOverlayRasterScale\(void\)/);
+  assert.match(vcMm, /_baseRingView\.layer\.shouldRasterize = YES;/);
+  assert.match(vcMm, /_knobView\.layer\.shouldRasterize = YES;/);
+  assert.match(vcMm, /_crossLayer\.shouldRasterize = YES;/);
+  assert.match(vcMm, /self\.layer\.shouldRasterize = YES;/);
+  assert.doesNotMatch(vcMm, /_knobView\.layer\.shadowOpacity/);
+  assert.doesNotMatch(vcMm, /self\.layer\.shadowOpacity = 0\.42/);
   assert.match(vcMm, /self\.quickBarView\.layer\.shadowPath = \[UIBezierPath bezierPathWithRoundedRect:self\.quickBarView\.bounds cornerRadius:qbH \* 0\.5\]\.CGPath;/);
   assert.match(vcMm, /self\.controlsContainer\.hidden = YES;/);
+  assert.match(vcMm, /self\.cameraGhostRing\.hidden = YES;/);
   assert.equal(vcMm, fs.readFileSync('ios/ios_virtual_controller.mm', 'utf8'));
 
   // 7. Low Power Mode notification observer & ShowFPS LPM HUD indicator + Thermal Guardian
@@ -990,12 +996,17 @@ test('Top-center clockwork gear button between BACK and START + crash-safe AirPl
   assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
 });
 
-test('PS5 Tempest-style 3D Audio in-game Audio settings (iPhone / TV / Headphones), transaural XTC DSP, and removal of TV Mode Sound button', () => {
+test('Open-source algorithmic 3D Audio in-game Audio settings (iPhone / TV / Headphones), transaural XTC DSP, zero trademark mentions, and removal of TV Mode Sound button', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 0. Clean-room open-source hygiene: ZERO proprietary trademark mentions (Tempest / PS5 / PlayStation / Sony)
+  for (const f of files) {
+    assert.doesNotMatch(f.content, /\b(tempest|ps5|playstation|sony)\b/i, `Found proprietary trademark mention in ${f.path}`);
+  }
 
   // 1. TV Mode Quick-HUD Sound button, dropdown & broken MultiRoute are completely removed
   assert.doesNotMatch(vcMm, /kQuickPillAudio/);
@@ -1013,7 +1024,7 @@ test('PS5 Tempest-style 3D Audio in-game Audio settings (iPhone / TV / Headphone
   assert.doesNotMatch(platformMm, /AVAudioSessionPortDisplayPort/);
   assert.doesNotMatch(platformMm, /AVAudioSessionCategoryPlayAndRecord/);
 
-  // 2. Clean C bridge for PS5 Tempest-style 3D Spatial Audio (Off / Auto / PhoneSpeakers / TVSpeakers / Headphones)
+  // 2. Clean C bridge for 3D Spatial Audio (Off / Auto / PhoneSpeakers / TVSpeakers / Headphones)
   assert.match(vcHeader, /MARATHON_AUDIO_3D_OFF\s*=\s*0/);
   assert.match(vcHeader, /MARATHON_AUDIO_3D_AUTO\s*=\s*1/);
   assert.match(vcHeader, /MARATHON_AUDIO_3D_PHONE_SPEAKERS\s*=\s*2/);
@@ -1024,9 +1035,9 @@ test('PS5 Tempest-style 3D Audio in-game Audio settings (iPhone / TV / Headphone
   assert.match(vcHeader, /int MarathonIOS_GetActiveSpatialAudioProfile\(void\);/);
   assert.match(vcHeader, /bool MarathonIOS_ProcessXAudioFrame\(/);
 
-  // 3. Real-time PS5 Tempest-inspired 5.1 -> 3D Spatial DSP: Binaural HRTF (Woodworth ITD + head-shadow + 7.6kHz rear pinna notch),
+  // 3. Real-time open-source 5.1 -> 3D Spatial DSP: Binaural HRTF (Woodworth ITD + head-shadow + 7.6kHz rear pinna notch),
   //    Center vocal clarity, iPhone LFE harmonics, 6-tap early reflections, band-limited recursive Transaural XTC, and Auto route detection
-  assert.match(platformMm, /struct MarathonTempest3DDSP/);
+  assert.match(platformMm, /struct MarathonSpatial3DDSP/);
   assert.match(platformMm, /kPinnaB0/);
   assert.match(platformMm, /kCtrB0/);
   assert.match(platformMm, /kShadowFrontAlpha/);
@@ -1048,7 +1059,8 @@ test('PS5 Tempest-style 3D Audio in-game Audio settings (iPhone / TV / Headphone
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(Audio3DMode\)/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALE\(EAudio3DMode\)/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_TEMPLATE\(EAudio3DMode\)/);
-  assert.match(patcher, /Audio 3D \(Tempest\)/);
+  assert.match(patcher, /\{ ELanguage::English,\s+\{ "3D Audio",/);
+  assert.match(patcher, /\{ ELanguage::Italian,\s+\{ "Audio 3D",/);
   assert.match(patcher, /Casse iPhone 3D/);
   assert.match(patcher, /Altoparlanti TV 3D/);
   assert.match(patcher, /Cuffie 3D HRTF/);

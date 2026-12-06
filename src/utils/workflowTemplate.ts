@@ -2440,12 +2440,12 @@ CONFIG_DEFINE_ENUM_LOCALE(EMultiplayerVideoQuality)
 
 CONFIG_DEFINE_LOCALE(Audio3DMode)
 {
-    { ELanguage::English,  { "3D Audio (Tempest)", "PS5 Tempest-style algorithmic 5.1 spatial audio with HRTF & transaural crosstalk cancellation for iPhone speakers, any stereo TV, and headphones." } },
-    { ELanguage::Japanese, { "3Dオーディオ (Tempest)", "ネイティブ5.1chをPS5 Tempest風のHRTF＋クロストークキャンセルで立体音響化。iPhoneスピーカー・通常のステレオTV・ヘッドホンに対応。" } },
-    { ELanguage::German,   { "3D-Audio (Tempest)", "Algorithmisches 5.1-Raumklang-Audio im PS5-Tempest-Stil mit HRTF & Crosstalk-Cancellation für iPhone-Lautsprecher, jeden Stereo-TV und Kopfhörer." } },
-    { ELanguage::French,   { "Audio 3D (Tempest)", "Audio spatial 5.1 algorithmique style PS5 Tempest (HRTF + annulation de diaphonie) compatible haut-parleurs iPhone, tout téléviseur stéréo et casque." } },
-    { ELanguage::Spanish,  { "Audio 3D (Tempest)", "Audio espacial 5.1 algorítmico estilo PS5 Tempest con HRTF y cancelación de diafonía para altavoces de iPhone, cualquier TV estéreo y auriculares." } },
-    { ELanguage::Italian,  { "Audio 3D (Tempest)", "Audio spaziale 3D algoritmico stile PS5 Tempest da 5.1 nativo: funziona su casse iPhone, qualsiasi TV stereo (HDMI/AirPlay) e cuffie." } }
+    { ELanguage::English,  { "3D Audio", "Algorithmic 5.1 spatial audio with binaural HRTF & transaural crosstalk cancellation for iPhone speakers, any stereo TV, and headphones." } },
+    { ELanguage::Japanese, { "3Dオーディオ", "ネイティブ5.1chをバイノーラルHRTF＋クロストークキャンセルで立体音響化。iPhoneスピーカー・通常のステレオTV・ヘッドホンに対応。" } },
+    { ELanguage::German,   { "3D-Audio", "Algorithmisches 5.1-Raumklang-Audio mit binauralem HRTF & Crosstalk-Cancellation für iPhone-Lautsprecher, jeden Stereo-TV und Kopfhörer." } },
+    { ELanguage::French,   { "Audio 3D", "Audio spatial 5.1 algorithmique (HRTF binaural + annulation de diaphonie) compatible haut-parleurs iPhone, tout téléviseur stéréo et casque." } },
+    { ELanguage::Spanish,  { "Audio 3D", "Audio espacial 5.1 algorítmico con HRTF binaural y cancelación de diafonía para altavoces de iPhone, cualquier TV estéreo y auriculares." } },
+    { ELanguage::Italian,  { "Audio 3D", "Audio spaziale 3D algoritmico da 5.1 nativo (HRTF binaurale + cancellazione crosstalk): funziona su casse iPhone, qualsiasi TV stereo e cuffie." } }
 };
 
 CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
@@ -2456,7 +2456,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
             { EAudio3DMode::Off,           { "Off", "Standard Stereo or Surround output without 3D spatial processing." } },
             { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Automatically detects iPhone speakers, TV (HDMI/AirPlay), or headphones and selects the optimal 3D profile." } },
             { EAudio3DMode::PhoneSpeakers, { "iPhone Speakers 3D", "Near-field binaural HRTF + transaural crosstalk cancellation tuned for iPhone stereo speakers with punchy bass." } },
-            { EAudio3DMode::TVSpeakers,    { "TV Speakers 3D", "PS5 Tempest-style transaural 3D engine simulating enveloping surround sound on any standard 2ch TV." } },
+            { EAudio3DMode::TVSpeakers,    { "TV Speakers 3D", "Transaural 3D spatial engine simulating enveloping surround sound on any standard 2ch stereo TV." } },
             { EAudio3DMode::Headphones,    { "Headphones 3D HRTF", "Pure 5.1 binaural HRTF with rear pinna cues and early room reflections for headphones and AirPods." } }
         }
     },
@@ -2466,7 +2466,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
             { EAudio3DMode::Off,           { "オフ", "3D空間処理を行わない標準ステレオまたはサラウンド出力。" } },
             { EAudio3DMode::Auto,          { "自動 (iPhone / TV)", "iPhoneスピーカー・TV (HDMI/AirPlay)・ヘッドホンを自動判別して最適な3Dプロファイルを適用します。" } },
             { EAudio3DMode::PhoneSpeakers, { "iPhoneスピーカー 3D", "iPhoneのステレオスピーカー向けに調整された近接HRTF＋クロストークキャンセルと低音強化。" } },
-            { EAudio3DMode::TVSpeakers,    { "TVスピーカー 3D", "PS5 Tempest風のトランスオーラル処理で非対応の2chテレビでも立体的な3D音響を再現します。" } },
+            { EAudio3DMode::TVSpeakers,    { "TVスピーカー 3D", "トランスオーラル3D処理により、標準的な2chステレオテレビでも立体的なサラウンド音響を再現します。" } },
             { EAudio3DMode::Headphones,    { "ヘッドホン 3D HRTF", "ヘッドホン・AirPods向けの純粋な5.1chバイノーラルHRTF＋初期反射音。" } }
         }
     },
@@ -2476,7 +2476,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
             { EAudio3DMode::Off,           { "Aus", "Standard-Stereo- oder Surround-Ausgabe ohne 3D-Raumklang." } },
             { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Erkennt iPhone-Lautsprecher, TV (HDMI/AirPlay) oder Kopfhörer automatisch für das optimale 3D-Profil." } },
             { EAudio3DMode::PhoneSpeakers, { "iPhone-Lautsprecher 3D", "Nahfeld-HRTF + Transaural-XTC abgestimmt auf iPhone-Stereolautsprecher mit sattem Bass." } },
-            { EAudio3DMode::TVSpeakers,    { "TV-Lautsprecher 3D", "PS5-Tempest-inspiriertes Transaural-3D für räumlichen Surround-Klang auf jedem normalen Stereo-TV." } },
+            { EAudio3DMode::TVSpeakers,    { "TV-Lautsprecher 3D", "Transaural-3D-Engine für räumlichen Surround-Klang auf jedem normalen Stereo-TV." } },
             { EAudio3DMode::Headphones,    { "Kopfhörer 3D HRTF", "Reines 5.1-Binaural-HRTF mit Pinna-Ortung und Raumreflexionen für Kopfhörer und AirPods." } }
         }
     },
@@ -2486,7 +2486,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
             { EAudio3DMode::Off,           { "Désactivé", "Sortie Stéréo ou Surround standard sans spatialisation 3D." } },
             { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Détecte automatiquement les haut-parleurs iPhone, la TV (HDMI/AirPlay) ou le casque pour le profil 3D idéal." } },
             { EAudio3DMode::PhoneSpeakers, { "Haut-parleurs iPhone 3D", "HRTF binaural + annulation de diaphonie champ proche calibrés pour les haut-parleurs stéréo iPhone." } },
-            { EAudio3DMode::TVSpeakers,    { "Haut-parleurs TV 3D", "Algorithme transaural style PS5 Tempest simulant un son 3D immersif sur tout téléviseur stéréo." } },
+            { EAudio3DMode::TVSpeakers,    { "Haut-parleurs TV 3D", "Moteur spatial transaural 3D simulant un son surround immersif sur tout téléviseur stéréo." } },
             { EAudio3DMode::Headphones,    { "Casque 3D HRTF", "HRTF binaural 5.1 pur avec filtrage pavillonnaire et réflexions acoustiques pour casques et AirPods." } }
         }
     },
@@ -2496,7 +2496,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
             { EAudio3DMode::Off,           { "Desactivado", "Salida Estéreo o Envolvente estándar sin procesamiento espacial 3D." } },
             { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Detecta automáticamente altavoces de iPhone, TV (HDMI/AirPlay) o auriculares con el perfil 3D óptimo." } },
             { EAudio3DMode::PhoneSpeakers, { "Altavoces iPhone 3D", "HRTF binaural + cancelación de diafonía de campo cercano para altavoces estéreo de iPhone." } },
-            { EAudio3DMode::TVSpeakers,    { "Altavoces TV 3D", "Algoritmo transaural estilo PS5 Tempest para simular sonido 3D envolvente en cualquier TV estéreo." } },
+            { EAudio3DMode::TVSpeakers,    { "Altavoces TV 3D", "Motor espacial transaural 3D para simular sonido envolvente en cualquier TV estéreo." } },
             { EAudio3DMode::Headphones,    { "Auriculares 3D HRTF", "HRTF binaural 5.1 puro con pistas traseras y reflexiones de sala para auriculares y AirPods." } }
         }
     },
@@ -2506,7 +2506,7 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
             { EAudio3DMode::Off,           { "Disattivato", "Output standard Stereo o Surround senza elaborazione spaziale 3D." } },
             { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Rileva automaticamente casse iPhone, TV (HDMI/AirPlay) o cuffie e applica il profilo 3D ottimale." } },
             { EAudio3DMode::PhoneSpeakers, { "Casse iPhone 3D", "HRTF binaurale + cancellazione crosstalk near-field per casse stereo iPhone con bassi potenziati." } },
-            { EAudio3DMode::TVSpeakers,    { "Altoparlanti TV 3D", "Algoritmo transaurale stile PS5 Tempest per simulare audio 3D avvolgente su qualsiasi TV stereo." } },
+            { EAudio3DMode::TVSpeakers,    { "Altoparlanti TV 3D", "Motore spaziale transaurale 3D per simulare audio surround avvolgente su qualsiasi TV stereo." } },
             { EAudio3DMode::Headphones,    { "Cuffie 3D HRTF", "HRTF 5.1 binaurale puro con indizi posteriori e riflessioni ambientali per cuffie e AirPods." } }
         }
     }
@@ -4250,7 +4250,7 @@ if aud_main_p.exists():
             1
         )
 
-        # Ensure Tempest 3D Audio uses a clean 2ch stereo CoreAudio stream (avoids destructive OS 5.1->2.0 downmix over HRTF/XTC)
+        # Ensure 3D Audio uses a clean 2ch stereo CoreAudio stream (avoids destructive OS 5.1->2.0 downmix over HRTF/XTC)
         old_create_drv = '''static void CreateAudioDriver()
 {
     bool surround = Config::ChannelConfiguration == EChannelConfiguration::Surround;'''
@@ -4346,7 +4346,7 @@ if aud_main_p.exists():
         assert old_main_spin in amsrc, "Failed to locate AudioThread busy-spin in apu/audio.cpp"
         amsrc = amsrc.replace(old_main_spin, new_main_spin, 1)
 
-        # Hook XAudioSubmitRenderDriverFrame so PS5 Tempest-style 3D Audio DSP processes native 6-channel 5.1 PCM
+        # Hook XAudioSubmitRenderDriverFrame so algorithmic 3D Audio DSP processes native 6-channel 5.1 PCM
         old_submit_2ch = '''        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
 
         for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
@@ -4473,7 +4473,7 @@ if aud_main_p.exists():
             amsrc = amsrc.replace(old_submit_6ch, new_submit_6ch, 1)
 
         aud_main_p.write_text(amsrc, encoding="utf-8")
-        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard + PS5 Tempest 3D Audio 5.1->Stereo DSP hook.")
+        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard + 3D Audio 5.1->Stereo DSP hook.")
 
 # 9. kernel/heap.cpp: return freed >=64KB interior pages back to iOS Jetsam via madvise(MADV_FREE) without touching o1heap headers
 heap_p = pathlib.Path(sys.argv[9])

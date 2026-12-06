@@ -44,8 +44,8 @@ typedef struct MarathonIOSHardwareProfile {
 typedef enum MarathonSpatialAudioMode {
     MARATHON_AUDIO_3D_OFF            = 0, // Standard native Stereo / Surround downmix
     MARATHON_AUDIO_3D_AUTO           = 1, // Auto-detect output route (iPhone Speakers / TV Speakers / Headphones)
-    MARATHON_AUDIO_3D_PHONE_SPEAKERS = 2, // Near-field Tempest 3D HRTF + Transaural XTC for iPhone stereo speakers
-    MARATHON_AUDIO_3D_TV_SPEAKERS    = 3, // Living-room Tempest 3D HRTF + Transaural XTC for any 2ch/HDMI/AirPlay TV
+    MARATHON_AUDIO_3D_PHONE_SPEAKERS = 2, // Near-field binaural HRTF + Transaural XTC for iPhone stereo speakers
+    MARATHON_AUDIO_3D_TV_SPEAKERS    = 3, // Living-room binaural HRTF + Transaural XTC for any 2ch/HDMI/AirPlay TV
     MARATHON_AUDIO_3D_HEADPHONES     = 4  // Pure binaural 5.1 HRTF + studio early reflections for headphones
 } MarathonSpatialAudioMode;
 
@@ -58,7 +58,7 @@ void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
 bool MarathonIOS_HasPhysicalController(void);
 
-// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, Tempest 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
+// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
 void MarathonIOS_PerfLogWriteRaw(const char* line);
 void MarathonIOS_Heartbeat(const char* phase);

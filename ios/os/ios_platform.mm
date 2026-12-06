@@ -175,9 +175,11 @@ static bool IsUrgentLogTag(const char* tag) {
 }
 
 // ============================================================================
-// PS5 Tempest-Inspired Algorithmic 3D Audio DSP Engine (48 kHz, 5.1 -> Stereo)
+// Open-Source Algorithmic 3D Audio DSP Engine (48 kHz, 5.1 -> Stereo)
+// Clean-room implementation using standard psychoacoustic models (Woodworth ITD,
+// spherical-head shadowing, pinna notch filtering, recursive transaural XTC).
 // Works natively on iPhone stereo speakers, ANY standard 2ch TV (HDMI / AirPlay,
-// including TVs without Dolby Atmos or native 3D Audio), and Headphones!
+// including TVs without native spatial audio), and Headphones!
 //
 // Pipeline per 48 kHz sample from Sonic '06's native 6-channel XAudio2 5.1 mix
 // (FL -30 deg, FR +30 deg, C 0 deg, LFE, BL -115 deg, BR +115 deg):
@@ -188,7 +190,7 @@ static bool IsUrgentLogTag(const char* tag) {
 //    - Center dialogue presence clarity (+1.8 dB @ 2.6 kHz)
 //    - Psychoacoustic LFE bass-harmonic boost tailored for iPhone speakers
 // 2. Decorrelated 6-Tap Early Reflection Virtual Room (out-of-head & beyond-bezel depth)
-// 3. PS5 Tempest-Style Band-Limited Recursive Transaural Crosstalk Cancellation (XTC):
+// 3. Band-Limited Recursive Transaural Crosstalk Cancellation (XTC):
 //    - Active across 210 Hz .. 6.4 kHz on TV Speakers (~229us delay) & iPhone Speakers (~125us)
 //    - Preserves full sub-bass (<210 Hz) and prevents high-freq comb artifacts (>6.4 kHz)
 //    - Bypassed cleanly on Headphones so pure binaural HRTF shines untouched
@@ -197,7 +199,7 @@ static bool IsUrgentLogTag(const char* tag) {
 static std::atomic<int> g_spatialAudioMode{MARATHON_AUDIO_3D_AUTO};
 static std::atomic<int> g_detectedAudioProfile{MARATHON_AUDIO_3D_PHONE_SPEAKERS};
 
-struct MarathonTempest3DDSP {
+struct MarathonSpatial3DDSP {
     struct BiquadState {
         float z1 = 0.0f;
         float z2 = 0.0f;
@@ -320,7 +322,7 @@ struct MarathonTempest3DDSP {
         float tgtRearBoost    = 1.06f;
 
         if (profile == MARATHON_AUDIO_3D_TV_SPEAKERS) {
-            // Living-room PS5 Tempest 3D Audio for TV Speakers (2-3m viewing distance, any 2ch TV!)
+            // Living-room algorithmic 3D Audio for TV Speakers (2-3m viewing distance, any 2ch TV!)
             tgtXtcGain      = 0.40f;
             tgtXtcDelay     = 11.0f; // ~229 us inter-aural TV crosstalk delay @ 48 kHz
             tgtXtcShadowAlp = 0.38f;
@@ -425,7 +427,7 @@ struct MarathonTempest3DDSP {
                              + brIpsi * 0.88f + shadowRearR * 0.28f
                              + erDampR;
 
-            // 4. PS5 Tempest-Style Band-Limited Recursive Transaural Crosstalk Cancellation (XTC)
+            // 4. Band-Limited Recursive Transaural Crosstalk Cancellation (XTC)
             // Exact 3-band perfect-reconstruction split: Low (<210 Hz) + Spatial Band (210 Hz..6.4 kHz) + Air (>6.4 kHz)
             xtcLowL += kXtcLowAlpha * (binL - xtcLowL);
             xtcLowR += kXtcLowAlpha * (binR - xtcLowR);
@@ -478,7 +480,7 @@ struct MarathonTempest3DDSP {
     }
 };
 
-static MarathonTempest3DDSP g_tempest3dDsp;
+static MarathonSpatial3DDSP g_spatial3dDsp;
 
 static bool IsExternalTVOutputPort(AVAudioSessionPort portType) {
     if (!portType) return false;
@@ -1122,7 +1124,7 @@ void MarathonIOS_SetSpatialAudioMode(int mode) {
         static const char* kModeNames[5] = { "Off", "Auto", "PhoneSpeakers", "TVSpeakers", "Headphones" };
         char buf[128];
         const int activeProf = MarathonIOS_GetActiveSpatialAudioProfile();
-        std::snprintf(buf, sizeof(buf), "Tempest 3D Audio mode=%s (activeProfile=%s)",
+        std::snprintf(buf, sizeof(buf), "3D Audio mode=%s (activeProfile=%s)",
                       kModeNames[mode], kModeNames[activeProf]);
         MarathonIOS_LogLine("AUDIO3D", buf);
     }
@@ -1148,7 +1150,7 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
     const int profile = MarathonIOS_GetActiveSpatialAudioProfile();
     if (profile == MARATHON_AUDIO_3D_OFF) return false;
 
-    g_tempest3dDsp.ProcessFrame(in6chPlanar, frameCount, profile, outStereoInterleaved);
+    g_spatial3dDsp.ProcessFrame(in6chPlanar, frameCount, profile, outStereoInterleaved);
     return true;
 }
 
