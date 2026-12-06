@@ -990,55 +990,72 @@ test('Top-center clockwork gear button between BACK and START + crash-safe AirPl
   assert.equal(patcher, fs.readFileSync('scripts/apply_ios_port.sh', 'utf8'));
 });
 
-test('TV Mode Sound button (TV / iPhone / 3D Split): 3 vector icons, tap-to-cycle, long-press dropdown, CoreAudio MultiRoute & 5.1->3D DSP', () => {
+test('PS5 Tempest-style 3D Audio in-game Audio settings (iPhone / TV / Headphones), transaural XTC DSP, and removal of TV Mode Sound button', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
 
-  // 1. C bridge & 3 audio modes
-  assert.match(vcHeader, /MARATHON_TV_AUDIO_TV\s*=\s*0/);
-  assert.match(vcHeader, /MARATHON_TV_AUDIO_PHONE\s*=\s*1/);
-  assert.match(vcHeader, /MARATHON_TV_AUDIO_3D_SPLIT\s*=\s*2/);
-  assert.match(vcHeader, /void MarathonIOS_SetTVAudioMode\(int mode\);/);
-  assert.match(vcHeader, /int MarathonIOS_GetTVAudioMode\(void\);/);
-  assert.match(vcHeader, /bool MarathonIOS_HasSimultaneousDualAudioPorts\(void\);/);
-  assert.match(vcHeader, /bool MarathonIOS_IsTVAudioRoutedToPhone\(void\);/);
-  assert.match(vcHeader, /bool MarathonIOS_ProcessXAudioFrame\(/);
-
-  // 2. Real-time 5.1 -> 3D Split DSP + CoreAudio RemoteIO MultiRoute + safe iOS 17 SDK port checks (no mic permission / no removed DisplayPort constant)
-  assert.match(platformMm, /#import <AudioToolbox\/AudioToolbox\.h>/);
-  assert.match(platformMm, /struct Marathon3DSplitDSP/);
-  assert.match(platformMm, /DualRouteRenderCallback/);
-  assert.match(platformMm, /kAudioUnitSubType_RemoteIO/);
-  assert.match(platformMm, /AVAudioSessionCategoryMultiRoute/);
-  assert.match(platformMm, /ApplyTVAudioRoutingNow\(\)/);
-  assert.match(platformMm, /\[portType isEqualToString:@"DisplayPort"\]/);
+  // 1. TV Mode Quick-HUD Sound button, dropdown & broken MultiRoute are completely removed
+  assert.doesNotMatch(vcMm, /kQuickPillAudio/);
+  assert.doesNotMatch(vcMm, /kPrefTVAudioMode/);
+  assert.doesNotMatch(vcMm, /kRoleAudioDropdown/);
+  assert.doesNotMatch(vcMm, /DrawTVAudioModeIconInRect/);
+  assert.doesNotMatch(vcMm, /Sonic06AudioModeButton/);
+  assert.doesNotMatch(vcMm, /Sonic06AudioDropdownView/);
+  assert.doesNotMatch(vcHeader, /MarathonTVAudioMode/);
+  assert.doesNotMatch(platformMm, /AVAudioSessionCategoryMultiRoute/);
+  assert.doesNotMatch(platformMm, /DualRouteRenderCallback/);
+  assert.doesNotMatch(platformMm, /kAudioUnitSubType_RemoteIO/);
   assert.doesNotMatch(platformMm, /AVAudioSessionPortDisplayPort/);
   assert.doesNotMatch(platformMm, /AVAudioSessionCategoryPlayAndRecord/);
+
+  // 2. Clean C bridge for PS5 Tempest-style 3D Spatial Audio (Off / Auto / PhoneSpeakers / TVSpeakers / Headphones)
+  assert.match(vcHeader, /MARATHON_AUDIO_3D_OFF\s*=\s*0/);
+  assert.match(vcHeader, /MARATHON_AUDIO_3D_AUTO\s*=\s*1/);
+  assert.match(vcHeader, /MARATHON_AUDIO_3D_PHONE_SPEAKERS\s*=\s*2/);
+  assert.match(vcHeader, /MARATHON_AUDIO_3D_TV_SPEAKERS\s*=\s*3/);
+  assert.match(vcHeader, /MARATHON_AUDIO_3D_HEADPHONES\s*=\s*4/);
+  assert.match(vcHeader, /void MarathonIOS_SetSpatialAudioMode\(int mode\);/);
+  assert.match(vcHeader, /int MarathonIOS_GetSpatialAudioMode\(void\);/);
+  assert.match(vcHeader, /int MarathonIOS_GetActiveSpatialAudioProfile\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_ProcessXAudioFrame\(/);
+
+  // 3. Real-time PS5 Tempest-inspired 5.1 -> 3D Spatial DSP: Binaural HRTF (Woodworth ITD + head-shadow + 7.6kHz rear pinna notch),
+  //    Center vocal clarity, iPhone LFE harmonics, 6-tap early reflections, band-limited recursive Transaural XTC, and Auto route detection
+  assert.match(platformMm, /struct MarathonTempest3DDSP/);
+  assert.match(platformMm, /kPinnaB0/);
+  assert.match(platformMm, /kCtrB0/);
+  assert.match(platformMm, /kShadowFrontAlpha/);
+  assert.match(platformMm, /kShadowRearAlpha/);
+  assert.match(platformMm, /kXtcLowAlpha/);
+  assert.match(platformMm, /kXtcHiAlpha/);
+  assert.match(platformMm, /ReadFracDelay\(xtcRingL/);
+  assert.match(platformMm, /RefreshSpatialAudioRouteProfile/);
+  assert.match(platformMm, /IsExternalTVOutputPort/);
+  assert.match(platformMm, /IsHeadphonesOutputPort/);
+  assert.match(platformMm, /\[portType isEqualToString:@"DisplayPort"\]/);
   assert.match(platformMm, /AVAudioSessionInterruptionNotification/);
   assert.match(platformMm, /AVAudioSessionRouteChangeNotification/);
 
-  // 3. MarathonRecomp APU 5.1 hook in XAudioSubmitRenderDriverFrame (2ch & 6ch, return-type-agnostic)
-  assert.match(patcher, /MarathonIOS_IsTVModeActive\(\) && MarathonIOS_GetTVAudioMode\(\) != MARATHON_TV_AUDIO_TV/);
+  // 4. In-game Audio Settings (OptionsMenuCategory::Audio, contiguous config_def.h, 6-language localizations, config.cpp & apu/audio.cpp hooks)
+  assert.match(patcher, /enum class EAudio3DMode : uint32_t/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Audio", EAudio3DMode, Audio3DMode, EAudio3DMode::Auto, false\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::Audio3DMode, true\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(Audio3DMode\)/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALE\(EAudio3DMode\)/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_TEMPLATE\(EAudio3DMode\)/);
+  assert.match(patcher, /Audio 3D \(Tempest\)/);
+  assert.match(patcher, /Casse iPhone 3D/);
+  assert.match(patcher, /Altoparlanti TV 3D/);
+  assert.match(patcher, /Cuffie 3D HRTF/);
+  assert.match(patcher, /Config::Audio3DMode\.Callback =/);
+  assert.match(patcher, /if \(Config::Audio3DMode != EAudio3DMode::Off\)\s+surround = false;/);
+  assert.match(patcher, /if \(configDef == &Config::Audio3DMode\)/);
+  assert.match(patcher, /if \(MarathonIOS_GetSpatialAudioMode\(\) != MARATHON_AUDIO_3D_OFF\)/);
   assert.match(patcher, /MarathonIOS_ProcessXAudioFrame\(planar6\.data\(\), XAUDIO_NUM_SAMPLES, audioFrames\.data\(\)\)/);
   assert.match(patcher, /MarathonIOS_ProcessXAudioFrame\(planar6\.data\(\), XAUDIO_NUM_SAMPLES, stereoOut\.data\(\)\)/);
-  assert.match(patcher, /bool handledByIosAudio = false;/);
-
-  // 4. Virtual controller Sound button (TV Mode only), 3 distinct vector icons, short-tap cycle & 0.36s long-press dropdown menu
-  assert.match(vcMm, /kQuickPillAudio\s*=\s*5;/);
-  assert.match(vcMm, /kPrefTVAudioMode\s*=\s*@"MarathonIOS_TVAudioMode";/);
-  assert.match(vcMm, /kRoleAudioDropdown/);
-  assert.match(vcMm, /static void DrawTVAudioModeIconInRect\(/);
-  assert.match(vcMm, /@interface Sonic06AudioModeButton : UIView/);
-  assert.match(vcMm, /@interface Sonic06AudioDropdownView : UIView/);
-  assert.match(vcMm, /self\.audioModeButton\.hidden = !self\.tvGamepadMode;/);
-  assert.match(vcMm, /scheduledTimerWithTimeInterval:0\.36/);
-  assert.match(vcMm, /selectTVAudioMode:\(NSInteger\)mode showToast:\(BOOL\)showToast/);
-  assert.match(vcMm, /Audio TV/);
-  assert.match(vcMm, /Audio iPhone/);
-  assert.match(vcMm, /Suono 3D/);
 
   // 5. Full byte-for-byte parity across EVERY generated repository file vs disk
   for (const file of files) {

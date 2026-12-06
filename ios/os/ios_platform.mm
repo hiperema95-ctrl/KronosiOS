@@ -12,7 +12,6 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
-#import <AudioToolbox/AudioToolbox.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <os/log.h>
 #include <dlfcn.h>
@@ -171,98 +170,194 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "AUTOCFG") == 0 ||
            std::strcmp(tag, "TERMINATE") == 0 ||
            std::strcmp(tag, "NS_EXC") == 0 ||
-           std::strcmp(tag, "TVAUDIO") == 0 ||
+           std::strcmp(tag, "AUDIO3D") == 0 ||
            std::strcmp(tag, "TVMODE") == 0;
 }
 
 // ============================================================================
-// TV Mode Audio Router & 5.1 -> 3D Split DSP Engine
-// - Mode 0 (TV): All game audio on TV via AVAudioSessionCategoryPlayback (HDMI / AirPlay)
-// - Mode 1 (iPhone): Routes all game audio to iPhone built-in stereo speakers via MultiRoute
-//   (on AirPlay drops only AirPlay audio while keeping video alive, zero mic permission;
-//    on dual-port HDMI+Speaker mutes HDMI channels and drives built-in stereo speakers)
-// - Mode 2 (3D Split): Splits Sonic '06's native 6-channel 5.1 Xbox 360 surround mix in real time:
-//   * TV stream = wide stereo BGM music + bass/LFE + subtle rear ambience (vocals ducked)
-//   * iPhone stream = crisp Center dialogues/voices + positional 3D rear/transient SFX w/ ITD crossfeed
-//   * Drives both HDMI TV + iPhone stereo speakers simultaneously via CoreAudio RemoteIO MultiRoute
-//     when iOS exposes dual hardware ports, or applies 3D spatial widening on single-port AirPlay.
+// PS5 Tempest-Inspired Algorithmic 3D Audio DSP Engine (48 kHz, 5.1 -> Stereo)
+// Works natively on iPhone stereo speakers, ANY standard 2ch TV (HDMI / AirPlay,
+// including TVs without Dolby Atmos or native 3D Audio), and Headphones!
+//
+// Pipeline per 48 kHz sample from Sonic '06's native 6-channel XAudio2 5.1 mix
+// (FL -30 deg, FR +30 deg, C 0 deg, LFE, BL -115 deg, BR +115 deg):
+// 1. 5.1 Virtual Speaker Binaural HRTF:
+//    - Woodworth spherical-head ITD delay lines (±0.25ms front, ±0.54ms rear)
+//    - Frequency-dependent contralateral head-shadow low-pass filters
+//    - Pinna front/back localization (7.6 kHz biquad notch on rear BL/BR)
+//    - Center dialogue presence clarity (+1.8 dB @ 2.6 kHz)
+//    - Psychoacoustic LFE bass-harmonic boost tailored for iPhone speakers
+// 2. Decorrelated 6-Tap Early Reflection Virtual Room (out-of-head & beyond-bezel depth)
+// 3. PS5 Tempest-Style Band-Limited Recursive Transaural Crosstalk Cancellation (XTC):
+//    - Active across 210 Hz .. 6.4 kHz on TV Speakers (~229us delay) & iPhone Speakers (~125us)
+//    - Preserves full sub-bass (<210 Hz) and prevents high-freq comb artifacts (>6.4 kHz)
+//    - Bypassed cleanly on Headphones so pure binaural HRTF shines untouched
+// 4. Smooth parameter ramping (click-free live switching), DC blocker & soft-knee limiter
 // ============================================================================
-struct DualAudioQuadFrame {
-    float tvL;
-    float tvR;
-    float phL;
-    float phR;
-};
+static std::atomic<int> g_spatialAudioMode{MARATHON_AUDIO_3D_AUTO};
+static std::atomic<int> g_detectedAudioProfile{MARATHON_AUDIO_3D_PHONE_SPEAKERS};
 
-static constexpr uint32_t kDualAudioRingCap  = 8192; // ~170ms @ 48kHz (power of 2)
-static constexpr uint32_t kDualAudioRingMask = kDualAudioRingCap - 1u;
+struct MarathonTempest3DDSP {
+    struct BiquadState {
+        float z1 = 0.0f;
+        float z2 = 0.0f;
+        inline float Process(float x, float b0, float b1, float b2, float a1, float a2) {
+            const float y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        }
+    };
 
-static DualAudioQuadFrame g_dualAudioRing[kDualAudioRingCap];
-static std::atomic<uint32_t> g_dualRingWrite{0};
-static std::atomic<uint32_t> g_dualRingRead{0};
+    // Woodworth ITD delay lines (power-of-2 ring buffers, >= 32 samples)
+    static constexpr uint32_t kItdLen  = 64;
+    static constexpr uint32_t kItdMask = kItdLen - 1u;
+    float itdFL[kItdLen]{};
+    float itdFR[kItdLen]{};
+    float itdBL[kItdLen]{};
+    float itdBR[kItdLen]{};
+    uint32_t itdIdx = 0;
 
-static std::mutex g_tvAudioMutex;
-static AudioUnit g_dualAudioUnit = nullptr;
-static bool g_dualAudioUnitRunning = false;
-static std::atomic<bool> g_tvAudioSelfReconfiguring{false};
-static std::atomic<int>  g_tvAudioMode{MARATHON_TV_AUDIO_TV};
-static std::atomic<bool> g_hasDualAudioPorts{false};
-static std::atomic<bool> g_multiRouteOwnsOutput{false};
-static std::atomic<bool> g_tvAudioRoutedToPhone{false};
+    // Contralateral head-shadow 1-pole low-pass states
+    float shadowFrontL = 0.0f; // FR shadowed arriving at Left ear
+    float shadowFrontR = 0.0f; // FL shadowed arriving at Right ear
+    float shadowRearL  = 0.0f; // BR shadowed arriving at Left ear
+    float shadowRearR  = 0.0f; // BL shadowed arriving at Right ear
 
-// Real-time channel topology read exclusively by RemoteIO callback via atomics
-static std::atomic<int> g_dualTotalCh{0};
-static std::atomic<int> g_dualTvChStart{-1};
-static std::atomic<int> g_dualTvChCount{0};
-static std::atomic<int> g_dualPhChStart{-1};
-static std::atomic<int> g_dualPhChCount{0};
+    // Pinna rear localization 7.6 kHz notch (Q=1.85, -6.5 dB) & Center vocal presence (+1.8 dB @ 2.6 kHz)
+    BiquadState pinnaRearL{};
+    BiquadState pinnaRearR{};
+    BiquadState centerPresence{};
 
-// Last-sample exponential decay on underflow so ring underruns never click/pop
-static float g_rtLastTvL = 0.0f;
-static float g_rtLastTvR = 0.0f;
-static float g_rtLastPhL = 0.0f;
-static float g_rtLastPhR = 0.0f;
+    // LFE 120 Hz LPF + iPhone psychoacoustic upper-bass harmonic enhancer
+    float lfeLpState = 0.0f;
+    float lfeHarmHpState = 0.0f;
 
-// Single-producer 5.1 -> 3D Split DSP state (accessed exclusively on AudioThread)
-struct Marathon3DSplitDSP {
-    // 1st-order HPF @ ~280 Hz & LPF @ ~3800 Hz for vocal-band isolation on Center/Mid
-    float midLowState = 0.0f;
-    float midVocalLpState = 0.0f;
-    // High-band (>1.4 kHz) transient detector for sharp SFX (rings, homing, jumps, impacts)
-    float hpPrevL = 0.0f, hpOutL = 0.0f;
-    float hpPrevR = 0.0f, hpOutR = 0.0f;
-    float envFastL = 0.0f, envSlowL = 0.001f;
-    float envFastR = 0.0f, envSlowR = 0.001f;
-    // 12-sample (~0.25 ms @ 48 kHz) ITD crossfeed micro-delay for Apple stereo near-field 3D depth
-    static constexpr uint32_t kDelayLen = 16;
-    static constexpr uint32_t kDelayMask = kDelayLen - 1u;
-    float delayBL[kDelayLen]{};
-    float delayBR[kDelayLen]{};
-    uint32_t delayIdx = 0;
+    // 6-tap decorrelated Early Reflection virtual room (prime tap delays @ 48 kHz)
+    static constexpr uint32_t kErLen  = 2048;
+    static constexpr uint32_t kErMask = kErLen - 1u;
+    float erRingL[kErLen]{};
+    float erRingR[kErLen]{};
+    uint32_t erIdx = 0;
+    float erDampL = 0.0f;
+    float erDampR = 0.0f;
 
-    static inline float SoftClip(float x) {
-        return std::tanh(x);
+    // Band-limited recursive Transaural Crosstalk Cancellation (XTC) state (210 Hz .. 6.4 kHz)
+    static constexpr uint32_t kXtcLen  = 32;
+    static constexpr uint32_t kXtcMask = kXtcLen - 1u;
+    float xtcLowL = 0.0f, xtcLowR = 0.0f;
+    float xtcHiL  = 0.0f, xtcHiR  = 0.0f;
+    float xtcRingL[kXtcLen]{};
+    float xtcRingR[kXtcLen]{};
+    uint32_t xtcIdx = 0;
+    float xtcShadowL = 0.0f;
+    float xtcShadowR = 0.0f;
+
+    // Smoothed live profile parameters (click-free switching inside Audio Settings)
+    float curXtcGain       = 0.34f;
+    float curXtcDelay      = 6.0f;
+    float curXtcShadowAlp  = 0.44f;
+    float curErRearGain    = 0.11f;
+    float curErFrontGain   = 0.04f;
+    float curLfeHarmGain   = 0.14f;
+    float curRearBoost     = 1.06f;
+
+    // DC blocker + soft-knee limiter state
+    float dcPrevInL = 0.0f, dcPrevOutL = 0.0f;
+    float dcPrevInR = 0.0f, dcPrevOutR = 0.0f;
+
+    static inline float SoftLimit(float x) {
+        const float ax = std::fabs(x);
+        if (ax <= 0.90f) return x;
+        const float excess = (ax - 0.90f) / 0.095f;
+        return std::copysign(0.90f + 0.095f * std::tanh(excess), x);
+    }
+
+    static inline float ReadFracDelay(const float* ring, uint32_t mask, uint32_t writeIdx, float delaySamples) {
+        const uint32_t d0 = static_cast<uint32_t>(delaySamples);
+        const float frac = delaySamples - static_cast<float>(d0);
+        const float s0 = ring[(writeIdx - d0) & mask];
+        const float s1 = ring[(writeIdx - d0 - 1u) & mask];
+        return s0 + (s1 - s0) * frac;
     }
 
     void ProcessFrame(const float* in6chPlanar,
                       uint32_t frameCount,
-                      int mode,
-                      bool dualHardware,
+                      int profile,
                       float* outStereoInterleaved) {
-        static constexpr float kAlphaLow280   = 0.0353f;
-        static constexpr float kAlphaVocal3k8 = 0.3320f;
-        static constexpr float kHpR1k4        = 0.8450f;
-        static constexpr float kEnvFast       = 0.0080f;  // ~2.6 ms
-        static constexpr float kEnvSlow       = 0.00045f; // ~46 ms
+        // Biquad coefficients @ 48 kHz:
+        // Rear Pinna Notch: fc=7600 Hz, Q=1.85, gain=-6.5 dB (front/back spatial cue)
+        static constexpr float kPinnaB0 =  0.869419f;
+        static constexpr float kPinnaB1 = -0.819298f;
+        static constexpr float kPinnaB2 =  0.634877f;
+        static constexpr float kPinnaA1 = -0.819298f;
+        static constexpr float kPinnaA2 =  0.504296f;
 
-        uint32_t wIdx = g_dualRingWrite.load(std::memory_order_relaxed);
-        const uint32_t rIdx = g_dualRingRead.load(std::memory_order_acquire);
-        // Cap ring backlog to ~95 ms (4608 frames) so dual-port lip-sync stays ultra-tight
-        if (dualHardware && (wIdx - rIdx) > 4608u) {
-            g_dualRingRead.store(wIdx - 1024u, std::memory_order_release);
+        // Center Vocal Presence: fc=2600 Hz, Q=1.10, gain=+1.8 dB
+        static constexpr float kCtrB0 =  1.027709f;
+        static constexpr float kCtrB1 = -1.658418f;
+        static constexpr float kCtrB2 =  0.731622f;
+        static constexpr float kCtrA1 = -1.658418f;
+        static constexpr float kCtrA2 =  0.759331f;
+
+        // 1-pole filter alphas @ 48 kHz
+        static constexpr float kShadowFrontAlpha = 0.270f; // ~2.4 kHz contralateral front head-shadow
+        static constexpr float kShadowRearAlpha  = 0.170f; // ~1.45 kHz contralateral rear head-shadow
+        static constexpr float kLfeLpAlpha       = 0.0155f; // ~120 Hz LFE low-pass
+        static constexpr float kLfeHarmHpAlpha   = 0.0142f; // ~110 Hz high-pass on synthetic harmonics
+        static constexpr float kErDampAlpha      = 0.320f; // ~3.6 kHz warm room absorption
+        static constexpr float kXtcLowAlpha      = 0.02675f; // ~210 Hz XTC low-band split
+        static constexpr float kXtcHiAlpha       = 0.45590f; // ~6.4 kHz XTC high-band split
+        static constexpr float kSmoothAlpha      = 0.0025f;  // ~8.3 ms click-free profile transition
+
+        // Target acoustic parameters per output hardware profile
+        float tgtXtcGain      = 0.34f;
+        float tgtXtcDelay     = 6.0f;
+        float tgtXtcShadowAlp = 0.44f;
+        float tgtErRearGain   = 0.11f;
+        float tgtErFrontGain  = 0.04f;
+        float tgtLfeHarmGain  = 0.14f;
+        float tgtRearBoost    = 1.06f;
+
+        if (profile == MARATHON_AUDIO_3D_TV_SPEAKERS) {
+            // Living-room PS5 Tempest 3D Audio for TV Speakers (2-3m viewing distance, any 2ch TV!)
+            tgtXtcGain      = 0.40f;
+            tgtXtcDelay     = 11.0f; // ~229 us inter-aural TV crosstalk delay @ 48 kHz
+            tgtXtcShadowAlp = 0.38f;
+            tgtErRearGain   = 0.15f;
+            tgtErFrontGain  = 0.05f;
+            tgtLfeHarmGain  = 0.03f;
+            tgtRearBoost    = 1.12f;
+        } else if (profile == MARATHON_AUDIO_3D_HEADPHONES) {
+            // Pure binaural 5.1 HRTF + studio early reflections (no speaker XTC needed)
+            tgtXtcGain      = 0.00f;
+            tgtXtcDelay     = 6.0f;
+            tgtXtcShadowAlp = 0.40f;
+            tgtErRearGain   = 0.13f;
+            tgtErFrontGain  = 0.04f;
+            tgtLfeHarmGain  = 0.00f;
+            tgtRearBoost    = 1.08f;
+        } else {
+            // MARATHON_AUDIO_3D_PHONE_SPEAKERS: near-field iPhone landscape stereo speakers (~35cm)
+            tgtXtcGain      = 0.34f;
+            tgtXtcDelay     = 6.0f; // ~125 us near-field speaker crosstalk delay @ 48 kHz
+            tgtXtcShadowAlp = 0.44f;
+            tgtErRearGain   = 0.11f;
+            tgtErFrontGain  = 0.04f;
+            tgtLfeHarmGain  = 0.14f;
+            tgtRearBoost    = 1.06f;
         }
 
         for (uint32_t i = 0; i < frameCount; ++i) {
+            // Smooth parameter transitions (zero clicks on hot-plug or menu change)
+            curXtcGain      += kSmoothAlpha * (tgtXtcGain      - curXtcGain);
+            curXtcDelay     += kSmoothAlpha * (tgtXtcDelay     - curXtcDelay);
+            curXtcShadowAlp += kSmoothAlpha * (tgtXtcShadowAlp - curXtcShadowAlp);
+            curErRearGain   += kSmoothAlpha * (tgtErRearGain   - curErRearGain);
+            curErFrontGain  += kSmoothAlpha * (tgtErFrontGain  - curErFrontGain);
+            curLfeHarmGain  += kSmoothAlpha * (tgtLfeHarmGain  - curLfeHarmGain);
+            curRearBoost    += kSmoothAlpha * (tgtRearBoost    - curRearBoost);
+
             const float fl  = in6chPlanar[0 * frameCount + i];
             const float fr  = in6chPlanar[1 * frameCount + i];
             const float c   = in6chPlanar[2 * frameCount + i];
@@ -270,388 +365,182 @@ struct Marathon3DSplitDSP {
             const float bl  = in6chPlanar[4 * frameCount + i];
             const float br  = in6chPlanar[5 * frameCount + i];
 
-            const float fullL = fl + c * 0.75f + bl + lfe * 0.25f;
-            const float fullR = fr + c * 0.75f + br + lfe * 0.25f;
+            // 1. Pinna spectral shaping for rear surrounds (-115 deg / +115 deg) + Center vocal clarity
+            const float rearLShaped = pinnaRearL.Process(bl, kPinnaB0, kPinnaB1, kPinnaB2, kPinnaA1, kPinnaA2) * curRearBoost;
+            const float rearRShaped = pinnaRearR.Process(br, kPinnaB0, kPinnaB1, kPinnaB2, kPinnaA1, kPinnaA2) * curRearBoost;
+            const float centerClear = centerPresence.Process(c, kCtrB0, kCtrB1, kCtrB2, kCtrA1, kCtrA2);
 
-            if (mode == MARATHON_TV_AUDIO_PHONE) {
-                if (dualHardware) {
-                    g_dualAudioRing[wIdx & kDualAudioRingMask] = { 0.0f, 0.0f, SoftClip(fullL), SoftClip(fullR) };
-                    ++wIdx;
-                } else if (outStereoInterleaved) {
-                    outStereoInterleaved[i * 2 + 0] = fullL;
-                    outStereoInterleaved[i * 2 + 1] = fullR;
-                }
-                continue;
+            // 2. Write directional channels into ITD delay rings
+            itdFL[itdIdx] = fl;
+            itdFR[itdIdx] = fr;
+            itdBL[itdIdx] = rearLShaped;
+            itdBR[itdIdx] = rearRShaped;
+
+            // Contralateral ITD delays: 12 samples (~0.25ms) for ±30° front, 26 samples (~0.54ms) for ±115° rear
+            const float frContraRaw = itdFR[(itdIdx - 12u) & kItdMask];
+            const float flContraRaw = itdFL[(itdIdx - 12u) & kItdMask];
+            const float blIpsi      = itdBL[(itdIdx - 3u)  & kItdMask];
+            const float brIpsi      = itdBR[(itdIdx - 3u)  & kItdMask];
+            const float brContraRaw = itdBR[(itdIdx - 26u) & kItdMask];
+            const float blContraRaw = itdBL[(itdIdx - 26u) & kItdMask];
+            itdIdx = (itdIdx + 1u) & kItdMask;
+
+            // Frequency-dependent contralateral Woodworth head-shadow filtering
+            shadowFrontL += kShadowFrontAlpha * (frContraRaw - shadowFrontL);
+            shadowFrontR += kShadowFrontAlpha * (flContraRaw - shadowFrontR);
+            shadowRearL  += kShadowRearAlpha  * (brContraRaw - shadowRearL);
+            shadowRearR  += kShadowRearAlpha  * (blContraRaw - shadowRearR);
+
+            // LFE bass management + gentle 2nd-harmonic virtual bass for tiny iPhone speakers
+            lfeLpState += kLfeLpAlpha * (lfe - lfeLpState);
+            const float lfeHarmRaw = std::tanh(lfeLpState * 2.2f) - lfeLpState;
+            lfeHarmHpState += kLfeHarmHpAlpha * (lfeHarmRaw - lfeHarmHpState);
+            const float lfeHarm = (lfeHarmRaw - lfeHarmHpState) * curLfeHarmGain;
+            const float lfeMix = lfeLpState * 0.34f + lfeHarm;
+
+            // 3. Decorrelated Early Reflection Virtual Room (externalizes surrounds outside TV/head!)
+            const float erInL = rearLShaped * curErRearGain + fl * curErFrontGain;
+            const float erInR = rearRShaped * curErRearGain + fr * curErFrontGain;
+            erRingL[erIdx] = erInL;
+            erRingR[erIdx] = erInR;
+            // Prime-length cross-coupled room taps (7.4ms, 12.9ms, 19.6ms L; 8.5ms, 14.4ms, 21.5ms R)
+            const float erRawL =  0.46f * erRingL[(erIdx - 353u)  & kErMask]
+                                - 0.32f * erRingR[(erIdx - 619u)  & kErMask]
+                                + 0.22f * erRingL[(erIdx - 941u)  & kErMask];
+            const float erRawR =  0.46f * erRingR[(erIdx - 409u)  & kErMask]
+                                - 0.32f * erRingL[(erIdx - 691u)  & kErMask]
+                                + 0.22f * erRingR[(erIdx - 1033u) & kErMask];
+            erIdx = (erIdx + 1u) & kErMask;
+            erDampL += kErDampAlpha * (erRawL - erDampL);
+            erDampR += kErDampAlpha * (erRawR - erDampR);
+
+            // Combine 5.1 virtual speakers into binaural Left / Right ear signals
+            // (Center stays strictly equal L=R for rock-solid dialogue anchoring on screen)
+            const float binL = fl * 0.94f + shadowFrontL * 0.18f
+                             + centerClear * 0.72f + lfeMix
+                             + blIpsi * 0.88f + shadowRearL * 0.28f
+                             + erDampL;
+            const float binR = fr * 0.94f + shadowFrontR * 0.18f
+                             + centerClear * 0.72f + lfeMix
+                             + brIpsi * 0.88f + shadowRearR * 0.28f
+                             + erDampR;
+
+            // 4. PS5 Tempest-Style Band-Limited Recursive Transaural Crosstalk Cancellation (XTC)
+            // Exact 3-band perfect-reconstruction split: Low (<210 Hz) + Spatial Band (210 Hz..6.4 kHz) + Air (>6.4 kHz)
+            xtcLowL += kXtcLowAlpha * (binL - xtcLowL);
+            xtcLowR += kXtcLowAlpha * (binR - xtcLowR);
+            const float midHiL = binL - xtcLowL;
+            const float midHiR = binR - xtcLowR;
+            xtcHiL += kXtcHiAlpha * (midHiL - xtcHiL);
+            xtcHiR += kXtcHiAlpha * (midHiR - xtcHiR);
+            const float bandL = xtcHiL;
+            const float bandR = xtcHiR;
+            const float airL  = midHiL - bandL;
+            const float airR  = midHiR - bandR;
+
+            float xtcOutL = bandL;
+            float xtcOutR = bandR;
+            if (curXtcGain > 0.001f) {
+                const float delL = ReadFracDelay(xtcRingL, kXtcMask, xtcIdx, curXtcDelay);
+                const float delR = ReadFracDelay(xtcRingR, kXtcMask, xtcIdx, curXtcDelay);
+                xtcShadowL += curXtcShadowAlp * (delL - xtcShadowL);
+                xtcShadowR += curXtcShadowAlp * (delR - xtcShadowR);
+
+                xtcOutL = bandL - curXtcGain * xtcShadowR;
+                xtcOutR = bandR - curXtcGain * xtcShadowL;
+
+                // BIBO stability clamp on recursive feedback ring
+                xtcRingL[xtcIdx] = std::fmax(-2.4f, std::fmin(2.4f, xtcOutL));
+                xtcRingR[xtcIdx] = std::fmax(-2.4f, std::fmin(2.4f, xtcOutR));
+            } else {
+                xtcRingL[xtcIdx] = 0.0f;
+                xtcRingR[xtcIdx] = 0.0f;
+                xtcShadowL *= 0.95f;
+                xtcShadowR *= 0.95f;
             }
+            xtcIdx = (xtcIdx + 1u) & kXtcMask;
 
-            // MARATHON_TV_AUDIO_3D_SPLIT:
-            // 1. Mid/Side decomposition on Front L/R
-            const float mid  = 0.5f * (fl + fr);
-            const float side = 0.5f * (fl - fr);
+            const float xtcNorm = 1.0f / (1.0f + curXtcGain * 0.38f);
+            const float mixedL = xtcLowL + xtcOutL * xtcNorm + airL;
+            const float mixedR = xtcLowR + xtcOutR * xtcNorm + airR;
 
-            // Split Mid into bass (<280 Hz), vocal/dialogue band (280..3800 Hz), and air (>3800 Hz)
-            midLowState += kAlphaLow280 * (mid - midLowState);
-            const float midAbove280 = mid - midLowState;
-            midVocalLpState += kAlphaVocal3k8 * (midAbove280 - midVocalLpState);
-            const float midVocal = midVocalLpState;
-            const float midAir   = midAbove280 - midVocal;
+            // 5. DC Blocker + transparent soft-knee limiter (zero clipping, zero coloration below 0.90)
+            const float dcL = mixedL - dcPrevInL + 0.996f * dcPrevOutL;
+            dcPrevInL = mixedL;
+            dcPrevOutL = dcL;
+            const float dcR = mixedR - dcPrevInR + 0.996f * dcPrevOutR;
+            dcPrevInR = mixedR;
+            dcPrevOutR = dcR;
 
-            // 2. High-band (>1.4 kHz) transient SFX extraction on FL/FR
-            hpOutL = kHpR1k4 * (hpOutL + fl - hpPrevL);
-            hpPrevL = fl;
-            hpOutR = kHpR1k4 * (hpOutR + fr - hpPrevR);
-            hpPrevR = fr;
-
-            const float absHpL = std::fabs(hpOutL);
-            const float absHpR = std::fabs(hpOutR);
-            envFastL += kEnvFast * (absHpL - envFastL);
-            envSlowL += kEnvSlow * (absHpL - envSlowL);
-            envFastR += kEnvFast * (absHpR - envFastR);
-            envSlowR += kEnvSlow * (absHpR - envSlowR);
-
-            // Transient factor [0..1] spikes on sharp SFX (rings, jumps, hits) while staying low on steady music
-            const float ratioL = envFastL / (envSlowL + 0.004f);
-            const float ratioR = envFastR / (envSlowR + 0.004f);
-            const float transGainL = std::fmin(1.0f, std::fmax(0.0f, (ratioL - 1.35f) * 0.55f));
-            const float transGainR = std::fmin(1.0f, std::fmax(0.0f, (ratioR - 1.35f) * 0.55f));
-            const float transL = hpOutL * transGainL;
-            const float transR = hpOutR * transGainR;
-
-            // 3. 0.25 ms ITD micro-delay crossfeed on rear surrounds for tactile 3D positioning
-            delayBL[delayIdx & kDelayMask] = bl;
-            delayBR[delayIdx & kDelayMask] = br;
-            const float blDel = delayBL[(delayIdx - 12u) & kDelayMask];
-            const float brDel = delayBR[(delayIdx - 12u) & kDelayMask];
-            ++delayIdx;
-
-            // 4. TV Stream = Lush Wide Stereo Background Music Bed (voices & sharp foreground SFX ducked)
-            const float tvL = SoftClip((side * 1.05f + midLowState + midAir * 0.72f + midVocal * 0.20f + lfe * 0.45f + bl * 0.16f - transL * 0.45f) * 0.94f);
-            const float tvR = SoftClip((-side * 1.05f + midLowState + midAir * 0.72f + midVocal * 0.20f + lfe * 0.45f + br * 0.16f - transR * 0.45f) * 0.94f);
-
-            // 5. iPhone Stereo Speakers Stream = Crisp Voices/Dialogues + Positional 3D SFX
-            const float voiceCenter = c * 1.15f + midVocal * 0.68f;
-            const float sfx3DL = bl * 0.90f - brDel * 0.18f + transL * 0.85f;
-            const float sfx3DR = br * 0.90f - blDel * 0.18f + transR * 0.85f;
-            const float phL = SoftClip((voiceCenter + sfx3DL) * 0.90f);
-            const float phR = SoftClip((voiceCenter + sfx3DR) * 0.90f);
-
-            if (dualHardware) {
-                g_dualAudioRing[wIdx & kDualAudioRingMask] = { tvL, tvR, phL, phR };
-                ++wIdx;
-            } else if (outStereoInterleaved) {
-                // Single-port 3D Spatial Fallback (e.g. AirPlay where iOS forbids simultaneous MultiRoute):
-                // Wide stereo BGM bed + elevated center dialogue + ITD Haas 3D surround positioning
-                const float spL = SoftClip((side * 1.24f + midLowState + midAir * 0.92f + c * 1.08f + midVocal * 0.96f + bl * 0.95f - brDel * 0.22f + lfe * 0.30f) * 0.88f);
-                const float spR = SoftClip((-side * 1.24f + midLowState + midAir * 0.92f + c * 1.08f + midVocal * 0.96f + br * 0.95f - blDel * 0.22f + lfe * 0.30f) * 0.88f);
-                outStereoInterleaved[i * 2 + 0] = spL;
-                outStereoInterleaved[i * 2 + 1] = spR;
-            }
-        }
-
-        if (dualHardware) {
-            g_dualRingWrite.store(wIdx, std::memory_order_release);
+            outStereoInterleaved[i * 2 + 0] = SoftLimit(dcL);
+            outStereoInterleaved[i * 2 + 1] = SoftLimit(dcR);
         }
     }
 };
 
-static Marathon3DSplitDSP g_3dSplitDsp;
+static MarathonTempest3DDSP g_tempest3dDsp;
 
-static OSStatus DualRouteRenderCallback(void* inRefCon,
-                                        AudioUnitRenderActionFlags* ioActionFlags,
-                                        const AudioTimeStamp* inTimeStamp,
-                                        UInt32 inBusNumber,
-                                        UInt32 inNumberFrames,
-                                        AudioBufferList* ioData) {
-    (void)inRefCon;
-    (void)ioActionFlags;
-    (void)inTimeStamp;
-    (void)inBusNumber;
-    if (!ioData || ioData->mNumberBuffers == 0) return noErr;
-
-    const int numBufs  = static_cast<int>(ioData->mNumberBuffers);
-    const int tvStart  = g_dualTvChStart.load(std::memory_order_relaxed);
-    const int tvCount  = g_dualTvChCount.load(std::memory_order_relaxed);
-    const int phStart  = g_dualPhChStart.load(std::memory_order_relaxed);
-    const int phCount  = g_dualPhChCount.load(std::memory_order_relaxed);
-
-    // Zero all output buffers first (covers any unused surround/extra channels cleanly)
-    for (int b = 0; b < numBufs; ++b) {
-        if (ioData->mBuffers[b].mData && ioData->mBuffers[b].mDataByteSize > 0) {
-            std::memset(ioData->mBuffers[b].mData, 0, ioData->mBuffers[b].mDataByteSize);
-        }
-    }
-
-    float* tvBufL = (tvStart >= 0 && tvStart < numBufs) ? static_cast<float*>(ioData->mBuffers[tvStart].mData) : nullptr;
-    float* tvBufR = (tvStart >= 0 && tvCount >= 2 && (tvStart + 1) < numBufs) ? static_cast<float*>(ioData->mBuffers[tvStart + 1].mData) : nullptr;
-    float* phBufL = (phStart >= 0 && phStart < numBufs) ? static_cast<float*>(ioData->mBuffers[phStart].mData) : nullptr;
-    float* phBufR = (phStart >= 0 && phCount >= 2 && (phStart + 1) < numBufs) ? static_cast<float*>(ioData->mBuffers[phStart + 1].mData) : nullptr;
-
-    uint32_t rIdx = g_dualRingRead.load(std::memory_order_relaxed);
-    const uint32_t wIdx = g_dualRingWrite.load(std::memory_order_acquire);
-    const uint32_t avail = wIdx - rIdx;
-
-    for (UInt32 i = 0; i < inNumberFrames; ++i) {
-        float tvL, tvR, phL, phR;
-        if (i < avail) {
-            const DualAudioQuadFrame& f = g_dualAudioRing[(rIdx + i) & kDualAudioRingMask];
-            tvL = f.tvL;
-            tvR = f.tvR;
-            phL = f.phL;
-            phR = f.phR;
-            g_rtLastTvL = tvL;
-            g_rtLastTvR = tvR;
-            g_rtLastPhL = phL;
-            g_rtLastPhR = phR;
-        } else {
-            // Smooth exponential fade-out on underflow (zero digital click)
-            g_rtLastTvL *= 0.96f;
-            g_rtLastTvR *= 0.96f;
-            g_rtLastPhL *= 0.96f;
-            g_rtLastPhR *= 0.96f;
-            tvL = g_rtLastTvL;
-            tvR = g_rtLastTvR;
-            phL = g_rtLastPhL;
-            phR = g_rtLastPhR;
-        }
-
-        if (tvBufL) tvBufL[i] = tvBufR ? tvL : 0.5f * (tvL + tvR);
-        if (tvBufR) tvBufR[i] = tvR;
-        if (phBufL) phBufL[i] = phBufR ? phL : 0.5f * (phL + phR);
-        if (phBufR) phBufR[i] = phR;
-    }
-
-    const uint32_t consumed = (avail < inNumberFrames) ? avail : inNumberFrames;
-    g_dualRingRead.store(rIdx + consumed, std::memory_order_release);
-    return noErr;
-}
-
-static void StopDualAudioUnitLocked() {
-    g_multiRouteOwnsOutput.store(false, std::memory_order_release);
-    if (g_dualAudioUnit) {
-        if (g_dualAudioUnitRunning) {
-            AudioOutputUnitStop(g_dualAudioUnit);
-            g_dualAudioUnitRunning = false;
-        }
-        AudioUnitUninitialize(g_dualAudioUnit);
-        AudioComponentInstanceDispose(g_dualAudioUnit);
-        g_dualAudioUnit = nullptr;
-    }
-    g_dualRingRead.store(0, std::memory_order_relaxed);
-    g_dualRingWrite.store(0, std::memory_order_relaxed);
-    g_rtLastTvL = g_rtLastTvR = g_rtLastPhL = g_rtLastPhR = 0.0f;
-}
-
-static bool StartDualAudioUnitLocked(int totalChannels, int tvStart, int tvCount, int phStart, int phCount) {
-    StopDualAudioUnitLocked();
-    if (totalChannels < 2 || totalChannels > 16) return false;
-
-    AudioComponentDescription desc{};
-    desc.componentType         = kAudioUnitType_Output;
-    desc.componentSubType      = kAudioUnitSubType_RemoteIO;
-    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
-    desc.componentFlags        = 0;
-    desc.componentFlagsMask    = 0;
-
-    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
-    if (!comp) return false;
-
-    AudioUnit au = nullptr;
-    if (AudioComponentInstanceNew(comp, &au) != noErr || !au) return false;
-
-    UInt32 enableOut = 1;
-    UInt32 disableIn = 0;
-    AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enableOut, sizeof(enableOut));
-    AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input,  1, &disableIn, sizeof(disableIn));
-
-    AudioStreamBasicDescription asbd{};
-    asbd.mSampleRate       = 48000.0;
-    asbd.mFormatID         = kAudioFormatLinearPCM;
-    asbd.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
-    asbd.mFramesPerPacket  = 1;
-    asbd.mChannelsPerFrame = static_cast<UInt32>(totalChannels);
-    asbd.mBitsPerChannel   = 32;
-    asbd.mBytesPerPacket   = sizeof(float);
-    asbd.mBytesPerFrame    = sizeof(float);
-
-    OSStatus st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, sizeof(asbd));
-    if (st != noErr) {
-        AudioComponentInstanceDispose(au);
-        return false;
-    }
-
-    AURenderCallbackStruct cb{};
-    cb.inputProc       = DualRouteRenderCallback;
-    cb.inputProcRefCon = nullptr;
-    st = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
-    if (st != noErr) {
-        AudioComponentInstanceDispose(au);
-        return false;
-    }
-
-    g_dualTotalCh.store(totalChannels, std::memory_order_relaxed);
-    g_dualTvChStart.store(tvStart, std::memory_order_relaxed);
-    g_dualTvChCount.store(tvCount, std::memory_order_relaxed);
-    g_dualPhChStart.store(phStart, std::memory_order_relaxed);
-    g_dualPhChCount.store(phCount, std::memory_order_relaxed);
-
-    st = AudioUnitInitialize(au);
-    if (st != noErr) {
-        AudioComponentInstanceDispose(au);
-        return false;
-    }
-
-    st = AudioOutputUnitStart(au);
-    if (st != noErr) {
-        AudioUnitUninitialize(au);
-        AudioComponentInstanceDispose(au);
-        return false;
-    }
-
-    g_dualAudioUnit = au;
-    g_dualAudioUnitRunning = true;
-    g_multiRouteOwnsOutput.store(true, std::memory_order_release);
-    return true;
-}
-
-static bool IsExternalTVAudioPort(AVAudioSessionPort portType) {
+static bool IsExternalTVOutputPort(AVAudioSessionPort portType) {
     if (!portType) return false;
     return [portType isEqualToString:AVAudioSessionPortHDMI] ||
-           [portType isEqualToString:@"DisplayPort"] ||
            [portType isEqualToString:AVAudioSessionPortAirPlay] ||
-           [portType isEqualToString:AVAudioSessionPortLineOut];
+           [portType isEqualToString:AVAudioSessionPortLineOut] ||
+           [portType isEqualToString:AVAudioSessionPortUSBAudio] ||
+           [portType isEqualToString:@"DisplayPort"];
 }
 
-static bool IsLocalPhoneAudioPort(AVAudioSessionPort portType) {
+static bool IsHeadphonesOutputPort(AVAudioSessionPort portType) {
     if (!portType) return false;
-    return [portType isEqualToString:AVAudioSessionPortBuiltInSpeaker] ||
-           [portType isEqualToString:AVAudioSessionPortHeadphones];
+    if ([portType isEqualToString:AVAudioSessionPortHeadphones] ||
+        [portType isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+        [portType isEqualToString:AVAudioSessionPortBluetoothHFP]) {
+        return true;
+    }
+    if (@available(iOS 16.0, *)) {
+        if ([portType isEqualToString:AVAudioSessionPortBluetoothLE]) {
+            return true;
+        }
+    }
+    return false;
 }
 
-static void ApplyTVAudioRoutingNow() {
-    std::lock_guard<std::mutex> lock(g_tvAudioMutex);
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    const bool tvActive  = g_tvModeActive.load(std::memory_order_acquire);
-    const bool suspended = g_appSuspended.load(std::memory_order_acquire);
-    const int  mode      = g_tvAudioMode.load(std::memory_order_acquire);
+static void RefreshSpatialAudioRouteProfile(bool logChange) {
+    @autoreleasepool {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        AVAudioSessionRouteDescription *route = session.currentRoute;
 
-    g_tvAudioSelfReconfiguring.store(true, std::memory_order_release);
-
-    if (suspended) {
-        StopDualAudioUnitLocked();
-        g_tvAudioSelfReconfiguring.store(false, std::memory_order_release);
-        return;
-    }
-
-    // Handheld mode or TV-Only audio mode: clean native AVAudioSessionCategoryPlayback
-    if (!tvActive || mode == MARATHON_TV_AUDIO_TV) {
-        StopDualAudioUnitLocked();
-        g_hasDualAudioPorts.store(false, std::memory_order_release);
-        g_tvAudioRoutedToPhone.store(false, std::memory_order_release);
-        NSError *err = nil;
-        [session setCategory:AVAudioSessionCategoryPlayback
-                        mode:AVAudioSessionModeDefault
-                     options:0
-                       error:&err];
-        [session setActive:YES error:&err];
-        if (tvActive) {
-            MarathonIOS_LogLine("TVAUDIO", "Mode=TV -> AVAudioSessionCategoryPlayback (full game audio on TV)");
-        }
-        g_tvAudioSelfReconfiguring.store(false, std::memory_order_release);
-        return;
-    }
-
-    // TV Mode with iPhone Audio or 3D Split Audio:
-    // Switch to AVAudioSessionCategoryMultiRoute (zero mic permission, zero orange dot!)
-    // - Over HDMI/wired MultiRoute: exposes both HDMI + Built-in Speaker/Headphones when supported by hardware
-    // - Over AirPlay mirroring: detaches AirPlay audio ONLY (keeping video alive) and routes audio to iPhone speakers!
-    NSError *err = nil;
-    BOOL catOk = [session setCategory:AVAudioSessionCategoryMultiRoute
-                                 mode:AVAudioSessionModeDefault
-                              options:0
-                                error:&err];
-    if (catOk) {
-        [session setActive:YES error:&err];
-    }
-
-    // Inspect flattened global output channel map across all active MultiRoute output ports
-    int offset = 0;
-    int tvStart = -1, tvCount = 0;
-    int phStart = -1, phCount = 0;
-    NSMutableString *routeDesc = [NSMutableString string];
-
-    NSArray<AVAudioSessionPortDescription *> *outputs = session.currentRoute.outputs;
-    for (AVAudioSessionPortDescription *outPort in outputs) {
-        int chCount = static_cast<int>(outPort.channels.count);
-        if (chCount <= 0) {
-            chCount = (outputs.count == 1) ? static_cast<int>(MAX(2, session.outputNumberOfChannels)) : 2;
-        }
-        if (routeDesc.length > 0) [routeDesc appendString:@", "];
-        [routeDesc appendFormat:@"%@(%d@%d)", outPort.portType ?: @"?", chCount, offset];
-
-        if (IsExternalTVAudioPort(outPort.portType) && tvStart < 0) {
-            tvStart = offset;
-            tvCount = chCount;
-        } else if (IsLocalPhoneAudioPort(outPort.portType) && phStart < 0) {
-            phStart = offset;
-            phCount = chCount;
-        } else if ([outPort.portType isEqualToString:AVAudioSessionPortUSBAudio]) {
-            if (tvStart >= 0 && phStart < 0) {
-                phStart = offset;
-                phCount = chCount;
-            } else if (tvStart < 0) {
-                tvStart = offset;
-                tvCount = chCount;
+        bool hasHeadphones = false;
+        bool hasExternalTV = false;
+        NSMutableString *routeDesc = [NSMutableString string];
+        for (AVAudioSessionPortDescription *outPort in route.outputs) {
+            if (routeDesc.length > 0) [routeDesc appendString:@", "];
+            [routeDesc appendFormat:@"%@(%ldch)", outPort.portType ?: @"?", (long)outPort.channels.count];
+            if (IsHeadphonesOutputPort(outPort.portType)) {
+                hasHeadphones = true;
+            } else if (IsExternalTVOutputPort(outPort.portType)) {
+                hasExternalTV = true;
             }
         }
-        offset += chCount;
-    }
 
-    const int maxCh = static_cast<int>(MAX(offset, session.maximumOutputNumberOfChannels));
-    const bool dualPorts = (tvStart >= 0 && tvCount > 0 && phStart >= 0 && phCount > 0 && maxCh >= 2);
-    g_hasDualAudioPorts.store(dualPorts, std::memory_order_release);
+        int detected = MARATHON_AUDIO_3D_PHONE_SPEAKERS;
+        if (hasHeadphones) {
+            detected = MARATHON_AUDIO_3D_HEADPHONES;
+        } else if (hasExternalTV || g_tvModeActive.load(std::memory_order_acquire)) {
+            detected = MARATHON_AUDIO_3D_TV_SPEAKERS;
+        }
 
-    if (dualPorts) {
-        [session setPreferredSampleRate:48000.0 error:nil];
-        [session setPreferredOutputNumberOfChannels:offset error:nil];
-        bool started = StartDualAudioUnitLocked(offset, tvStart, tvCount, phStart, phCount);
-        g_tvAudioRoutedToPhone.store(started, std::memory_order_release);
-        char buf[320];
-        std::snprintf(buf, sizeof(buf),
-                      "Mode=%s DualPort=YES started=%d totalCh=%d tv=[%d..%d] phone=[%d..%d] ports=[%s]",
-                      mode == MARATHON_TV_AUDIO_3D_SPLIT ? "3D_SPLIT" : "PHONE",
-                      started ? 1 : 0, offset,
-                      tvStart, tvStart + tvCount - 1,
-                      phStart, phStart + phCount - 1,
-                      routeDesc.UTF8String);
-        MarathonIOS_LogLine("TVAUDIO", buf);
-    } else {
-        StopDualAudioUnitLocked();
-        if (mode == MARATHON_TV_AUDIO_PHONE) {
-            const bool onPhone = (phStart >= 0 && phCount > 0);
-            g_tvAudioRoutedToPhone.store(onPhone, std::memory_order_release);
-            char buf[320];
+        const int prev = g_detectedAudioProfile.exchange(detected, std::memory_order_acq_rel);
+        if (logChange && prev != detected) {
+            static const char* kProfNames[5] = { "Off", "Auto", "PhoneSpeakers", "TVSpeakers", "Headphones" };
+            char buf[256];
             std::snprintf(buf, sizeof(buf),
-                          "Mode=PHONE DualPort=NO onPhone=%d ports=[%s]",
-                          onPhone ? 1 : 0, routeDesc.UTF8String);
-            MarathonIOS_LogLine("TVAUDIO", buf);
-        } else {
-            // 3D Split requested on single-port route (e.g. AirPlay blocks MultiRoute per Apple QA1803):
-            // Keep Playback active on TV with real-time 5.1 -> 3D Spatial DSP active!
-            g_tvAudioRoutedToPhone.store(false, std::memory_order_release);
-            [session setCategory:AVAudioSessionCategoryPlayback
-                            mode:AVAudioSessionModeDefault
-                         options:0
-                           error:&err];
-            [session setActive:YES error:&err];
-            char buf[320];
-            std::snprintf(buf, sizeof(buf),
-                          "Mode=3D_SPLIT DualPort=NO -> 3D Spatial DSP on TV (AirPlay/single-port) ports=[%s]",
+                          "Route changed -> Auto 3D profile=%s (userMode=%d, ports=[%s])",
+                          kProfNames[detected],
+                          g_spatialAudioMode.load(std::memory_order_acquire),
                           routeDesc.UTF8String);
-            MarathonIOS_LogLine("TVAUDIO", buf);
+            MarathonIOS_LogLine("AUDIO3D", buf);
         }
     }
-
-    g_tvAudioSelfReconfiguring.store(false, std::memory_order_release);
 }
 
 static void WriteRawLogLocked(const char* tag, const char* msg) {
@@ -891,31 +780,17 @@ static void RegisterIOSLifecycleObservers() {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
             NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
-            if (!typeNum) return;
-            if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
-                std::lock_guard<std::mutex> lock(g_tvAudioMutex);
-                StopDualAudioUnitLocked();
-            } else if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
-                if (g_tvModeActive.load(std::memory_order_acquire) && !g_appSuspended.load(std::memory_order_acquire)) {
-                    ApplyTVAudioRoutingNow();
-                }
+            if (typeNum && typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+                RefreshSpatialAudioRouteProfile(true);
             }
         }];
         [nc addObserverForName:AVAudioSessionRouteChangeNotification
                         object:[AVAudioSession sharedInstance]
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-            if (g_tvAudioSelfReconfiguring.load(std::memory_order_acquire)) return;
-            NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
-            NSUInteger reason = reasonNum ? reasonNum.unsignedIntegerValue : 0;
-            if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
-                reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable ||
-                reason == AVAudioSessionRouteChangeReasonRouteConfigurationChange) {
-                if (g_tvModeActive.load(std::memory_order_acquire) && !g_appSuspended.load(std::memory_order_acquire)) {
-                    ApplyTVAudioRoutingNow();
-                }
-            }
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshSpatialAudioRouteProfile(true);
         }];
+        RefreshSpatialAudioRouteProfile(false);
         RefreshThermalAndProMotion(false);
     };
 
@@ -1231,44 +1106,50 @@ bool MarathonIOS_IsTVModeActive(void) {
 void MarathonIOS_SetTVModeActive(bool active) {
     const bool prev = g_tvModeActive.exchange(active, std::memory_order_acq_rel);
     if (prev != active) {
-        ApplyTVAudioRoutingNow();
+        RefreshSpatialAudioRouteProfile(true);
     }
 }
 
-void MarathonIOS_SetTVAudioMode(int mode) {
-    if (mode < MARATHON_TV_AUDIO_TV || mode > MARATHON_TV_AUDIO_3D_SPLIT) {
-        mode = MARATHON_TV_AUDIO_TV;
+void MarathonIOS_SetSpatialAudioMode(int mode) {
+    if (mode < MARATHON_AUDIO_3D_OFF || mode > MARATHON_AUDIO_3D_HEADPHONES) {
+        mode = MARATHON_AUDIO_3D_AUTO;
     }
-    g_tvAudioMode.store(mode, std::memory_order_release);
-    if (g_tvModeActive.load(std::memory_order_acquire)) {
-        ApplyTVAudioRoutingNow();
+    const int prev = g_spatialAudioMode.exchange(mode, std::memory_order_acq_rel);
+    if (mode == MARATHON_AUDIO_3D_AUTO) {
+        RefreshSpatialAudioRouteProfile(false);
+    }
+    if (prev != mode) {
+        static const char* kModeNames[5] = { "Off", "Auto", "PhoneSpeakers", "TVSpeakers", "Headphones" };
+        char buf[128];
+        const int activeProf = MarathonIOS_GetActiveSpatialAudioProfile();
+        std::snprintf(buf, sizeof(buf), "Tempest 3D Audio mode=%s (activeProfile=%s)",
+                      kModeNames[mode], kModeNames[activeProf]);
+        MarathonIOS_LogLine("AUDIO3D", buf);
     }
 }
 
-int MarathonIOS_GetTVAudioMode(void) {
-    return g_tvAudioMode.load(std::memory_order_acquire);
+int MarathonIOS_GetSpatialAudioMode(void) {
+    return g_spatialAudioMode.load(std::memory_order_acquire);
 }
 
-bool MarathonIOS_HasSimultaneousDualAudioPorts(void) {
-    return g_hasDualAudioPorts.load(std::memory_order_acquire);
-}
-
-bool MarathonIOS_IsTVAudioRoutedToPhone(void) {
-    return g_tvAudioRoutedToPhone.load(std::memory_order_acquire);
+int MarathonIOS_GetActiveSpatialAudioProfile(void) {
+    const int mode = g_spatialAudioMode.load(std::memory_order_acquire);
+    if (mode == MARATHON_AUDIO_3D_OFF) return MARATHON_AUDIO_3D_OFF;
+    if (mode == MARATHON_AUDIO_3D_AUTO) {
+        return g_detectedAudioProfile.load(std::memory_order_acquire);
+    }
+    return mode;
 }
 
 bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved) {
-    if (!in6chPlanar || frameCount == 0) return false;
-    if (!g_tvModeActive.load(std::memory_order_acquire)) return false;
+    if (!in6chPlanar || !outStereoInterleaved || frameCount == 0) return false;
+    const int profile = MarathonIOS_GetActiveSpatialAudioProfile();
+    if (profile == MARATHON_AUDIO_3D_OFF) return false;
 
-    const int mode = g_tvAudioMode.load(std::memory_order_acquire);
-    if (mode == MARATHON_TV_AUDIO_TV) return false;
-
-    const bool dualHardware = g_multiRouteOwnsOutput.load(std::memory_order_acquire);
-    g_3dSplitDsp.ProcessFrame(in6chPlanar, frameCount, mode, dualHardware, outStereoInterleaved);
-    return dualHardware;
+    g_tempest3dDsp.ProcessFrame(in6chPlanar, frameCount, profile, outStereoInterleaved);
+    return true;
 }
 
 void MarathonIOS_SetAppSuspended(bool suspended) {
@@ -1280,10 +1161,6 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
         MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
         MarathonIOS_ApplyProMotionRefreshRate(g_effectiveTargetFps.load(std::memory_order_acquire));
-        {
-            std::lock_guard<std::mutex> lock(g_tvAudioMutex);
-            StopDualAudioUnitLocked();
-        }
         // Drain any in-flight Metal command buffer on g_renderThread before iOS revokes GPU access!
         WaitForRenderThreadIdle(300);
         MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — pausing Metal submissions & ProMotion cleanly");
@@ -1304,9 +1181,7 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             }
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
-            if (g_tvModeActive.load(std::memory_order_acquire)) {
-                ApplyTVAudioRoutingNow();
-            }
+            RefreshSpatialAudioRouteProfile(false);
         }
         MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
     }

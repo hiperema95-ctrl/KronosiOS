@@ -41,11 +41,13 @@ typedef struct MarathonIOSHardwareProfile {
     bool supportsBC;           // True when MTLDevice supports hardware BC1-BC7 texture decompression
 } MarathonIOSHardwareProfile;
 
-typedef enum MarathonTVAudioMode {
-    MARATHON_TV_AUDIO_TV       = 0, // All game audio on TV (AirPlay / HDMI)
-    MARATHON_TV_AUDIO_PHONE    = 1, // All game audio on iPhone built-in stereo speakers
-    MARATHON_TV_AUDIO_3D_SPLIT = 2  // 3D Split: Background Music on TV + Voices/Dialogues/3D SFX on iPhone
-} MarathonTVAudioMode;
+typedef enum MarathonSpatialAudioMode {
+    MARATHON_AUDIO_3D_OFF            = 0, // Standard native Stereo / Surround downmix
+    MARATHON_AUDIO_3D_AUTO           = 1, // Auto-detect output route (iPhone Speakers / TV Speakers / Headphones)
+    MARATHON_AUDIO_3D_PHONE_SPEAKERS = 2, // Near-field Tempest 3D HRTF + Transaural XTC for iPhone stereo speakers
+    MARATHON_AUDIO_3D_TV_SPEAKERS    = 3, // Living-room Tempest 3D HRTF + Transaural XTC for any 2ch/HDMI/AirPlay TV
+    MARATHON_AUDIO_3D_HEADPHONES     = 4  // Pure binaural 5.1 HRTF + studio early reflections for headphones
+} MarathonSpatialAudioMode;
 
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
@@ -56,7 +58,7 @@ void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
 bool MarathonIOS_HasPhysicalController(void);
 
-// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, TV Audio Routing & hardware auto-config (ios/os/ios_platform.mm)
+// On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, Tempest 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
 void MarathonIOS_PerfLogWriteRaw(const char* line);
 void MarathonIOS_Heartbeat(const char* phase);
@@ -71,10 +73,9 @@ void MarathonIOS_RequestSwapChainResync(void);
 bool MarathonIOS_ConsumeSwapChainResync(void);
 bool MarathonIOS_IsTVModeActive(void);
 void MarathonIOS_SetTVModeActive(bool active);
-void MarathonIOS_SetTVAudioMode(int mode);
-int MarathonIOS_GetTVAudioMode(void);
-bool MarathonIOS_HasSimultaneousDualAudioPorts(void);
-bool MarathonIOS_IsTVAudioRoutedToPhone(void);
+void MarathonIOS_SetSpatialAudioMode(int mode);
+int MarathonIOS_GetSpatialAudioMode(void);
+int MarathonIOS_GetActiveSpatialAudioProfile(void);
 bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved);

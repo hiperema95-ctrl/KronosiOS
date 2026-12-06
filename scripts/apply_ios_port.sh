@@ -1005,6 +1005,28 @@ if opt_c.exists():
         assert old_sys_case in osrc, "Failed to locate System case DrawOption block in ui/options_menu.cpp"
         osrc = osrc.replace(old_sys_case, new_sys_case, 1)
 
+        old_aud_case = '''        case OptionsMenuCategory::Audio:
+            DrawOption(rowCount++, &Config::MasterVolume, true);
+            DrawOption(rowCount++, &Config::MusicVolume, true);
+            DrawOption(rowCount++, &Config::EffectsVolume, true);
+            DrawOption(rowCount++, &Config::ChannelConfiguration, true);
+            DrawOption(rowCount++, &Config::MuteOnFocusLost, true);
+            DrawOption(rowCount++, &Config::MusicAttenuation, AudioPatches::CanAttenuate(), &Localise("Options_Desc_OSNotSupported"));
+            break;'''
+        new_aud_case = '''        case OptionsMenuCategory::Audio:
+            DrawOption(rowCount++, &Config::MasterVolume, true);
+            DrawOption(rowCount++, &Config::MusicVolume, true);
+            DrawOption(rowCount++, &Config::EffectsVolume, true);
+            DrawOption(rowCount++, &Config::ChannelConfiguration, true);
+#if defined(MARATHON_IOS_PORT)
+            DrawOption(rowCount++, &Config::Audio3DMode, true);
+#endif
+            DrawOption(rowCount++, &Config::MuteOnFocusLost, true);
+            DrawOption(rowCount++, &Config::MusicAttenuation, AudioPatches::CanAttenuate(), &Localise("Options_Desc_OSNotSupported"));
+            break;'''
+        assert old_aud_case in osrc, "Failed to locate Audio case DrawOption block in ui/options_menu.cpp"
+        osrc = osrc.replace(old_aud_case, new_aud_case, 1)
+
         old_vid_case = '''        case OptionsMenuCategory::Video:
         {
             DrawOption(rowCount++, &Config::WindowSize, !Config::Fullscreen,
@@ -1226,13 +1248,22 @@ enum class EMultiplayerVideoQuality : uint32_t
     Smooth,
     Balanced,
     High
+};
+
+enum class EAudio3DMode : uint32_t
+{
+    Off,
+    Auto,
+    PhoneSpeakers,
+    TVSpeakers,
+    Headphones
 };'''
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
         chsrc = chsrc.replace(old_ui_enum, new_ui_enum, 1)
         cfg_h.write_text(chsrc, encoding="utf-8")
-        print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration, EOutputResolutionScale & EMultiplayerVideoQuality enums.")
+        print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration, EOutputResolutionScale, EMultiplayerVideoQuality & EAudio3DMode enums.")
 
-# 5j. user/config_def.h: aggiungi Multiplayer 2P nel blocco contiguo "System" + promuovi Config::ShowFPS e aggiungi controlli prestazioni nel blocco "Video"
+# 5j. user/config_def.h: aggiungi Multiplayer 2P in "System", Audio3DMode in "Audio" + controlli prestazioni in "Video"
 if cfg_def_h.exists():
     dsrc = cfg_def_h.read_text(encoding="utf-8")
     old_sys_end = 'CONFIG_DEFINE("System", bool, ShowConsole, false, false);'
@@ -1244,6 +1275,15 @@ if cfg_def_h.exists():
     if "MultiplayerSplitScreen" not in dsrc:
         assert old_sys_end in dsrc, "Failed to locate ShowConsole definition in user/config_def.h"
         dsrc = dsrc.replace(old_sys_end, new_sys_end, 1)
+
+    old_aud_ch = 'CONFIG_DEFINE_ENUM_LOCALISED("Audio", EChannelConfiguration, ChannelConfiguration, EChannelConfiguration::Stereo, false);'
+    new_aud_ch = (
+        'CONFIG_DEFINE_ENUM_LOCALISED("Audio", EChannelConfiguration, ChannelConfiguration, EChannelConfiguration::Stereo, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Audio", EAudio3DMode, Audio3DMode, EAudio3DMode::Auto, false);'
+    )
+    if "Audio3DMode" not in dsrc:
+        assert old_aud_ch in dsrc, "Failed to locate ChannelConfiguration definition in user/config_def.h"
+        dsrc = dsrc.replace(old_aud_ch, new_aud_ch, 1)
 
     old_showfps_def = 'CONFIG_DEFINE("Video", bool, ShowFPS, false, false);'
     new_showfps_def = (
@@ -1259,7 +1299,7 @@ if cfg_def_h.exists():
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
         dsrc = dsrc.replace(old_showfps_def, new_showfps_def, 1)
     cfg_def_h.write_text(dsrc, encoding="utf-8")
-    print("Patched user/config_def.h: added contiguous System Multiplayer 2P options + Video PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration & OutputResolutionScale.")
+    print("Patched user/config_def.h: added contiguous System Multiplayer 2P, Audio Audio3DMode & Video PerformanceMode options.")
 
 # 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
 if cfg_loc_c.exists():
@@ -1634,11 +1674,85 @@ CONFIG_DEFINE_ENUM_LOCALE(EMultiplayerVideoQuality)
     }
 };
 
+CONFIG_DEFINE_LOCALE(Audio3DMode)
+{
+    { ELanguage::English,  { "3D Audio (Tempest)", "PS5 Tempest-style algorithmic 5.1 spatial audio with HRTF & transaural crosstalk cancellation for iPhone speakers, any stereo TV, and headphones." } },
+    { ELanguage::Japanese, { "3Dオーディオ (Tempest)", "ネイティブ5.1chをPS5 Tempest風のHRTF＋クロストークキャンセルで立体音響化。iPhoneスピーカー・通常のステレオTV・ヘッドホンに対応。" } },
+    { ELanguage::German,   { "3D-Audio (Tempest)", "Algorithmisches 5.1-Raumklang-Audio im PS5-Tempest-Stil mit HRTF & Crosstalk-Cancellation für iPhone-Lautsprecher, jeden Stereo-TV und Kopfhörer." } },
+    { ELanguage::French,   { "Audio 3D (Tempest)", "Audio spatial 5.1 algorithmique style PS5 Tempest (HRTF + annulation de diaphonie) compatible haut-parleurs iPhone, tout téléviseur stéréo et casque." } },
+    { ELanguage::Spanish,  { "Audio 3D (Tempest)", "Audio espacial 5.1 algorítmico estilo PS5 Tempest con HRTF y cancelación de diafonía para altavoces de iPhone, cualquier TV estéreo y auriculares." } },
+    { ELanguage::Italian,  { "Audio 3D (Tempest)", "Audio spaziale 3D algoritmico stile PS5 Tempest da 5.1 nativo: funziona su casse iPhone, qualsiasi TV stereo (HDMI/AirPlay) e cuffie." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
+{
+    {
+        ELanguage::English,
+        {
+            { EAudio3DMode::Off,           { "Off", "Standard Stereo or Surround output without 3D spatial processing." } },
+            { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Automatically detects iPhone speakers, TV (HDMI/AirPlay), or headphones and selects the optimal 3D profile." } },
+            { EAudio3DMode::PhoneSpeakers, { "iPhone Speakers 3D", "Near-field binaural HRTF + transaural crosstalk cancellation tuned for iPhone stereo speakers with punchy bass." } },
+            { EAudio3DMode::TVSpeakers,    { "TV Speakers 3D", "PS5 Tempest-style transaural 3D engine simulating enveloping surround sound on any standard 2ch TV." } },
+            { EAudio3DMode::Headphones,    { "Headphones 3D HRTF", "Pure 5.1 binaural HRTF with rear pinna cues and early room reflections for headphones and AirPods." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EAudio3DMode::Off,           { "オフ", "3D空間処理を行わない標準ステレオまたはサラウンド出力。" } },
+            { EAudio3DMode::Auto,          { "自動 (iPhone / TV)", "iPhoneスピーカー・TV (HDMI/AirPlay)・ヘッドホンを自動判別して最適な3Dプロファイルを適用します。" } },
+            { EAudio3DMode::PhoneSpeakers, { "iPhoneスピーカー 3D", "iPhoneのステレオスピーカー向けに調整された近接HRTF＋クロストークキャンセルと低音強化。" } },
+            { EAudio3DMode::TVSpeakers,    { "TVスピーカー 3D", "PS5 Tempest風のトランスオーラル処理で非対応の2chテレビでも立体的な3D音響を再現します。" } },
+            { EAudio3DMode::Headphones,    { "ヘッドホン 3D HRTF", "ヘッドホン・AirPods向けの純粋な5.1chバイノーラルHRTF＋初期反射音。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EAudio3DMode::Off,           { "Aus", "Standard-Stereo- oder Surround-Ausgabe ohne 3D-Raumklang." } },
+            { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Erkennt iPhone-Lautsprecher, TV (HDMI/AirPlay) oder Kopfhörer automatisch für das optimale 3D-Profil." } },
+            { EAudio3DMode::PhoneSpeakers, { "iPhone-Lautsprecher 3D", "Nahfeld-HRTF + Transaural-XTC abgestimmt auf iPhone-Stereolautsprecher mit sattem Bass." } },
+            { EAudio3DMode::TVSpeakers,    { "TV-Lautsprecher 3D", "PS5-Tempest-inspiriertes Transaural-3D für räumlichen Surround-Klang auf jedem normalen Stereo-TV." } },
+            { EAudio3DMode::Headphones,    { "Kopfhörer 3D HRTF", "Reines 5.1-Binaural-HRTF mit Pinna-Ortung und Raumreflexionen für Kopfhörer und AirPods." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EAudio3DMode::Off,           { "Désactivé", "Sortie Stéréo ou Surround standard sans spatialisation 3D." } },
+            { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Détecte automatiquement les haut-parleurs iPhone, la TV (HDMI/AirPlay) ou le casque pour le profil 3D idéal." } },
+            { EAudio3DMode::PhoneSpeakers, { "Haut-parleurs iPhone 3D", "HRTF binaural + annulation de diaphonie champ proche calibrés pour les haut-parleurs stéréo iPhone." } },
+            { EAudio3DMode::TVSpeakers,    { "Haut-parleurs TV 3D", "Algorithme transaural style PS5 Tempest simulant un son 3D immersif sur tout téléviseur stéréo." } },
+            { EAudio3DMode::Headphones,    { "Casque 3D HRTF", "HRTF binaural 5.1 pur avec filtrage pavillonnaire et réflexions acoustiques pour casques et AirPods." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EAudio3DMode::Off,           { "Desactivado", "Salida Estéreo o Envolvente estándar sin procesamiento espacial 3D." } },
+            { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Detecta automáticamente altavoces de iPhone, TV (HDMI/AirPlay) o auriculares con el perfil 3D óptimo." } },
+            { EAudio3DMode::PhoneSpeakers, { "Altavoces iPhone 3D", "HRTF binaural + cancelación de diafonía de campo cercano para altavoces estéreo de iPhone." } },
+            { EAudio3DMode::TVSpeakers,    { "Altavoces TV 3D", "Algoritmo transaural estilo PS5 Tempest para simular sonido 3D envolvente en cualquier TV estéreo." } },
+            { EAudio3DMode::Headphones,    { "Auriculares 3D HRTF", "HRTF binaural 5.1 puro con pistas traseras y reflexiones de sala para auriculares y AirPods." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EAudio3DMode::Off,           { "Disattivato", "Output standard Stereo o Surround senza elaborazione spaziale 3D." } },
+            { EAudio3DMode::Auto,          { "Auto (iPhone / TV)", "Rileva automaticamente casse iPhone, TV (HDMI/AirPlay) o cuffie e applica il profilo 3D ottimale." } },
+            { EAudio3DMode::PhoneSpeakers, { "Casse iPhone 3D", "HRTF binaurale + cancellazione crosstalk near-field per casse stereo iPhone con bassi potenziati." } },
+            { EAudio3DMode::TVSpeakers,    { "Altoparlanti TV 3D", "Algoritmo transaurale stile PS5 Tempest per simulare audio 3D avvolgente su qualsiasi TV stereo." } },
+            { EAudio3DMode::Headphones,    { "Cuffie 3D HRTF", "HRTF 5.1 binaurale puro con indizi posteriori e riflessioni ambientali per cuffie e AirPods." } }
+        }
+    }
+};
+
 CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
-        print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration, OutputResolutionScale & Multiplayer 2P.")
+        print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration, OutputResolutionScale, Multiplayer 2P & Audio3DMode.")
 PY_WIZ
 
 echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
@@ -1723,6 +1837,7 @@ if cfg_p.exists():
             '    MarathonIOS_SetTargetFPS(Config::FPS.Value);\n'
             '    MarathonIOS_P2SetDedicatedScreenEnabled(Config::MultiplayerSplitScreen.Value);\n'
             '    MarathonIOS_P2SetVideoQuality(static_cast<int>(Config::MultiplayerVideoQuality.Value));\n'
+            '    MarathonIOS_SetSpatialAudioMode(static_cast<int>(Config::Audio3DMode.Value));\n'
             '    MarathonIOS_NotifyFrameGenChanged();\n'
             '}\n'
             'static void ApplyIOSPerformanceModePreset(EPerformanceMode mode, bool applyValues)\n'
@@ -1987,6 +2102,15 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EMultiplayerVideoQuality)
     { "Smooth",   EMultiplayerVideoQuality::Smooth },
     { "Balanced", EMultiplayerVideoQuality::Balanced },
     { "High",     EMultiplayerVideoQuality::High }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EAudio3DMode)
+{
+    { "Off",           EAudio3DMode::Off },
+    { "Auto",          EAudio3DMode::Auto },
+    { "PhoneSpeakers", EAudio3DMode::PhoneSpeakers },
+    { "TVSpeakers",    EAudio3DMode::TVSpeakers },
+    { "Headphones",    EAudio3DMode::Headphones }
 };'''
         assert old_enum_tpl in csrc, "Failed to locate EUIAlignmentMode enum template in user/config.cpp"
         csrc = csrc.replace(old_enum_tpl, new_enum_tpl, 1)
@@ -2051,6 +2175,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EMultiplayerVideoQuality)
     {
         if (!def) return;
         MarathonIOS_P2SetVideoQuality(static_cast<int>(def->Value));
+    };
+    Config::Audio3DMode.Callback = [](ConfigDef<EAudio3DMode>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetSpatialAudioMode(static_cast<int>(def->Value));
     };
     Config::ThermalScaling.Callback = [](ConfigDef<bool>* def)
     {
@@ -3356,6 +3485,60 @@ if aud_main_p.exists():
             '#if defined(__APPLE__) && !defined(MARATHON_IOS_PORT)\n    if (surround)',
             1
         )
+
+        # Ensure Tempest 3D Audio uses a clean 2ch stereo CoreAudio stream (avoids destructive OS 5.1->2.0 downmix over HRTF/XTC)
+        old_create_drv = '''static void CreateAudioDriver()
+{
+    bool surround = Config::ChannelConfiguration == EChannelConfiguration::Surround;'''
+        new_create_drv = '''static void CreateAudioDriver()
+{
+    bool surround = Config::ChannelConfiguration == EChannelConfiguration::Surround;
+#if defined(MARATHON_IOS_PORT)
+    MarathonIOS_SetSpatialAudioMode(static_cast<int>(Config::Audio3DMode.Value));
+    if (Config::Audio3DMode != EAudio3DMode::Off)
+        surround = false;
+#endif'''
+        assert old_create_drv in amsrc, "Failed to locate CreateAudioDriver in apu/audio.cpp"
+        amsrc = amsrc.replace(old_create_drv, new_create_drv, 1)
+
+        old_cfg_cb = '''    if (configDef == &Config::ChannelConfiguration)
+    {
+        g_audioThreadShouldExit = true;
+        g_audioThread->Join();
+
+        CreateAudioDriver();
+        CreateAudioThread();
+    }'''
+        new_cfg_cb = '''#if defined(MARATHON_IOS_PORT)
+    if (configDef == &Config::Audio3DMode)
+    {
+        MarathonIOS_SetSpatialAudioMode(static_cast<int>(Config::Audio3DMode.Value));
+        const bool wantSurround = (Config::Audio3DMode == EAudio3DMode::Off) &&
+                                  (Config::ChannelConfiguration == EChannelConfiguration::Surround);
+        const size_t wantChannels = wantSurround ? XAUDIO_NUM_CHANNELS : 2;
+        if (g_driver && g_driver->m_channels != wantChannels)
+        {
+            g_audioThreadShouldExit = true;
+            g_audioThread->Join();
+
+            CreateAudioDriver();
+            CreateAudioThread();
+        }
+        return;
+    }
+#endif
+
+    if (configDef == &Config::ChannelConfiguration)
+    {
+        g_audioThreadShouldExit = true;
+        g_audioThread->Join();
+
+        CreateAudioDriver();
+        CreateAudioThread();
+    }'''
+        assert old_cfg_cb in amsrc, "Failed to locate XAudioConfigValueChangedCallback block in apu/audio.cpp"
+        amsrc = amsrc.replace(old_cfg_cb, new_cfg_cb, 1)
+
         old_main_loop = '''    GuestThreadContext ctx(0);
 
     while (!g_audioThreadShouldExit)
@@ -3399,7 +3582,7 @@ if aud_main_p.exists():
         assert old_main_spin in amsrc, "Failed to locate AudioThread busy-spin in apu/audio.cpp"
         amsrc = amsrc.replace(old_main_spin, new_main_spin, 1)
 
-        # Hook XAudioSubmitRenderDriverFrame so TV Mode Phone / 3D Split Audio receives native 6-channel 5.1 PCM
+        # Hook XAudioSubmitRenderDriverFrame so PS5 Tempest-style 3D Audio DSP processes native 6-channel 5.1 PCM
         old_submit_2ch = '''        std::array<float, 2 * XAUDIO_NUM_SAMPLES> audioFrames;
 
         for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
@@ -3423,7 +3606,7 @@ if aud_main_p.exists():
         bool handledByIosAudio = false;
 
 #if defined(MARATHON_IOS_PORT)
-        if (MarathonIOS_IsTVModeActive() && MarathonIOS_GetTVAudioMode() != MARATHON_TV_AUDIO_TV)
+        if (MarathonIOS_GetSpatialAudioMode() != MARATHON_AUDIO_3D_OFF)
         {
             std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> planar6;
             for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
@@ -3437,12 +3620,9 @@ if aud_main_p.exists():
             }
             if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, audioFrames.data()))
             {
-                // Dual-port CoreAudio MultiRoute owns hardware output (HDMI + iPhone Speaker);
-                // feed silence to SDL3 so AudioThread queue pacing remains rock-solid with zero echo.
-                audioFrames.fill(0.0f);
+                g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+                handledByIosAudio = true;
             }
-            g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
-            handledByIosAudio = true;
         }
 #endif
 
@@ -3485,7 +3665,7 @@ if aud_main_p.exists():
         bool handledByIosAudio = false;
 
 #if defined(MARATHON_IOS_PORT)
-        if (MarathonIOS_IsTVModeActive() && MarathonIOS_GetTVAudioMode() != MARATHON_TV_AUDIO_TV)
+        if (MarathonIOS_GetSpatialAudioMode() != MARATHON_AUDIO_3D_OFF)
         {
             std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> planar6;
             std::array<float, 2 * XAUDIO_NUM_SAMPLES> stereoOut{};
@@ -3498,17 +3678,17 @@ if aud_main_p.exists():
                     planar6[j * XAUDIO_NUM_SAMPLES + i] = isnan(s) ? 0.0f : s;
                 }
             }
-            audioFrames.fill(0.0f);
-            if (!MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, stereoOut.data()))
+            if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, stereoOut.data()))
             {
+                audioFrames.fill(0.0f);
                 for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
                 {
                     audioFrames[i * XAUDIO_NUM_CHANNELS + 0] = stereoOut[i * 2 + 0];
                     audioFrames[i * XAUDIO_NUM_CHANNELS + 1] = stereoOut[i * 2 + 1];
                 }
+                g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+                handledByIosAudio = true;
             }
-            g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
-            handledByIosAudio = true;
         }
 #endif
 
@@ -3529,7 +3709,7 @@ if aud_main_p.exists():
             amsrc = amsrc.replace(old_submit_6ch, new_submit_6ch, 1)
 
         aud_main_p.write_text(amsrc, encoding="utf-8")
-        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard + TV Mode 5.1->3D Split hook.")
+        print("Patched apu/audio.cpp: USER_INTERACTIVE QoS + 400us precision pacing + suspend pause + iOS SDL3 audio guard + PS5 Tempest 3D Audio 5.1->Stereo DSP hook.")
 
 # 9. kernel/heap.cpp: return freed >=64KB interior pages back to iOS Jetsam via madvise(MADV_FREE) without touching o1heap headers
 heap_p = pathlib.Path(sys.argv[9])
