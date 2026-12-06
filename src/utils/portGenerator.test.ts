@@ -1004,6 +1004,8 @@ test('PS5 Tempest-style 3D Audio in-game Audio settings (iPhone / TV / Headphone
   assert.doesNotMatch(vcMm, /DrawTVAudioModeIconInRect/);
   assert.doesNotMatch(vcMm, /Sonic06AudioModeButton/);
   assert.doesNotMatch(vcMm, /Sonic06AudioDropdownView/);
+  assert.doesNotMatch(vcMm, /setAudioDropdownOpen:/i);
+  assert.doesNotMatch(vcMm, /audioDropdown/i);
   assert.doesNotMatch(vcHeader, /MarathonTVAudioMode/);
   assert.doesNotMatch(platformMm, /AVAudioSessionCategoryMultiRoute/);
   assert.doesNotMatch(platformMm, /DualRouteRenderCallback/);

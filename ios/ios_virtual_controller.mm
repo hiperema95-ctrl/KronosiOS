@@ -2525,7 +2525,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)setP2PairingModalOpen:(BOOL)open animated:(BOOL)animated {
     if (open) {
-        [self setAudioDropdownOpen:NO animated:NO];
         [self refreshP2PairingCardContent];
     }
     self.p2PairingModalOpen = open;
