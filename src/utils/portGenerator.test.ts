@@ -635,7 +635,7 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(vcMm, /- \(BOOL\)pruneStaleTouchSlotsWithEvent:\(UIEvent \*\)event/);
   assert.match(vcMm, /hitABXYButtonAtPoint:pt allowDiamondFallback:YES/);
   assert.match(vcMm, /bool MarathonIOS_HasPhysicalController\(void\)/);
-  assert.match(patcher, /if \(in_userIndex != 0 \|\| MarathonIOS_HasPhysicalController\(\)\)/);
+  assert.match(patcher, /if \(inputDev == MARATHON_INPUT_TOUCH\)/);
 
   // 6. Atomic CATransaction + presentsWithTransaction CAMetalLayer resize bridge (zero 1ms black flash) & locked 1x speed
   assert.match(lsHeader, /bool MarathonIOS_MetalFXResizeLayerAtomically\(void\* metalLayerPtr, double contentScale, uint32_t width, uint32_t height\);/);
@@ -1133,10 +1133,11 @@ test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR p
   assert.match(patcher, /ios\/ios_p2_server\.mm/);
   assert.match(patcher, /ios\/include\/ios_p2_server\.h/);
   assert.match(patcher, /"os\/ios\/ios_p2_server\.mm"/);
-  assert.match(patcher, /else if \(in_userIndex == 1 && MarathonIOS_P2IsConnected\(\)\)/);
+  assert.match(patcher, /else if \(in_userIndex == 1\)/);
+  assert.match(patcher, /if \(MarathonIOS_P2IsConnected\(\)\)/);
   assert.match(patcher, /MarathonIOS_P2GetState\(&p2pad\)/);
   assert.match(patcher, /MarathonIOS_P2SetRumble\(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed\)/);
-  assert.match(patcher, /if \(in_userIndex == 0 \|\| \(in_userIndex == 1 && MarathonIOS_P2IsConnected\(\)\)\)/);
+  assert.match(patcher, /if \(in_userIndex == 0 \|\| \(in_userIndex == 1 && \(MarathonIOS_HasPhysicalPlayer\(1\) \|\| MarathonIOS_P2IsConnected\(\)\)\)\)/);
   assert.match(patcher, /if \(g_backend == Backend::METAL && MarathonIOS_P2NeedsVideoCapture\(\) && g_intermediaryBackBufferTexture != nullptr\)/);
   assert.match(patcher, /MarathonIOS_P2CaptureMetalFrame\(/);
 
@@ -1377,6 +1378,9 @@ test('v1.0.0 full multi-language localization audit: 6-language in-game options 
     'CONFIG_DEFINE_ENUM_LOCALE(EMultiplayerVideoQuality)',
     'CONFIG_DEFINE_LOCALE(Audio3DMode)',
     'CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)',
+    'CONFIG_DEFINE_LOCALE(InputDevice)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)',
+    'CONFIG_DEFINE_LOCALE(GenericButtonMap)',
   ];
   for (let i = 0; i < gameLocaleBlocks.length; i++) {
     const startMarker = gameLocaleBlocks[i];
@@ -1411,6 +1415,80 @@ test('v1.0.0 full multi-language localization audit: 6-language in-game options 
     assert.ok(p2Mm.includes(jsKeyPattern), `ios_p2_server.mm missing language table: ${code}`);
   }
 });
+
+test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switch/Generic selector, custom Generic remapper, and per-player controller icons', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. C bridge enums & 13 multi-device input functions
+  assert.match(vcHeader, /MARATHON_INPUT_TOUCH\s*=\s*0/);
+  assert.match(vcHeader, /MARATHON_INPUT_KEYBOARD_MOUSE\s*=\s*1/);
+  assert.match(vcHeader, /MARATHON_INPUT_XBOX\s*=\s*2/);
+  assert.match(vcHeader, /MARATHON_INPUT_PS\s*=\s*3/);
+  assert.match(vcHeader, /MARATHON_INPUT_SWITCH\s*=\s*4/);
+  assert.match(vcHeader, /MARATHON_INPUT_GENERIC\s*=\s*5/);
+  assert.match(vcHeader, /int MarathonIOS_GetPhysicalControllerCount\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_HasKeyboardOrMouse\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_SetInputDevice\(int device\);/);
+  assert.match(vcHeader, /int MarathonIOS_GetInputDevice\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_HasPhysicalPlayer\(uint32_t playerIndex\);/);
+  assert.match(vcHeader, /bool MarathonIOS_GetPhysicalPlayerState\(uint32_t playerIndex, MarathonTouchGamepadState\* outState\);/);
+  assert.match(vcHeader, /int MarathonIOS_GetPlayerControllerStyle\(uint32_t playerIndex\);/);
+  assert.match(vcHeader, /void MarathonIOS_SetPhysicalPlayerRumble\(uint32_t playerIndex,/);
+  assert.match(vcHeader, /void MarathonIOS_OpenGenericButtonMapper\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_IsGenericButtonMapperOpen\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_HasCustomGenericButtonMap\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_ResetGenericButtonMap\(void\);/);
+
+  // 2. Native iOS input router: Touch stays P1, physical controller auto-becomes P2, P2 Generic uses classic Xbox mapping, KB+M polling, and 15-language Generic remapper
+  assert.match(vcMm, /@interface Sonic06GenericMapperOverlayView : UIView/);
+  assert.match(vcMm, /static NSString \*MarathonIOSMapperLocalizedString\(NSString \*key\)/);
+  assert.match(vcMm, /kPrefGenericButtonMap\s*=\s*@"MarathonIOS_GenericButtonMap"/);
+  assert.match(vcMm, /case MARATHON_INPUT_TOUCH:\s*\n\s*\/\/ Touch stays primary P1/);
+  assert.match(vcMm, /return ReadGCControllerState\(ctrl, false, outState\);/);
+  assert.match(vcMm, /ReadGCKeyboardMouseState\(/);
+  assert.match(vcMm, /GCKeyboardDidConnectNotification/);
+  assert.match(vcMm, /GCMouseDidConnectNotification/);
+  assert.match(vcMm, /@"dualsense"/);
+  assert.match(vcMm, /@"dualshock"/);
+  assert.match(vcMm, /@"nintendo"/);
+
+  // 3. In-game Input Settings (Options -> Input): InputDevice + conditional GenericButtonMap + 6-language locales
+  assert.match(patcher, /enum class EInputDevice : uint32_t/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Input", EInputDevice, InputDevice, EInputDevice::Touch, false\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("Input", bool, GenericButtonMap, false, false\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::InputDevice, true\);/);
+  assert.match(patcher, /const bool canMapGeneric = \(Config::InputDevice == EInputDevice::Generic\) &&\s*\(MarathonIOS_GetPhysicalControllerCount\(\) > 0\);/);
+  assert.match(patcher, /MarathonIOS_OpenGenericButtonMapper\(\);/);
+  assert.match(patcher, /MarathonIOS_ResetGenericButtonMap\(\);/);
+  assert.match(patcher, /MarathonIOS_IsGenericButtonMapperOpen\(\)/);
+  assert.match(patcher, /"Tastiera e Mouse"/);
+  assert.match(patcher, /"Controller Xbox"/);
+  assert.match(patcher, /"Controller PS"/);
+  assert.match(patcher, /"Nintendo Switch"/);
+  assert.match(patcher, /"Controller Generico"/);
+  assert.match(patcher, /"Mappatura Bottoni Generico"/);
+
+  // 4. Controller-matching button icons (Xbox / PS / Switch / KB+M) + per-player P1/P2 GetPreferredControllerIcons + Switch hint adaptation
+  assert.match(patcher, /g_buttonCropsSwitch/);
+  assert.match(patcher, /EControllerIcons::Switch/);
+  assert.match(patcher, /EControllerIcons::KeyboardMouse/);
+  assert.match(patcher, /static_cast<EControllerIcons>\(2\)/);
+  assert.match(patcher, /MarathonIOS_GetPlayerControllerStyle\(in_userId\)/);
+  assert.match(patcher, /SwapSwitchFaceButtonVars/);
+
+  // 5. Strict zero-trademark check + byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

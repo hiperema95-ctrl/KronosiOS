@@ -1032,7 +1032,8 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/ui/options_menu.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/user/config_def.h" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/locale/config_locale.cpp" \\
-  "\${UPSTREAM_DIR}/MarathonRecomp/user/config.h" << 'PY_WIZ'
+  "\${UPSTREAM_DIR}/MarathonRecomp/user/config.h" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/patches/text_patches.cpp" << 'PY_WIZ'
 import sys, pathlib
 
 wiz_p = pathlib.Path(sys.argv[1])
@@ -1047,6 +1048,7 @@ opt_c = pathlib.Path(sys.argv[9])
 cfg_def_h = pathlib.Path(sys.argv[10])
 cfg_loc_c = pathlib.Path(sys.argv[11])
 cfg_h = pathlib.Path(sys.argv[12])
+tp_c  = pathlib.Path(sys.argv[13])
 
 # 5a. ui/button_window.h & .cpp: hit-test touch + modalità input iOS (Touch senza simboli mouse/tastiera, Keyboard solo su tasto reale, Gamepad su controller)
 if bw_h.exists() and bw_c.exists():
@@ -1434,43 +1436,96 @@ if hid_c.exists():
         new_get_state = '''        XAMINPUT_GAMEPAD gamepad{};
         bool hasUser = false;
 #if defined(MARATHON_IOS_PORT)
-        // Only merge SDL/HID user state when a physical controller is connected (or non-User-1).
-        // When playing on touch without a physical gamepad, User 1 has SDL's desktop Mouse peripheral
-        // attached (where SDL_BUTTON_LEFT maps to Xbox X), so skipping pUser->GetState() completely
-        // eliminates phantom X presses from empty-area screen touches while preserving 1-tap ImGui menus!
-        if (in_userIndex != 0 || MarathonIOS_HasPhysicalController())
+        auto mergePad = [&](const MarathonTouchGamepadState& pad)
         {
-            if (const auto pUser = GetManager()->GetUser(in_userIndex))
+            gamepad.wButtons |= static_cast<uint16_t>(pad.buttons & 0xFFFFu);
+            gamepad.bLeftTrigger = std::max(gamepad.bLeftTrigger, pad.leftTrigger);
+            gamepad.bRightTrigger = std::max(gamepad.bRightTrigger, pad.rightTrigger);
+            gamepad.sThumbLX = MergeTouchAxis(gamepad.sThumbLX, pad.thumbLX);
+            gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, pad.thumbLY);
+            gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, pad.thumbRX);
+            gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, pad.thumbRY);
+            hasUser = true;
+        };
+
+        // While the native Generic Controller Button Remapper modal is open, keep game input neutral
+        // so pressing controller buttons to assign actions never activates game menus behind the modal.
+        if (MarathonIOS_IsGenericButtonMapperOpen())
+        {
+            hasUser = (in_userIndex == 0);
+        }
+        else if (in_userIndex == 0)
+        {
+            const int inputDev = MarathonIOS_GetInputDevice();
+            if (inputDev == MARATHON_INPUT_TOUCH)
             {
-                gamepad = pUser->GetState();
-                hasUser = true;
+                // Touch is primary Player 1; any connected physical controller belongs to Player 2!
+                MarathonTouchGamepadState vpad{};
+                MarathonIOS_GetVirtualControllerState(&vpad);
+                mergePad(vpad);
+            }
+            else if (inputDev == MARATHON_INPUT_KEYBOARD_MOUSE)
+            {
+                MarathonTouchGamepadState kbm{};
+                if (MarathonIOS_GetPhysicalPlayerState(0, &kbm))
+                {
+                    mergePad(kbm);
+                }
+                if (MarathonIOS_HasKeyboardOrMouse())
+                {
+                    if (const auto pUser = GetManager()->GetUser(0))
+                    {
+                        auto sdlState = pUser->GetState();
+                        gamepad.wButtons |= sdlState.wButtons;
+                        gamepad.bLeftTrigger = std::max(gamepad.bLeftTrigger, sdlState.bLeftTrigger);
+                        gamepad.bRightTrigger = std::max(gamepad.bRightTrigger, sdlState.bRightTrigger);
+                        gamepad.sThumbLX = MergeTouchAxis(gamepad.sThumbLX, sdlState.sThumbLX);
+                        gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, sdlState.sThumbLY);
+                        gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, sdlState.sThumbRX);
+                        gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, sdlState.sThumbRY);
+                        hasUser = true;
+                    }
+                }
+                else
+                {
+                    // Zero-soft-lock fallback to Touch if no keyboard/mouse is connected
+                    MarathonTouchGamepadState vpad{};
+                    MarathonIOS_GetVirtualControllerState(&vpad);
+                    mergePad(vpad);
+                }
+            }
+            else
+            {
+                // External controller selected for P1 (Xbox / PS / Nintendo Switch / Generic with custom map)
+                MarathonTouchGamepadState phys{};
+                if (MarathonIOS_GetPhysicalPlayerState(0, &phys))
+                {
+                    mergePad(phys);
+                }
+                else
+                {
+                    // Zero-soft-lock fallback to Touch if controller disconnects
+                    MarathonTouchGamepadState vpad{};
+                    MarathonIOS_GetVirtualControllerState(&vpad);
+                    mergePad(vpad);
+                }
             }
         }
-        if (in_userIndex == 0)
+        else if (in_userIndex == 1)
         {
-            MarathonTouchGamepadState vpad{};
-            MarathonIOS_GetVirtualControllerState(&vpad);
-            gamepad.wButtons |= static_cast<uint16_t>(vpad.buttons & 0xFFFFu);
-            gamepad.bLeftTrigger = std::max(gamepad.bLeftTrigger, vpad.leftTrigger);
-            gamepad.bRightTrigger = std::max(gamepad.bRightTrigger, vpad.rightTrigger);
-            gamepad.sThumbLX = MergeTouchAxis(gamepad.sThumbLX, vpad.thumbLX);
-            gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, vpad.thumbLY);
-            gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, vpad.thumbRX);
-            gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, vpad.thumbRY);
-            hasUser = true;
-        }
-        else if (in_userIndex == 1 && MarathonIOS_P2IsConnected())
-        {
-            MarathonTouchGamepadState p2pad{};
-            MarathonIOS_P2GetState(&p2pad);
-            gamepad.wButtons |= static_cast<uint16_t>(p2pad.buttons & 0xFFFFu);
-            gamepad.bLeftTrigger = std::max(gamepad.bLeftTrigger, p2pad.leftTrigger);
-            gamepad.bRightTrigger = std::max(gamepad.bRightTrigger, p2pad.rightTrigger);
-            gamepad.sThumbLX = MergeTouchAxis(gamepad.sThumbLX, p2pad.thumbLX);
-            gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, p2pad.thumbLY);
-            gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, p2pad.thumbRX);
-            gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, p2pad.thumbRY);
-            hasUser = true;
+            // Player 2 physical controller (auto-assigned when P1 is Touch/KB+M, or 2nd controller when P1 is controller;
+            // P2 Generic controller ALWAYS uses classic Xbox button mapping!)
+            MarathonTouchGamepadState p2Phys{};
+            if (MarathonIOS_GetPhysicalPlayerState(1, &p2Phys))
+            {
+                mergePad(p2Phys);
+            }
+            if (MarathonIOS_P2IsConnected())
+            {
+                MarathonTouchGamepadState p2pad{};
+                MarathonIOS_P2GetState(&p2pad);
+                mergePad(p2pad);
+            }
         }
 #else
         if (const auto pUser = GetManager()->GetUser(in_userIndex))
@@ -1506,11 +1561,26 @@ if hid_c.exists():
         new_set_state = '''#if defined(MARATHON_IOS_PORT)
         if (in_userIndex == 0)
         {
-            MarathonIOS_TriggerHapticRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+            if (MarathonIOS_HasPhysicalPlayer(0))
+                MarathonIOS_SetPhysicalPlayerRumble(0, in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+            else
+                MarathonIOS_TriggerHapticRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+            return true;
         }
-        else if (in_userIndex == 1 && MarathonIOS_P2IsConnected())
+        else if (in_userIndex == 1)
         {
-            MarathonIOS_P2SetRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+            bool handledP2 = false;
+            if (MarathonIOS_HasPhysicalPlayer(1))
+            {
+                MarathonIOS_SetPhysicalPlayerRumble(1, in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+                handledP2 = true;
+            }
+            if (MarathonIOS_P2IsConnected())
+            {
+                MarathonIOS_P2SetRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
+                handledP2 = true;
+            }
+            if (handledP2) return true;
         }
 #endif
         if (const auto pUser = GetManager()->GetUser(in_userIndex))
@@ -1520,7 +1590,7 @@ if hid_c.exists():
         }
 
 #if defined(MARATHON_IOS_PORT)
-        return (in_userIndex == 0) || (in_userIndex == 1 && MarathonIOS_P2IsConnected());
+        return (in_userIndex == 0) || (in_userIndex == 1 && (MarathonIOS_HasPhysicalPlayer(1) || MarathonIOS_P2IsConnected()));
 #else
         return false;
 #endif'''
@@ -1544,24 +1614,8 @@ if hid_c.exists():
         }
 
         return false;'''
-        new_get_caps = '''        if (const auto pUser = GetManager()->GetUser(in_userIndex))
-        {
-            XAMINPUT_CAPABILITIES capabilities
-            {
-                .Type = XAMINPUT_DEVTYPE_GAMEPAD,
-                .SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD,
-                .Flags = 0,
-                .Gamepad = pUser->GetState(),
-                .Vibration = pUser->GetVibration()
-            };
-
-            *out_pCapabilities = capabilities;
-
-            return true;
-        }
-
-#if defined(MARATHON_IOS_PORT)
-        if (in_userIndex == 0 || (in_userIndex == 1 && MarathonIOS_P2IsConnected()))
+        new_get_caps = '''#if defined(MARATHON_IOS_PORT)
+        if (in_userIndex == 0 || (in_userIndex == 1 && (MarathonIOS_HasPhysicalPlayer(1) || MarathonIOS_P2IsConnected())))
         {
             XAMINPUT_CAPABILITIES capabilities
             {
@@ -1577,6 +1631,21 @@ if hid_c.exists():
             return true;
         }
 #endif
+        if (const auto pUser = GetManager()->GetUser(in_userIndex))
+        {
+            XAMINPUT_CAPABILITIES capabilities
+            {
+                .Type = XAMINPUT_DEVTYPE_GAMEPAD,
+                .SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD,
+                .Flags = 0,
+                .Gamepad = pUser->GetState(),
+                .Vibration = pUser->GetVibration()
+            };
+
+            *out_pCapabilities = capabilities;
+
+            return true;
+        }
 
         return false;'''
         if old_get_caps in hsrc:
@@ -1588,7 +1657,7 @@ if hid_c.exists():
             1
         )
         hid_c.write_text(hsrc, encoding="utf-8")
-        print("Patched hid/hid.cpp: wired Sonic '06 virtual gamepad (P1 + P2 LAN) + rumble + capabilities + always-active iOS input.")
+        print("Patched hid/hid.cpp: wired multi-device input router (Touch P1 + Phys P2 + Xbox/PS/Switch/Generic/KB+M) + rumble + capabilities.")
 
 # 5e. kernel/memory.cpp: FIX CRASH IMMEDIATO SU FEATHER (mmap restituisce MAP_FAILED = (void*)-1, NON nullptr!)
 if mem_c.exists():
@@ -1649,7 +1718,7 @@ if loc_c.exists():
         loc_c.write_text(lsrc, encoding="utf-8")
         print("Patched locale/locale.cpp with multilingual iOS port credits (hiperema).")
 
-# 5g. ui/imgui_utils.cpp: su iOS nell'installatore non mostrare mai simboli mouse; simboli tastiera SOLO in modalità Keyboard, controller in modalità Gamepad
+# 5g. ui/imgui_utils.cpp: simboli icone controller completi su iOS (Xbox/Touch/Generico, PS, Nintendo Switch, Tastiera e Mouse)
 if imu_c.exists():
     isrc = imu_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_INSTALLER_HID_ICONS" not in isrc:
@@ -1659,74 +1728,68 @@ if imu_c.exists():
             "#include <ui/black_bar.h>\\n#if defined(MARATHON_IOS_PORT)\\n#include <ui/button_window.h>\\n#endif",
             1
         )
-        old_hid_icons = '''    if (!App::s_isInit)
-    {
-        if (const auto pMutator = HID::GetManager()->GetUser(0)->GetMutator())
-        {
-            const auto type = pMutator->GetType();
-            const auto isKeyboard = type == HID::PeripheralType::Keyboard;
-            const auto isMouse = type == HID::PeripheralType::Mouse;
+        fn_marker = "ImGuiTextInterpData GetHidInterpTextData()"
+        ret_marker = "return { { buttonTexture, buttonTextureWidth, buttonTextureHeight }, buttonCrops };"
+        fn_pos = isrc.find(fn_marker)
+        assert fn_pos != -1, "Failed to locate GetHidInterpTextData in ui/imgui_utils.cpp"
+        ret_pos = isrc.find(ret_marker, fn_pos)
+        assert ret_pos != -1, "Failed to locate GetHidInterpTextData return in ui/imgui_utils.cpp"
+        orig_body = isrc[fn_pos:ret_pos + len(ret_marker)]
+        switch_crops_and_fn = '''// MARATHON_IOS_INSTALLER_HID_ICONS
+static const xxHashMap<ImGuiTextPictureCrop> g_buttonCropsSwitch =
+{
+    { HashStr("button_a"),     { 28, 0, 28, 28 } },
+    { HashStr("button_b"),     { 0, 0, 28, 28 } },
+    { HashStr("button_x"),     { 84, 0, 28, 28 } },
+    { HashStr("button_y"),     { 56, 0, 28, 28 } },
+    { HashStr("button_lb"),    { 112, 0, 53, 28 } },
+    { HashStr("button_rb"),    { 168, 0, 53, 28 } },
+    { HashStr("button_lt"),    { 56, 29, 55, 28 } },
+    { HashStr("button_rt"),    { 0, 29, 55, 28 } },
+    { HashStr("button_start"), { 112, 28, 28, 28 } },
+    { HashStr("button_back"),  { 140, 28, 28, 28 } }
+};
 
-            if (isKeyboard || isMouse)
-            {
-                buttonTexture = &g_upTexKbm;
-                buttonTextureWidth = uint16_t(84);
-                buttonTextureHeight = uint16_t(28);
-            }
-
-            if (isKeyboard)
-            {
-                buttonCrops = &g_buttonCropsKeyboard;
-            }
-            else if (isMouse)
-            {
-                buttonCrops = &g_buttonCropsMouse;
-            }
-        }
-    }'''
-        new_hid_icons = '''    // MARATHON_IOS_INSTALLER_HID_ICONS
 #if defined(MARATHON_IOS_PORT)
-    if (!App::s_isInit)
+ImGuiTextInterpData GetHidInterpTextData()
+{
+    auto buttonTexture = &g_upTexController;
+    auto buttonTextureWidth = uint16_t(256);
+    auto buttonTextureHeight = uint16_t(128);
+    const auto icons = Config::GetPreferredControllerIcons(0);
+    const xxHashMap<ImGuiTextPictureCrop>* buttonCrops = &g_buttonCropsXenon;
+
+    if (icons == static_cast<EControllerIcons>(2))
     {
-        if (ButtonWindow::s_iosInputMode == ButtonWindow::EIOSInputMode::Keyboard)
-        {
-            buttonTexture = &g_upTexKbm;
-            buttonTextureWidth = uint16_t(84);
-            buttonTextureHeight = uint16_t(28);
-            buttonCrops = &g_buttonCropsKeyboard;
-        }
+        buttonCrops = &g_buttonCropsPS3;
     }
+    else if (icons == EControllerIcons::Switch)
+    {
+        buttonCrops = &g_buttonCropsSwitch;
+    }
+    else if (icons == EControllerIcons::KeyboardMouse)
+    {
+        buttonTexture = &g_upTexKbm;
+        buttonTextureWidth = uint16_t(84);
+        buttonTextureHeight = uint16_t(28);
+        buttonCrops = &g_buttonCropsKeyboard;
+    }
+
+    if (!App::s_isInit && ButtonWindow::s_iosInputMode == ButtonWindow::EIOSInputMode::Keyboard)
+    {
+        buttonTexture = &g_upTexKbm;
+        buttonTextureWidth = uint16_t(84);
+        buttonTextureHeight = uint16_t(28);
+        buttonCrops = &g_buttonCropsKeyboard;
+    }
+
+    return { { buttonTexture, buttonTextureWidth, buttonTextureHeight }, buttonCrops };
 #else
-    if (!App::s_isInit)
-    {
-        if (const auto pMutator = HID::GetManager()->GetUser(0)->GetMutator())
-        {
-            const auto type = pMutator->GetType();
-            const auto isKeyboard = type == HID::PeripheralType::Keyboard;
-            const auto isMouse = type == HID::PeripheralType::Mouse;
-
-            if (isKeyboard || isMouse)
-            {
-                buttonTexture = &g_upTexKbm;
-                buttonTextureWidth = uint16_t(84);
-                buttonTextureHeight = uint16_t(28);
-            }
-
-            if (isKeyboard)
-            {
-                buttonCrops = &g_buttonCropsKeyboard;
-            }
-            else if (isMouse)
-            {
-                buttonCrops = &g_buttonCropsMouse;
-            }
-        }
-    }
+''' + orig_body + '''
 #endif'''
-        assert old_hid_icons in isrc, "Failed to locate GetHidInterpTextData block in ui/imgui_utils.cpp"
-        isrc = isrc.replace(old_hid_icons, new_hid_icons, 1)
+        isrc = isrc[:fn_pos] + switch_crops_and_fn + isrc[ret_pos + len(ret_marker):]
         imu_c.write_text(isrc, encoding="utf-8")
-        print("Patched ui/imgui_utils.cpp: disabled mouse icons in iOS installer, keyboard icons only on real keyboard input.")
+        print("Patched ui/imgui_utils.cpp: wired Xbox/PS/Switch/KeyboardMouse button icons + iOS installer mode.")
 
 # 5h. ui/options_menu.cpp: Modalità prestazioni (Normale / Eco / Boost / Ultra / Avanzate) + opzioni esperto dinamiche su iOS
 if opt_c.exists():
@@ -1768,6 +1831,35 @@ if opt_c.exists():
             break;'''
         assert old_sys_case in osrc, "Failed to locate System case DrawOption block in ui/options_menu.cpp"
         osrc = osrc.replace(old_sys_case, new_sys_case, 1)
+
+        old_inp_case = '''        case OptionsMenuCategory::Input:
+            DrawOption(rowCount++, &Config::HorizontalCamera, true);
+            DrawOption(rowCount++, &Config::VerticalCamera, true);
+            DrawOption(rowCount++, &Config::MouseSensitivity, true, nullptr, 0.01f, 0.5f, 1.0f);
+            DrawOption(rowCount++, &Config::MouseAutoCenter, true);
+            DrawOption(rowCount++, &Config::AllowBackgroundInput, true);
+            DrawOption(rowCount++, &Config::ControllerIcons, !OptionsMenu::s_isPause, cmnReason);
+            DrawOption(rowCount++, &Config::LightDash, true, nullptr, ENUM_VALUE(ELightDash), false, true);
+            break;'''
+        new_inp_case = '''        case OptionsMenuCategory::Input:
+#if defined(MARATHON_IOS_PORT)
+            DrawOption(rowCount++, &Config::InputDevice, true);
+            {
+                const bool canMapGeneric = (Config::InputDevice == EInputDevice::Generic) &&
+                                           (MarathonIOS_GetPhysicalControllerCount() > 0);
+                DrawOption(rowCount++, &Config::GenericButtonMap, canMapGeneric, &Localise("Options_Desc_NotAvailableHardware"));
+            }
+#endif
+            DrawOption(rowCount++, &Config::HorizontalCamera, true);
+            DrawOption(rowCount++, &Config::VerticalCamera, true);
+            DrawOption(rowCount++, &Config::MouseSensitivity, true, nullptr, 0.01f, 0.5f, 1.0f);
+            DrawOption(rowCount++, &Config::MouseAutoCenter, true);
+            DrawOption(rowCount++, &Config::AllowBackgroundInput, true);
+            DrawOption(rowCount++, &Config::ControllerIcons, !OptionsMenu::s_isPause, cmnReason);
+            DrawOption(rowCount++, &Config::LightDash, true, nullptr, ENUM_VALUE(ELightDash), false, true);
+            break;'''
+        assert old_inp_case in osrc, "Failed to locate Input case DrawOption block in ui/options_menu.cpp"
+        osrc = osrc.replace(old_inp_case, new_inp_case, 1)
 
         old_aud_case = '''        case OptionsMenuCategory::Audio:
             DrawOption(rowCount++, &Config::MasterVolume, true);
@@ -1958,8 +2050,77 @@ if opt_c.exists():
         else'''
         assert old_int_text in osrc, "Failed to locate Monitor/int32 valueText block in ui/options_menu.cpp"
         osrc = osrc.replace(old_int_text, new_int_text, 1)
+
+        old_accept_opt = '''            if (CheckAndDiscard(g_isAccepted))
+            {
+                Game_PlaySound("main_deside");
+
+                if (OptionsMenu::s_flowState == OptionsMenuFlowState::OptionCursor)'''
+        new_accept_opt = '''            if (CheckAndDiscard(g_isAccepted))
+            {
+                Game_PlaySound("main_deside");
+
+#if defined(MARATHON_IOS_PORT)
+                if (static_cast<const void*>(config) == static_cast<const void*>(&Config::GenericButtonMap))
+                {
+                    MarathonIOS_OpenGenericButtonMapper();
+                    isSelected = false;
+                }
+                else
+#endif
+                if (OptionsMenu::s_flowState == OptionsMenuFlowState::OptionCursor)'''
+        assert old_accept_opt in osrc, "Failed to locate CheckAndDiscard(g_isAccepted) in ui/options_menu.cpp"
+        osrc = osrc.replace(old_accept_opt, new_accept_opt, 1)
+
+        old_reset_opt = '''            if (g_optionCanReset && CheckAndDiscard(g_isReset))
+            {
+                Game_PlaySound("window_close");'''
+        new_reset_opt = '''            if (g_optionCanReset && CheckAndDiscard(g_isReset))
+            {
+                Game_PlaySound("window_close");
+#if defined(MARATHON_IOS_PORT)
+                if (static_cast<const void*>(config) == static_cast<const void*>(&Config::GenericButtonMap))
+                {
+                    MarathonIOS_ResetGenericButtonMap();
+                }
+#endif'''
+        assert old_reset_opt in osrc, "Failed to locate CheckAndDiscard(g_isReset) in ui/options_menu.cpp"
+        osrc = osrc.replace(old_reset_opt, new_reset_opt, 1)
+
+        old_else_val = '''    else
+    {
+        valueText = config->GetValueLocalised(Config::Language);
+        isValueCentred = true;
+    }'''
+        new_else_val = '''    else
+    {
+#if defined(MARATHON_IOS_PORT)
+        if (static_cast<const void*>(config) == static_cast<const void*>(&Config::GenericButtonMap))
+        {
+            const bool hasCustom = MarathonIOS_HasCustomGenericButtonMap();
+            switch (Config::Language.Value)
+            {
+                case ELanguage::Japanese: valueText = hasCustom ? "カスタム" : "標準 (Xbox)"; break;
+                case ELanguage::German:   valueText = hasCustom ? "Benutzerdef." : "Standard (Xbox)"; break;
+                case ELanguage::French:   valueText = hasCustom ? "Personnalisé" : "Défaut (Xbox)"; break;
+                case ELanguage::Spanish:  valueText = hasCustom ? "Personalizado" : "Estándar (Xbox)"; break;
+                case ELanguage::Italian:  valueText = hasCustom ? "Personalizzata" : "Predefinita (Xbox)"; break;
+                default:                  valueText = hasCustom ? "Custom" : "Default (Xbox)"; break;
+            }
+            isValueCentred = true;
+        }
+        else
+#endif
+        {
+            valueText = config->GetValueLocalised(Config::Language);
+            isValueCentred = true;
+        }
+    }'''
+        assert old_else_val in osrc, "Failed to locate fallback valueText block in ui/options_menu.cpp"
+        osrc = osrc.replace(old_else_val, new_else_val, 1)
+
         opt_c.write_text(osrc, encoding="utf-8")
-        print("Patched ui/options_menu.cpp: clean PerformanceMode (Normal/Eco/Boost/Ultra/Advanced) + dynamic expert Video Options.")
+        print("Patched ui/options_menu.cpp: added InputDevice + GenericButtonMap modal + PerformanceMode + Audio3DMode.")
 
 # 5i. user/config.h: aggiungi enum EPerformanceMode, EMetalFXUpscaling, EFrameGeneration ed EOutputResolutionScale
 if cfg_h.exists():
@@ -2021,13 +2182,29 @@ enum class EAudio3DMode : uint32_t
     PhoneSpeakers,
     TVSpeakers,
     Headphones
+};
+
+enum class EInputDevice : uint32_t
+{
+    Touch,
+    KeyboardMouse,
+    Xbox,
+    PS,
+    Switch,
+    Generic
 };'''
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
         chsrc = chsrc.replace(old_ui_enum, new_ui_enum, 1)
+        ci_start = chsrc.find("enum class EControllerIcons : uint32_t")
+        assert ci_start != -1, "Failed to locate EControllerIcons in user/config.h"
+        ci_end = chsrc.find("\\n};", ci_start)
+        assert ci_end != -1, "Failed to locate EControllerIcons closing brace in user/config.h"
+        if "KeyboardMouse" not in chsrc[ci_start:ci_end]:
+            chsrc = chsrc[:ci_end] + ",\\n    Switch,\\n    KeyboardMouse" + chsrc[ci_end:]
         cfg_h.write_text(chsrc, encoding="utf-8")
-        print("Patched user/config.h: added EPerformanceMode, EMetalFXUpscaling, EFrameGeneration, EOutputResolutionScale, EMultiplayerVideoQuality & EAudio3DMode enums.")
+        print("Patched user/config.h: added EInputDevice, Switch/KeyboardMouse EControllerIcons, EPerformanceMode & EAudio3DMode enums.")
 
-# 5j. user/config_def.h: aggiungi Multiplayer 2P in "System", Audio3DMode in "Audio" + controlli prestazioni in "Video"
+# 5j. user/config_def.h: aggiungi Multiplayer 2P in "System", InputDevice + GenericButtonMap in "Input", Audio3DMode in "Audio" + controlli prestazioni in "Video"
 if cfg_def_h.exists():
     dsrc = cfg_def_h.read_text(encoding="utf-8")
     old_sys_end = 'CONFIG_DEFINE("System", bool, ShowConsole, false, false);'
@@ -2039,6 +2216,16 @@ if cfg_def_h.exists():
     if "MultiplayerSplitScreen" not in dsrc:
         assert old_sys_end in dsrc, "Failed to locate ShowConsole definition in user/config_def.h"
         dsrc = dsrc.replace(old_sys_end, new_sys_end, 1)
+
+    old_inp_start = 'CONFIG_DEFINE_ENUM_LOCALISED("Input", ECameraRotationMode, HorizontalCamera, ECameraRotationMode::Reverse, false);'
+    new_inp_start = (
+        'CONFIG_DEFINE_ENUM_LOCALISED("Input", EInputDevice, InputDevice, EInputDevice::Touch, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("Input", bool, GenericButtonMap, false, false);\\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Input", ECameraRotationMode, HorizontalCamera, ECameraRotationMode::Reverse, false);'
+    )
+    if "InputDevice" not in dsrc:
+        assert old_inp_start in dsrc, "Failed to locate HorizontalCamera definition in user/config_def.h"
+        dsrc = dsrc.replace(old_inp_start, new_inp_start, 1)
 
     old_aud_ch = 'CONFIG_DEFINE_ENUM_LOCALISED("Audio", EChannelConfiguration, ChannelConfiguration, EChannelConfiguration::Stereo, false);'
     new_aud_ch = (
@@ -2063,7 +2250,7 @@ if cfg_def_h.exists():
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
         dsrc = dsrc.replace(old_showfps_def, new_showfps_def, 1)
     cfg_def_h.write_text(dsrc, encoding="utf-8")
-    print("Patched user/config_def.h: added contiguous System Multiplayer 2P, Audio Audio3DMode & Video PerformanceMode options.")
+    print("Patched user/config_def.h: added InputDevice, GenericButtonMap, Multiplayer 2P, Audio3DMode & PerformanceMode options.")
 
 # 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
 if cfg_loc_c.exists():
@@ -2512,11 +2699,182 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
     }
 };
 
+CONFIG_DEFINE_LOCALE(InputDevice)
+{
+    { ELanguage::English,  { "Input Device", "Choose Player 1's input device. With Touch selected, any connected controller automatically joins as Player 2." } },
+    { ELanguage::Japanese, { "入力デバイス", "プレイヤー1の操作方法を選択します。タッチ選択時は接続したコントローラーが自動的にプレイヤー2になります。" } },
+    { ELanguage::German,   { "Eingabegerät", "Wähle das Eingabegerät für Spieler 1. Bei Touch wird ein verbundener Controller automatisch Spieler 2." } },
+    { ELanguage::French,   { "Périphérique d'entrée", "Choisissez l'entrée du joueur 1. En mode Tactile, toute manette connectée devient automatiquement le joueur 2." } },
+    { ELanguage::Spanish,  { "Dispositivo de entrada", "Elige el control del jugador 1. Con Táctil, cualquier mando conectado pasa automáticamente al jugador 2." } },
+    { ELanguage::Italian,  { "Dispositivo di Input", "Scegli il dispositivo del Giocatore 1. Con Touch attivo, qualsiasi controller collegato diventa automaticamente Giocatore 2." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
+{
+    {
+        ELanguage::English,
+        {
+            { EInputDevice::Touch,         { "Touch", "On-screen Touch controls for Player 1 (Xbox icons). Any physical controller automatically becomes Player 2." } },
+            { EInputDevice::KeyboardMouse, { "Keyboard & Mouse", "Play with a connected hardware Keyboard & Mouse (WASD + Mouse camera + KB/M icons)." } },
+            { EInputDevice::Xbox,          { "Xbox Controller", "Play with an Xbox controller as Player 1 using classic Xbox button icons." } },
+            { EInputDevice::PS,            { "PS Controller", "Play with a PS controller as Player 1 using PS button icons." } },
+            { EInputDevice::Switch,        { "Nintendo Switch", "Play with a Nintendo Switch controller as Player 1 using Switch button prompts." } },
+            { EInputDevice::Generic,       { "Generic Controller", "Play with any third-party controller. Uses classic Xbox layout by default, or customize below." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EInputDevice::Touch,         { "タッチ", "プレイヤー1はタッチ操作（Xboxアイコン）。接続されたコントローラーは自動的にプレイヤー2になります。" } },
+            { EInputDevice::KeyboardMouse, { "キーボード＆マウス", "外付けキーボード＆マウスでプレイします（WASD＋マウスカメラ＋KB/Mアイコン）。" } },
+            { EInputDevice::Xbox,          { "Xboxコントローラー", "Xboxコントローラーをプレイヤー1として使用し、Xboxアイコンを表示します。" } },
+            { EInputDevice::PS,            { "PSコントローラー", "PSコントローラーをプレイヤー1として使用し、PSアイコンを表示します。" } },
+            { EInputDevice::Switch,        { "Nintendo Switch", "Nintendo Switchコントローラーをプレイヤー1として使用し、Switch表記で表示します。" } },
+            { EInputDevice::Generic,       { "汎用コントローラー", "汎用コントローラーを使用します。標準はXbox配置で、下の設定から自由に割り当てできます。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EInputDevice::Touch,         { "Touch", "Touch-Steuerung für Spieler 1 (Xbox-Symbole). Ein angeschlossener Controller wird automatisch Spieler 2." } },
+            { EInputDevice::KeyboardMouse, { "Tastatur & Maus", "Spiele mit angeschlossener Tastatur und Maus (WASD + Maus-Kamera + KB/M-Symbole)." } },
+            { EInputDevice::Xbox,          { "Xbox-Controller", "Spiele mit einem Xbox-Controller als Spieler 1 mit klassischen Xbox-Symbolen." } },
+            { EInputDevice::PS,            { "PS-Controller", "Spiele mit einem PS-Controller als Spieler 1 mit PS-Symbolen." } },
+            { EInputDevice::Switch,        { "Nintendo Switch", "Spiele mit einem Nintendo Switch-Controller als Spieler 1 mit Switch-Tastensymbolen." } },
+            { EInputDevice::Generic,       { "Generischer Controller", "Für beliebige Controller. Nutzt standardmäßig das Xbox-Layout oder eigene Tastenbelegung unten." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EInputDevice::Touch,         { "Tactile", "Commandes tactiles pour le joueur 1 (icônes Xbox). Toute manette physique devient automatiquement le joueur 2." } },
+            { EInputDevice::KeyboardMouse, { "Clavier et Souris", "Jouez avec un clavier et une souris connectés (WASD + caméra souris + icônes clavier)." } },
+            { EInputDevice::Xbox,          { "Manette Xbox", "Jouez avec une manette Xbox en joueur 1 avec les icônes Xbox classiques." } },
+            { EInputDevice::PS,            { "Manette PS", "Jouez avec une manette PS en joueur 1 avec les icônes PS." } },
+            { EInputDevice::Switch,        { "Nintendo Switch", "Jouez avec une manette Nintendo Switch en joueur 1 avec les icônes Switch." } },
+            { EInputDevice::Generic,       { "Manette Générique", "Pour toute manette tierce. Utilise le schéma Xbox par défaut ou personnalisez les boutons ci-dessous." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EInputDevice::Touch,         { "Táctil", "Controles táctiles para el jugador 1 (iconos Xbox). Cualquier mando físico pasa automáticamente al jugador 2." } },
+            { EInputDevice::KeyboardMouse, { "Teclado y Ratón", "Juega con teclado y ratón conectados (WASD + cámara con ratón + iconos de teclado)." } },
+            { EInputDevice::Xbox,          { "Mando Xbox", "Juega con un mando Xbox como jugador 1 con los iconos clásicos de Xbox." } },
+            { EInputDevice::PS,            { "Mando PS", "Juega con un mando PS como jugador 1 con los iconos de PS." } },
+            { EInputDevice::Switch,        { "Nintendo Switch", "Juega con un mando Nintendo Switch como jugador 1 con los iconos de Switch." } },
+            { EInputDevice::Generic,       { "Mando Genérico", "Para cualquier mando genérico. Usa la distribución Xbox por defecto o personaliza los botones abajo." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EInputDevice::Touch,         { "Touch", "Controlli Touch per il Giocatore 1 (icone Xbox). Qualsiasi controller fisico diventa automaticamente Giocatore 2." } },
+            { EInputDevice::KeyboardMouse, { "Tastiera e Mouse", "Gioca con Tastiera e Mouse collegati (WASD + camera mouse + icone tastiera)." } },
+            { EInputDevice::Xbox,          { "Controller Xbox", "Gioca con un Controller Xbox come Giocatore 1 con le classiche icone Xbox." } },
+            { EInputDevice::PS,            { "Controller PS", "Gioca con un Controller PS come Giocatore 1 con le icone PS." } },
+            { EInputDevice::Switch,        { "Nintendo Switch", "Gioca con un controller Nintendo Switch come Giocatore 1 con le icone Switch." } },
+            { EInputDevice::Generic,       { "Controller Generico", "Per qualsiasi controller generico. Usa la mappatura Xbox classica di default o personalizzala qui sotto." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(GenericButtonMap)
+{
+    { ELanguage::English,  { "Generic Button Mapping", "Open the interactive remapper to assign your Generic controller buttons (defaults to classic Xbox layout)." } },
+    { ELanguage::Japanese, { "汎用ボタン割り当て", "汎用コントローラーの各ボタンを自由に割り当てます（未設定時は標準Xbox配置）。" } },
+    { ELanguage::German,   { "Generische Tastenbelegung", "Öffnet die Tastenbelegung für deinen generischen Controller (Standard: klassisches Xbox-Layout)." } },
+    { ELanguage::French,   { "Configuration Boutons Générique", "Ouvre le configurateur pour assigner les boutons de votre manette générique (Xbox par défaut)." } },
+    { ELanguage::Spanish,  { "Mapeo de Botones Genérico", "Abre el asignador interactivo para configurar los botones de tu mando genérico (Xbox por defecto)." } },
+    { ELanguage::Italian,  { "Mappatura Bottoni Generico", "Apri il configuratore per mappare i pulsanti del tuo controller generico (default: mappatura Xbox classica)." } }
+};
+
 CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
+
+        # Extend EControllerIcons locale with Switch & KeyboardMouse for all 6 game languages
+        ci_loc_start = clsrc.find("CONFIG_DEFINE_ENUM_LOCALE(EControllerIcons)")
+        if ci_loc_start != -1:
+            ci_loc_end = clsrc.find("\\n};", ci_loc_start)
+            assert ci_loc_end != -1, "Failed to locate end of CONFIG_DEFINE_ENUM_LOCALE(EControllerIcons)"
+            ci_block = clsrc[ci_loc_start:ci_loc_end]
+            extra_by_lang = {
+                "ELanguage::English":  '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\\n            { EControllerIcons::KeyboardMouse, { "Keyboard & Mouse", "" } }',
+                "ELanguage::Japanese": '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\\n            { EControllerIcons::KeyboardMouse, { "キーボード＆マウス", "" } }',
+                "ELanguage::German":   '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\\n            { EControllerIcons::KeyboardMouse, { "Tastatur & Maus", "" } }',
+                "ELanguage::French":   '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\\n            { EControllerIcons::KeyboardMouse, { "Clavier et Souris", "" } }',
+                "ELanguage::Spanish":  '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\\n            { EControllerIcons::KeyboardMouse, { "Teclado y Ratón", "" } }',
+                "ELanguage::Italian":  '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\\n            { EControllerIcons::KeyboardMouse, { "Tastiera e Mouse", "" } }',
+            }
+            for lang_tok, extra_lines in extra_by_lang.items():
+                lpos = ci_block.find(lang_tok)
+                if lpos == -1:
+                    continue
+                close_pos = ci_block.find("\\n        }", lpos)
+                if close_pos != -1 and "EControllerIcons::Switch" not in ci_block[lpos:close_pos]:
+                    ci_block = ci_block[:close_pos] + ",\\n" + extra_lines + ci_block[close_pos:]
+            clsrc = clsrc[:ci_loc_start] + ci_block + clsrc[ci_loc_end:]
+
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
-        print("Patched locale/config_locale.cpp: added 6-language PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration, OutputResolutionScale, Multiplayer 2P & Audio3DMode.")
+        print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, Switch/KB+M icons, PerformanceMode, Multiplayer 2P & Audio3DMode.")
+
+# 5l. patches/text_patches.cpp: adatta i suggerimenti 3D in-game al layout tasti Nintendo Switch (A<->B, X<->Y)
+if tp_c.exists():
+    tsrc = tp_c.read_text(encoding="utf-8")
+    if "MARATHON_IOS_SWITCH_HINTS" not in tsrc:
+        assert '#include "text_patches.h"' in tsrc, "Failed to locate #include \\"text_patches.h\\" in patches/text_patches.cpp"
+        tsrc = tsrc.replace(
+            '#include "text_patches.h"',
+            '#include "text_patches.h"\\n'
+            '#if defined(MARATHON_IOS_PORT)\\n'
+            '#define MARATHON_IOS_SWITCH_HINTS 1\\n'
+            '#include <unordered_set>\\n'
+            'static void SwapSwitchFaceButtonVars(char* vars)\\n'
+            '{\\n'
+            '    if (!vars) return;\\n'
+            '    char* p = vars;\\n'
+            '    while ((p = strstr(p, "picture(button_")) != nullptr)\\n'
+            '    {\\n'
+            '        char& ch = p[15];\\n'
+            '        if (p[16] == \\')\\')\\n'
+            '        {\\n'
+            '            if (ch == \\'a\\') ch = \\'b\\';\\n'
+            '            else if (ch == \\'b\\') ch = \\'a\\';\\n'
+            '            else if (ch == \\'x\\') ch = \\'y\\';\\n'
+            '            else if (ch == \\'y\\') ch = \\'x\\';\\n'
+            '        }\\n'
+            '        p += 16;\\n'
+            '    }\\n'
+            '}\\n'
+            '#endif',
+            1
+        )
+        old_tc_anchor = '    const auto pspTextCard = reinterpret_cast<boost::shared_ptr<Sonicteam::TextCard>*>(base + ctx.r3.u32);'
+        new_tc_anchor = '''    const auto pspTextCard = reinterpret_cast<boost::shared_ptr<Sonicteam::TextCard>*>(base + ctx.r3.u32);
+#if defined(MARATHON_IOS_PORT)
+    if (pspTextCard && *pspTextCard && (*pspTextCard)->m_pVariables.get())
+    {
+        static std::unordered_set<const char*> s_switchSwappedVars;
+        char* pVars = const_cast<char*>((*pspTextCard)->m_pVariables.get());
+        const bool wantSwitch = (Config::GetPreferredControllerIcons(0) == EControllerIcons::Switch);
+        const bool isSwapped = (s_switchSwappedVars.find(pVars) != s_switchSwappedVars.end());
+        if (wantSwitch && !isSwapped)
+        {
+            SwapSwitchFaceButtonVars(pVars);
+            s_switchSwappedVars.insert(pVars);
+        }
+        else if (!wantSwitch && isSwapped)
+        {
+            SwapSwitchFaceButtonVars(pVars);
+            s_switchSwappedVars.erase(pVars);
+        }
+    }
+#endif'''
+        assert old_tc_anchor in tsrc, "Failed to locate pspTextCard in patches/text_patches.cpp"
+        tsrc = tsrc.replace(old_tc_anchor, new_tc_anchor, 1)
+        tp_c.write_text(tsrc, encoding="utf-8")
+        print("Patched patches/text_patches.cpp: Nintendo Switch A<->B / X<->Y hint prompt adaptation.")
 PY_WIZ
 
 echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
@@ -2602,6 +2960,8 @@ if cfg_p.exists():
             '    MarathonIOS_P2SetDedicatedScreenEnabled(Config::MultiplayerSplitScreen.Value);\\n'
             '    MarathonIOS_P2SetVideoQuality(static_cast<int>(Config::MultiplayerVideoQuality.Value));\\n'
             '    MarathonIOS_SetSpatialAudioMode(static_cast<int>(Config::Audio3DMode.Value));\\n'
+            '    MarathonIOS_SetInputDevice(static_cast<int>(Config::InputDevice.Value));\\n'
+            '    MarathonIOS_SetMouseSensitivity(Config::MouseSensitivity.Value);\\n'
             '    MarathonIOS_NotifyFrameGenChanged();\\n'
             '}\\n'
             'static void ApplyIOSPerformanceModePreset(EPerformanceMode mode, bool applyValues)\\n'
@@ -2875,9 +3235,30 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EAudio3DMode)
     { "PhoneSpeakers", EAudio3DMode::PhoneSpeakers },
     { "TVSpeakers",    EAudio3DMode::TVSpeakers },
     { "Headphones",    EAudio3DMode::Headphones }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
+{
+    { "Touch",         EInputDevice::Touch },
+    { "KeyboardMouse", EInputDevice::KeyboardMouse },
+    { "Xbox",          EInputDevice::Xbox },
+    { "PS",            EInputDevice::PS },
+    { "Switch",        EInputDevice::Switch },
+    { "Generic",       EInputDevice::Generic }
 };'''
         assert old_enum_tpl in csrc, "Failed to locate EUIAlignmentMode enum template in user/config.cpp"
         csrc = csrc.replace(old_enum_tpl, new_enum_tpl, 1)
+
+        ci_tpl_start = csrc.find("CONFIG_DEFINE_ENUM_TEMPLATE(EControllerIcons)")
+        if ci_tpl_start != -1:
+            ci_tpl_end = csrc.find("\\n};", ci_tpl_start)
+            assert ci_tpl_end != -1, "Failed to locate EControllerIcons enum template end in user/config.cpp"
+            if "KeyboardMouse" not in csrc[ci_tpl_start:ci_tpl_end]:
+                csrc = (
+                    csrc[:ci_tpl_end]
+                    + ',\\n    { "Switch",        EControllerIcons::Switch },\\n    { "KeyboardMouse", EControllerIcons::KeyboardMouse }'
+                    + csrc[ci_tpl_end:]
+                )
 
         old_res_cb = '''    Config::ResolutionScale.Callback = [](ConfigDef<float>* def)
     {
@@ -2944,6 +3325,18 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EAudio3DMode)
     {
         if (!def) return;
         MarathonIOS_SetSpatialAudioMode(static_cast<int>(def->Value));
+    };
+    Config::InputDevice.Callback = [](ConfigDef<EInputDevice>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetInputDevice(static_cast<int>(def->Value));
+        // Automatically sync button icons to match the newly chosen Input Device
+        Config::ControllerIcons.Value = EControllerIcons::Auto;
+    };
+    Config::MouseSensitivity.Callback = [](ConfigDef<float>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetMouseSensitivity(def->Value);
     };
     Config::ThermalScaling.Callback = [](ConfigDef<bool>* def)
     {
@@ -3130,8 +3523,51 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EAudio3DMode)
         std::filesystem::create_directories(userPath, cfgDirEc);'''
         assert old_cfg_dir in csrc, "Failed to locate create_directory in user/config.cpp"
         csrc = csrc.replace(old_cfg_dir, new_cfg_dir, 1)
+
+        # Patch Config::GetPreferredControllerIcons(uint32_t in_userId) for per-player multi-device icon styles on iOS
+        gpci_sig = "EControllerIcons Config::GetPreferredControllerIcons(uint32_t in_userId)"
+        gpci_pos = csrc.find(gpci_sig)
+        assert gpci_pos != -1, "Failed to locate GetPreferredControllerIcons in user/config.cpp"
+        brace_open = csrc.find("{", gpci_pos)
+        assert brace_open != -1, "Failed to locate opening brace of GetPreferredControllerIcons"
+        depth = 0
+        brace_close = -1
+        for idx in range(brace_open, len(csrc)):
+            if csrc[idx] == "{":
+                depth += 1
+            elif csrc[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_close = idx
+                    break
+        assert brace_close != -1, "Failed to locate closing brace of GetPreferredControllerIcons"
+        orig_gpci_body = csrc[brace_open + 1:brace_close]
+        new_gpci_body = '''
+#if defined(MARATHON_IOS_PORT)
+    if (Config::ControllerIcons != EControllerIcons::Auto)
+        return Config::ControllerIcons;
+
+    const int style = MarathonIOS_GetPlayerControllerStyle(in_userId);
+    switch (style)
+    {
+        case MARATHON_CTRL_STYLE_PS:
+            return static_cast<EControllerIcons>(2);
+        case MARATHON_CTRL_STYLE_SWITCH:
+            return EControllerIcons::Switch;
+        case MARATHON_CTRL_STYLE_KBM:
+            return EControllerIcons::KeyboardMouse;
+        case MARATHON_CTRL_STYLE_XBOX:
+        case MARATHON_CTRL_STYLE_GENERIC:
+        default:
+            return EControllerIcons::Xbox;
+    }
+#else
+''' + orig_gpci_body + '''#endif
+'''
+        csrc = csrc[:brace_open + 1] + new_gpci_body + csrc[brace_close:]
+
         cfg_p.write_text(csrc, encoding="utf-8")
-        print("Patched user/config.cpp: PerformanceMode presets (Normal/Eco/Boost/Ultra/Advanced), ThermalScaling & v8 auto-calibration.")
+        print("Patched user/config.cpp: InputDevice + per-player icons + PerformanceMode presets + ThermalScaling.")
 
 ph_p = pathlib.Path(sys.argv[4])
 if ph_p.exists():

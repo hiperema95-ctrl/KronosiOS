@@ -33,6 +33,19 @@ static std::atomic<int> g_currentTheme{MARATHON_THEME_SONIC};
 static std::atomic<float> g_fpsAnchorWinX{24.0f};
 static std::atomic<float> g_fpsAnchorWinY{18.0f};
 static std::atomic<bool> g_hasPhysicalController{false};
+static std::atomic<int> g_physicalControllerCount{0};
+static std::atomic<bool> g_hasKeyboardOrMouse{false};
+static std::atomic<int> g_selectedInputDevice{MARATHON_INPUT_TOUCH};
+static std::atomic<float> g_mouseSensitivity{0.5f};
+static std::atomic<float> g_mouseAccumX{0.0f};
+static std::atomic<float> g_mouseAccumY{0.0f};
+static std::atomic<bool> g_lastVirtualVisibleRequested{true};
+static std::atomic<bool> g_genericMapperOpen{false};
+static std::atomic<bool> g_genericCustomMapActive{false};
+static constexpr int kGenericMapSlotCount = 12;
+static std::atomic<int> g_genericActionToPhys[kGenericMapSlotCount] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+};
 static std::atomic<uint64_t> g_lastTapHapticMs{0};
 
 static inline uint64_t TouchMonotonicNowMs() {
@@ -48,6 +61,8 @@ static constexpr uint32_t kBtnDPadLeft  = 0x0004;
 static constexpr uint32_t kBtnDPadRight = 0x0008;
 static constexpr uint32_t kBtnStart     = 0x0010;
 static constexpr uint32_t kBtnBack      = 0x0020;
+static constexpr uint32_t kBtnLThumb    = 0x0040;
+static constexpr uint32_t kBtnRThumb    = 0x0080;
 static constexpr uint32_t kBtnLB        = 0x0100;
 static constexpr uint32_t kBtnRB        = 0x0200;
 static constexpr uint32_t kBtnA         = 0x1000;
@@ -66,10 +81,16 @@ static constexpr NSInteger kQuickPillTwoPlayers = 6;
 
 static constexpr NSTimeInterval kP2ConnectedPillAutoHideSeconds = 4.5;
 
-static NSString *const kPrefOverlayOpacity  = @"MarathonIOS_OverlayOpacity";
-static NSString *const kPrefHapticsEnabled  = @"MarathonIOS_HapticsOn";
-static NSString *const kPrefAutoFadeSeconds = @"MarathonIOS_AutoFadeSeconds";
+static NSString *const kPrefOverlayOpacity     = @"MarathonIOS_OverlayOpacity";
+static NSString *const kPrefHapticsEnabled     = @"MarathonIOS_HapticsOn";
+static NSString *const kPrefAutoFadeSeconds    = @"MarathonIOS_AutoFadeSeconds";
+static NSString *const kPrefGenericButtonMap   = @"MarathonIOS_GenericButtonMap";
+static NSString *const kPrefGenericButtonNames = @"MarathonIOS_GenericButtonNames";
 static NSString *const kMarathonExternalDisplayChangedNotification = @"MarathonIOSExternalDisplayChanged";
+
+static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode);
+static void MarathonIOS_RefreshConnectedInputHardware(void);
+static void MarathonIOS_LoadSavedGenericButtonMap(void);
 
 static constexpr int kMaxTrackedTouches = 10;
 
@@ -3612,8 +3633,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvBackdropView.alpha = 0.0;
     self.tvBackdropView.hidden = YES;
 
-    const BOOL hasPhysical = ([GCController controllers].count > 0);
-    self.hidden = hasPhysical;
+    MarathonIOS_RefreshConnectedInputHardware();
+    self.hidden = MarathonIOS_ShouldHideTouchOverlay(NO);
     self.controlsContainer.alpha = self.preferredOpacity;
     self.controlsContainer.hidden = NO;
 
@@ -4623,40 +4644,809 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self scheduleIdleFadeTimer];
 }
 
+- (void)applyInputDeviceVisibility {
+    MarathonIOS_RefreshConnectedInputHardware();
+    BOOL shouldHide = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
+    if (shouldHide && !self.hidden) {
+        [self toggleQuickBarOpen:NO animated:NO];
+        [self resetAllInputs];
+    }
+    self.hidden = shouldHide;
+    [self updateFPSOverlayAnchor];
+    if (!shouldHide) {
+        [self wakeControlsAnimated:YES];
+    }
+}
+
 - (void)observePhysicalControllers {
+    MarathonIOS_LoadSavedGenericButtonMap();
+    MarathonIOS_RefreshConnectedInputHardware();
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    void (^onHardwareChange)(NSNotification *) = ^(__unused NSNotification *note) {
+        [self applyInputDeviceVisibility];
+    };
     [nc addObserverForName:GCControllerDidConnectNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
-                usingBlock:^(__unused NSNotification *note) {
-        BOOL hasPhysical = ([GCController controllers].count > 0);
-        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
-        if (hasPhysical) {
-            [self toggleQuickBarOpen:NO animated:NO];
-            [self resetAllInputs];
-        }
-        // Keep overlay reachable while in TV Mode so user can still toggle TV Mode OFF anytime
-        self.hidden = hasPhysical && !self.tvGamepadMode;
-        [self updateFPSOverlayAnchor];
-        if (!hasPhysical || self.tvGamepadMode) [self wakeControlsAnimated:YES];
-    }];
+                usingBlock:onHardwareChange];
     [nc addObserverForName:GCControllerDidDisconnectNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
-                usingBlock:^(__unused NSNotification *note) {
-        BOOL hasPhysical = ([GCController controllers].count > 0);
-        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
-        self.hidden = hasPhysical && !self.tvGamepadMode;
-        [self updateFPSOverlayAnchor];
-        if (!hasPhysical || self.tvGamepadMode) [self wakeControlsAnimated:YES];
-    }];
+                usingBlock:onHardwareChange];
+    [nc addObserverForName:GCKeyboardDidConnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:onHardwareChange];
+    [nc addObserverForName:GCKeyboardDidDisconnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:onHardwareChange];
+    [nc addObserverForName:GCMouseDidConnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:onHardwareChange];
+    [nc addObserverForName:GCMouseDidDisconnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:onHardwareChange];
 }
 
 @end
 
 static MarathonTouchOverlayView *g_overlayView = nil;
+static UIView *g_genericMapperView = nil;
 static std::atomic<uint64_t> g_lastRumbleMs{0};
+static std::atomic<uint64_t> g_lastPhysRumbleMs[2] = {0, 0};
 static std::atomic<bool> g_edgeDeferralInstalled{false};
+
+static inline void AtomicAddFloat(std::atomic<float>& target, float delta) {
+    float oldVal = target.load(std::memory_order_relaxed);
+    while (!target.compare_exchange_weak(oldVal, oldVal + delta, std::memory_order_relaxed)) {}
+}
+
+static NSString *MarathonIOSMapperLocalizedString(NSString *key) {
+    static NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *s_table = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_table = @{
+            @"en": @{
+                @"title": @"Generic Controller Mapping",
+                @"subtitle": @"Tap an action, then press a button on your controller.",
+                @"listening": @"Press any button...",
+                @"reset": @"Reset (Xbox)",
+                @"done": @"Done",
+                @"no_ctrl": @"Connect a physical controller to remap buttons.",
+                @"default_tag": @"Xbox"
+            },
+            @"it": @{
+                @"title": @"Mappatura Controller Generico",
+                @"subtitle": @"Tocca un'azione, poi premi un pulsante sul controller.",
+                @"listening": @"Premi un pulsante...",
+                @"reset": @"Ripristina (Xbox)",
+                @"done": @"Fine",
+                @"no_ctrl": @"Collega un controller fisico per rimappare i pulsanti.",
+                @"default_tag": @"Xbox"
+            },
+            @"ja": @{
+                @"title": @"汎用コントローラー割り当て",
+                @"subtitle": @"アクションをタップし、コントローラーのボタンを押してください。",
+                @"listening": @"ボタンを押してください...",
+                @"reset": @"リセット (Xbox)",
+                @"done": @"完了",
+                @"no_ctrl": @"ボタンを割り当てるにはコントローラーを接続してください。",
+                @"default_tag": @"Xbox"
+            },
+            @"de": @{
+                @"title": @"Generische Tastenbelegung",
+                @"subtitle": @"Tippe auf eine Aktion und drücke eine Taste am Controller.",
+                @"listening": @"Taste drücken...",
+                @"reset": @"Zurücksetzen (Xbox)",
+                @"done": @"Fertig",
+                @"no_ctrl": @"Verbinde einen Controller, um Tasten zuzuweisen.",
+                @"default_tag": @"Xbox"
+            },
+            @"fr": @{
+                @"title": @"Configuration Manette Générique",
+                @"subtitle": @"Touchez une action, puis appuyez sur un bouton de la manette.",
+                @"listening": @"Appuyez sur un bouton...",
+                @"reset": @"Réinitialiser (Xbox)",
+                @"done": @"Terminer",
+                @"no_ctrl": @"Connectez une manette pour configurer les boutons.",
+                @"default_tag": @"Xbox"
+            },
+            @"es": @{
+                @"title": @"Mapeo de Mando Genérico",
+                @"subtitle": @"Toca una acción y pulsa un botón en tu mando.",
+                @"listening": @"Pulsa un botón...",
+                @"reset": @"Restablecer (Xbox)",
+                @"done": @"Listo",
+                @"no_ctrl": @"Conecta un mando físico para reasignar botones.",
+                @"default_tag": @"Xbox"
+            },
+            @"pt": @{
+                @"title": @"Mapeamento de Controle Genérico",
+                @"subtitle": @"Toque em uma ação e pressione um botão no controle.",
+                @"listening": @"Pressione um botão...",
+                @"reset": @"Redefinir (Xbox)",
+                @"done": @"Concluir",
+                @"no_ctrl": @"Conecte um controle físico para remapear botões.",
+                @"default_tag": @"Xbox"
+            },
+            @"zh-Hans": @{
+                @"title": @"通用手柄按键映射",
+                @"subtitle": @"点击一个动作，然后按下手柄上的任意按键。",
+                @"listening": @"请按下按键...",
+                @"reset": @"重置 (Xbox)",
+                @"done": @"完成",
+                @"no_ctrl": @"请连接实体手柄以映射按键。",
+                @"default_tag": @"Xbox"
+            },
+            @"zh-Hant": @{
+                @"title": @"通用控制器按鍵對應",
+                @"subtitle": @"點一下動作，再按下控制器上的任意按鍵。",
+                @"listening": @"請按下按鍵...",
+                @"reset": @"重設 (Xbox)",
+                @"done": @"完成",
+                @"no_ctrl": @"請連接實體控制器以對應按鍵。",
+                @"default_tag": @"Xbox"
+            },
+            @"ko": @{
+                @"title": @"일반 컨트롤러 버튼 매핑",
+                @"subtitle": @"동작을 탭한 다음 컨트롤러 버튼을 누르세요.",
+                @"listening": @"버튼을 누르세요...",
+                @"reset": @"초기화 (Xbox)",
+                @"done": @"완료",
+                @"no_ctrl": @"버튼을 매핑하려면 컨트롤러를 연결하세요.",
+                @"default_tag": @"Xbox"
+            },
+            @"ru": @{
+                @"title": @"Настройка обычного геймпада",
+                @"subtitle": @"Нажмите на действие, затем нажмите кнопку на геймпаде.",
+                @"listening": @"Нажмите кнопку...",
+                @"reset": @"Сброс (Xbox)",
+                @"done": @"Готово",
+                @"no_ctrl": @"Подключите геймпад для настройки кнопок.",
+                @"default_tag": @"Xbox"
+            },
+            @"nl": @{
+                @"title": @"Generieke Controller Toewijzing",
+                @"subtitle": @"Tik op een actie en druk op een knop op je controller.",
+                @"listening": @"Druk op een knop...",
+                @"reset": @"Herstellen (Xbox)",
+                @"done": @"Gereed",
+                @"no_ctrl": @"Sluit een controller aan om knoppen toe te wijzen.",
+                @"default_tag": @"Xbox"
+            },
+            @"pl": @{
+                @"title": @"Mapowanie Kontrolera Ogólnego",
+                @"subtitle": @"Dotknij akcji, a następnie naciśnij przycisk na kontrolerze.",
+                @"listening": @"Naciśnij przycisk...",
+                @"reset": @"Resetuj (Xbox)",
+                @"done": @"Gotowe",
+                @"no_ctrl": @"Podłącz kontroler, aby przypisać przyciski.",
+                @"default_tag": @"Xbox"
+            },
+            @"tr": @{
+                @"title": @"Genel Kontrolcü Tuş Eşleme",
+                @"subtitle": @"Bir eyleme dokunun, ardından kontrolcüde bir tuşa basın.",
+                @"listening": @"Bir tuşa basın...",
+                @"reset": @"Sıfırla (Xbox)",
+                @"done": @"Bitti",
+                @"no_ctrl": @"Tuşları eşlemek için bir kontrolcü bağlayın.",
+                @"default_tag": @"Xbox"
+            },
+            @"ar": @{
+                @"title": @"تخصيص أزرار وحدة التحكم العامة",
+                @"subtitle": @"انقر على إجراء ثم اضغط على زر في وحدة التحكم.",
+                @"listening": @"اضغط على أي زر...",
+                @"reset": @"إعادة تعيين (Xbox)",
+                @"done": @"تم",
+                @"no_ctrl": @"صل وحدة تحكم لتخصيص الأزرار.",
+                @"default_tag": @"Xbox"
+            }
+        };
+    });
+    NSString *lang = MarathonIOSCurrentLangCode();
+    NSDictionary<NSString *, NSString *> *dict = s_table[lang] ?: s_table[@"en"];
+    return dict[key] ?: s_table[@"en"][key] ?: key;
+}
+
+static NSString *MarathonIOSPhysicalSlotName(int slot) {
+    static NSString *const kNames[kGenericMapSlotCount] = {
+        @"A", @"B", @"X", @"Y", @"LB", @"RB", @"LT", @"RT", @"START", @"BACK", @"LS", @"RS"
+    };
+    if (slot < 0 || slot >= kGenericMapSlotCount) return @"?";
+    return kNames[slot];
+}
+
+static UIColor *MarathonIOSActionBadgeColor(int slot) {
+    switch (slot) {
+        case 0:  return [UIColor colorWithRed:0.06f green:0.73f blue:0.51f alpha:1.0f]; // A - Green
+        case 1:  return [UIColor colorWithRed:0.94f green:0.27f blue:0.27f alpha:1.0f]; // B - Red
+        case 2:  return [UIColor colorWithRed:0.23f green:0.51f blue:0.96f alpha:1.0f]; // X - Blue
+        case 3:  return [UIColor colorWithRed:0.96f green:0.62f blue:0.04f alpha:1.0f]; // Y - Yellow
+        case 4:  return [UIColor colorWithRed:0.39f green:0.45f blue:0.55f alpha:1.0f]; // LB
+        case 5:  return [UIColor colorWithRed:0.39f green:0.45f blue:0.55f alpha:1.0f]; // RB
+        case 6:  return [UIColor colorWithRed:0.39f green:0.40f blue:0.95f alpha:1.0f]; // LT
+        case 7:  return [UIColor colorWithRed:0.39f green:0.40f blue:0.95f alpha:1.0f]; // RT
+        case 8:  return [UIColor colorWithRed:0.32f green:0.35f blue:0.42f alpha:1.0f]; // START
+        case 9:  return [UIColor colorWithRed:0.32f green:0.35f blue:0.42f alpha:1.0f]; // BACK
+        case 10: return [UIColor colorWithRed:0.05f green:0.65f blue:0.91f alpha:1.0f]; // LS
+        case 11: return [UIColor colorWithRed:0.05f green:0.65f blue:0.91f alpha:1.0f]; // RS
+        default: return [UIColor darkGrayColor];
+    }
+}
+
+static void MarathonIOS_LoadSavedGenericButtonMap(void) {
+    static std::atomic<bool> s_loaded{false};
+    if (s_loaded.exchange(true, std::memory_order_acq_rel)) return;
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kPrefGenericButtonMap];
+    bool anyCustom = false;
+    if ([saved isKindOfClass:[NSArray class]] && saved.count == kGenericMapSlotCount) {
+        for (int i = 0; i < kGenericMapSlotCount; ++i) {
+            id obj = saved[i];
+            int val = [obj respondsToSelector:@selector(intValue)] ? [obj intValue] : i;
+            if (val < 0 || val >= kGenericMapSlotCount) val = i;
+            g_genericActionToPhys[i].store(val, std::memory_order_release);
+            if (val != i) anyCustom = true;
+        }
+    } else {
+        for (int i = 0; i < kGenericMapSlotCount; ++i) {
+            g_genericActionToPhys[i].store(i, std::memory_order_release);
+        }
+    }
+    g_genericCustomMapActive.store(anyCustom, std::memory_order_release);
+}
+
+static void MarathonIOS_SaveGenericButtonMap(void) {
+    NSMutableArray<NSNumber *> *arr = [NSMutableArray arrayWithCapacity:kGenericMapSlotCount];
+    bool anyCustom = false;
+    for (int i = 0; i < kGenericMapSlotCount; ++i) {
+        int val = g_genericActionToPhys[i].load(std::memory_order_acquire);
+        if (val < 0 || val >= kGenericMapSlotCount) val = i;
+        if (val != i) anyCustom = true;
+        [arr addObject:@(val)];
+    }
+    g_genericCustomMapActive.store(anyCustom, std::memory_order_release);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (anyCustom) {
+        [ud setObject:arr forKey:kPrefGenericButtonMap];
+    } else {
+        [ud removeObjectForKey:kPrefGenericButtonMap];
+        [ud removeObjectForKey:kPrefGenericButtonNames];
+    }
+    [ud synchronize];
+}
+
+static int DetectGCControllerStyle(GCController *ctrl) {
+    if (!ctrl) return MARATHON_CTRL_STYLE_XBOX;
+    NSString *vendor = (ctrl.vendorName ?: @"").lowercaseString;
+    NSString *category = (ctrl.productCategory ?: @"").lowercaseString;
+    NSString *gpClass = ctrl.extendedGamepad ? NSStringFromClass([ctrl.extendedGamepad class]).lowercaseString : @"";
+    if ([vendor containsString:@"dualsense"] || [vendor containsString:@"dualshock"] ||
+        [category containsString:@"dualsense"] || [category containsString:@"dualshock"] ||
+        [gpClass containsString:@"dualsense"] || [gpClass containsString:@"dualshock"]) {
+        return MARATHON_CTRL_STYLE_PS;
+    }
+    if ([vendor containsString:@"switch"] || [vendor containsString:@"joy-con"] ||
+        [vendor containsString:@"joycon"] || [vendor containsString:@"nintendo"] ||
+        [category containsString:@"switch"] || [category containsString:@"joy-con"] ||
+        [category containsString:@"nintendo"] || [vendor containsString:@"pro controller"]) {
+        return MARATHON_CTRL_STYLE_SWITCH;
+    }
+    if ([vendor containsString:@"xbox"] || [vendor containsString:@"microsoft"] ||
+        [category containsString:@"xbox"] || [gpClass containsString:@"xbox"]) {
+        return MARATHON_CTRL_STYLE_XBOX;
+    }
+    return MARATHON_CTRL_STYLE_GENERIC;
+}
+
+static NSArray<GCController *> *GetExtendedGamepads(void) {
+    NSArray<GCController *> *all = [GCController controllers];
+    if (all.count == 0) return @[];
+    NSMutableArray<GCController *> *result = [NSMutableArray arrayWithCapacity:all.count];
+    for (GCController *c in all) {
+        if (c.extendedGamepad != nil) {
+            [result addObject:c];
+        }
+    }
+    return result;
+}
+
+static GCController *SelectGCControllerForPlayer(uint32_t playerIndex) {
+    NSArray<GCController *> *pads = GetExtendedGamepads();
+    if (pads.count == 0) return nil;
+    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+    if (playerIndex == 0) {
+        if (dev == MARATHON_INPUT_TOUCH || dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+            return nil; // Touch or KB+M is P1; physical controllers belong to P2+
+        }
+        int wantedStyle = MARATHON_CTRL_STYLE_XBOX;
+        if (dev == MARATHON_INPUT_PS) wantedStyle = MARATHON_CTRL_STYLE_PS;
+        else if (dev == MARATHON_INPUT_SWITCH) wantedStyle = MARATHON_CTRL_STYLE_SWITCH;
+        else if (dev == MARATHON_INPUT_GENERIC) wantedStyle = MARATHON_CTRL_STYLE_GENERIC;
+        for (GCController *c in pads) {
+            if (DetectGCControllerStyle(c) == wantedStyle) return c;
+        }
+        return pads[0];
+    }
+    if (playerIndex == 1) {
+        if (dev == MARATHON_INPUT_TOUCH || dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+            // When InputDevice is Touch (default) or KB+M, first connected physical controller automatically becomes Player 2!
+            return pads[0];
+        }
+        GCController *p1 = SelectGCControllerForPlayer(0);
+        for (GCController *c in pads) {
+            if (c != p1) return c;
+        }
+        return nil;
+    }
+    return nil;
+}
+
+static void AttachMouseHandlersIfNeeded(void) {
+    for (GCMouse *mouse in [GCMouse mice]) {
+        if (!mouse.mouseInput) continue;
+        if (mouse.mouseInput.mouseMovedHandler == nil) {
+            mouse.mouseInput.mouseMovedHandler = ^(__unused GCMouseInput *m, float deltaX, float deltaY) {
+                AtomicAddFloat(g_mouseAccumX, deltaX);
+                AtomicAddFloat(g_mouseAccumY, deltaY);
+            };
+        }
+    }
+}
+
+static void MarathonIOS_RefreshConnectedInputHardware(void) {
+    NSArray<GCController *> *pads = GetExtendedGamepads();
+    const int count = static_cast<int>(pads.count);
+    g_physicalControllerCount.store(count, std::memory_order_release);
+    g_hasPhysicalController.store(count > 0, std::memory_order_release);
+
+    const bool hasKbm = ([GCKeyboard coalescedKeyboard] != nil) ||
+                        ([GCMouse current] != nil) ||
+                        ([GCMouse mice].count > 0);
+    g_hasKeyboardOrMouse.store(hasKbm, std::memory_order_release);
+    if (hasKbm) {
+        AttachMouseHandlersIfNeeded();
+    }
+
+    GCController *p1 = SelectGCControllerForPlayer(0);
+    GCController *p2 = SelectGCControllerForPlayer(1);
+    if (p1) p1.playerIndex = GCControllerPlayerIndex1;
+    if (p2) p2.playerIndex = GCControllerPlayerIndex2;
+}
+
+static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode) {
+    if (tvMode) return NO;
+    if (!g_lastVirtualVisibleRequested.load(std::memory_order_acquire)) return YES;
+    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+    switch (dev) {
+        case MARATHON_INPUT_TOUCH:
+            // Touch stays primary P1 even when a physical controller is connected (it becomes P2).
+            return NO;
+        case MARATHON_INPUT_KEYBOARD_MOUSE:
+            return g_hasKeyboardOrMouse.load(std::memory_order_acquire) ? YES : NO;
+        case MARATHON_INPUT_XBOX:
+        case MARATHON_INPUT_PS:
+        case MARATHON_INPUT_SWITCH:
+        case MARATHON_INPUT_GENERIC:
+            return (g_physicalControllerCount.load(std::memory_order_acquire) > 0) ? YES : NO;
+        default:
+            return NO;
+    }
+}
+
+static void SampleGCPhysicalSlots(GCExtendedGamepad *gp, bool outPressed[kGenericMapSlotCount], float outAnalog[kGenericMapSlotCount]) {
+    outPressed[0]  = gp.buttonA.pressed;                               outAnalog[0]  = gp.buttonA.value;
+    outPressed[1]  = gp.buttonB.pressed;                               outAnalog[1]  = gp.buttonB.value;
+    outPressed[2]  = gp.buttonX.pressed;                               outAnalog[2]  = gp.buttonX.value;
+    outPressed[3]  = gp.buttonY.pressed;                               outAnalog[3]  = gp.buttonY.value;
+    outPressed[4]  = gp.leftShoulder.pressed;                          outAnalog[4]  = gp.leftShoulder.value;
+    outPressed[5]  = gp.rightShoulder.pressed;                         outAnalog[5]  = gp.rightShoulder.value;
+    outPressed[6]  = gp.leftTrigger.pressed || gp.leftTrigger.value > 0.25f;   outAnalog[6]  = gp.leftTrigger.value;
+    outPressed[7]  = gp.rightTrigger.pressed || gp.rightTrigger.value > 0.25f; outAnalog[7]  = gp.rightTrigger.value;
+    outPressed[8]  = gp.buttonMenu.pressed;                            outAnalog[8]  = gp.buttonMenu.value;
+    outPressed[9]  = gp.buttonOptions ? gp.buttonOptions.pressed : NO; outAnalog[9]  = gp.buttonOptions ? gp.buttonOptions.value : 0.0f;
+    outPressed[10] = gp.leftThumbstickButton ? gp.leftThumbstickButton.pressed : NO;
+    outAnalog[10]  = gp.leftThumbstickButton ? gp.leftThumbstickButton.value : 0.0f;
+    outPressed[11] = gp.rightThumbstickButton ? gp.rightThumbstickButton.pressed : NO;
+    outAnalog[11]  = gp.rightThumbstickButton ? gp.rightThumbstickButton.value : 0.0f;
+}
+
+static inline int16_t ClampAxisToS16(float v) {
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    return static_cast<int16_t>(std::lround(v * 32767.0f));
+}
+
+static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, MarathonTouchGamepadState *outState) {
+    if (!ctrl || !ctrl.extendedGamepad || !outState) return false;
+    GCExtendedGamepad *gp = ctrl.extendedGamepad;
+    uint32_t buttons = 0;
+    if (gp.dpad.up.pressed)    buttons |= kBtnDPadUp;
+    if (gp.dpad.down.pressed)  buttons |= kBtnDPadDown;
+    if (gp.dpad.left.pressed)  buttons |= kBtnDPadLeft;
+    if (gp.dpad.right.pressed) buttons |= kBtnDPadRight;
+
+    bool physPressed[kGenericMapSlotCount] = {};
+    float physAnalog[kGenericMapSlotCount] = {};
+    SampleGCPhysicalSlots(gp, physPressed, physAnalog);
+
+    const bool applyCustom = useGenericCustomMap && g_genericCustomMapActive.load(std::memory_order_acquire);
+    auto slotFor = [&](int logicalAction) -> int {
+        if (!applyCustom) return logicalAction;
+        int s = g_genericActionToPhys[logicalAction].load(std::memory_order_acquire);
+        return (s >= 0 && s < kGenericMapSlotCount) ? s : logicalAction;
+    };
+
+    static constexpr uint32_t kActionBits[kGenericMapSlotCount] = {
+        kBtnA, kBtnB, kBtnX, kBtnY, kBtnLB, kBtnRB, 0, 0, kBtnStart, kBtnBack, kBtnLThumb, kBtnRThumb
+    };
+    for (int a = 0; a < kGenericMapSlotCount; ++a) {
+        if (kActionBits[a] == 0) continue;
+        if (physPressed[slotFor(a)]) {
+            buttons |= kActionBits[a];
+        }
+    }
+
+    int ltSlot = slotFor(6);
+    int rtSlot = slotFor(7);
+    float ltVal = (ltSlot == 6 || ltSlot == 7) ? physAnalog[ltSlot] : (physPressed[ltSlot] ? 1.0f : 0.0f);
+    float rtVal = (rtSlot == 6 || rtSlot == 7) ? physAnalog[rtSlot] : (physPressed[rtSlot] ? 1.0f : 0.0f);
+    if (ltVal < 0.0f) ltVal = 0.0f;
+    if (ltVal > 1.0f) ltVal = 1.0f;
+    if (rtVal < 0.0f) rtVal = 0.0f;
+    if (rtVal > 1.0f) rtVal = 1.0f;
+
+    outState->buttons      = buttons;
+    outState->leftTrigger  = static_cast<uint8_t>(std::lround(ltVal * 255.0f));
+    outState->rightTrigger = static_cast<uint8_t>(std::lround(rtVal * 255.0f));
+    outState->thumbLX      = ClampAxisToS16(gp.leftThumbstick.xAxis.value);
+    outState->thumbLY      = ClampAxisToS16(gp.leftThumbstick.yAxis.value);
+    outState->thumbRX      = ClampAxisToS16(gp.rightThumbstick.xAxis.value);
+    outState->thumbRY      = ClampAxisToS16(gp.rightThumbstick.yAxis.value);
+    return true;
+}
+
+static bool ReadGCKeyboardMouseState(MarathonTouchGamepadState *outState) {
+    if (!outState) return false;
+    GCKeyboard *kb = [GCKeyboard coalescedKeyboard];
+    GCMouse *mouse = [GCMouse current];
+    if (!kb && !mouse) return false;
+
+    uint32_t buttons = 0;
+    uint8_t lt = 0;
+    uint8_t rt = 0;
+    float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+
+    if (kb && kb.keyboardInput) {
+        GCKeyboardInput *ki = kb.keyboardInput;
+        auto isDown = ^(GCKeyCode code) -> BOOL {
+            GCControllerButtonInput *b = [ki buttonForKeyCode:code];
+            return b ? b.pressed : NO;
+        };
+        if (isDown(GCKeyCodeKeyW)) ly += 1.0f;
+        if (isDown(GCKeyCodeKeyS)) ly -= 1.0f;
+        if (isDown(GCKeyCodeKeyA)) lx -= 1.0f;
+        if (isDown(GCKeyCodeKeyD)) lx += 1.0f;
+        if (lx != 0.0f && ly != 0.0f) {
+            const float inv = 0.70710678f;
+            lx *= inv;
+            ly *= inv;
+        }
+        if (isDown(GCKeyCodeUpArrow))    ry += 0.85f;
+        if (isDown(GCKeyCodeDownArrow))  ry -= 0.85f;
+        if (isDown(GCKeyCodeLeftArrow))  rx -= 0.85f;
+        if (isDown(GCKeyCodeRightArrow)) rx += 0.85f;
+
+        if (isDown(GCKeyCodeSpacebar) || isDown(GCKeyCodeReturnOrEnter)) buttons |= kBtnA;
+        if (isDown(GCKeyCodeLeftControl) || isDown(GCKeyCodeKeyC) || isDown(GCKeyCodeDeleteOrBackspace)) buttons |= kBtnB;
+        if (isDown(GCKeyCodeKeyE) || isDown(GCKeyCodeLeftShift)) buttons |= kBtnX;
+        if (isDown(GCKeyCodeKeyF) || isDown(GCKeyCodeKeyR)) buttons |= kBtnY;
+        if (isDown(GCKeyCodeKeyQ)) buttons |= kBtnLB;
+        if (isDown(GCKeyCodeTab))  buttons |= kBtnRB;
+        if (isDown(GCKeyCodeKeyZ) || isDown(GCKeyCodeOne)) lt = 255;
+        if (isDown(GCKeyCodeKeyX) || isDown(GCKeyCodeTwo)) rt = 255;
+        if (isDown(GCKeyCodeEscape) || isDown(GCKeyCodeKeyP)) buttons |= kBtnStart;
+        if (isDown(GCKeyCodeKeyM)) buttons |= kBtnBack;
+    }
+
+    if (mouse && mouse.mouseInput) {
+        GCMouseInput *mi = mouse.mouseInput;
+        if (mi.leftButton.pressed) buttons |= kBtnX;
+        if (mi.rightButton && mi.rightButton.pressed) buttons |= kBtnB;
+        if (mi.middleButton && mi.middleButton.pressed) buttons |= kBtnRThumb;
+
+        float dx = g_mouseAccumX.exchange(0.0f, std::memory_order_acq_rel);
+        float dy = g_mouseAccumY.exchange(0.0f, std::memory_order_acq_rel);
+        float sens = g_mouseSensitivity.load(std::memory_order_relaxed);
+        if (sens < 0.05f) sens = 0.05f;
+        rx += dx * sens * 0.06f;
+        ry += dy * sens * 0.06f;
+    }
+
+    outState->buttons      = buttons;
+    outState->leftTrigger  = lt;
+    outState->rightTrigger = rt;
+    outState->thumbLX      = ClampAxisToS16(lx);
+    outState->thumbLY      = ClampAxisToS16(ly);
+    outState->thumbRX      = ClampAxisToS16(rx);
+    outState->thumbRY      = ClampAxisToS16(ry);
+    return true;
+}
+
+// ============================================================================
+// Interactive Generic Controller Button Remapper Modal (12 Xbox Actions)
+// ============================================================================
+@interface Sonic06GenericMapperOverlayView : UIView {
+    UIView *_cardView;
+    UILabel *_titleLabel;
+    UILabel *_subtitleLabel;
+    UILabel *_noCtrlLabel;
+    UIScrollView *_gridScroll;
+    UIButton *_rowButtons[kGenericMapSlotCount];
+    UILabel *_bindingLabels[kGenericMapSlotCount];
+    UIButton *_resetButton;
+    UIButton *_doneButton;
+    NSTimer *_pollTimer;
+    UIImpactFeedbackGenerator *_haptic;
+    int _listeningAction;
+    bool _prevPhysPressed[kGenericMapSlotCount];
+}
+- (void)closeModal;
+@end
+
+@implementation Sonic06GenericMapperOverlayView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    _listeningAction = -1;
+    for (int i = 0; i < kGenericMapSlotCount; ++i) _prevPhysPressed[i] = false;
+    _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [_haptic prepare];
+
+    self.backgroundColor = [UIColor colorWithRed:0.02f green:0.04f blue:0.09f alpha:0.84f];
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    _cardView = [[UIView alloc] initWithFrame:CGRectZero];
+    _cardView.backgroundColor = [UIColor colorWithRed:0.07f green:0.10f blue:0.17f alpha:0.97f];
+    _cardView.layer.cornerRadius = 18.0f;
+    _cardView.layer.borderWidth = 1.25f;
+    _cardView.layer.borderColor = [UIColor colorWithRed:0.25f green:0.45f blue:0.85f alpha:0.55f].CGColor;
+    _cardView.clipsToBounds = YES;
+    [self addSubview:_cardView];
+
+    _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _titleLabel.text = MarathonIOSMapperLocalizedString(@"title");
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.font = [UIFont systemFontOfSize:17.0f weight:UIFontWeightBold];
+    [_cardView addSubview:_titleLabel];
+
+    _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _subtitleLabel.text = MarathonIOSMapperLocalizedString(@"subtitle");
+    _subtitleLabel.textColor = [UIColor colorWithWhite:0.75f alpha:1.0f];
+    _subtitleLabel.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightMedium];
+    _subtitleLabel.numberOfLines = 2;
+    [_cardView addSubview:_subtitleLabel];
+
+    _noCtrlLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _noCtrlLabel.text = MarathonIOSMapperLocalizedString(@"no_ctrl");
+    _noCtrlLabel.textColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.14f alpha:1.0f];
+    _noCtrlLabel.font = [UIFont systemFontOfSize:11.5f weight:UIFontWeightSemibold];
+    _noCtrlLabel.hidden = YES;
+    [_cardView addSubview:_noCtrlLabel];
+
+    _gridScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _gridScroll.showsVerticalScrollIndicator = YES;
+    [_cardView addSubview:_gridScroll];
+
+    for (int i = 0; i < kGenericMapSlotCount; ++i) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = i;
+        btn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.06f];
+        btn.layer.cornerRadius = 10.0f;
+        btn.layer.borderWidth = 1.0f;
+        btn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.12f].CGColor;
+        [btn addTarget:self action:@selector(onTapActionRow:) forControlEvents:UIControlEventTouchUpInside];
+
+        UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(8.0f, 6.0f, 54.0f, 24.0f)];
+        badge.text = MarathonIOSPhysicalSlotName(i);
+        badge.textColor = [UIColor whiteColor];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightHeavy];
+        badge.backgroundColor = MarathonIOSActionBadgeColor(i);
+        badge.layer.cornerRadius = 7.0f;
+        badge.clipsToBounds = YES;
+        badge.userInteractionEnabled = NO;
+        [btn addSubview:badge];
+
+        UILabel *valLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        valLbl.textAlignment = NSTextAlignmentRight;
+        valLbl.font = [UIFont monospacedSystemFontOfSize:12.5f weight:UIFontWeightSemibold];
+        valLbl.textColor = [UIColor colorWithWhite:0.92f alpha:1.0f];
+        valLbl.userInteractionEnabled = NO;
+        [btn addSubview:valLbl];
+
+        _rowButtons[i] = btn;
+        _bindingLabels[i] = valLbl;
+        [_gridScroll addSubview:btn];
+    }
+
+    _resetButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_resetButton setTitle:MarathonIOSMapperLocalizedString(@"reset") forState:UIControlStateNormal];
+    [_resetButton setTitleColor:[UIColor colorWithRed:0.98f green:0.75f blue:0.14f alpha:1.0f] forState:UIControlStateNormal];
+    _resetButton.titleLabel.font = [UIFont systemFontOfSize:13.0f weight:UIFontWeightBold];
+    _resetButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.08f];
+    _resetButton.layer.cornerRadius = 10.0f;
+    [_resetButton addTarget:self action:@selector(onTapReset) forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_resetButton];
+
+    _doneButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_doneButton setTitle:MarathonIOSMapperLocalizedString(@"done") forState:UIControlStateNormal];
+    [_doneButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _doneButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
+    _doneButton.backgroundColor = [UIColor colorWithRed:0.15f green:0.45f blue:0.95f alpha:1.0f];
+    _doneButton.layer.cornerRadius = 10.0f;
+    [_doneButton addTarget:self action:@selector(closeModal) forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_doneButton];
+
+    [self refreshRowLabels];
+    [self snapshotCurrentButtons];
+
+    __weak typeof(self) weakSelf = self;
+    _pollTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf pollControllerForBinding];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_pollTimer forMode:NSRunLoopCommonModes];
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIEdgeInsets safe = self.safeAreaInsets;
+    CGFloat availW = self.bounds.size.width - safe.left - safe.right - 24.0f;
+    CGFloat availH = self.bounds.size.height - safe.top - safe.bottom - 20.0f;
+    CGFloat cardW = fmin(560.0f, fmax(300.0f, availW));
+    CGFloat cardH = fmin(372.0f, fmax(260.0f, availH));
+    _cardView.frame = CGRectMake(
+        safe.left + (self.bounds.size.width - safe.left - safe.right - cardW) * 0.5f,
+        safe.top + (self.bounds.size.height - safe.top - safe.bottom - cardH) * 0.5f,
+        cardW, cardH
+    );
+
+    const CGFloat pad = 14.0f;
+    _titleLabel.frame = CGRectMake(pad, 12.0f, cardW - pad * 2.0f, 22.0f);
+    _subtitleLabel.frame = CGRectMake(pad, 35.0f, cardW - pad * 2.0f, 28.0f);
+
+    BOOL hasPad = (GetExtendedGamepads().count > 0);
+    _noCtrlLabel.hidden = hasPad;
+    CGFloat gridTop = 66.0f;
+    if (!hasPad) {
+        _noCtrlLabel.frame = CGRectMake(pad, 64.0f, cardW - pad * 2.0f, 18.0f);
+        gridTop = 84.0f;
+    }
+
+    const CGFloat footerH = 44.0f;
+    CGFloat gridH = fmax(80.0f, cardH - gridTop - footerH - 8.0f);
+    _gridScroll.frame = CGRectMake(pad, gridTop, cardW - pad * 2.0f, gridH);
+
+    const CGFloat colGap = 10.0f;
+    const CGFloat rowGap = 7.0f;
+    const CGFloat rowH = 36.0f;
+    const CGFloat colW = (_gridScroll.bounds.size.width - colGap) * 0.5f;
+    for (int i = 0; i < kGenericMapSlotCount; ++i) {
+        int col = i % 2;
+        int row = i / 2;
+        CGFloat x = col * (colW + colGap);
+        CGFloat y = row * (rowH + rowGap);
+        _rowButtons[i].frame = CGRectMake(x, y, colW, rowH);
+        _bindingLabels[i].frame = CGRectMake(68.0f, 0.0f, colW - 78.0f, rowH);
+    }
+    _gridScroll.contentSize = CGSizeMake(_gridScroll.bounds.size.width, 6 * (rowH + rowGap));
+
+    CGFloat btnY = cardH - footerH + 4.0f;
+    CGFloat resetW = 148.0f;
+    CGFloat doneW = 110.0f;
+    _resetButton.frame = CGRectMake(pad, btnY, resetW, 34.0f);
+    _doneButton.frame = CGRectMake(cardW - pad - doneW, btnY, doneW, 34.0f);
+}
+
+- (void)refreshRowLabels {
+    NSString *listenStr = MarathonIOSMapperLocalizedString(@"listening");
+    NSString *defTag = MarathonIOSMapperLocalizedString(@"default_tag");
+    for (int i = 0; i < kGenericMapSlotCount; ++i) {
+        int bound = g_genericActionToPhys[i].load(std::memory_order_acquire);
+        if (_listeningAction == i) {
+            _bindingLabels[i].text = listenStr;
+            _bindingLabels[i].textColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.14f alpha:1.0f];
+            _rowButtons[i].layer.borderColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.14f alpha:0.95f].CGColor;
+            _rowButtons[i].backgroundColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.14f alpha:0.14f];
+        } else {
+            NSString *physName = MarathonIOSPhysicalSlotName(bound);
+            _bindingLabels[i].text = (bound == i)
+                ? [NSString stringWithFormat:@"%@ (%@)", physName, defTag]
+                : [NSString stringWithFormat:@"→ %@", physName];
+            _bindingLabels[i].textColor = (bound == i)
+                ? [UIColor colorWithWhite:0.78f alpha:1.0f]
+                : [UIColor colorWithRed:0.40f green:0.85f blue:1.0f alpha:1.0f];
+            _rowButtons[i].layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.12f].CGColor;
+            _rowButtons[i].backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.06f];
+        }
+    }
+}
+
+- (void)snapshotCurrentButtons {
+    GCController *ctrl = SelectGCControllerForPlayer(0) ?: GetExtendedGamepads().firstObject;
+    if (!ctrl || !ctrl.extendedGamepad) {
+        for (int i = 0; i < kGenericMapSlotCount; ++i) _prevPhysPressed[i] = false;
+        return;
+    }
+    float dummy[kGenericMapSlotCount] = {};
+    SampleGCPhysicalSlots(ctrl.extendedGamepad, _prevPhysPressed, dummy);
+}
+
+- (void)onTapActionRow:(UIButton *)sender {
+    int idx = static_cast<int>(sender.tag);
+    if (idx < 0 || idx >= kGenericMapSlotCount) return;
+    _listeningAction = (_listeningAction == idx) ? -1 : idx;
+    [self snapshotCurrentButtons];
+    [_haptic impactOccurred];
+    [self refreshRowLabels];
+}
+
+- (void)onTapReset {
+    MarathonIOS_ResetGenericButtonMap();
+    _listeningAction = -1;
+    [_haptic impactOccurred];
+    [self refreshRowLabels];
+}
+
+- (void)pollControllerForBinding {
+    GCController *ctrl = SelectGCControllerForPlayer(0) ?: GetExtendedGamepads().firstObject;
+    BOOL hasPad = (ctrl != nil && ctrl.extendedGamepad != nil);
+    if (_noCtrlLabel.hidden != hasPad) {
+        [self setNeedsLayout];
+    }
+    if (!hasPad || _listeningAction < 0) return;
+
+    bool curr[kGenericMapSlotCount] = {};
+    float analog[kGenericMapSlotCount] = {};
+    SampleGCPhysicalSlots(ctrl.extendedGamepad, curr, analog);
+
+    for (int p = 0; p < kGenericMapSlotCount; ++p) {
+        if (curr[p] && !_prevPhysPressed[p]) {
+            g_genericActionToPhys[_listeningAction].store(p, std::memory_order_release);
+            MarathonIOS_SaveGenericButtonMap();
+            _listeningAction = -1;
+            [_haptic impactOccurred];
+            [self refreshRowLabels];
+            break;
+        }
+    }
+    for (int p = 0; p < kGenericMapSlotCount; ++p) _prevPhysPressed[p] = curr[p];
+}
+
+- (void)closeModal {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+    g_genericMapperOpen.store(false, std::memory_order_release);
+    if (g_genericMapperView == self) {
+        g_genericMapperView = nil;
+    }
+    [self removeFromSuperview];
+    if (g_overlayView) {
+        [g_overlayView applyInputDeviceVisibility];
+    }
+}
+
+- (void)dealloc {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+}
+
+@end
 
 // Defer ALL 4 screen edges on SDL's root UIViewController so iOS NEVER delays touches near edges by 150-300ms!
 static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
@@ -4741,8 +5531,8 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         }
         UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
         ConfigureInstantTouchDelivery(keyWin, hostView);
-        const BOOL hasPhysical = ([GCController controllers].count > 0);
-        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
+        MarathonIOS_LoadSavedGenericButtonMap();
+        MarathonIOS_RefreshConnectedInputHardware();
         if (g_overlayView) {
             if (g_overlayView.superview != hostView) {
                 [g_overlayView removeFromSuperview];
@@ -4750,12 +5540,14 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
                 [hostView addSubview:g_overlayView];
                 [g_overlayView setNeedsLayout];
             }
+            [g_overlayView applyInputDeviceVisibility];
             [hostView bringSubviewToFront:g_overlayView];
+            if (g_genericMapperView) [hostView bringSubviewToFront:g_genericMapperView];
             return;
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        g_overlayView.hidden = hasPhysical;
+        g_overlayView.hidden = MarathonIOS_ShouldHideTouchOverlay(NO);
         [hostView addSubview:g_overlayView];
         [hostView bringSubviewToFront:g_overlayView];
         [g_overlayView setNeedsLayout];
@@ -4770,9 +5562,9 @@ void MarathonIOS_AttachVirtualController(void*) {
 }
 
 void MarathonIOS_SetVirtualControllerVisible(bool visible) {
+    g_lastVirtualVisibleRequested.store(visible, std::memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
-        const BOOL hasPhysical = ([GCController controllers].count > 0);
-        g_hasPhysicalController.store(hasPhysical ? true : false, std::memory_order_release);
+        MarathonIOS_RefreshConnectedInputHardware();
         if (g_overlayView) {
             if (!visible) {
                 if (g_overlayView.tvGamepadMode) {
@@ -4781,9 +5573,10 @@ void MarathonIOS_SetVirtualControllerVisible(bool visible) {
                 [g_overlayView toggleQuickBarOpen:NO animated:NO];
                 [g_overlayView resetAllInputs];
             }
-            g_overlayView.hidden = (!visible || hasPhysical) && !g_overlayView.tvGamepadMode;
+            const BOOL shouldHide = MarathonIOS_ShouldHideTouchOverlay(g_overlayView.tvGamepadMode);
+            g_overlayView.hidden = shouldHide;
             [g_overlayView updateFPSOverlayAnchor];
-            if (visible && (!hasPhysical || g_overlayView.tvGamepadMode)) {
+            if (!shouldHide) {
                 [g_overlayView wakeControlsAnimated:YES];
             }
         }
@@ -4797,6 +5590,185 @@ void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY) {
 
 bool MarathonIOS_HasPhysicalController(void) {
     return g_hasPhysicalController.load(std::memory_order_acquire);
+}
+
+int MarathonIOS_GetPhysicalControllerCount(void) {
+    return g_physicalControllerCount.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_HasKeyboardOrMouse(void) {
+    return g_hasKeyboardOrMouse.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetInputDevice(int device) {
+    if (device < MARATHON_INPUT_TOUCH || device > MARATHON_INPUT_GENERIC) {
+        device = MARATHON_INPUT_TOUCH;
+    }
+    int prev = g_selectedInputDevice.exchange(device, std::memory_order_acq_rel);
+    if (prev == device) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlayView) {
+            [g_overlayView applyInputDeviceVisibility];
+        } else {
+            MarathonIOS_RefreshConnectedInputHardware();
+        }
+    });
+}
+
+int MarathonIOS_GetInputDevice(void) {
+    return g_selectedInputDevice.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetMouseSensitivity(float sensitivity) {
+    if (sensitivity < 0.05f) sensitivity = 0.05f;
+    if (sensitivity > 2.0f) sensitivity = 2.0f;
+    g_mouseSensitivity.store(sensitivity, std::memory_order_release);
+}
+
+bool MarathonIOS_HasPhysicalPlayer(uint32_t playerIndex) {
+    if (playerIndex == 0) {
+        const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+        if (dev == MARATHON_INPUT_TOUCH) return false;
+        if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+            return g_hasKeyboardOrMouse.load(std::memory_order_acquire);
+        }
+        return SelectGCControllerForPlayer(0) != nil;
+    }
+    if (playerIndex == 1) {
+        return SelectGCControllerForPlayer(1) != nil;
+    }
+    return false;
+}
+
+bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamepadState* outState) {
+    if (!outState) return false;
+    *outState = {};
+    if (g_genericMapperOpen.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+    if (playerIndex == 0) {
+        if (dev == MARATHON_INPUT_TOUCH) return false;
+        if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+            return ReadGCKeyboardMouseState(outState);
+        }
+        GCController *ctrl = SelectGCControllerForPlayer(0);
+        if (!ctrl) return false;
+        const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
+        return ReadGCControllerState(ctrl, useGenericMap, outState);
+    }
+    if (playerIndex == 1) {
+        GCController *ctrl = SelectGCControllerForPlayer(1);
+        if (!ctrl) return false;
+        // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
+        return ReadGCControllerState(ctrl, false, outState);
+    }
+    return false;
+}
+
+int MarathonIOS_GetPlayerControllerStyle(uint32_t playerIndex) {
+    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+    if (playerIndex == 0) {
+        switch (dev) {
+            case MARATHON_INPUT_KEYBOARD_MOUSE: return MARATHON_CTRL_STYLE_KBM;
+            case MARATHON_INPUT_PS:             return MARATHON_CTRL_STYLE_PS;
+            case MARATHON_INPUT_SWITCH:         return MARATHON_CTRL_STYLE_SWITCH;
+            case MARATHON_INPUT_GENERIC:        return MARATHON_CTRL_STYLE_GENERIC;
+            case MARATHON_INPUT_TOUCH:
+            case MARATHON_INPUT_XBOX:
+            default:                            return MARATHON_CTRL_STYLE_XBOX;
+        }
+    }
+    if (playerIndex == 1) {
+        GCController *ctrl = SelectGCControllerForPlayer(1);
+        if (ctrl) {
+            return DetectGCControllerStyle(ctrl);
+        }
+        return MARATHON_CTRL_STYLE_XBOX;
+    }
+    return MARATHON_CTRL_STYLE_XBOX;
+}
+
+void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqMotor, uint16_t highFreqMotor) {
+    if (playerIndex > 1) return;
+    float intensity = std::fmin(1.0f, (static_cast<float>(lowFreqMotor) + static_cast<float>(highFreqMotor)) / 65535.0f);
+    if (intensity < 0.12f) return;
+
+    uint64_t nowMs = TouchMonotonicNowMs();
+    uint64_t last = g_lastPhysRumbleMs[playerIndex].load(std::memory_order_relaxed);
+    if (nowMs - last < 65) return;
+    if (!g_lastPhysRumbleMs[playerIndex].compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
+
+    const float sharpness = (highFreqMotor > lowFreqMotor) ? 0.75f : 0.32f;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        GCController *ctrl = SelectGCControllerForPlayer(playerIndex);
+        if (!ctrl || !ctrl.haptics) return;
+        static const void *kHapticEngineAssocKey = &kHapticEngineAssocKey;
+        CHHapticEngine *engine = objc_getAssociatedObject(ctrl, kHapticEngineAssocKey);
+        if (!engine) {
+            engine = [ctrl.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+            if (!engine) return;
+            [engine startAndReturnError:nil];
+            objc_setAssociatedObject(ctrl, kHapticEngineAssocKey, engine, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        CHHapticEventParameter *intParam = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:intensity];
+        CHHapticEventParameter *shpParam = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
+        CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                          parameters:@[intParam, shpParam]
+                                                        relativeTime:0.0
+                                                            duration:0.08];
+        NSError *err = nil;
+        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+        if (pat && !err) {
+            id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
+            if (player && !err) {
+                [player startAtTime:CHHapticTimeImmediate error:nil];
+            }
+        }
+    });
+}
+
+void MarathonIOS_OpenGenericButtonMapper(void) {
+    MarathonIOS_LoadSavedGenericButtonMap();
+    g_genericMapperOpen.store(true, std::memory_order_release);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_genericMapperView) {
+            [g_genericMapperView.superview bringSubviewToFront:g_genericMapperView];
+            return;
+        }
+        UIWindow *keyWin = FindActiveAppWindow();
+        if (!keyWin) {
+            g_genericMapperOpen.store(false, std::memory_order_release);
+            return;
+        }
+        UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
+        Sonic06GenericMapperOverlayView *modal = [[Sonic06GenericMapperOverlayView alloc] initWithFrame:hostView.bounds];
+        g_genericMapperView = modal;
+        [hostView addSubview:modal];
+        [hostView bringSubviewToFront:modal];
+        [modal setNeedsLayout];
+        [modal layoutIfNeeded];
+    });
+}
+
+bool MarathonIOS_IsGenericButtonMapperOpen(void) {
+    return g_genericMapperOpen.load(std::memory_order_acquire);
+}
+
+bool MarathonIOS_HasCustomGenericButtonMap(void) {
+    MarathonIOS_LoadSavedGenericButtonMap();
+    return g_genericCustomMapActive.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_ResetGenericButtonMap(void) {
+    for (int i = 0; i < kGenericMapSlotCount; ++i) {
+        g_genericActionToPhys[i].store(i, std::memory_order_release);
+    }
+    g_genericCustomMapActive.store(false, std::memory_order_release);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:kPrefGenericButtonMap];
+    [ud removeObjectForKey:kPrefGenericButtonNames];
+    [ud synchronize];
 }
 
 void MarathonIOS_SetCharacterTheme(int theme) {

@@ -49,6 +49,23 @@ typedef enum MarathonSpatialAudioMode {
     MARATHON_AUDIO_3D_HEADPHONES     = 4  // Pure binaural 5.1 HRTF + studio early reflections for headphones
 } MarathonSpatialAudioMode;
 
+typedef enum MarathonIOSInputDevice {
+    MARATHON_INPUT_TOUCH          = 0, // Touch is P1 (Xbox icons); any connected physical controller automatically becomes P2
+    MARATHON_INPUT_KEYBOARD_MOUSE = 1, // Hardware Keyboard & Mouse is P1 (KB+M icons)
+    MARATHON_INPUT_XBOX           = 2, // Xbox Controller is P1 (Xbox icons)
+    MARATHON_INPUT_PS             = 3, // PS Controller is P1 (PS icons)
+    MARATHON_INPUT_SWITCH         = 4, // Nintendo Switch Controller is P1 (Switch icons & face layout)
+    MARATHON_INPUT_GENERIC        = 5  // Generic Controller is P1 (custom button mapping or Xbox fallback)
+} MarathonIOSInputDevice;
+
+typedef enum MarathonIOSControllerStyle {
+    MARATHON_CTRL_STYLE_XBOX    = 0,
+    MARATHON_CTRL_STYLE_PS      = 1,
+    MARATHON_CTRL_STYLE_SWITCH  = 2,
+    MARATHON_CTRL_STYLE_KBM     = 3,
+    MARATHON_CTRL_STYLE_GENERIC = 4
+} MarathonIOSControllerStyle;
+
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
@@ -57,6 +74,19 @@ void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMot
 void MarathonIOS_ResetVirtualControllerInputs(void);
 void MarathonIOS_GetFPSOverlayAnchorPoints(float* outWinX, float* outWinY);
 bool MarathonIOS_HasPhysicalController(void);
+int MarathonIOS_GetPhysicalControllerCount(void);
+bool MarathonIOS_HasKeyboardOrMouse(void);
+void MarathonIOS_SetInputDevice(int device);
+int MarathonIOS_GetInputDevice(void);
+void MarathonIOS_SetMouseSensitivity(float sensitivity);
+bool MarathonIOS_HasPhysicalPlayer(uint32_t playerIndex);
+bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamepadState* outState);
+int MarathonIOS_GetPlayerControllerStyle(uint32_t playerIndex);
+void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqMotor, uint16_t highFreqMotor);
+void MarathonIOS_OpenGenericButtonMapper(void);
+bool MarathonIOS_IsGenericButtonMapperOpen(void);
+bool MarathonIOS_HasCustomGenericButtonMap(void);
+void MarathonIOS_ResetGenericButtonMap(void);
 
 // On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
