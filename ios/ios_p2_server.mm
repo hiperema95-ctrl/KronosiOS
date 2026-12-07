@@ -138,7 +138,7 @@ fragment float4 p2_stream_fs(P2StreamOut in [[stage_in]],
 //   completely independently from their own phone!
 // - Toggle "Video ON/OFF" anytime to switch instantaneously between Live Screen (classic) & Big Pad!
 static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE html>
-<html lang="it">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta id="vpMeta" name="viewport" content="width=device-width,initial-scale=1.0,minimum-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
@@ -146,7 +146,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#050814">
-<title>KronosiOS — Controller 2P</title>
+<title>KronosiOS — 2P Controller</title>
 <style>
   /* Exact P1 Sonic '06 Action-Gauge Theme Palettes (Sonic / Shadow / Silver) */
   :root {
@@ -639,7 +639,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   </div>
 
   <!-- Top-center Clockwork Gear button with exact P1 12-tooth cogwheel & Sonic/Shadow/Silver emblems -->
-  <button id="gearBtn" type="button" aria-label="Impostazioni 2P">
+  <button id="gearBtn" type="button" aria-label="2P Settings">
     <svg viewBox="0 0 64 64" aria-hidden="true">
       <defs>
         <linearGradient id="p2GearGrad" x1="0" y1="0" x2="1" y2="1">
@@ -675,10 +675,10 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   </button>
 
   <div id="hud">
-    <div id="statusPill" class="pill"><span class="dot"></span><span id="statusTxt">Connessione...</span></div>
-    <button id="videoBtn" class="pill active" type="button">Video Live: ON</button>
-    <button id="qualBtn" class="pill" type="button">Qualità: Bilanciata</button>
-    <button id="opBtn" class="pill" type="button">Opacità 78%</button>
+    <div id="statusPill" class="pill"><span class="dot"></span><span id="statusTxt">Connecting...</span></div>
+    <button id="videoBtn" class="pill active" type="button">Live Video: ON</button>
+    <button id="qualBtn" class="pill" type="button">Quality: Balanced</button>
+    <button id="opBtn" class="pill" type="button">Opacity 78%</button>
     <button id="fsBtn" class="pill" type="button">⛶</button>
   </div>
 
@@ -734,8 +734,8 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   </div>
 
   <div id="rotateHint">
-    <h2>Ruota lo smartphone in orizzontale</h2>
-    <p>KronosiOS Controller 2P funziona in modalità landscape con comandi multi-touch e video live dal dispositivo host.</p>
+    <h2 id="rotateTitle">Rotate your smartphone to landscape</h2>
+    <p id="rotateDesc">KronosiOS 2P Controller works in landscape mode with multi-touch controls and live video from the host device.</p>
   </div>
 
 <script>
@@ -806,23 +806,316 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
   }
   setInterval(recoverSafariZoom, 800);
 
+  // Automatic 15-language locale detection from browser/OS language settings
+  const I18N = {
+    en: {
+      title: 'KronosiOS — 2P Controller',
+      gearAria: '2P Settings',
+      rotateTitle: 'Rotate your smartphone to landscape',
+      rotateDesc: 'KronosiOS 2P Controller works in landscape mode with multi-touch controls and live video from the host device.',
+      connecting: 'Connecting...',
+      reconnecting: 'Reconnecting...',
+      videoOn: 'Live Video: ON',
+      videoWait: 'Video: Waiting...',
+      ctrlOnly: 'Controller Only',
+      qualPrefix: 'Quality: ',
+      qual: ['Smooth', 'Balanced', 'High'],
+      opPrefix: 'Opacity ',
+      tvCtrlOnly: 'TV • Controller Only',
+      dedicated2p: '2P • Dedicated Screen',
+      connected2p: '2P Connected'
+    },
+    it: {
+      title: 'KronosiOS — Controller 2P',
+      gearAria: 'Impostazioni 2P',
+      rotateTitle: 'Ruota lo smartphone in orizzontale',
+      rotateDesc: 'KronosiOS Controller 2P funziona in modalità landscape con comandi multi-touch e video live dal dispositivo host.',
+      connecting: 'Connessione...',
+      reconnecting: 'Riconnessione...',
+      videoOn: 'Video Live: ON',
+      videoWait: 'Video: Attesa...',
+      ctrlOnly: 'Solo Controller',
+      qualPrefix: 'Qualità: ',
+      qual: ['Fluida', 'Bilanciata', 'Alta'],
+      opPrefix: 'Opacità ',
+      tvCtrlOnly: 'TV • Solo Controller',
+      dedicated2p: '2P • Schermo Dedicato',
+      connected2p: '2P Connesso'
+    },
+    ja: {
+      title: 'KronosiOS — 2Pコントローラー',
+      gearAria: '2P設定',
+      rotateTitle: 'スマートフォンを横向きにしてください',
+      rotateDesc: 'KronosiOS 2Pコントローラーは横向き画面でマルチタッチ操作とホストからのライブ映像に対応します。',
+      connecting: '接続中...',
+      reconnecting: '再接続中...',
+      videoOn: 'ライブ映像: ON',
+      videoWait: '映像: 待機中...',
+      ctrlOnly: 'コントローラー専用',
+      qualPrefix: '画質: ',
+      qual: ['スムーズ', 'バランス', '高画質'],
+      opPrefix: '透過度 ',
+      tvCtrlOnly: 'TV • コントローラー専用',
+      dedicated2p: '2P • 専用画面',
+      connected2p: '2P 接続済み'
+    },
+    de: {
+      title: 'KronosiOS — 2P-Controller',
+      gearAria: '2P-Einstellungen',
+      rotateTitle: 'Smartphone ins Querformat drehen',
+      rotateDesc: 'KronosiOS 2P-Controller funktioniert im Querformat mit Multi-Touch-Steuerung und Live-Video vom Host-Gerät.',
+      connecting: 'Verbinden...',
+      reconnecting: 'Neu verbinden...',
+      videoOn: 'Live-Video: EIN',
+      videoWait: 'Video: Warten...',
+      ctrlOnly: 'Nur Controller',
+      qualPrefix: 'Qualität: ',
+      qual: ['Flüssig', 'Ausgewogen', 'Hoch'],
+      opPrefix: 'Deckkraft ',
+      tvCtrlOnly: 'TV • Nur Controller',
+      dedicated2p: '2P • Eigener Bildschirm',
+      connected2p: '2P Verbunden'
+    },
+    fr: {
+      title: 'KronosiOS — Manette 2J',
+      gearAria: 'Paramètres 2J',
+      rotateTitle: 'Tournez votre smartphone en mode paysage',
+      rotateDesc: 'La manette KronosiOS 2J fonctionne en mode paysage avec commandes multi-touch et vidéo live depuis l’appareil hôte.',
+      connecting: 'Connexion...',
+      reconnecting: 'Reconnexion...',
+      videoOn: 'Vidéo Live : ON',
+      videoWait: 'Vidéo : Attente...',
+      ctrlOnly: 'Manette seule',
+      qualPrefix: 'Qualité : ',
+      qual: ['Fluide', 'Équilibrée', 'Élevée'],
+      opPrefix: 'Opacité ',
+      tvCtrlOnly: 'TV • Manette seule',
+      dedicated2p: '2J • Écran dédié',
+      connected2p: '2J Connecté'
+    },
+    es: {
+      title: 'KronosiOS — Mando 2J',
+      gearAria: 'Ajustes 2J',
+      rotateTitle: 'Gira tu smartphone en horizontal',
+      rotateDesc: 'KronosiOS Mando 2J funciona en modo horizontal con controles multitáctiles y vídeo en vivo desde el dispositivo host.',
+      connecting: 'Conectando...',
+      reconnecting: 'Reconectando...',
+      videoOn: 'Vídeo en vivo: ON',
+      videoWait: 'Vídeo: Esperando...',
+      ctrlOnly: 'Solo Mando',
+      qualPrefix: 'Calidad: ',
+      qual: ['Fluida', 'Equilibrada', 'Alta'],
+      opPrefix: 'Opacidad ',
+      tvCtrlOnly: 'TV • Solo Mando',
+      dedicated2p: '2J • Pantalla Dedicada',
+      connected2p: '2J Conectado'
+    },
+    pt: {
+      title: 'KronosiOS — Controle 2J',
+      gearAria: 'Configurações 2J',
+      rotateTitle: 'Gire o smartphone para a horizontal',
+      rotateDesc: 'O Controle 2J do KronosiOS funciona em modo paisagem com controles multitoque e vídeo ao vivo do dispositivo host.',
+      connecting: 'Conectando...',
+      reconnecting: 'Reconectando...',
+      videoOn: 'Vídeo ao vivo: ON',
+      videoWait: 'Vídeo: Aguardando...',
+      ctrlOnly: 'Só Controle',
+      qualPrefix: 'Qualidade: ',
+      qual: ['Fluida', 'Equilibrada', 'Alta'],
+      opPrefix: 'Opacidade ',
+      tvCtrlOnly: 'TV • Só Controle',
+      dedicated2p: '2J • Tela Dedicada',
+      connected2p: '2J Conectado'
+    },
+    'zh-Hans': {
+      title: 'KronosiOS — 2P手柄',
+      gearAria: '2P设置',
+      rotateTitle: '请将手机横屏使用',
+      rotateDesc: 'KronosiOS 2P手柄需在横屏模式下使用，支持多点触控与主机实时画面。',
+      connecting: '连接中...',
+      reconnecting: '重新连接中...',
+      videoOn: '实时画面: 开',
+      videoWait: '画面: 等待中...',
+      ctrlOnly: '仅手柄',
+      qualPrefix: '画质: ',
+      qual: ['流畅', '均衡', '高画质'],
+      opPrefix: '透明度 ',
+      tvCtrlOnly: '电视 • 仅手柄',
+      dedicated2p: '2P • 独立屏幕',
+      connected2p: '2P 已连接'
+    },
+    'zh-Hant': {
+      title: 'KronosiOS — 2P控制器',
+      gearAria: '2P設定',
+      rotateTitle: '請將手機轉為橫向',
+      rotateDesc: 'KronosiOS 2P控制器在橫向模式運作，支援多點觸控與主機即時畫面。',
+      connecting: '連線中...',
+      reconnecting: '重新連線中...',
+      videoOn: '即時畫面: 開',
+      videoWait: '畫面: 等待中...',
+      ctrlOnly: '僅控制器',
+      qualPrefix: '畫質: ',
+      qual: ['流暢', '均衡', '高畫質'],
+      opPrefix: '透明度 ',
+      tvCtrlOnly: '電視 • 僅控制器',
+      dedicated2p: '2P • 專屬畫面',
+      connected2p: '2P 已連線'
+    },
+    ko: {
+      title: 'KronosiOS — 2P 컨트롤러',
+      gearAria: '2P 설정',
+      rotateTitle: '스마트폰을 가로로 회전하세요',
+      rotateDesc: 'KronosiOS 2P 컨트롤러는 가로 모드에서 멀티터치 조작과 호스트 실시간 영상을 지원합니다.',
+      connecting: '연결 중...',
+      reconnecting: '재연결 중...',
+      videoOn: '실시간 영상: 켜짐',
+      videoWait: '영상: 대기 중...',
+      ctrlOnly: '컨트롤러 전용',
+      qualPrefix: '화질: ',
+      qual: ['부드러움', '균형', '높음'],
+      opPrefix: '투명도 ',
+      tvCtrlOnly: 'TV • 컨트롤러 전용',
+      dedicated2p: '2P • 전용 화면',
+      connected2p: '2P 연결됨'
+    },
+    ru: {
+      title: 'KronosiOS — Геймпад 2P',
+      gearAria: 'Настройки 2P',
+      rotateTitle: 'Поверните смартфон горизонтально',
+      rotateDesc: 'Геймпад KronosiOS 2P работает в альбомной ориентации с мультитачем и трансляцией экрана с хоста.',
+      connecting: 'Подключение...',
+      reconnecting: 'Переподключение...',
+      videoOn: 'Видео: ВКЛ',
+      videoWait: 'Видео: Ожидание...',
+      ctrlOnly: 'Только геймпад',
+      qualPrefix: 'Качество: ',
+      qual: ['Плавное', 'Баланс', 'Высокое'],
+      opPrefix: 'Прозр. ',
+      tvCtrlOnly: 'ТВ • Только геймпад',
+      dedicated2p: '2P • Отдельный экран',
+      connected2p: '2P Подключён'
+    },
+    nl: {
+      title: 'KronosiOS — 2P-controller',
+      gearAria: '2P-instellingen',
+      rotateTitle: 'Draai je smartphone naar liggend',
+      rotateDesc: 'KronosiOS 2P-controller werkt liggend met multi-touchbediening en live video vanaf het hostapparaat.',
+      connecting: 'Verbinden...',
+      reconnecting: 'Opnieuw verbinden...',
+      videoOn: 'Live Video: AAN',
+      videoWait: 'Video: Wachten...',
+      ctrlOnly: 'Alleen Controller',
+      qualPrefix: 'Kwaliteit: ',
+      qual: ['Vloeiend', 'Gebalanceerd', 'Hoog'],
+      opPrefix: 'Dekking ',
+      tvCtrlOnly: 'TV • Alleen Controller',
+      dedicated2p: '2P • Eigen Scherm',
+      connected2p: '2P Verbonden'
+    },
+    pl: {
+      title: 'KronosiOS — Kontroler 2P',
+      gearAria: 'Ustawienia 2P',
+      rotateTitle: 'Obróć smartfon poziomo',
+      rotateDesc: 'Kontroler KronosiOS 2P działa w trybie poziomym z obsługą wielodotyku i obrazem na żywo z hosta.',
+      connecting: 'Łączenie...',
+      reconnecting: 'Ponowne łączenie...',
+      videoOn: 'Wideo na żywo: WŁ',
+      videoWait: 'Wideo: Oczekiwanie...',
+      ctrlOnly: 'Tylko Kontroler',
+      qualPrefix: 'Jakość: ',
+      qual: ['Płynna', 'Zbalansowana', 'Wysoka'],
+      opPrefix: 'Krycie ',
+      tvCtrlOnly: 'TV • Tylko Kontroler',
+      dedicated2p: '2P • Osobny Ekran',
+      connected2p: '2P Połączono'
+    },
+    tr: {
+      title: 'KronosiOS — 2P Kontrolcü',
+      gearAria: '2P Ayarları',
+      rotateTitle: 'Telefonunuzu yatay konuma çevirin',
+      rotateDesc: 'KronosiOS 2P Kontrolcü yatay modda çoklu dokunmatik kontroller ve ana cihazdan canlı görüntü ile çalışır.',
+      connecting: 'Bağlanıyor...',
+      reconnecting: 'Yeniden bağlanıyor...',
+      videoOn: 'Canlı Video: AÇIK',
+      videoWait: 'Video: Bekleniyor...',
+      ctrlOnly: 'Sadece Kontrolcü',
+      qualPrefix: 'Kalite: ',
+      qual: ['Akıcı', 'Dengeli', 'Yüksek'],
+      opPrefix: 'Opaklık ',
+      tvCtrlOnly: 'TV • Sadece Kontrolcü',
+      dedicated2p: '2P • Ayrı Ekran',
+      connected2p: '2P Bağlı'
+    },
+    ar: {
+      title: 'KronosiOS — وحدة تحكم 2P',
+      gearAria: 'إعدادات 2P',
+      rotateTitle: 'أدر هاتفك إلى الوضع الأفقي',
+      rotateDesc: 'تعمل وحدة تحكم KronosiOS 2P في الوضع الأفقي مع اللمس المتعدد والفيديو المباشر من الجهاز المضيف.',
+      connecting: 'جارٍ الاتصال...',
+      reconnecting: 'جارٍ إعادة الاتصال...',
+      videoOn: 'فيديو مباشر: مفعل',
+      videoWait: 'فيديو: انتظار...',
+      ctrlOnly: 'تحكم فقط',
+      qualPrefix: 'الجودة: ',
+      qual: ['سلسة', 'متوازنة', 'عالية'],
+      opPrefix: 'الشفافية ',
+      tvCtrlOnly: 'تلفاز • تحكم فقط',
+      dedicated2p: '2P • شاشة مخصصة',
+      connected2p: '2P متصل'
+    }
+  };
+
+  function detectLangCode() {
+    const rawList = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language || 'en'];
+    for (let i = 0; i < rawList.length; i++) {
+      const l = String(rawList[i] || '').toLowerCase();
+      if (l.startsWith('it')) return 'it';
+      if (l.startsWith('ja')) return 'ja';
+      if (l.startsWith('de')) return 'de';
+      if (l.startsWith('fr')) return 'fr';
+      if (l.startsWith('es')) return 'es';
+      if (l.startsWith('pt')) return 'pt';
+      if (l.startsWith('zh-hant') || l.startsWith('zh-tw') || l.startsWith('zh-hk') || l.startsWith('zh-mo')) return 'zh-Hant';
+      if (l.startsWith('zh')) return 'zh-Hans';
+      if (l.startsWith('ko')) return 'ko';
+      if (l.startsWith('ru')) return 'ru';
+      if (l.startsWith('nl')) return 'nl';
+      if (l.startsWith('pl')) return 'pl';
+      if (l.startsWith('tr')) return 'tr';
+      if (l.startsWith('ar')) return 'ar';
+      if (l.startsWith('en')) return 'en';
+    }
+    return 'en';
+  }
+  const activeLang = detectLangCode();
+  const L = I18N[activeLang] || I18N.en;
+  document.documentElement.lang = activeLang;
+  document.title = L.title;
+  gearBtn.setAttribute('aria-label', L.gearAria);
+  const rotateTitleEl = document.getElementById('rotateTitle');
+  const rotateDescEl = document.getElementById('rotateDesc');
+  if (rotateTitleEl) rotateTitleEl.textContent = L.rotateTitle;
+  if (rotateDescEl) rotateDescEl.textContent = L.rotateDesc;
+  statusTxt.textContent = L.connecting;
+
   // State
   let ws = null;
   let wsConnected = false;
   let hostTvLocked = false;
   let dedicated2P = false;
   let qualityIdx = 1;
-  const qualityLabels = ['Fluida', 'Bilanciata', 'Alta'];
+  const qualityLabels = L.qual;
   let videoWanted = true;
   let videoLiveReady = false;
   let hudOpen = false;
   let hudAutoCloseTimer = null;
   let opLevels = [
-    { key: 'mid', label: 'Opacità 78%' },
-    { key: 'low', label: 'Opacità 48%' },
-    { key: 'high', label: 'Opacità 94%' }
+    { key: 'mid', label: L.opPrefix + '78%' },
+    { key: 'low', label: L.opPrefix + '48%' },
+    { key: 'high', label: L.opPrefix + '94%' }
   ];
   let opIdx = 0;
+  opBtn.textContent = opLevels[opIdx].label;
 
   // Per-pointer tracking for rock-solid multi-touch
   const pointers = new Map();
@@ -888,12 +1181,12 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
     document.body.classList.toggle('mode-large', !showVideo);
     gearBtn.classList.toggle('ok', wsConnected);
     videoBtn.classList.toggle('active', !hostTvLocked && videoWanted);
-    videoBtn.textContent = videoWanted ? (videoLiveReady ? 'Video Live: ON' : 'Video: Attesa...') : 'Solo Controller';
-    qualBtn.textContent = 'Qualità: ' + (qualityLabels[qualityIdx] || 'Bilanciata');
+    videoBtn.textContent = videoWanted ? (videoLiveReady ? L.videoOn : L.videoWait) : L.ctrlOnly;
+    qualBtn.textContent = L.qualPrefix + (qualityLabels[qualityIdx] || qualityLabels[1]);
     if (wsConnected) {
-      if (hostTvLocked) statusTxt.textContent = 'TV • Solo Controller';
-      else if (dedicated2P) statusTxt.textContent = '2P • Schermo Dedicato';
-      else statusTxt.textContent = '2P Connesso';
+      if (hostTvLocked) statusTxt.textContent = L.tvCtrlOnly;
+      else if (dedicated2P) statusTxt.textContent = L.dedicated2p;
+      else statusTxt.textContent = L.connected2p;
     }
     cachedGeo = null;
     requestAnimationFrame(refreshLayoutCache);
@@ -1317,7 +1610,7 @@ static const char* const kKronosP2ControllerHtml = R"KRONOS_P2_HTML(<!DOCTYPE ht
       wsConnected = false;
       statusPill.classList.remove('ok');
       gearBtn.classList.remove('ok');
-      statusTxt.textContent = 'Riconnessione...';
+      statusTxt.textContent = L.reconnecting;
       setHudOpen(true, 0);
       setTimeout(connectWS, 900);
     };

@@ -810,9 +810,9 @@ test('legacy iOS/iPadOS compatibility: software BC1-BC7 fallback on Apple A13-A1
   assert.match(patcher, /Config::FrameGeneration\.InaccessibleValues\.insert\(EFrameGeneration::On\)/);
 });
 
-test('KronosiOS v0.9.0 app naming, build versioning, and AppIcon asset parity are configured consistently', () => {
+test('KronosiOS v1.0.0 app naming, build versioning, and AppIcon asset parity are configured consistently', () => {
   assert.equal(DEFAULT_BUILD_CONFIG.appName, 'KronosiOS');
-  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '0.9.0');
+  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '1.0.0');
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
@@ -821,25 +821,25 @@ test('KronosiOS v0.9.0 app naming, build versioning, and AppIcon asset parity ar
 
   assert.match(plist, /<key>CFBundleDisplayName<\/key>\s*<string>KronosiOS<\/string>/);
   assert.match(plist, /<key>CFBundleName<\/key>\s*<string>KronosiOS<\/string>/);
-  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.9\.0<\/string>/);
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.0\.0<\/string>/);
   assert.equal(plist, fs.readFileSync('ios/Info.plist', 'utf8'));
 
-  assert.match(workflow, /name: Build KronosiOS v0\.9\.0 iOS IPA/);
-  assert.match(workflow, /run-name: KronosiOS v0\.9\.0 \(build #\$\{\{ github\.run_number \}\}\)/);
+  assert.match(workflow, /name: Build KronosiOS v1\.0\.0 iOS IPA/);
+  assert.match(workflow, /run-name: KronosiOS v1\.0\.0 \(build #\$\{\{ github\.run_number \}\}\)/);
   assert.match(workflow, /APP_DISPLAY_NAME: "KronosiOS"/);
-  assert.match(workflow, /APP_VERSION: "0\.9\.0"/);
+  assert.match(workflow, /APP_VERSION: "1\.0\.0"/);
   assert.match(workflow, /APP_DIR="\$\{OUT_DIR\}\/Payload\/\$\{APP_DISPLAY_NAME\}\.app"/);
   assert.match(workflow, /plutil -replace CFBundleDisplayName -string "\$\{APP_DISPLAY_NAME\}"/);
   assert.match(workflow, /plutil -replace CFBundleName -string "\$\{APP_DISPLAY_NAME\}"/);
-  assert.match(workflow, /KronosiOS-v0\.9\.0-iOS-arm64\.ipa/);
+  assert.match(workflow, /KronosiOS-v1\.0\.0-iOS-arm64\.ipa/);
   assert.equal(workflow, fs.readFileSync('.github/workflows/build-ios-ipa.yml', 'utf8'));
 
-  assert.match(readme, /KronosiOS-v0\.9\.0-iOS-arm64\.ipa/);
+  assert.match(readme, /KronosiOS-v1\.0\.0-iOS-arm64\.ipa/);
   assert.equal(readme, fs.readFileSync('README.md', 'utf8'));
 
   assert.match(platformMm, /App: v%s \(build %s\) \| BundleID: %s/);
   assert.match(platformMm, /App=v%s \(build %s\) \| Device=%s/);
-  assert.match(platformMm, /\?: @"0\.9\.0"/);
+  assert.match(platformMm, /\?: @"1\.0\.0"/);
   assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
 
   const iosIcon = fs.readFileSync('ios/AppIcon.jpg');
@@ -1248,7 +1248,8 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
   assert.match(p2Mm, /\{ 480u, 270u, 0\.42f, 0\.025 \}/);
   assert.match(p2Mm, /\{ 640u, 360u, 0\.56f, 0\.030 \}/);
   assert.match(p2Mm, /\{ 854u, 480u, 0\.72f, 0\.032 \}/);
-  assert.match(p2Mm, /const qualityLabels = \['Fluida', 'Bilanciata', 'Alta'\];/);
+  assert.match(p2Mm, /qual: \['Fluida', 'Bilanciata', 'Alta'\]/);
+  assert.match(p2Mm, /const qualityLabels = L\.qual;/);
 
   // 5. Dual-fullscreen GPU split-screen detector, seam-clamped P1/P2 crops, and 1:1 Widescreen 3D camera + 2D CSD HUD + native-aspect P2 stream
   assert.match(lsHeader, /float sceneCropX;/);
@@ -1341,6 +1342,73 @@ test('TV Mode + 2P crash fixes, P1-identical elevated P2 controller, dynamic P2 
   for (const file of files) {
     const onDisk = fs.readFileSync(file.path, 'utf8');
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('v1.0.0 full multi-language localization audit: 6-language in-game options + 15-language auto-detected iOS gear UI, file picker, and 2P web controller', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const nfdMm = files.find((f) => f.path === 'ios/nfd_ios.mm')!.content;
+  const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Zero leftover v0.9.0 version references anywhere in generated repository files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /0\.9\.0/, `Unexpected 0.9.0 version remnant in ${file.path}`);
+  }
+
+  // 2. Every custom in-game CONFIG_DEFINE_LOCALE / CONFIG_DEFINE_ENUM_LOCALE defines all 6 configured game languages
+  const gameLangs = ['English', 'Japanese', 'German', 'French', 'Spanish', 'Italian'];
+  const gameLocaleBlocks = [
+    'CONFIG_DEFINE_LOCALE(PerformanceMode)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EPerformanceMode)',
+    'CONFIG_DEFINE_LOCALE(ThermalScaling)',
+    'CONFIG_DEFINE_LOCALE(UnrestrictedThermal)',
+    'CONFIG_DEFINE_LOCALE(ShowFPS)',
+    'CONFIG_DEFINE_LOCALE(MetalFXUpscaling)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EMetalFXUpscaling)',
+    'CONFIG_DEFINE_LOCALE(FrameGeneration)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EFrameGeneration)',
+    'CONFIG_DEFINE_LOCALE(OutputResolutionScale)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EOutputResolutionScale)',
+    'CONFIG_DEFINE_LOCALE(MultiplayerSplitScreen)',
+    'CONFIG_DEFINE_LOCALE(MultiplayerVideoQuality)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EMultiplayerVideoQuality)',
+    'CONFIG_DEFINE_LOCALE(Audio3DMode)',
+    'CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)',
+  ];
+  for (let i = 0; i < gameLocaleBlocks.length; i++) {
+    const startMarker = gameLocaleBlocks[i];
+    const startIdx = patcher.indexOf(startMarker);
+    assert.ok(startIdx !== -1, `Missing in-game locale block: ${startMarker}`);
+    const nextMarker = gameLocaleBlocks[i + 1] ?? 'CONFIG_DEFINE_LOCALE(Brightness)';
+    const endIdx = patcher.indexOf(nextMarker, startIdx + startMarker.length);
+    assert.ok(endIdx > startIdx, `Missing closing boundary after ${startMarker}`);
+    const block = patcher.slice(startIdx, endIdx);
+    for (const lang of gameLangs) {
+      assert.ok(block.includes(`ELanguage::${lang}`), `${startMarker} missing ELanguage::${lang}`);
+    }
+  }
+
+  // 3. All 15 system languages declared in Info.plist & handled dynamically with live OS/browser locale detection
+  const systemLangs = ['en', 'it', 'ja', 'de', 'fr', 'es', 'pt', 'zh-Hans', 'zh-Hant', 'ko', 'ru', 'nl', 'pl', 'tr', 'ar'];
+  assert.match(plist, /<key>CFBundleLocalizations<\/key>/);
+  assert.doesNotMatch(vcMm, /MarathonIOSUseItalianLabels/);
+  assert.match(vcMm, /static NSString \*MarathonIOSCurrentLangCode\(\)/);
+  assert.match(vcMm, /static NSString \*MarathonIOSLocalizedString\(NSString \*key\)/);
+  assert.match(vcMm, /\[NSLocale preferredLanguages\]/);
+  assert.match(nfdMm, /\[NSLocale preferredLanguages\]/);
+  assert.match(p2Mm, /function detectLangCode\(\)/);
+  assert.match(p2Mm, /navigator\.languages/);
+  assert.match(p2Mm, /document\.documentElement\.lang = activeLang;/);
+
+  for (const code of systemLangs) {
+    assert.ok(plist.includes(`<string>${code}</string>`), `Info.plist missing CFBundleLocalizations entry: ${code}`);
+    assert.ok(vcMm.includes(`@"${code}": @{`), `ios_virtual_controller.mm missing language table: ${code}`);
+    assert.ok(nfdMm.includes(`@"${code}": @{`), `nfd_ios.mm missing language table: ${code}`);
+    const jsKeyPattern = code.includes('-') ? `'${code}': {` : `${code}: {`;
+    assert.ok(p2Mm.includes(jsKeyPattern), `ios_p2_server.mm missing language table: ${code}`);
   }
 });
 

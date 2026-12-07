@@ -1,5 +1,5 @@
-name: Build KronosiOS v0.9.0 iOS IPA
-run-name: KronosiOS v0.9.0 (build #${{ github.run_number }})
+name: Build KronosiOS v1.0.0 iOS IPA
+run-name: KronosiOS v1.0.0 (build #${{ github.run_number }})
 
 on:
   push:
@@ -53,7 +53,7 @@ env:
   FFMPEG_VERSION: "7.1"
   APP_DISPLAY_NAME: "KronosiOS"
   APP_BUNDLE_ID: "com.hiperema.kronos06.ios"
-  APP_VERSION: "0.9.0"
+  APP_VERSION: "1.0.0"
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
   HOMEBREW_NO_ENV_HINTS: "1"
@@ -634,13 +634,13 @@ jobs:
           ldid -S"${GITHUB_WORKSPACE}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
 
           cd "${OUT_DIR}"
-          IPA_NAME="KronosiOS-v0.9.0-iOS-arm64.ipa"
+          IPA_NAME="KronosiOS-v1.0.0-iOS-arm64.ipa"
           zip -qry "${IPA_NAME}" Payload
           ls -lh "${IPA_NAME}"
 
       - name: 11. Carica Artefatto .ipa
         uses: actions/upload-artifact@v4
         with:
-          name: KronosiOS-v0.9.0-iOS-arm64
+          name: KronosiOS-v1.0.0-iOS-arm64
           path: dist-ipa/*.ipa
           retention-days: 30

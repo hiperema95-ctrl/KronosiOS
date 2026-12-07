@@ -218,9 +218,128 @@ static nfdresult_t RunIOSPicker(std::vector<std::string>& outPaths, BOOL folderM
         if (!folderMode && g_pickerMode == MARATHON_IOS_PICKER_MODE_GAME_XISO) {
             NSArray<NSURL *> *localIsos = ScanLocalXisoCandidates();
             if (localIsos.count > 0) {
+                auto localizedNfd = ^NSString *(NSString *key) {
+                    static NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *s_nfdTable = nil;
+                    static dispatch_once_t onceToken;
+                    dispatch_once(&onceToken, ^{
+                        s_nfdTable = @{
+                            @"en": @{
+                                @"title": @"Select XISO / ISO Image",
+                                @"msg": @"Xbox 360 disc images found in Documents/MarathonRecomp. Select the .xiso directly without extracting:",
+                                @"browse": @"Browse Files App (.xiso / .iso)...",
+                                @"cancel": @"Cancel"
+                            },
+                            @"it": @{
+                                @"title": @"Seleziona Immagine XISO / ISO",
+                                @"msg": @"Trovati file Xbox 360 in Documenti/MarathonRecomp. Seleziona direttamente il file .xiso senza scompattarlo:",
+                                @"browse": @"Sfoglia App File (.xiso / .iso)...",
+                                @"cancel": @"Annulla"
+                            },
+                            @"ja": @{
+                                @"title": @"XISO / ISO イメージを選択",
+                                @"msg": @"Documents/MarathonRecomp に Xbox 360 ファイルが見つかりました。展開せずに .xiso を直接選択できます:",
+                                @"browse": @"「ファイル」アプリを参照 (.xiso / .iso)...",
+                                @"cancel": @"キャンセル"
+                            },
+                            @"de": @{
+                                @"title": @"XISO-/ISO-Abbild auswählen",
+                                @"msg": @"Xbox-360-Dateien in Dokumente/MarathonRecomp gefunden. Wähle die .xiso-Datei direkt ohne Entpacken:",
+                                @"browse": @"Dateien-App durchsuchen (.xiso / .iso)...",
+                                @"cancel": @"Abbrechen"
+                            },
+                            @"fr": @{
+                                @"title": @"Sélectionner une image XISO / ISO",
+                                @"msg": @"Fichiers Xbox 360 trouvés dans Documents/MarathonRecomp. Sélectionnez directement le fichier .xiso sans l'extraire :",
+                                @"browse": @"Parcourir l'app Fichiers (.xiso / .iso)...",
+                                @"cancel": @"Annuler"
+                            },
+                            @"es": @{
+                                @"title": @"Seleccionar imagen XISO / ISO",
+                                @"msg": @"Se encontraron archivos de Xbox 360 en Documentos/MarathonRecomp. Selecciona el .xiso directamente sin extraer:",
+                                @"browse": @"Explorar app Archivos (.xiso / .iso)...",
+                                @"cancel": @"Cancelar"
+                            },
+                            @"pt": @{
+                                @"title": @"Selecionar imagem XISO / ISO",
+                                @"msg": @"Arquivos de Xbox 360 encontrados em Documentos/MarathonRecomp. Selecione o .xiso diretamente sem extrair:",
+                                @"browse": @"Explorar app Arquivos (.xiso / .iso)...",
+                                @"cancel": @"Cancelar"
+                            },
+                            @"zh-Hans": @{
+                                @"title": @"选择 XISO / ISO 镜像",
+                                @"msg": @"在“文稿/MarathonRecomp”中找到 Xbox 360 文件。无需解压即可直接选择 .xiso 文件：",
+                                @"browse": @"浏览“文件”App (.xiso / .iso)...",
+                                @"cancel": @"取消"
+                            },
+                            @"zh-Hant": @{
+                                @"title": @"選擇 XISO / ISO 映像檔",
+                                @"msg": @"在「文件/MarathonRecomp」找到 Xbox 360 檔案。無需解壓即可直接選擇 .xiso 檔案：",
+                                @"browse": @"瀏覽「檔案」App (.xiso / .iso)...",
+                                @"cancel": @"取消"
+                            },
+                            @"ko": @{
+                                @"title": @"XISO / ISO 이미지 선택",
+                                @"msg": @"Documents/MarathonRecomp에서 Xbox 360 파일을 찾았습니다. 압축 해제 없이 .xiso를 바로 선택하세요:",
+                                @"browse": @"파일 앱 찾아보기 (.xiso / .iso)...",
+                                @"cancel": @"취소"
+                            },
+                            @"ru": @{
+                                @"title": @"Выбрать образ XISO / ISO",
+                                @"msg": @"В Documents/MarathonRecomp найдены файлы Xbox 360. Выберите .xiso напрямую без распаковки:",
+                                @"browse": @"Открыть «Файлы» (.xiso / .iso)...",
+                                @"cancel": @"Отмена"
+                            },
+                            @"nl": @{
+                                @"title": @"XISO- / ISO-image kiezen",
+                                @"msg": @"Xbox 360-bestanden gevonden in Documenten/MarathonRecomp. Selecteer het .xiso-bestand direct zonder uitpakken:",
+                                @"browse": @"Bladeren in Bestanden-app (.xiso / .iso)...",
+                                @"cancel": @"Annuleren"
+                            },
+                            @"pl": @{
+                                @"title": @"Wybierz obraz XISO / ISO",
+                                @"msg": @"Znaleziono pliki Xbox 360 w Dokumenty/MarathonRecomp. Wybierz plik .xiso bezpośrednio bez rozpakowywania:",
+                                @"browse": @"Przeglądaj aplikację Pliki (.xiso / .iso)...",
+                                @"cancel": @"Anuluj"
+                            },
+                            @"tr": @{
+                                @"title": @"XISO / ISO Görüntüsü Seç",
+                                @"msg": @"Belgeler/MarathonRecomp içinde Xbox 360 dosyaları bulundu. Çıkarmadan doğrudan .xiso dosyasını seçin:",
+                                @"browse": @"Dosyalar Uygulamasına Göz At (.xiso / .iso)...",
+                                @"cancel": @"İptal"
+                            },
+                            @"ar": @{
+                                @"title": @"اختر ملف XISO / ISO",
+                                @"msg": @"تم العثور على ملفات Xbox 360 في Documents/MarathonRecomp. اختر ملف .xiso مباشرة دون فك الضغط:",
+                                @"browse": @"تصفح تطبيق الملفات (.xiso / .iso)...",
+                                @"cancel": @"إلغاء"
+                            }
+                        };
+                    });
+                    NSString *lang = @"en";
+                    for (NSString *raw in [NSLocale preferredLanguages]) {
+                        NSString *l = raw.lowercaseString;
+                        if ([l hasPrefix:@"it"]) { lang = @"it"; break; }
+                        if ([l hasPrefix:@"ja"]) { lang = @"ja"; break; }
+                        if ([l hasPrefix:@"de"]) { lang = @"de"; break; }
+                        if ([l hasPrefix:@"fr"]) { lang = @"fr"; break; }
+                        if ([l hasPrefix:@"es"]) { lang = @"es"; break; }
+                        if ([l hasPrefix:@"pt"]) { lang = @"pt"; break; }
+                        if ([l hasPrefix:@"zh-hant"] || [l hasPrefix:@"zh-tw"] || [l hasPrefix:@"zh-hk"] || [l hasPrefix:@"zh-mo"]) { lang = @"zh-Hant"; break; }
+                        if ([l hasPrefix:@"zh"]) { lang = @"zh-Hans"; break; }
+                        if ([l hasPrefix:@"ko"]) { lang = @"ko"; break; }
+                        if ([l hasPrefix:@"ru"]) { lang = @"ru"; break; }
+                        if ([l hasPrefix:@"nl"]) { lang = @"nl"; break; }
+                        if ([l hasPrefix:@"pl"]) { lang = @"pl"; break; }
+                        if ([l hasPrefix:@"tr"]) { lang = @"tr"; break; }
+                        if ([l hasPrefix:@"ar"]) { lang = @"ar"; break; }
+                        if ([l hasPrefix:@"en"]) { lang = @"en"; break; }
+                    }
+                    return s_nfdTable[lang][key] ?: s_nfdTable[@"en"][key] ?: key;
+                };
+
                 UIAlertController *sheet = [UIAlertController
-                    alertControllerWithTitle:@"Seleziona Immagine XISO / ISO"
-                                     message:@"Trovati file Xbox 360 in Documenti/MarathonRecomp. Seleziona direttamente il file .xiso senza scompattarlo:"
+                    alertControllerWithTitle:localizedNfd(@"title")
+                                     message:localizedNfd(@"msg")
                               preferredStyle:UIAlertControllerStyleActionSheet];
                 for (NSURL *isoURL in localIsos) {
                     UIAlertAction *pickLocal = [UIAlertAction
@@ -233,13 +352,13 @@ static nfdresult_t RunIOSPicker(std::vector<std::string>& outPaths, BOOL folderM
                     [sheet addAction:pickLocal];
                 }
                 [sheet addAction:[UIAlertAction
-                    actionWithTitle:@"Sfoglia App File (.xiso / .iso)..."
+                    actionWithTitle:localizedNfd(@"browse")
                               style:UIAlertActionStyleDefault
                             handler:^(__unused UIAlertAction *action) {
                                 presentSystemPicker(presenter);
                             }]];
                 [sheet addAction:[UIAlertAction
-                    actionWithTitle:@"Annulla"
+                    actionWithTitle:localizedNfd(@"cancel")
                               style:UIAlertActionStyleCancel
                             handler:^(__unused UIAlertAction *action) {
                                 [delegate finishCancelled:YES];

@@ -24,7 +24,7 @@ Progettato da zero con architettura **overlay pulita** ispirata a [hiperema95-ct
      *(Il workflow normalizza comunque in automatico anche il link standard `https://drive.google.com/file/d/ID_DEL_FILE/view?usp=sharing`)*.
    - *(In alternativa supporta anche i 3 secret separati: `DEFAULT_XEX_URL`, `SHADER_ARC_URL`, `SHADER_LT_ARC_URL`)*
 4. Apri il tab **Actions -> Build KronosiOS iOS IPA -> Run workflow**.
-5. Scarica l'artefatto **`KronosiOS-v0.9.0-iOS-arm64.ipa`** e installalo su iPhone/iPad tramite **Feather** o **LiveContainer**.
+5. Scarica l'artefatto **`KronosiOS-v1.0.0-iOS-arm64.ipa`** e installalo su iPhone/iPad tramite **Feather** o **LiveContainer**.
 
 ---
 

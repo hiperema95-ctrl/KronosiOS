@@ -86,14 +86,520 @@ enum TouchRole : int {
     kRoleP2Modal
 };
 
-static BOOL MarathonIOSUseItalianLabels() {
-    static BOOL s_isItalian = NO;
+static NSString *MarathonIOSCurrentLangCode() {
+    NSArray<NSString *> *langs = [NSLocale preferredLanguages];
+    for (NSString *raw in langs) {
+        NSString *l = raw.lowercaseString;
+        if ([l hasPrefix:@"it"]) return @"it";
+        if ([l hasPrefix:@"ja"]) return @"ja";
+        if ([l hasPrefix:@"de"]) return @"de";
+        if ([l hasPrefix:@"fr"]) return @"fr";
+        if ([l hasPrefix:@"es"]) return @"es";
+        if ([l hasPrefix:@"pt"]) return @"pt";
+        if ([l hasPrefix:@"zh-hant"] || [l hasPrefix:@"zh-tw"] || [l hasPrefix:@"zh-hk"] || [l hasPrefix:@"zh-mo"]) return @"zh-Hant";
+        if ([l hasPrefix:@"zh"]) return @"zh-Hans";
+        if ([l hasPrefix:@"ko"]) return @"ko";
+        if ([l hasPrefix:@"ru"]) return @"ru";
+        if ([l hasPrefix:@"nl"]) return @"nl";
+        if ([l hasPrefix:@"pl"]) return @"pl";
+        if ([l hasPrefix:@"tr"]) return @"tr";
+        if ([l hasPrefix:@"ar"]) return @"ar";
+        if ([l hasPrefix:@"en"]) return @"en";
+    }
+    return @"en";
+}
+
+static NSString *MarathonIOSLocalizedString(NSString *key) {
+    static NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *s_table = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
-        s_isItalian = [lang.lowercaseString hasPrefix:@"it"];
+        s_table = @{
+            @"en": @{
+                @"opacity_fmt": @"Opacity %d%%",
+                @"haptics_on": @"Haptics ON",
+                @"haptics_off": @"Haptics OFF",
+                @"fade_fmt": @"Fade %lds",
+                @"fade_off": @"Fade Off",
+                @"p2_status_connected": @"Connected",
+                @"p2_status_pairing": @"Pairing",
+                @"p2_title_pairing": @"2P CONTROLLER • PAIRING",
+                @"p2_title_connected": @"2P CONTROLLER • CONNECTED",
+                @"p2_title_hotspot": @"2P • HOTSPOT READY",
+                @"p2_title_wifi": @"2P • LOCAL WI-FI",
+                @"p2_subtitle": @"Scan this QR on Smartphone 2 (same Wi-Fi or Hotspot) or open the link: includes controller + live video!",
+                @"p2_copy_link": @"Copy Link",
+                @"p2_close": @"Close",
+                @"p2_toast_copied_connected_fmt": @"2P Connected • Link copied: %@",
+                @"p2_toast_copied_fmt": @"Link copied: %@",
+                @"p2_toast_disabled": @"2P Multiplayer disabled",
+                @"p2_toast_server_err": @"2P server error — allow Local Network in Settings",
+                @"p2_toast_connected_tv": @"2P Controller connected (TV • Controller Only) • Eco 60 FPS active",
+                @"p2_toast_connected": @"2P Controller connected • Eco 60 FPS active",
+                @"p2_toast_disconnected": @"2P Controller disconnected — tap Pairing to reconnect",
+                @"p2_toast_video_dedicated": @"2P Live Video active (Dedicated Screen)",
+                @"p2_toast_video_phone": @"2P Live Video active on Smartphone 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI disconnected — video returned to iPhone",
+                @"tv_toast_livecontainer_blocked": @"AirPlay external display blocked by LiveContainer — use Feather or HDMI",
+                @"tv_toast_connect_prompt": @"Connect AirPlay or HDMI to enable TV Mode",
+                @"tv_toast_detected": @"AirPlay/HDMI detected — TV Mode available",
+                @"tv_toast_not_ready": @"Video display not ready — try again in a moment",
+                @"tv_toast_active": @"TV Mode active • Video on TV, Controller on iPhone",
+                @"tv_toast_off": @"TV Mode off — video returned to iPhone"
+            },
+            @"it": @{
+                @"opacity_fmt": @"Opacità %d%%",
+                @"haptics_on": @"Aptica Sì",
+                @"haptics_off": @"Aptica No",
+                @"fade_fmt": @"Sfuma %lds",
+                @"fade_off": @"Sfuma Off",
+                @"p2_status_connected": @"Connesso",
+                @"p2_status_pairing": @"Abbina",
+                @"p2_title_pairing": @"CONTROLLER 2P • ABBINA",
+                @"p2_title_connected": @"CONTROLLER 2P • CONNESSO",
+                @"p2_title_hotspot": @"2P • HOTSPOT PRONTO",
+                @"p2_title_wifi": @"2P • WI-FI LOCALE",
+                @"p2_subtitle": @"Inquadra il QR con Smartphone 2 (stesso Wi-Fi o Hotspot) o apri il link: include controller + video live!",
+                @"p2_copy_link": @"Copia Link",
+                @"p2_close": @"Chiudi",
+                @"p2_toast_copied_connected_fmt": @"2P Connesso • Link copiato: %@",
+                @"p2_toast_copied_fmt": @"Link copiato: %@",
+                @"p2_toast_disabled": @"Multiplayer 2P disattivato",
+                @"p2_toast_server_err": @"Errore avvio server 2P — consenti Rete Locale in Impostazioni",
+                @"p2_toast_connected_tv": @"Controller 2P connesso (TV • Solo Controller) • Eco 60 FPS attivo",
+                @"p2_toast_connected": @"Controller 2P connesso • Eco 60 FPS attivo",
+                @"p2_toast_disconnected": @"Controller 2P disconnesso — tocca Abbina per riconnettere",
+                @"p2_toast_video_dedicated": @"Video Live 2P attivo (Schermo Dedicato)",
+                @"p2_toast_video_phone": @"Video Live 2P attivo su Smartphone 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI disconnesso — gioco tornato su iPhone",
+                @"tv_toast_livecontainer_blocked": @"AirPlay esterno bloccato da LiveContainer — usa Feather o HDMI",
+                @"tv_toast_connect_prompt": @"Collega AirPlay o HDMI per attivare la Modalità TV",
+                @"tv_toast_detected": @"AirPlay/HDMI rilevato — Modalità TV disponibile",
+                @"tv_toast_not_ready": @"Schermo video non pronto — riprova tra un istante",
+                @"tv_toast_active": @"Modalità TV attiva • Gioco su TV, Controller su iPhone",
+                @"tv_toast_off": @"Modalità TV disattivata — gioco tornato su iPhone"
+            },
+            @"ja": @{
+                @"opacity_fmt": @"透過度 %d%%",
+                @"haptics_on": @"振動 オン",
+                @"haptics_off": @"振動 オフ",
+                @"fade_fmt": @"自動消灯 %ld秒",
+                @"fade_off": @"自動消灯 オフ",
+                @"p2_status_connected": @"接続済み",
+                @"p2_status_pairing": @"ペアリング",
+                @"p2_title_pairing": @"2Pコントローラー • ペアリング",
+                @"p2_title_connected": @"2Pコントローラー • 接続済み",
+                @"p2_title_hotspot": @"2P • テザリング準備完了",
+                @"p2_title_wifi": @"2P • ローカルWi-Fi",
+                @"p2_subtitle": @"2台目のスマホでQRを読み取るかリンクを開いてください（同じWi-Fiまたはテザリング）：操作＋ライブ映像対応！",
+                @"p2_copy_link": @"リンクをコピー",
+                @"p2_close": @"閉じる",
+                @"p2_toast_copied_connected_fmt": @"2P接続済み • リンクをコピー: %@",
+                @"p2_toast_copied_fmt": @"リンクをコピー: %@",
+                @"p2_toast_disabled": @"2Pマルチプレイを無効にしました",
+                @"p2_toast_server_err": @"2Pサーバーエラー — 設定でローカルネットワークを許可してください",
+                @"p2_toast_connected_tv": @"2Pコントローラー接続 (TV • 操作専用) • Eco 60 FPS有効",
+                @"p2_toast_connected": @"2Pコントローラー接続 • Eco 60 FPS有効",
+                @"p2_toast_disconnected": @"2Pコントローラー切断 — ペアリングをタップして再接続",
+                @"p2_toast_video_dedicated": @"2Pライブ映像アクティブ（専用画面）",
+                @"p2_toast_video_phone": @"2台目のスマホで2Pライブ映像を表示中",
+                @"tv_toast_disconnected": @"AirPlay/HDMI切断 — 映像がiPhoneに戻りました",
+                @"tv_toast_livecontainer_blocked": @"LiveContainerにより外部AirPlayが制限されています — FeatherまたはHDMIを使用",
+                @"tv_toast_connect_prompt": @"TVモードを有効にするにはAirPlayまたはHDMIを接続してください",
+                @"tv_toast_detected": @"AirPlay/HDMIを検出 — TVモードが利用可能です",
+                @"tv_toast_not_ready": @"映像出力の準備ができていません — しばらくしてから再試行してください",
+                @"tv_toast_active": @"TVモード有効 • TVに映像、iPhoneがコントローラー",
+                @"tv_toast_off": @"TVモード終了 — 映像がiPhoneに戻りました"
+            },
+            @"de": @{
+                @"opacity_fmt": @"Deckkraft %d%%",
+                @"haptics_on": @"Haptik EIN",
+                @"haptics_off": @"Haptik AUS",
+                @"fade_fmt": @"Ausbl. %lds",
+                @"fade_off": @"Ausbl. Aus",
+                @"p2_status_connected": @"Verbunden",
+                @"p2_status_pairing": @"Koppeln",
+                @"p2_title_pairing": @"2P-CONTROLLER • KOPPELN",
+                @"p2_title_connected": @"2P-CONTROLLER • VERBUNDEN",
+                @"p2_title_hotspot": @"2P • HOTSPOT BEREIT",
+                @"p2_title_wifi": @"2P • LOKALES WLAN",
+                @"p2_subtitle": @"QR-Code mit Smartphone 2 scannen (gleiches WLAN oder Hotspot) oder Link öffnen: Controller + Live-Video!",
+                @"p2_copy_link": @"Link kopieren",
+                @"p2_close": @"Schließen",
+                @"p2_toast_copied_connected_fmt": @"2P Verbunden • Link kopiert: %@",
+                @"p2_toast_copied_fmt": @"Link kopiert: %@",
+                @"p2_toast_disabled": @"2P-Mehrspieler deaktiviert",
+                @"p2_toast_server_err": @"2P-Serverfehler — Lokales Netzwerk in Einstellungen erlauben",
+                @"p2_toast_connected_tv": @"2P-Controller verbunden (TV • Nur Controller) • Eco 60 FPS aktiv",
+                @"p2_toast_connected": @"2P-Controller verbunden • Eco 60 FPS aktiv",
+                @"p2_toast_disconnected": @"2P-Controller getrennt — zum Verbinden auf Koppeln tippen",
+                @"p2_toast_video_dedicated": @"2P-Live-Video aktiv (Eigener Bildschirm)",
+                @"p2_toast_video_phone": @"2P-Live-Video auf Smartphone 2 aktiv",
+                @"tv_toast_disconnected": @"AirPlay/HDMI getrennt — Bild zurück auf iPhone",
+                @"tv_toast_livecontainer_blocked": @"Externes AirPlay durch LiveContainer blockiert — Feather oder HDMI nutzen",
+                @"tv_toast_connect_prompt": @"AirPlay oder HDMI verbinden, um den TV-Modus zu aktivieren",
+                @"tv_toast_detected": @"AirPlay/HDMI erkannt — TV-Modus verfügbar",
+                @"tv_toast_not_ready": @"Bildausgabe nicht bereit — gleich erneut versuchen",
+                @"tv_toast_active": @"TV-Modus aktiv • Bild auf TV, Controller auf iPhone",
+                @"tv_toast_off": @"TV-Modus aus — Bild zurück auf iPhone"
+            },
+            @"fr": @{
+                @"opacity_fmt": @"Opacité %d%%",
+                @"haptics_on": @"Haptique OUI",
+                @"haptics_off": @"Haptique NON",
+                @"fade_fmt": @"Fondu %lds",
+                @"fade_off": @"Fondu Non",
+                @"p2_status_connected": @"Connecté",
+                @"p2_status_pairing": @"Jumeler",
+                @"p2_title_pairing": @"MANETTE 2J • JUMELAGE",
+                @"p2_title_connected": @"MANETTE 2J • CONNECTÉE",
+                @"p2_title_hotspot": @"2J • PARTAGE PRÊT",
+                @"p2_title_wifi": @"2J • WI-FI LOCAL",
+                @"p2_subtitle": @"Scannez ce QR sur le Smartphone 2 (même Wi-Fi ou Partage) ou ouvrez le lien : manette + vidéo live !",
+                @"p2_copy_link": @"Copier le lien",
+                @"p2_close": @"Fermer",
+                @"p2_toast_copied_connected_fmt": @"2J Connecté • Lien copié : %@",
+                @"p2_toast_copied_fmt": @"Lien copié : %@",
+                @"p2_toast_disabled": @"Multijoueur 2J désactivé",
+                @"p2_toast_server_err": @"Erreur serveur 2J — autorisez Réseau local dans Réglages",
+                @"p2_toast_connected_tv": @"Manette 2J connectée (TV • Manette seule) • Eco 60 IPS actif",
+                @"p2_toast_connected": @"Manette 2J connectée • Eco 60 IPS actif",
+                @"p2_toast_disconnected": @"Manette 2J déconnectée — touchez Jumeler pour reconnecter",
+                @"p2_toast_video_dedicated": @"Vidéo Live 2J active (Écran dédié)",
+                @"p2_toast_video_phone": @"Vidéo Live 2J active sur Smartphone 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI déconnecté — image de retour sur iPhone",
+                @"tv_toast_livecontainer_blocked": @"AirPlay externe bloqué par LiveContainer — utilisez Feather ou HDMI",
+                @"tv_toast_connect_prompt": @"Connectez AirPlay ou HDMI pour activer le mode TV",
+                @"tv_toast_detected": @"AirPlay/HDMI détecté — Mode TV disponible",
+                @"tv_toast_not_ready": @"Affichage vidéo non prêt — réessayez dans un instant",
+                @"tv_toast_active": @"Mode TV actif • Image sur TV, Manette sur iPhone",
+                @"tv_toast_off": @"Mode TV désactivé — image de retour sur iPhone"
+            },
+            @"es": @{
+                @"opacity_fmt": @"Opacidad %d%%",
+                @"haptics_on": @"Háptica SÍ",
+                @"haptics_off": @"Háptica NO",
+                @"fade_fmt": @"Atenuar %lds",
+                @"fade_off": @"Atenuar No",
+                @"p2_status_connected": @"Conectado",
+                @"p2_status_pairing": @"Vincular",
+                @"p2_title_pairing": @"MANDO 2J • VINCULAR",
+                @"p2_title_connected": @"MANDO 2J • CONECTADO",
+                @"p2_title_hotspot": @"2J • HOTSPOT LISTO",
+                @"p2_title_wifi": @"2J • WI-FI LOCAL",
+                @"p2_subtitle": @"Escanea este QR con el Smartphone 2 (mismo Wi-Fi o Hotspot) o abre el enlace: ¡incluye mando y vídeo en vivo!",
+                @"p2_copy_link": @"Copiar enlace",
+                @"p2_close": @"Cerrar",
+                @"p2_toast_copied_connected_fmt": @"2J Conectado • Enlace copiado: %@",
+                @"p2_toast_copied_fmt": @"Enlace copiado: %@",
+                @"p2_toast_disabled": @"Multijugador 2J desactivado",
+                @"p2_toast_server_err": @"Error servidor 2J — permite Red local en Ajustes",
+                @"p2_toast_connected_tv": @"Mando 2J conectado (TV • Solo mando) • Eco 60 FPS activo",
+                @"p2_toast_connected": @"Mando 2J conectado • Eco 60 FPS activo",
+                @"p2_toast_disconnected": @"Mando 2J desconectado — toca Vincular para reconectar",
+                @"p2_toast_video_dedicated": @"Vídeo en vivo 2J activo (Pantalla dedicada)",
+                @"p2_toast_video_phone": @"Vídeo en vivo 2J activo en Smartphone 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI desconectado — vídeo de vuelta al iPhone",
+                @"tv_toast_livecontainer_blocked": @"AirPlay externo bloqueado por LiveContainer — usa Feather o HDMI",
+                @"tv_toast_connect_prompt": @"Conecta AirPlay o HDMI para activar el Modo TV",
+                @"tv_toast_detected": @"AirPlay/HDMI detectado — Modo TV disponible",
+                @"tv_toast_not_ready": @"Pantalla de vídeo no lista — inténtalo en un momento",
+                @"tv_toast_active": @"Modo TV activo • Vídeo en TV, Mando en iPhone",
+                @"tv_toast_off": @"Modo TV desactivado — vídeo de vuelta al iPhone"
+            },
+            @"pt": @{
+                @"opacity_fmt": @"Opacidade %d%%",
+                @"haptics_on": @"Háptico SIM",
+                @"haptics_off": @"Háptico NÃO",
+                @"fade_fmt": @"Ocultar %lds",
+                @"fade_off": @"Ocultar Não",
+                @"p2_status_connected": @"Conectado",
+                @"p2_status_pairing": @"Parear",
+                @"p2_title_pairing": @"CONTROLE 2J • PAREAR",
+                @"p2_title_connected": @"CONTROLE 2J • CONECTADO",
+                @"p2_title_hotspot": @"2J • HOTSPOT PRONTO",
+                @"p2_title_wifi": @"2J • WI-FI LOCAL",
+                @"p2_subtitle": @"Escaneie este QR no Smartphone 2 (mesmo Wi-Fi ou Hotspot) ou abra o link: inclui controle + vídeo ao vivo!",
+                @"p2_copy_link": @"Copiar link",
+                @"p2_close": @"Fechar",
+                @"p2_toast_copied_connected_fmt": @"2J Conectado • Link copiado: %@",
+                @"p2_toast_copied_fmt": @"Link copiado: %@",
+                @"p2_toast_disabled": @"Multijogador 2J desativado",
+                @"p2_toast_server_err": @"Erro no servidor 2J — permita Rede Local nos Ajustes",
+                @"p2_toast_connected_tv": @"Controle 2J conectado (TV • Só Controle) • Eco 60 FPS ativo",
+                @"p2_toast_connected": @"Controle 2J conectado • Eco 60 FPS ativo",
+                @"p2_toast_disconnected": @"Controle 2J desconectado — toque em Parear para reconectar",
+                @"p2_toast_video_dedicated": @"Vídeo ao vivo 2J ativo (Tela Dedicada)",
+                @"p2_toast_video_phone": @"Vídeo ao vivo 2J ativo no Smartphone 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI desconectado — vídeo retornou ao iPhone",
+                @"tv_toast_livecontainer_blocked": @"AirPlay externo bloqueado pelo LiveContainer — use Feather ou HDMI",
+                @"tv_toast_connect_prompt": @"Conecte AirPlay ou HDMI para ativar o Modo TV",
+                @"tv_toast_detected": @"AirPlay/HDMI detectado — Modo TV disponível",
+                @"tv_toast_not_ready": @"Tela de vídeo não pronta — tente novamente em instantes",
+                @"tv_toast_active": @"Modo TV ativo • Vídeo na TV, Controle no iPhone",
+                @"tv_toast_off": @"Modo TV desativado — vídeo retornou ao iPhone"
+            },
+            @"zh-Hans": @{
+                @"opacity_fmt": @"透明度 %d%%",
+                @"haptics_on": @"触感 开",
+                @"haptics_off": @"触感 关",
+                @"fade_fmt": @"淡出 %ld秒",
+                @"fade_off": @"淡出 关",
+                @"p2_status_connected": @"已连接",
+                @"p2_status_pairing": @"配对",
+                @"p2_title_pairing": @"2P手柄 • 配对",
+                @"p2_title_connected": @"2P手柄 • 已连接",
+                @"p2_title_hotspot": @"2P • 热点就绪",
+                @"p2_title_wifi": @"2P • 本地 Wi-Fi",
+                @"p2_subtitle": @"用手机2扫描二维码（同一Wi-Fi或热点）或打开链接：含手柄与实时画面！",
+                @"p2_copy_link": @"复制链接",
+                @"p2_close": @"关闭",
+                @"p2_toast_copied_connected_fmt": @"2P已连接 • 链接已复制：%@",
+                @"p2_toast_copied_fmt": @"链接已复制：%@",
+                @"p2_toast_disabled": @"已关闭 2P 双人模式",
+                @"p2_toast_server_err": @"2P服务器错误 — 请在设置中允许本地网络",
+                @"p2_toast_connected_tv": @"2P手柄已连接（电视 • 仅手柄）• Eco 60 FPS 已开启",
+                @"p2_toast_connected": @"2P手柄已连接 • Eco 60 FPS 已开启",
+                @"p2_toast_disconnected": @"2P手柄已断开 — 点击“配对”重新连接",
+                @"p2_toast_video_dedicated": @"2P实时画面已开启（独立屏幕）",
+                @"p2_toast_video_phone": @"手机2上的 2P 实时画面已开启",
+                @"tv_toast_disconnected": @"AirPlay/HDMI 已断开 — 画面已返回 iPhone",
+                @"tv_toast_livecontainer_blocked": @"LiveContainer 限制了外部 AirPlay — 请使用 Feather 或 HDMI",
+                @"tv_toast_connect_prompt": @"请连接 AirPlay 或 HDMI 以启用电视模式",
+                @"tv_toast_detected": @"检测到 AirPlay/HDMI — 电视模式可用",
+                @"tv_toast_not_ready": @"视频画面未就绪 — 请稍后重试",
+                @"tv_toast_active": @"电视模式已开启 • 电视显示画面，iPhone 作手柄",
+                @"tv_toast_off": @"电视模式已关闭 — 画面已返回 iPhone"
+            },
+            @"zh-Hant": @{
+                @"opacity_fmt": @"透明度 %d%%",
+                @"haptics_on": @"觸覺 開",
+                @"haptics_off": @"觸覺 關",
+                @"fade_fmt": @"淡出 %ld秒",
+                @"fade_off": @"淡出 關",
+                @"p2_status_connected": @"已連線",
+                @"p2_status_pairing": @"配對",
+                @"p2_title_pairing": @"2P控制器 • 配對",
+                @"p2_title_connected": @"2P控制器 • 已連線",
+                @"p2_title_hotspot": @"2P • 熱點就緒",
+                @"p2_title_wifi": @"2P • 區域 Wi-Fi",
+                @"p2_subtitle": @"用手機2掃描QR碼（相同Wi-Fi或熱點）或開啟連結：內含控制器與即時畫面！",
+                @"p2_copy_link": @"複製連結",
+                @"p2_close": @"關閉",
+                @"p2_toast_copied_connected_fmt": @"2P已連線 • 連結已複製：%@",
+                @"p2_toast_copied_fmt": @"連結已複製：%@",
+                @"p2_toast_disabled": @"已關閉 2P 雙人模式",
+                @"p2_toast_server_err": @"2P伺服器錯誤 — 請在設定中允許區域網路",
+                @"p2_toast_connected_tv": @"2P控制器已連線（電視 • 僅控制器）• Eco 60 FPS 啟用",
+                @"p2_toast_connected": @"2P控制器已連線 • Eco 60 FPS 啟用",
+                @"p2_toast_disconnected": @"2P控制器已斷線 — 點擊「配對」重新連線",
+                @"p2_toast_video_dedicated": @"2P即時畫面已啟用（專屬畫面）",
+                @"p2_toast_video_phone": @"手機2上的 2P 即時畫面已啟用",
+                @"tv_toast_disconnected": @"AirPlay/HDMI 已中斷 — 畫面已回到 iPhone",
+                @"tv_toast_livecontainer_blocked": @"LiveContainer 限制外部 AirPlay — 請改用 Feather 或 HDMI",
+                @"tv_toast_connect_prompt": @"請連接 AirPlay 或 HDMI 以啟用電視模式",
+                @"tv_toast_detected": @"偵測到 AirPlay/HDMI — 可使用電視模式",
+                @"tv_toast_not_ready": @"視訊畫面尚未就緒 — 請稍後再試",
+                @"tv_toast_active": @"電視模式已啟用 • 電視顯示畫面，iPhone 當控制器",
+                @"tv_toast_off": @"電視模式已關閉 — 畫面已回到 iPhone"
+            },
+            @"ko": @{
+                @"opacity_fmt": @"투명도 %d%%",
+                @"haptics_on": @"햅틱 켜짐",
+                @"haptics_off": @"햅틱 꺼짐",
+                @"fade_fmt": @"페이드 %ld초",
+                @"fade_off": @"페이드 끔",
+                @"p2_status_connected": @"연결됨",
+                @"p2_status_pairing": @"페어링",
+                @"p2_title_pairing": @"2P 컨트롤러 • 페어링",
+                @"p2_title_connected": @"2P 컨트롤러 • 연결됨",
+                @"p2_title_hotspot": @"2P • 핫스팟 준비됨",
+                @"p2_title_wifi": @"2P • 로컬 Wi-Fi",
+                @"p2_subtitle": @"스마트폰 2로 QR을 스캔하거나 링크를 여세요 (같은 Wi-Fi/핫스팟): 컨트롤러 + 실시간 영상 포함!",
+                @"p2_copy_link": @"링크 복사",
+                @"p2_close": @"닫기",
+                @"p2_toast_copied_connected_fmt": @"2P 연결됨 • 링크 복사됨: %@",
+                @"p2_toast_copied_fmt": @"링크 복사됨: %@",
+                @"p2_toast_disabled": @"2P 멀티플레이어 비활성화됨",
+                @"p2_toast_server_err": @"2P 서버 오류 — 설정에서 로컬 네트워크를 허용하세요",
+                @"p2_toast_connected_tv": @"2P 컨트롤러 연결됨 (TV • 컨트롤러 전용) • Eco 60 FPS 활성",
+                @"p2_toast_connected": @"2P 컨트롤러 연결됨 • Eco 60 FPS 활성",
+                @"p2_toast_disconnected": @"2P 컨트롤러 연결 해제됨 — 페어링을 탭해 재연결",
+                @"p2_toast_video_dedicated": @"2P 실시간 영상 활성 (전용 화면)",
+                @"p2_toast_video_phone": @"스마트폰 2에서 2P 실시간 영상 활성",
+                @"tv_toast_disconnected": @"AirPlay/HDMI 연결 해제 — 영상이 iPhone으로 돌아왔습니다",
+                @"tv_toast_livecontainer_blocked": @"LiveContainer에서 외부 AirPlay가 차단됨 — Feather 또는 HDMI 사용",
+                @"tv_toast_connect_prompt": @"TV 모드를 켜려면 AirPlay 또는 HDMI를 연결하세요",
+                @"tv_toast_detected": @"AirPlay/HDMI 감지됨 — TV 모드 사용 가능",
+                @"tv_toast_not_ready": @"비디오 화면 준비 안 됨 — 잠시 후 다시 시도하세요",
+                @"tv_toast_active": @"TV 모드 활성 • TV에 영상, iPhone은 컨트롤러",
+                @"tv_toast_off": @"TV 모드 꺼짐 — 영상이 iPhone으로 돌아왔습니다"
+            },
+            @"ru": @{
+                @"opacity_fmt": @"Прозр. %d%%",
+                @"haptics_on": @"Вибро ВКЛ",
+                @"haptics_off": @"Вибро ВЫКЛ",
+                @"fade_fmt": @"Скрыть %ldс",
+                @"fade_off": @"Скрыть Выкл",
+                @"p2_status_connected": @"Подключён",
+                @"p2_status_pairing": @"Подкл.",
+                @"p2_title_pairing": @"ГЕЙМПАД 2P • ПОДКЛЮЧЕНИЕ",
+                @"p2_title_connected": @"ГЕЙМПАД 2P • ПОДКЛЮЧЁН",
+                @"p2_title_hotspot": @"2P • РЕЖИМ МОДЕМА ГОТОВ",
+                @"p2_title_wifi": @"2P • ЛОКАЛЬНЫЙ WI-FI",
+                @"p2_subtitle": @"Отсканируйте QR на 2-м смартфоне (общий Wi-Fi или модем) или откройте ссылку: геймпад + видео!",
+                @"p2_copy_link": @"Копировать",
+                @"p2_close": @"Закрыть",
+                @"p2_toast_copied_connected_fmt": @"2P Подключён • Ссылка скопирована: %@",
+                @"p2_toast_copied_fmt": @"Ссылка скопирована: %@",
+                @"p2_toast_disabled": @"Режим 2P отключён",
+                @"p2_toast_server_err": @"Ошибка сервера 2P — разрешите Локальную сеть в Настройках",
+                @"p2_toast_connected_tv": @"Геймпад 2P подключён (ТВ • Только геймпад) • Eco 60 FPS",
+                @"p2_toast_connected": @"Геймпад 2P подключён • Eco 60 FPS активен",
+                @"p2_toast_disconnected": @"Геймпад 2P отключён — нажмите Подкл. для переподключения",
+                @"p2_toast_video_dedicated": @"Видео 2P активно (Отдельный экран)",
+                @"p2_toast_video_phone": @"Видео 2P активно на 2-м смартфоне",
+                @"tv_toast_disconnected": @"AirPlay/HDMI отключён — видео возвращено на iPhone",
+                @"tv_toast_livecontainer_blocked": @"Внешний AirPlay заблокирован LiveContainer — используйте Feather или HDMI",
+                @"tv_toast_connect_prompt": @"Подключите AirPlay или HDMI для включения режима ТВ",
+                @"tv_toast_detected": @"Обнаружен AirPlay/HDMI — доступен режим ТВ",
+                @"tv_toast_not_ready": @"Экран видео не готов — повторите через секунду",
+                @"tv_toast_active": @"Режим ТВ активен • Видео на ТВ, Геймпад на iPhone",
+                @"tv_toast_off": @"Режим ТВ выключен — видео возвращено на iPhone"
+            },
+            @"nl": @{
+                @"opacity_fmt": @"Dekking %d%%",
+                @"haptics_on": @"Trillen AAN",
+                @"haptics_off": @"Trillen UIT",
+                @"fade_fmt": @"Verv. %lds",
+                @"fade_off": @"Verv. Uit",
+                @"p2_status_connected": @"Verbonden",
+                @"p2_status_pairing": @"Koppelen",
+                @"p2_title_pairing": @"2P-CONTROLLER • KOPPELEN",
+                @"p2_title_connected": @"2P-CONTROLLER • VERBONDEN",
+                @"p2_title_hotspot": @"2P • HOTSPOT KLAAR",
+                @"p2_title_wifi": @"2P • LOKALE WI-FI",
+                @"p2_subtitle": @"Scan deze QR op Smartphone 2 (zelfde Wi-Fi of Hotspot) of open de link: controller + live video!",
+                @"p2_copy_link": @"Link kopiëren",
+                @"p2_close": @"Sluiten",
+                @"p2_toast_copied_connected_fmt": @"2P Verbonden • Link gekopieerd: %@",
+                @"p2_toast_copied_fmt": @"Link gekopieerd: %@",
+                @"p2_toast_disabled": @"2P-multiplayer uitgeschakeld",
+                @"p2_toast_server_err": @"2P-serverfout — sta Lokaal netwerk toe in Instellingen",
+                @"p2_toast_connected_tv": @"2P-controller verbonden (TV • Alleen controller) • Eco 60 FPS actief",
+                @"p2_toast_connected": @"2P-controller verbonden • Eco 60 FPS actief",
+                @"p2_toast_disconnected": @"2P-controller losgekoppeld — tik op Koppelen om opnieuw te verbinden",
+                @"p2_toast_video_dedicated": @"2P Live Video actief (Eigen scherm)",
+                @"p2_toast_video_phone": @"2P Live Video actief op Smartphone 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI losgekoppeld — video terug op iPhone",
+                @"tv_toast_livecontainer_blocked": @"Externe AirPlay geblokkeerd door LiveContainer — gebruik Feather of HDMI",
+                @"tv_toast_connect_prompt": @"Verbind AirPlay of HDMI om de TV-modus in te schakelen",
+                @"tv_toast_detected": @"AirPlay/HDMI gedetecteerd — TV-modus beschikbaar",
+                @"tv_toast_not_ready": @"Videoscherm niet gereed — probeer het zo opnieuw",
+                @"tv_toast_active": @"TV-modus actief • Video op TV, Controller op iPhone",
+                @"tv_toast_off": @"TV-modus uit — video terug op iPhone"
+            },
+            @"pl": @{
+                @"opacity_fmt": @"Krycie %d%%",
+                @"haptics_on": @"Haptyka WŁ",
+                @"haptics_off": @"Haptyka WYŁ",
+                @"fade_fmt": @"Zanik %lds",
+                @"fade_off": @"Zanik Wył",
+                @"p2_status_connected": @"Połączono",
+                @"p2_status_pairing": @"Paruj",
+                @"p2_title_pairing": @"KONTROLER 2P • PAROWANIE",
+                @"p2_title_connected": @"KONTROLER 2P • POŁĄCZONO",
+                @"p2_title_hotspot": @"2P • HOTSPOT GOTOWY",
+                @"p2_title_wifi": @"2P • LOKALNE WI-FI",
+                @"p2_subtitle": @"Zeskanuj kod QR na Smartfonie 2 (to samo Wi-Fi lub Hotspot) lub otwórz link: kontroler + obraz na żywo!",
+                @"p2_copy_link": @"Kopiuj link",
+                @"p2_close": @"Zamknij",
+                @"p2_toast_copied_connected_fmt": @"2P Połączono • Skopiowano link: %@",
+                @"p2_toast_copied_fmt": @"Skopiowano link: %@",
+                @"p2_toast_disabled": @"Tryb 2P wyłączony",
+                @"p2_toast_server_err": @"Błąd serwera 2P — zezwól na Sieć lokalną w Ustawieniach",
+                @"p2_toast_connected_tv": @"Kontroler 2P połączony (TV • Tylko kontroler) • Eco 60 FPS",
+                @"p2_toast_connected": @"Kontroler 2P połączony • Eco 60 FPS aktywny",
+                @"p2_toast_disconnected": @"Kontroler 2P rozłączony — dotknij Paruj, aby połączyć ponownie",
+                @"p2_toast_video_dedicated": @"Obraz na żywo 2P aktywny (Osobny ekran)",
+                @"p2_toast_video_phone": @"Obraz na żywo 2P aktywny na Smartfonie 2",
+                @"tv_toast_disconnected": @"AirPlay/HDMI rozłączony — obraz wrócił na iPhone'a",
+                @"tv_toast_livecontainer_blocked": @"Zewnętrzny AirPlay zablokowany przez LiveContainer — użyj Feather lub HDMI",
+                @"tv_toast_connect_prompt": @"Podłącz AirPlay lub HDMI, aby włączyć Tryb TV",
+                @"tv_toast_detected": @"Wykryto AirPlay/HDMI — Tryb TV dostępny",
+                @"tv_toast_not_ready": @"Ekran wideo nie jest gotowy — spróbuj za chwilę",
+                @"tv_toast_active": @"Tryb TV aktywny • Obraz na TV, Kontroler na iPhonie",
+                @"tv_toast_off": @"Tryb TV wyłączony — obraz wrócił na iPhone'a"
+            },
+            @"tr": @{
+                @"opacity_fmt": @"Opaklık %%%d",
+                @"haptics_on": @"Titreşim AÇIK",
+                @"haptics_off": @"Titreşim KAP.",
+                @"fade_fmt": @"Solma %lds",
+                @"fade_off": @"Solma Kap.",
+                @"p2_status_connected": @"Bağlı",
+                @"p2_status_pairing": @"Eşleştir",
+                @"p2_title_pairing": @"2P KONTROLCÜ • EŞLEŞTİRME",
+                @"p2_title_connected": @"2P KONTROLCÜ • BAĞLI",
+                @"p2_title_hotspot": @"2P • HOTSPOT HAZIR",
+                @"p2_title_wifi": @"2P • YEREL WI-FI",
+                @"p2_subtitle": @"2. telefonda bu QR'ı tarayın (aynı Wi-Fi veya Hotspot) ya da bağlantıyı açın: kontrolcü + canlı video!",
+                @"p2_copy_link": @"Bağlantıyı Kopyala",
+                @"p2_close": @"Kapat",
+                @"p2_toast_copied_connected_fmt": @"2P Bağlı • Bağlantı kopyalandı: %@",
+                @"p2_toast_copied_fmt": @"Bağlantı kopyalandı: %@",
+                @"p2_toast_disabled": @"2P Çok Oyunculu kapatıldı",
+                @"p2_toast_server_err": @"2P sunucu hatası — Ayarlar'dan Yerel Ağ izni verin",
+                @"p2_toast_connected_tv": @"2P Kontrolcü bağlandı (TV • Sadece Kontrolcü) • Eco 60 FPS aktif",
+                @"p2_toast_connected": @"2P Kontrolcü bağlandı • Eco 60 FPS aktif",
+                @"p2_toast_disconnected": @"2P Kontrolcü bağlantısı kesildi — tekrar bağlamak için Eşleştir'e dokunun",
+                @"p2_toast_video_dedicated": @"2P Canlı Video aktif (Ayrı Ekran)",
+                @"p2_toast_video_phone": @"2. telefonda 2P Canlı Video aktif",
+                @"tv_toast_disconnected": @"AirPlay/HDMI bağlantısı kesildi — görüntü iPhone'a döndü",
+                @"tv_toast_livecontainer_blocked": @"Harici AirPlay LiveContainer tarafından engellendi — Feather veya HDMI kullanın",
+                @"tv_toast_connect_prompt": @"TV Modu için AirPlay veya HDMI bağlayın",
+                @"tv_toast_detected": @"AirPlay/HDMI algılandı — TV Modu kullanılabilir",
+                @"tv_toast_not_ready": @"Video ekranı hazır değil — birazdan tekrar deneyin",
+                @"tv_toast_active": @"TV Modu aktif • Görüntü TV'de, Kontrolcü iPhone'da",
+                @"tv_toast_off": @"TV Modu kapalı — görüntü iPhone'a döndü"
+            },
+            @"ar": @{
+                @"opacity_fmt": @"الشفافية %d%%",
+                @"haptics_on": @"الاهتزاز مفعل",
+                @"haptics_off": @"الاهتزاز متوقف",
+                @"fade_fmt": @"إخفاء %ldث",
+                @"fade_off": @"إخفاء متوقف",
+                @"p2_status_connected": @"متصل",
+                @"p2_status_pairing": @"اقتران",
+                @"p2_title_pairing": @"وحدة تحكم 2P • اقتران",
+                @"p2_title_connected": @"وحدة تحكم 2P • متصل",
+                @"p2_title_hotspot": @"2P • نقطة الاتصال جاهزة",
+                @"p2_title_wifi": @"2P • Wi-Fi محلي",
+                @"p2_subtitle": @"امسح رمز QR بالهاتف الثاني (نفس Wi-Fi أو نقطة الاتصال) أو افتح الرابط: تحكم + فيديو مباشر!",
+                @"p2_copy_link": @"نسخ الرابط",
+                @"p2_close": @"إغلاق",
+                @"p2_toast_copied_connected_fmt": @"2P متصل • تم نسخ الرابط: %@",
+                @"p2_toast_copied_fmt": @"تم نسخ الرابط: %@",
+                @"p2_toast_disabled": @"تم إيقاف وضع اللاعبين 2P",
+                @"p2_toast_server_err": @"خطأ خادم 2P — اسمح بالشبكة المحلية في الإعدادات",
+                @"p2_toast_connected_tv": @"تم توصيل وحدة تحكم 2P (تلفاز • تحكم فقط) • Eco 60 FPS",
+                @"p2_toast_connected": @"تم توصيل وحدة تحكم 2P • Eco 60 FPS مفعل",
+                @"p2_toast_disconnected": @"انقطع اتصال 2P — اضغط اقتران لإعادة الاتصال",
+                @"p2_toast_video_dedicated": @"فيديو 2P المباشر مفعل (شاشة مخصصة)",
+                @"p2_toast_video_phone": @"فيديو 2P المباشر مفعل على الهاتف الثاني",
+                @"tv_toast_disconnected": @"انقطع AirPlay/HDMI — عاد الفيديو إلى iPhone",
+                @"tv_toast_livecontainer_blocked": @"AirPlay الخارجي محظور في LiveContainer — استخدم Feather أو HDMI",
+                @"tv_toast_connect_prompt": @"صل AirPlay أو HDMI لتفعيل وضع التلفاز",
+                @"tv_toast_detected": @"تم اكتشاف AirPlay/HDMI — وضع التلفاز متاح",
+                @"tv_toast_not_ready": @"شاشة الفيديو غير جاهزة — حاول مرة أخرى بعد لحظة",
+                @"tv_toast_active": @"وضع التلفاز مفعل • الفيديو على التلفاز والتحكم على iPhone",
+                @"tv_toast_off": @"تم إيقاف وضع التلفاز — عاد الفيديو إلى iPhone"
+            }
+        };
     });
-    return s_isItalian;
+    NSString *lang = MarathonIOSCurrentLangCode();
+    NSString *val = s_table[lang][key];
+    if (val) return val;
+    return s_table[@"en"][key] ?: key;
 }
 
 static void GetPaletteForTheme(int theme,
@@ -2020,7 +2526,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self.p2StatusPillView addSubview:self.p2StatusLabel];
 
     // Sleek Character-Themed QR Pairing Modal (Scan QR / Copy Link / Close)
-    const BOOL it = MarathonIOSUseItalianLabels();
     self.p2PairingBackdropView = [[UIView alloc] initWithFrame:CGRectZero];
     self.p2PairingBackdropView.userInteractionEnabled = NO;
     self.p2PairingBackdropView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.56];
@@ -2052,7 +2557,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     self.p2CardTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.p2CardTitleLabel.userInteractionEnabled = NO;
-    self.p2CardTitleLabel.text = it ? @"CONTROLLER 2P • ABBINA" : @"2P CONTROLLER • PAIRING";
+    self.p2CardTitleLabel.text = MarathonIOSLocalizedString(@"p2_title_pairing");
     self.p2CardTitleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightHeavy];
     self.p2CardTitleLabel.textColor = [UIColor whiteColor];
     self.p2CardTitleLabel.adjustsFontSizeToFitWidth = YES;
@@ -2061,9 +2566,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     self.p2CardSubLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.p2CardSubLabel.userInteractionEnabled = NO;
-    self.p2CardSubLabel.text = it
-        ? @"Inquadra il QR con Smartphone 2 (stesso Wi-Fi o Hotspot) o apri il link: include controller + video live!"
-        : @"Scan this QR on Smartphone 2 (same Wi-Fi or Hotspot) or open the link: includes controller + live video!";
+    self.p2CardSubLabel.text = MarathonIOSLocalizedString(@"p2_subtitle");
     self.p2CardSubLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
     self.p2CardSubLabel.textColor = [UIColor colorWithRed:0.78 green:0.84 blue:0.94 alpha:1.0];
     self.p2CardSubLabel.numberOfLines = 3;
@@ -2086,7 +2589,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     self.p2CardCopyBtn = [[UILabel alloc] initWithFrame:CGRectZero];
     self.p2CardCopyBtn.userInteractionEnabled = NO;
-    self.p2CardCopyBtn.text = it ? @"Copia Link" : @"Copy Link";
+    self.p2CardCopyBtn.text = MarathonIOSLocalizedString(@"p2_copy_link");
     self.p2CardCopyBtn.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
     self.p2CardCopyBtn.textColor = [UIColor whiteColor];
     self.p2CardCopyBtn.textAlignment = NSTextAlignmentCenter;
@@ -2096,7 +2599,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     self.p2CardCloseBtn = [[UILabel alloc] initWithFrame:CGRectZero];
     self.p2CardCloseBtn.userInteractionEnabled = NO;
-    self.p2CardCloseBtn.text = it ? @"Chiudi" : @"Close";
+    self.p2CardCloseBtn.text = MarathonIOSLocalizedString(@"p2_close");
     self.p2CardCloseBtn.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
     self.p2CardCloseBtn.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
     self.p2CardCloseBtn.textAlignment = NSTextAlignmentCenter;
@@ -2174,26 +2677,25 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)refreshQuickBarLabels {
-    const BOOL it = MarathonIOSUseItalianLabels();
     int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
 
     // In TV Mode hide Opacity & Auto-Fade pills (3D Audio is now configured in-game in Audio Settings!)
     self.pillOpacity.hidden  = self.tvGamepadMode;
     self.pillAutoFade.hidden = self.tvGamepadMode;
 
-    self.pillOpacity.titleLabel.text = [NSString stringWithFormat:(it ? @"Opacità %d%%" : @"Opacity %d%%"), pct];
+    self.pillOpacity.titleLabel.text = [NSString stringWithFormat:MarathonIOSLocalizedString(@"opacity_fmt"), pct];
     self.pillOpacity.activeHighlight = (pct >= 75);
 
     self.pillHaptics.titleLabel.text = self.hapticsEnabled
-        ? (it ? @"Aptica Sì" : @"Haptics ON")
-        : (it ? @"Aptica No" : @"Haptics OFF");
+        ? MarathonIOSLocalizedString(@"haptics_on")
+        : MarathonIOSLocalizedString(@"haptics_off");
     self.pillHaptics.activeHighlight = self.hapticsEnabled;
 
     if (self.autoFadeSeconds > 0) {
-        self.pillAutoFade.titleLabel.text = [NSString stringWithFormat:(it ? @"Sfuma %lds" : @"Fade %lds"), (long)self.autoFadeSeconds];
+        self.pillAutoFade.titleLabel.text = [NSString stringWithFormat:MarathonIOSLocalizedString(@"fade_fmt"), (long)self.autoFadeSeconds];
         self.pillAutoFade.activeHighlight = YES;
     } else {
-        self.pillAutoFade.titleLabel.text = it ? @"Sfuma Off" : @"Fade Off";
+        self.pillAutoFade.titleLabel.text = MarathonIOSLocalizedString(@"fade_off");
         self.pillAutoFade.activeHighlight = NO;
     }
 
@@ -2513,7 +3015,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)refreshP2PairingCardContent {
-    const BOOL it = MarathonIOSUseItalianLabels();
     char urlBuf[128] = {};
     MarathonIOS_P2GetURL(urlBuf, sizeof(urlBuf));
     if (urlBuf[0] != '\0') {
@@ -2522,12 +3023,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     NSString *url = self.p2CurrentUrl.length > 0 ? self.p2CurrentUrl : @"http://172.20.10.1:8765";
     BOOL isHotspot = [url containsString:@"172.20.10."];
     if (self.p2ClientConnected) {
-        self.p2CardTitleLabel.text = it ? @"CONTROLLER 2P • CONNESSO" : @"2P CONTROLLER • CONNECTED";
+        self.p2CardTitleLabel.text = MarathonIOSLocalizedString(@"p2_title_connected");
     } else if (isHotspot) {
-        self.p2CardTitleLabel.text = it ? @"2P • HOTSPOT PRONTO" : @"2P • HOTSPOT READY";
+        self.p2CardTitleLabel.text = MarathonIOSLocalizedString(@"p2_title_hotspot");
     } else {
-        self.p2CardTitleLabel.text = it ? @"2P • WI-FI LOCALE" : @"2P • LOCAL WI-FI";
+        self.p2CardTitleLabel.text = MarathonIOSLocalizedString(@"p2_title_wifi");
     }
+    self.p2CardSubLabel.text = MarathonIOSLocalizedString(@"p2_subtitle");
+    self.p2CardCopyBtn.text = MarathonIOSLocalizedString(@"p2_copy_link");
+    self.p2CardCloseBtn.text = MarathonIOSLocalizedString(@"p2_close");
     const BOOL urlChanged = (self.p2QrImageView.image == nil) || ![self.p2CardUrlLabel.text isEqualToString:url];
     self.p2CardUrlLabel.text = url;
     if (urlChanged) {
@@ -2536,17 +3040,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)refreshP2StatusPillAnimated:(BOOL)animated {
-    const BOOL it = MarathonIOSUseItalianLabels();
     BOOL shouldShow = self.twoPlayerEnabled && (!self.p2ClientConnected || !self.p2ConnectedPillDismissed || self.quickBarOpen);
 
     if (self.p2ClientConnected) {
-        self.p2StatusLabel.text = it ? @"Connesso" : @"Connected";
+        self.p2StatusLabel.text = MarathonIOSLocalizedString(@"p2_status_connected");
         self.p2StatusLabel.textColor = [UIColor colorWithRed:0.84 green:1.0 blue:0.90 alpha:1.0];
         self.p2StatusDotView.backgroundColor = [UIColor colorWithRed:0.14 green:0.92 blue:0.48 alpha:1.0];
         self.p2StatusPillView.backgroundColor = [UIColor colorWithRed:0.04 green:0.20 blue:0.11 alpha:0.94];
         self.p2StatusPillView.layer.borderColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:0.95].CGColor;
     } else {
-        self.p2StatusLabel.text = it ? @"Abbina" : @"Pairing";
+        self.p2StatusLabel.text = MarathonIOSLocalizedString(@"p2_status_pairing");
         self.p2StatusLabel.textColor = [UIColor whiteColor];
         self.p2StatusDotView.backgroundColor = [UIColor colorWithRed:0.98 green:0.74 blue:0.14 alpha:1.0];
         self.p2StatusPillView.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.15 alpha:0.94];
@@ -2608,19 +3111,17 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)copyP2LinkToPasteboard {
-    const BOOL it = MarathonIOSUseItalianLabels();
     [self refreshP2PairingCardContent];
     NSString *url = self.p2CurrentUrl.length > 0 ? self.p2CurrentUrl : @"http://172.20.10.1:8765";
     [UIPasteboard generalPasteboard].string = url;
     [self triggerFastTapHaptic:YES];
     NSString *msg = self.p2ClientConnected
-        ? [NSString stringWithFormat:(it ? @"2P Connesso • Link copiato: %@" : @"2P Connected • Link copied: %@"), url]
-        : [NSString stringWithFormat:(it ? @"Link copiato: %@" : @"Link copied: %@"), url];
+        ? [NSString stringWithFormat:MarathonIOSLocalizedString(@"p2_toast_copied_connected_fmt"), url]
+        : [NSString stringWithFormat:MarathonIOSLocalizedString(@"p2_toast_copied_fmt"), url];
     [self showToast:msg duration:2.8];
 }
 
 - (void)toggleTwoPlayerMode {
-    const BOOL it = MarathonIOSUseItalianLabels();
     if (self.twoPlayerEnabled) {
         self.twoPlayerEnabled = NO;
         self.p2ServerRunning = NO;
@@ -2632,15 +3133,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         MarathonIOS_P2StopServer();
         [self refreshP2StatusPillAnimated:YES];
         [self refreshQuickBarLabels];
-        [self showToast:(it ? @"Multiplayer 2P disattivato" : @"2P Multiplayer disabled") duration:2.2];
+        [self showToast:MarathonIOSLocalizedString(@"p2_toast_disabled") duration:2.2];
         return;
     }
 
     BOOL ok = MarathonIOS_P2StartServer(8765) ? YES : NO;
     if (!ok) {
-        [self showToast:(it ? @"Errore avvio server 2P — consenti Rete Locale in Impostazioni"
-                            : @"2P server error — allow Local Network in Settings")
-               duration:3.6];
+        [self showToast:MarathonIOSLocalizedString(@"p2_toast_server_err") duration:3.6];
         return;
     }
 
@@ -2657,7 +3156,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                           connected:(BOOL)connected
                                 url:(NSString *)url
                      videoStreaming:(BOOL)streaming {
-    const BOOL it = MarathonIOSUseItalianLabels();
     BOOL wasConnected = self.p2ClientConnected;
     BOOL wasStreaming = self.p2VideoStreaming;
     self.p2ServerRunning = running;
@@ -2673,29 +3171,20 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.p2PairingModalOpen) {
             [self setP2PairingModalOpen:NO animated:YES];
         }
-        NSString *connectMsg = nil;
-        if (self.tvGamepadMode) {
-            connectMsg = it
-                ? @"Controller 2P connesso (TV • Solo Controller) • Eco 60 FPS attivo"
-                : @"2P Controller connected (TV • Controller Only) • Eco 60 FPS active";
-        } else {
-            connectMsg = it
-                ? @"Controller 2P connesso • Eco 60 FPS attivo"
-                : @"2P Controller connected • Eco 60 FPS active";
-        }
+        NSString *connectMsg = self.tvGamepadMode
+            ? MarathonIOSLocalizedString(@"p2_toast_connected_tv")
+            : MarathonIOSLocalizedString(@"p2_toast_connected");
         [self showToast:connectMsg duration:3.2];
         [self scheduleP2ConnectedPillAutoHideAfter:kP2ConnectedPillAutoHideSeconds];
     } else if (!connected && wasConnected && self.twoPlayerEnabled) {
         self.p2ConnectedPillDismissed = NO;
         [self cancelP2ConnectedPillAutoHide];
-        [self showToast:(it ? @"Controller 2P disconnesso — tocca Abbina per riconnettere"
-                            : @"2P Controller disconnected — tap Pairing to reconnect")
-               duration:3.2];
+        [self showToast:MarathonIOSLocalizedString(@"p2_toast_disconnected") duration:3.2];
     } else if (connected && streaming && !wasStreaming) {
         const BOOL dedicated = MarathonIOS_P2GetDedicatedScreenEnabled();
         NSString *streamMsg = dedicated
-            ? (it ? @"Video Live 2P attivo (Schermo Dedicato)" : @"2P Live Video active (Dedicated Screen)")
-            : (it ? @"Video Live 2P attivo su Smartphone 2" : @"2P Live Video active on Smartphone 2");
+            ? MarathonIOSLocalizedString(@"p2_toast_video_dedicated")
+            : MarathonIOSLocalizedString(@"p2_toast_video_phone");
         [self showToast:streamMsg duration:2.6];
     }
 
@@ -2889,22 +3378,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     // External display did not return after unlock -> cleanly restore video onto iPhone!
     self.tvModeSuspendedForBackground = NO;
     [self disableTVModeWithNotify:NO];
-    const BOOL it = MarathonIOSUseItalianLabels();
-    [self showToast:(it ? @"AirPlay/HDMI disconnesso — gioco tornato su iPhone"
-                        : @"AirPlay/HDMI disconnected — video returned to iPhone")
-           duration:3.5];
+    [self showToast:MarathonIOSLocalizedString(@"tv_toast_disconnected") duration:3.5];
 }
 
 - (void)showUnavailableTVModeToast {
-    const BOOL it = MarathonIOSUseItalianLabels();
     if (IsRunningInsideLiveContainer() && IsMainScreenMirroredOrCaptured()) {
-        [self showToast:(it ? @"AirPlay esterno bloccato da LiveContainer — usa Feather o HDMI"
-                            : @"AirPlay external display blocked by LiveContainer — use Feather or HDMI")
-               duration:4.0];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_livecontainer_blocked") duration:4.0];
     } else {
-        [self showToast:(it ? @"Collega AirPlay o HDMI per attivare la Modalità TV"
-                            : @"Connect AirPlay or HDMI to enable TV Mode")
-               duration:2.8];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_connect_prompt") duration:2.8];
     }
 }
 
@@ -2929,22 +3410,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil)) {
         [self disableTVModeWithNotify:NO];
         if (!silent) {
-            const BOOL it = MarathonIOSUseItalianLabels();
-            [self showToast:(it ? @"AirPlay/HDMI disconnesso — gioco tornato su iPhone"
-                                : @"AirPlay/HDMI disconnected — video returned to iPhone")
-                   duration:3.5];
+            [self showToast:MarathonIOSLocalizedString(@"tv_toast_disconnected") duration:3.5];
         }
     } else if (hasExt && !prev && !silent && !self.tvGamepadMode) {
-        const BOOL it = MarathonIOSUseItalianLabels();
-        [self showToast:(it ? @"AirPlay/HDMI rilevato — Modalità TV disponibile"
-                            : @"AirPlay/HDMI detected — TV Mode available")
-               duration:2.6];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_detected") duration:2.6];
     }
 }
 
 - (void)enableTVMode {
     if (self.tvGamepadMode) return;
-    const BOOL it = MarathonIOSUseItalianLabels();
 
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
@@ -2958,18 +3432,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     UIView *metalView = FindGameMetalView(self);
     if (!metalView) {
-        [self showToast:(it ? @"Schermo video non pronto — riprova tra un istante"
-                            : @"Video display not ready — try again in a moment")
-               duration:2.5];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_not_ready") duration:2.5];
         return;
     }
 
     UIWindow *phoneWin = self.window ?: metalView.window;
     UIViewController *phoneVC = phoneWin ? phoneWin.rootViewController : nil;
     if (!phoneWin || !phoneVC) {
-        [self showToast:(it ? @"Schermo video non pronto — riprova tra un istante"
-                            : @"Video display not ready — try again in a moment")
-               duration:2.5];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_not_ready") duration:2.5];
         return;
     }
 
@@ -3029,9 +3499,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.tvPhoneHostView = nil;
         }
         MarathonIOS_VideoParkForDisplaySwap(false);
-        [self showToast:(it ? @"Schermo video non pronto — riprova tra un istante"
-                            : @"Video display not ready — try again in a moment")
-               duration:2.5];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_not_ready") duration:2.5];
         return;
     }
 
@@ -3062,9 +3530,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     MarathonIOS_LogLine("TVMODE", "AirPlay/HDMI TV Mode ENABLED — video on TV, dedicated controller on iPhone");
-    [self showToast:(it ? @"Modalità TV attiva • Gioco su TV, Controller su iPhone"
-                        : @"TV Mode active • Video on TV, Controller on iPhone")
-           duration:3.2];
+    [self showToast:MarathonIOSLocalizedString(@"tv_toast_active") duration:3.2];
 }
 
 - (void)disableTVModeWithNotify:(BOOL)notify {
@@ -3168,10 +3634,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     MarathonIOS_LogLine("TVMODE", "AirPlay/HDMI TV Mode DISABLED — video restored cleanly to iPhone");
     if (notify) {
-        const BOOL it = MarathonIOSUseItalianLabels();
-        [self showToast:(it ? @"Modalità TV disattivata — gioco tornato su iPhone"
-                            : @"TV Mode off — video returned to iPhone")
-               duration:2.6];
+        [self showToast:MarathonIOSLocalizedString(@"tv_toast_off") duration:2.6];
     }
 }
 
