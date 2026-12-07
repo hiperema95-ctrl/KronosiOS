@@ -3806,7 +3806,8 @@ if imp_p.exists():
         assert old_sem_wait in isrc, "Failed to locate Semaphore::Wait in kernel/imports.cpp"
         isrc = isrc.replace(old_sem_wait, new_sem_wait, 1)
 
-        old_enter_cs = '''    while (true) 
+        old_enter_cs_variants = [
+'''    while (true)
     {
         be<uint32_t> previousOwner = 0;
 
@@ -3817,7 +3818,20 @@ if imp_p.exists():
         }
 
         owningThread.wait(previousOwner);
-    }'''
+    }''',
+'''    while (true) 
+    {
+        be<uint32_t> previousOwner = 0;
+
+        if (owningThread.compare_exchange_weak(previousOwner, thisThread) || previousOwner == thisThread)
+        {
+            cs->RecursionCount = cs->RecursionCount.get() + 1;
+            return;
+        }
+
+        owningThread.wait(previousOwner);
+    }''',
+        ]
         new_enter_cs = '''    while (true)
     {
         be<uint32_t> previousOwner = 0;
@@ -3831,8 +3845,9 @@ if imp_p.exists():
         if (previousOwner != 0)
             owningThread.wait(previousOwner);
     }'''
-        assert old_enter_cs in isrc, "Failed to locate RtlEnterCriticalSection in kernel/imports.cpp"
-        isrc = isrc.replace(old_enter_cs, new_enter_cs, 1)
+        matched_enter_cs = next((v for v in old_enter_cs_variants if v in isrc), None)
+        assert matched_enter_cs is not None, "Failed to locate RtlEnterCriticalSection in kernel/imports.cpp"
+        isrc = isrc.replace(matched_enter_cs, new_enter_cs, 1)
 
         old_try_cs = "    if (owningThread.compare_exchange_weak(previousOwner, thisThread) || previousOwner == thisThread)"
         new_try_cs = "    if (owningThread.compare_exchange_strong(previousOwner, thisThread) || previousOwner == thisThread)"
@@ -3842,6 +3857,10 @@ if imp_p.exists():
         isrc = isrc.replace(
             "if (spinLockRef.compare_exchange_weak(expected, g_ppcContext->r13.u32))",
             "if (spinLockRef.compare_exchange_strong(expected, g_ppcContext->r13.u32))"
+        )
+        isrc = isrc.replace(
+            "if (spinLockRef.compare_exchange_weak(expected, thisThread))",
+            "if (spinLockRef.compare_exchange_strong(expected, thisThread))"
         )
         imp_p.write_text(isrc, encoding="utf-8")
         print("Patched kernel/imports.cpp: fixed ARM64 compare_exchange_weak spurious-failure deadlocks in Event::Wait, Semaphore::Wait, RtlEnterCriticalSection.")
@@ -8084,44 +8103,35 @@ static void BeginCommandList()
         vsrc = vsrc.replace(old_fps_wait, new_fps_wait, 1)
 
         # Pin g_renderThread to Apple Silicon P-cores (QOS_CLASS_USER_INTERACTIVE) + drain ObjC autorelease pool per batch
-        old_render_thread = '''static HostThread g_renderThread("Render Thread", []
-    {
-        HostThread::SetCurrentThreadPriority(HostThreadPriority::High);
-
-        RenderCommand commands[32];
-
-        while (true)
-        {
-            size_t count = g_renderQueue.wait_dequeue_bulk(commands, std::size(commands));
-
-            for (size_t i = 0; i < count; i++)
-                std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, commands[i]);
-        }
-    });'''
-        new_render_thread = '''static HostThread g_renderThread("Render Thread", []
-    {
-        HostThread::SetCurrentThreadPriority(HostThreadPriority::High);
-#if defined(MARATHON_IOS_PORT)
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
-
-        RenderCommand commands[32];
-
-        while (true)
-        {
-            size_t count = g_renderQueue.wait_dequeue_bulk(commands, std::size(commands));
-#if defined(MARATHON_IOS_PORT)
-            void* pool = objc_autoreleasePoolPush();
-#endif
-            for (size_t i = 0; i < count; i++)
-                std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, commands[i]);
-#if defined(MARATHON_IOS_PORT)
-            objc_autoreleasePoolPop(pool);
-#endif
-        }
-    });'''
-        assert old_render_thread in vsrc, "Failed to locate g_renderThread in gpu/video.cpp"
-        vsrc = vsrc.replace(old_render_thread, new_render_thread, 1)
+        rt_start = vsrc.find('static HostThread g_renderThread("Render Thread", []')
+        assert rt_start != -1, "Failed to locate g_renderThread in gpu/video.cpp"
+        rt_end = vsrc.find("    });", rt_start)
+        assert rt_end != -1, "Failed to locate g_renderThread end in gpu/video.cpp"
+        rt_block = vsrc[rt_start:rt_end + len("    });")]
+        prio_line = "        HostThread::SetCurrentThreadPriority(HostThreadPriority::High);"
+        assert prio_line in rt_block, "Failed to locate SetCurrentThreadPriority in g_renderThread"
+        rt_block = rt_block.replace(
+            prio_line,
+            prio_line + "\\n#if defined(MARATHON_IOS_PORT)\\n        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\\n#endif",
+            1
+        )
+        visit_block = (
+            "            for (size_t i = 0; i < count; i++)\\n"
+            "                std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, commands[i]);"
+        )
+        assert visit_block in rt_block, "Failed to locate std::visit loop in g_renderThread"
+        rt_block = rt_block.replace(
+            visit_block,
+            "#if defined(MARATHON_IOS_PORT)\\n"
+            "            void* pool = objc_autoreleasePoolPush();\\n"
+            "#endif\\n"
+            + visit_block + "\\n"
+            "#if defined(MARATHON_IOS_PORT)\\n"
+            "            objc_autoreleasePoolPop(pool);\\n"
+            "#endif",
+            1
+        )
+        vsrc = vsrc[:rt_start] + rt_block + vsrc[rt_end + len("    });"):]
 
         vsrc = vsrc.replace(
             "    g_renderQueue.enqueue(RenderCommands::BeginCommandList{});",
