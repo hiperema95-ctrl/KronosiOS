@@ -5121,9 +5121,9 @@ static bool ReadGCKeyboardMouseState(MarathonTouchGamepadState *outState) {
 
     if (kb && kb.keyboardInput) {
         GCKeyboardInput *ki = kb.keyboardInput;
-        auto isDown = ^(GCKeyCode code) -> BOOL {
+        auto isDown = [&](GCKeyCode code) -> bool {
             GCControllerButtonInput *b = [ki buttonForKeyCode:code];
-            return b ? b.pressed : NO;
+            return b != nil && b.pressed;
         };
         if (isDown(GCKeyCodeKeyW)) ly += 1.0f;
         if (isDown(GCKeyCodeKeyS)) ly -= 1.0f;
