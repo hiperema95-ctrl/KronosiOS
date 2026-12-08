@@ -1564,9 +1564,9 @@ if hid_c.exists():
         new_set_state = '''#if defined(MARATHON_IOS_PORT)
         if (in_userIndex == 0)
         {
-            if (MarathonIOS_HasPhysicalPlayer(0))
+            if (MarathonIOS_HasPhysicalController())
                 MarathonIOS_SetPhysicalPlayerRumble(0, in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
-            else
+            if (!MarathonIOS_HasPhysicalPlayer(0))
                 MarathonIOS_TriggerHapticRumble(in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed);
             return true;
         }
@@ -1626,7 +1626,7 @@ if hid_c.exists():
                 .SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD,
                 .Flags = 0,
                 .Gamepad = {},
-                .Vibration = {}
+                .Vibration = { 0xFFFF, 0xFFFF }
             };
 
             *out_pCapabilities = capabilities;
@@ -3967,6 +3967,7 @@ if app_p.exists():
             '#include <unordered_map>\\n'
             '#include <ios_virtual_controller.h>\\n'
             '#include <ios_p2_server.h>\\n'
+            '#include <ui/options_menu.h>\\n'
             'extern "C" bool MarathonIOS_EnforceMultiplayerEco(bool active);\\n'
             '#endif',
             1
@@ -4456,7 +4457,17 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         old_gamemode = '''    if (const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode"))
     {
         switch (pGameMode->GetGame()->m_State)'''
-        new_gamemode = '''    if (const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode"))
+        new_gamemode = '''#if defined(MARATHON_IOS_PORT)
+    {
+        const auto pIOSGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode");
+        const auto pIOSGame = pIOSGameMode ? pIOSGameMode->GetGame() : nullptr;
+        const bool iosPausedOrMenu = App::s_isLoading || App::s_isPaused || OptionsMenu::s_isVisible || (pIOSGame == nullptr);
+        const bool iosInGameplay = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage);
+        const bool iosInCutscene = (pIOSGame != nullptr) && !iosPausedOrMenu && !iosInGameplay;
+        MarathonIOS_SetGameplayHapticsContext(iosInGameplay, iosInCutscene, iosPausedOrMenu);
+    }
+#endif
+    if (const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode"))
     {
 #if defined(MARATHON_IOS_PORT)
         if (const auto pGame = pGameMode->GetGame())
@@ -4908,7 +4919,6 @@ if aud_main_p.exists():
         bool handledByIosAudio = false;
 
 #if defined(MARATHON_IOS_PORT)
-        if (MarathonIOS_GetSpatialAudioMode() != MARATHON_AUDIO_3D_OFF)
         {
             std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> planar6;
             for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
@@ -4920,10 +4930,16 @@ if aud_main_p.exists():
                     planar6[j * XAUDIO_NUM_SAMPLES + i] = isnan(s) ? 0.0f : s;
                 }
             }
-            if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, audioFrames.data()))
+            // Always feed the lock-free 5.1 Acoustic-to-Haptics DSP (even when 3D Audio is Off)
+            MarathonIOS_FeedAudioHaptics(planar6.data(), XAUDIO_NUM_SAMPLES);
+
+            if (MarathonIOS_GetSpatialAudioMode() != MARATHON_AUDIO_3D_OFF)
             {
-                g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
-                handledByIosAudio = true;
+                if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, audioFrames.data()))
+                {
+                    g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+                    handledByIosAudio = true;
+                }
             }
         }
 #endif
@@ -4967,10 +4983,8 @@ if aud_main_p.exists():
         bool handledByIosAudio = false;
 
 #if defined(MARATHON_IOS_PORT)
-        if (MarathonIOS_GetSpatialAudioMode() != MARATHON_AUDIO_3D_OFF)
         {
             std::array<float, XAUDIO_NUM_CHANNELS * XAUDIO_NUM_SAMPLES> planar6;
-            std::array<float, 2 * XAUDIO_NUM_SAMPLES> stereoOut{};
             for (size_t j = 0; j < XAUDIO_NUM_CHANNELS; j++)
             {
                 for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
@@ -4980,16 +4994,23 @@ if aud_main_p.exists():
                     planar6[j * XAUDIO_NUM_SAMPLES + i] = isnan(s) ? 0.0f : s;
                 }
             }
-            if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, stereoOut.data()))
+            // Always feed the lock-free 5.1 Acoustic-to-Haptics DSP (even when 3D Audio is Off)
+            MarathonIOS_FeedAudioHaptics(planar6.data(), XAUDIO_NUM_SAMPLES);
+
+            if (MarathonIOS_GetSpatialAudioMode() != MARATHON_AUDIO_3D_OFF)
             {
-                audioFrames.fill(0.0f);
-                for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                std::array<float, 2 * XAUDIO_NUM_SAMPLES> stereoOut{};
+                if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, stereoOut.data()))
                 {
-                    audioFrames[i * XAUDIO_NUM_CHANNELS + 0] = stereoOut[i * 2 + 0];
-                    audioFrames[i * XAUDIO_NUM_CHANNELS + 1] = stereoOut[i * 2 + 1];
+                    audioFrames.fill(0.0f);
+                    for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                    {
+                        audioFrames[i * XAUDIO_NUM_CHANNELS + 0] = stereoOut[i * 2 + 0];
+                        audioFrames[i * XAUDIO_NUM_CHANNELS + 1] = stereoOut[i * 2 + 1];
+                    }
+                    g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
+                    handledByIosAudio = true;
                 }
-                g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
-                handledByIosAudio = true;
             }
         }
 #endif

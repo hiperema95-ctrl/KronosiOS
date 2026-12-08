@@ -1983,6 +1983,208 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
     return true;
 }
 
+// ============================================================================
+// Real-Time 5.1 Surround Acoustic-to-Haptics DSP Analyzer (Lock-Free, Zero-Alloc)
+// Converts Sonic '06's 6-channel 5.1 XAudio2 PCM (FL, FR, C, LFE, SL, SR) into
+// directional stereo HD tactile cues (explosions/LFE, directional attack impacts,
+// springs/rings/rail sparks) while filtering out steady BGM music via adaptive
+// slow-baseline crest rejection!
+// ============================================================================
+struct MarathonAudioHapticsAnalyzer {
+    // 1-pole filter states (48 kHz)
+    float lpSubL = 0.0f, lpSubR = 0.0f;
+    float lpMidL = 0.0f, lpMidR = 0.0f;
+    float lpHiL  = 0.0f, lpHiR  = 0.0f;
+
+    // Fast envelopes vs slow adaptive BGM floor baselines
+    float fastSubL = 0.0f, fastSubR = 0.0f;
+    float slowSubL = 0.02f, slowSubR = 0.02f;
+    float fastMidL = 0.0f, fastMidR = 0.0f;
+    float slowMidL = 0.02f, slowMidR = 0.02f;
+    float fastHiL  = 0.0f, fastHiR  = 0.0f;
+    float slowHiL  = 0.015f, slowHiR = 0.015f;
+
+    // Rate-limited pulse accumulator (~45 Hz emission)
+    float peakLeftLow = 0.0f, peakRightLow = 0.0f;
+    float peakLeftHigh = 0.0f, peakRightHigh = 0.0f;
+    float peakTransL = 0.0f, peakTransR = 0.0f;
+    float peakTransSharp = 0.5f;
+    uint32_t samplesAccum = 0;
+    bool wasActive = false;
+
+    void Reset() {
+        lpSubL = lpSubR = lpMidL = lpMidR = lpHiL = lpHiR = 0.0f;
+        fastSubL = fastSubR = fastMidL = fastMidR = fastHiL = fastHiR = 0.0f;
+        slowSubL = slowSubR = slowMidL = slowMidR = 0.02f;
+        slowHiL = slowHiR = 0.015f;
+        peakLeftLow = peakRightLow = peakLeftHigh = peakRightHigh = 0.0f;
+        peakTransL = peakTransR = 0.0f;
+        peakTransSharp = 0.5f;
+        samplesAccum = 0;
+        wasActive = false;
+    }
+
+    void ProcessFrame(const float* in6chPlanar, uint32_t frameCount) {
+        if (!in6chPlanar || frameCount == 0) return;
+
+        // 1-pole coefficients at 48 kHz:
+        //   sub LP  ~105 Hz -> alpha = 0.0136
+        //   mid LP ~1100 Hz -> alpha = 0.134
+        //   hi  LP ~2100 Hz -> alpha = 0.240 (HP = x - lpHi)
+        constexpr float kSubA = 0.0136f;
+        constexpr float kMidA = 0.1340f;
+        constexpr float kHiA  = 0.2400f;
+
+        const float* chFL  = in6chPlanar + 0 * frameCount;
+        const float* chFR  = in6chPlanar + 1 * frameCount;
+        const float* chC   = in6chPlanar + 2 * frameCount;
+        const float* chLFE = in6chPlanar + 3 * frameCount;
+        const float* chSL  = in6chPlanar + 4 * frameCount;
+        const float* chSR  = in6chPlanar + 5 * frameCount;
+
+        float sumSubL = 0.0f, sumSubR = 0.0f;
+        float sumMidL = 0.0f, sumMidR = 0.0f;
+        float sumHiL  = 0.0f, sumHiR  = 0.0f;
+        float sumLfe  = 0.0f;
+
+        for (uint32_t i = 0; i < frameCount; ++i) {
+            const float c = chC[i] * 0.65f;
+            const float lfe = chLFE[i];
+            const float inL = chFL[i] + chSL[i] * 0.72f + c;
+            const float inR = chFR[i] + chSR[i] * 0.72f + c;
+
+            lpSubL += kSubA * (inL - lpSubL);
+            lpSubR += kSubA * (inR - lpSubR);
+            lpMidL += kMidA * (inL - lpMidL);
+            lpMidR += kMidA * (inR - lpMidR);
+            lpHiL  += kHiA  * (inL - lpHiL);
+            lpHiR  += kHiA  * (inR - lpHiR);
+
+            const float subL = lpSubL + lfe * 1.15f;
+            const float subR = lpSubR + lfe * 1.15f;
+            const float midL = lpMidL - lpSubL;
+            const float midR = lpMidR - lpSubR;
+            const float hiL  = inL - lpHiL;
+            const float hiR  = inR - lpHiR;
+
+            sumSubL += subL * subL;
+            sumSubR += subR * subR;
+            sumMidL += midL * midL;
+            sumMidR += midR * midR;
+            sumHiL  += hiL  * hiL;
+            sumHiR  += hiR  * hiR;
+            sumLfe  += lfe  * lfe;
+        }
+
+        const float invN = 1.0f / static_cast<float>(frameCount);
+        const float rmsSubL = std::sqrt(sumSubL * invN);
+        const float rmsSubR = std::sqrt(sumSubR * invN);
+        const float rmsMidL = std::sqrt(sumMidL * invN);
+        const float rmsMidR = std::sqrt(sumMidR * invN);
+        const float rmsHiL  = std::sqrt(sumHiL  * invN);
+        const float rmsHiR  = std::sqrt(sumHiR  * invN);
+        const float rmsLfe  = std::sqrt(sumLfe  * invN);
+
+        // Fast envelopes (tau ~ 14ms) vs slow adaptive BGM floor (tau ~ 950ms)
+        const float prevFastMidL = fastMidL;
+        const float prevFastMidR = fastMidR;
+        const float prevFastSubL = fastSubL;
+        const float prevFastSubR = fastSubR;
+        const float prevFastHiL  = fastHiL;
+        const float prevFastHiR  = fastHiR;
+
+        fastSubL += 0.34f * (rmsSubL - fastSubL);
+        fastSubR += 0.34f * (rmsSubR - fastSubR);
+        slowSubL += 0.008f * (rmsSubL - slowSubL);
+        slowSubR += 0.008f * (rmsSubR - slowSubR);
+
+        fastMidL += 0.42f * (rmsMidL - fastMidL);
+        fastMidR += 0.42f * (rmsMidR - fastMidR);
+        slowMidL += 0.010f * (rmsMidL - slowMidL);
+        slowMidR += 0.010f * (rmsMidR - slowMidR);
+
+        fastHiL  += 0.48f * (rmsHiL  - fastHiL);
+        fastHiR  += 0.48f * (rmsHiR  - fastHiR);
+        slowHiL  += 0.012f * (rmsHiL  - slowHiL);
+        slowHiR  += 0.012f * (rmsHiR  - slowHiR);
+
+        // Excess above adaptive BGM music floor (rejects steady BGM, keeps explosions/attacks/SFX!)
+        const float subExL = std::max(0.0f, fastSubL - std::max(0.045f, slowSubL * 1.24f));
+        const float subExR = std::max(0.0f, fastSubR - std::max(0.045f, slowSubR * 1.24f));
+        const float lfeBoost = std::max(0.0f, rmsLfe - 0.055f) * 2.10f;
+
+        const float midExL = std::max(0.0f, fastMidL - std::max(0.050f, slowMidL * 1.38f));
+        const float midExR = std::max(0.0f, fastMidR - std::max(0.050f, slowMidR * 1.38f));
+        const float hiExL  = std::max(0.0f, fastHiL  - std::max(0.045f, slowHiL  * 1.55f));
+        const float hiExR  = std::max(0.0f, fastHiR  - std::max(0.045f, slowHiR  * 1.55f));
+
+        // Positive onset flux (sharp attacks, impacts, springs, rings, Chaos Spear, Homing Attack!)
+        const float subOnsetL = std::max(0.0f, fastSubL - prevFastSubL);
+        const float subOnsetR = std::max(0.0f, fastSubR - prevFastSubR);
+        const float midOnsetL = std::max(0.0f, fastMidL - prevFastMidL);
+        const float midOnsetR = std::max(0.0f, fastMidR - prevFastMidR);
+        const float hiOnsetL  = std::max(0.0f, fastHiL  - prevFastHiL);
+        const float hiOnsetR  = std::max(0.0f, fastHiR  - prevFastHiR);
+
+        // Map to normalized 0..1 stereo tactile channels
+        const float leftLow   = std::min(1.0f, subExL * 3.1f + lfeBoost * 0.90f);
+        const float rightLow  = std::min(1.0f, subExR * 3.1f + lfeBoost * 0.80f);
+        const float leftHigh  = std::min(1.0f, midExL * 2.4f + hiExL * 1.5f);
+        const float rightHigh = std::min(1.0f, midExR * 2.4f + hiExR * 1.5f);
+
+        const float transL = std::min(1.0f, subOnsetL * 5.2f + midOnsetL * 5.8f + hiOnsetL * 3.8f);
+        const float transR = std::min(1.0f, subOnsetR * 5.2f + midOnsetR * 5.8f + hiOnsetR * 3.8f);
+        const float hiWeight = (hiOnsetL + hiOnsetR) * 1.4f + (midOnsetL + midOnsetR) * 0.7f;
+        const float loWeight = (subOnsetL + subOnsetR) * 1.6f + lfeBoost * 0.6f + 0.001f;
+        const float sharpness = std::clamp(0.22f + 0.72f * (hiWeight / (hiWeight + loWeight)), 0.18f, 0.95f);
+
+        peakLeftLow   = std::max(peakLeftLow,   leftLow);
+        peakRightLow  = std::max(peakRightLow,  rightLow);
+        peakLeftHigh  = std::max(peakLeftHigh,  leftHigh);
+        peakRightHigh = std::max(peakRightHigh, rightHigh);
+        if (transL > peakTransL || transR > peakTransR) {
+            peakTransL = std::max(peakTransL, transL);
+            peakTransR = std::max(peakTransR, transR);
+            peakTransSharp = sharpness;
+        }
+
+        samplesAccum += frameCount;
+        // Emit every ~1024 samples (~21.3ms -> ~46 Hz smooth tactile stream)
+        if (samplesAccum >= 1024u) {
+            const float maxSig = std::max(
+                std::max(peakLeftLow, peakRightLow),
+                std::max(std::max(peakLeftHigh, peakRightHigh), std::max(peakTransL, peakTransR)));
+            const bool activeNow = (maxSig >= 0.06f);
+            if (activeNow || wasActive) {
+                MarathonIOS_OnAudioHapticsPulse(
+                    activeNow ? peakLeftLow : 0.0f,
+                    activeNow ? peakRightLow : 0.0f,
+                    activeNow ? peakLeftHigh : 0.0f,
+                    activeNow ? peakRightHigh : 0.0f,
+                    activeNow ? peakTransL : 0.0f,
+                    activeNow ? peakTransR : 0.0f,
+                    peakTransSharp);
+                wasActive = activeNow;
+            }
+            peakLeftLow = peakRightLow = peakLeftHigh = peakRightHigh = 0.0f;
+            peakTransL = peakTransR = 0.0f;
+            peakTransSharp = 0.5f;
+            samplesAccum = 0;
+        }
+    }
+};
+
+static MarathonAudioHapticsAnalyzer g_audioHapticsAnalyzer;
+
+void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount) {
+    if (!in6chPlanar || frameCount == 0) return;
+    if (g_appSuspended.load(std::memory_order_acquire)) {
+        g_audioHapticsAnalyzer.Reset();
+        return;
+    }
+    g_audioHapticsAnalyzer.ProcessFrame(in6chPlanar, frameCount);
+}
+
 void MarathonIOS_SetAppSuspended(bool suspended) {
     EnsureDiagnosticsInitialized();
     bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);
@@ -2481,6 +2683,12 @@ int MarathonIOS_GetActiveSpatialAudioProfile(void);
 bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved);
+void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu);
+void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount);
+void MarathonIOS_OnAudioHapticsPulse(float leftLow, float rightLow,
+                                     float leftHigh, float rightHigh,
+                                     float transientLeft, float transientRight,
+                                     float transientSharpness);
 void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);
@@ -7494,23 +7702,46 @@ static void AttachMouseHandlersIfNeeded(void) {
 }
 
 // ============================================================================
-// DualSense HD Stereo CoreHaptics + Adaptive Triggers + Dynamic Lightbar
+// Universal HD Stereo CoreHaptics + Xbox Impulse Triggers + DualSense Adaptive
+// Triggers & Dynamic Lightbar + 5.1 Audio-to-Haptics + Character Action Sim
 // ============================================================================
 static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
+
+static std::atomic<bool> g_hapticsInGameplay{false};
+static std::atomic<bool> g_hapticsInCutscene{false};
+static std::atomic<bool> g_hapticsPausedOrMenu{true};
+static std::atomic<uint64_t> g_lastAudioHapticDispatchMs{0};
+static std::atomic<uint64_t> g_lastNativeRumbleActiveMs{0};
+static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
 
 @interface MarathonDualSenseHapticsContext : NSObject {
     CHHapticEngine *_leftEngine;
     CHHapticEngine *_rightEngine;
+    CHHapticEngine *_leftTriggerEngine;
+    CHHapticEngine *_rightTriggerEngine;
     CHHapticEngine *_defaultEngine;
     BOOL _isDualSense;
     BOOL _enginesStopped;
     BOOL _triggersVibrating;
+    BOOL _inMenuSoftTriggers;
+    int _activeTheme;
     float _prevLow;
     float _prevHigh;
     uint64_t _triggerRestoreToken;
 }
 - (instancetype)initWithController:(GCController *)ctrl;
 - (void)applyThemeLightAndBaselineTriggers:(int)theme controller:(GCController *)ctrl;
+- (void)setMenuSoftTriggers:(BOOL)soft controller:(GCController *)ctrl;
+- (void)playHDTactileLeftLow:(float)leftLow
+                    rightLow:(float)rightLow
+                    leftHigh:(float)leftHigh
+                   rightHigh:(float)rightHigh
+               transientLeft:(float)transL
+              transientRight:(float)transR
+                   sharpness:(float)sharpness
+                    duration:(NSTimeInterval)duration
+                 triggerKick:(float)triggerKick
+                  controller:(GCController *)ctrl;
 - (void)playRumbleLow:(float)low high:(float)high controller:(GCController *)ctrl;
 - (void)releaseAdaptiveTriggers:(GCController *)ctrl;
 @end
@@ -7521,6 +7752,10 @@ static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
     if (!ctrl || !ctrl.haptics) return nil;
     CHHapticEngine *eng = [ctrl.haptics createEngineWithLocality:locality];
     if (!eng) return nil;
+    // CRITICAL: playsHapticsOnly = YES prevents AVAudioSession / CoreAudio contention
+    // with SDL3 game audio, which otherwise silently mutes controller motors!
+    eng.playsHapticsOnly = YES;
+    eng.isAutoShutdownEnabled = NO;
     __weak typeof(self) weakSelf = self;
     eng.stoppedHandler = ^(__unused CHHapticEngineStoppedReason reason) {
         __strong typeof(self) strongSelf = weakSelf;
@@ -7532,6 +7767,9 @@ static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
     };
     NSError *err = nil;
     [eng startAndReturnError:&err];
+    if (err) {
+        _enginesStopped = YES;
+    }
     return eng;
 }
 
@@ -7541,17 +7779,33 @@ static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
     _isDualSense = [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]];
     _enginesStopped = NO;
     _triggersVibrating = NO;
+    _inMenuSoftTriggers = g_hapticsPausedOrMenu.load(std::memory_order_acquire) ? YES : NO;
+    _activeTheme = g_currentTheme.load(std::memory_order_acquire);
     _prevLow = 0.0f;
     _prevHigh = 0.0f;
     _triggerRestoreToken = 0;
 
     if (ctrl.haptics) {
-        if (_isDualSense) {
+        // Universal probing across ALL connected controllers (DualSense, DualShock 4,
+        // Xbox Wireless/Series/Elite, Switch Pro, Backbone, Razer Kishi, Generic MFi)
+        NSSet<GCHapticsLocality> *locs = ctrl.haptics.supportedLocalities;
+        if (!locs || locs.count == 0 || [locs containsObject:GCHapticsLocalityLeftHandle]) {
             _leftEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityLeftHandle];
+        }
+        if (!locs || locs.count == 0 || [locs containsObject:GCHapticsLocalityRightHandle]) {
             _rightEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityRightHandle];
+        }
+        if (locs && [locs containsObject:GCHapticsLocalityLeftTrigger]) {
+            _leftTriggerEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityLeftTrigger];
+        }
+        if (locs && [locs containsObject:GCHapticsLocalityRightTrigger]) {
+            _rightTriggerEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityRightTrigger];
         }
         if (!_leftEngine && !_rightEngine) {
             _defaultEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityDefault];
+            if (!_defaultEngine && locs && [locs containsObject:GCHapticsLocalityHandles]) {
+                _defaultEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityHandles];
+            }
         }
     }
     return self;
@@ -7562,17 +7816,41 @@ static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
     _enginesStopped = NO;
     if (_leftEngine) [_leftEngine startAndReturnError:nil];
     if (_rightEngine) [_rightEngine startAndReturnError:nil];
+    if (_leftTriggerEngine) [_leftTriggerEngine startAndReturnError:nil];
+    if (_rightTriggerEngine) [_rightTriggerEngine startAndReturnError:nil];
     if (_defaultEngine) [_defaultEngine startAndReturnError:nil];
 }
 
 - (void)applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ds {
     if (!ds) return;
     _triggersVibrating = NO;
-    [ds.leftTrigger setModeFeedbackWithStartPosition:0.45f resistiveStrength:0.22f];
-    [ds.rightTrigger setModeFeedbackWithStartPosition:0.35f resistiveStrength:0.30f];
+    if (_inMenuSoftTriggers) {
+        [ds.leftTrigger setModeFeedbackWithStartPosition:0.72f resistiveStrength:0.08f];
+        [ds.rightTrigger setModeFeedbackWithStartPosition:0.72f resistiveStrength:0.08f];
+        return;
+    }
+    if (_activeTheme == MARATHON_THEME_SHADOW) {
+        [ds.leftTrigger setModeFeedbackWithStartPosition:0.42f resistiveStrength:0.28f];
+        [ds.rightTrigger setModeFeedbackWithStartPosition:0.30f resistiveStrength:0.36f];
+    } else if (_activeTheme == MARATHON_THEME_SILVER) {
+        [ds.leftTrigger setModeFeedbackWithStartPosition:0.36f resistiveStrength:0.24f];
+        [ds.rightTrigger setModeFeedbackWithStartPosition:0.26f resistiveStrength:0.32f];
+    } else {
+        [ds.leftTrigger setModeFeedbackWithStartPosition:0.50f resistiveStrength:0.20f];
+        [ds.rightTrigger setModeFeedbackWithStartPosition:0.38f resistiveStrength:0.26f];
+    }
+}
+
+- (void)setMenuSoftTriggers:(BOOL)soft controller:(GCController *)ctrl {
+    _inMenuSoftTriggers = soft;
+    if (ctrl && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+        _triggerRestoreToken++;
+        [self applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ctrl.extendedGamepad];
+    }
 }
 
 - (void)applyThemeLightAndBaselineTriggers:(int)theme controller:(GCController *)ctrl {
+    _activeTheme = theme;
     if (!ctrl) return;
     if (ctrl.light) {
         float r = 0.08f, g = 0.45f, b = 1.0f; // Sonic Cobalt Blue
@@ -7602,29 +7880,162 @@ static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
                   intensity:(float)intensity
                   sharpness:(float)sharpness
                    duration:(NSTimeInterval)duration
-             withTransient:(BOOL)withTransient
-          transientSharpness:(float)transientSharpness {
-    if (!engine || intensity < 0.04f) return;
-    NSMutableArray<CHHapticEvent *> *events = [NSMutableArray arrayWithCapacity:withTransient ? 2 : 1];
-    CHHapticEventParameter *cInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, intensity)];
-    CHHapticEventParameter *cShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, sharpness))];
-    [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                                    parameters:@[cInt, cShp]
-                                                  relativeTime:0.0
-                                                      duration:duration]];
-    if (withTransient) {
-        CHHapticEventParameter *tInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, intensity * 1.15f)];
-        CHHapticEventParameter *tShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, transientSharpness))];
+         transientIntensity:(float)transIntensity
+         transientSharpness:(float)transSharpness {
+    if (!engine) return;
+    const BOOL hasCont = (intensity >= 0.03f && duration >= 0.015);
+    const BOOL hasTrans = (transIntensity >= 0.04f);
+    if (!hasCont && !hasTrans) return;
+
+    NSMutableArray<CHHapticEvent *> *events = [NSMutableArray arrayWithCapacity:(hasCont && hasTrans) ? 2 : 1];
+    if (hasCont) {
+        CHHapticEventParameter *cInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, fmaxf(0.0f, intensity))];
+        CHHapticEventParameter *cShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, sharpness))];
+        [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                        parameters:@[cInt, cShp]
+                                                      relativeTime:0.0
+                                                          duration:duration]];
+    }
+    if (hasTrans) {
+        CHHapticEventParameter *tInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, fmaxf(0.0f, transIntensity))];
+        CHHapticEventParameter *tShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, transSharpness))];
         [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
                                                         parameters:@[tInt, tShp]
                                                       relativeTime:0.0]];
     }
     NSError *err = nil;
     CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&err];
-    if (pat && !err) {
-        id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
-        if (player && !err) {
+    if (!pat || err) return;
+    id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
+    if (!player || err) return;
+
+    NSError *playErr = nil;
+    if (![player startAtTime:CHHapticTimeImmediate error:&playErr] && playErr) {
+        // Recover automatically if engine went idle or audio session cycled
+        NSError *restartErr = nil;
+        [engine startAndReturnError:&restartErr];
+        if (!restartErr) {
             [player startAtTime:CHHapticTimeImmediate error:nil];
+        } else {
+            _enginesStopped = YES;
+        }
+    }
+}
+
+- (void)playHDTactileLeftLow:(float)leftLow
+                    rightLow:(float)rightLow
+                    leftHigh:(float)leftHigh
+                   rightHigh:(float)rightHigh
+               transientLeft:(float)transL
+              transientRight:(float)transR
+                   sharpness:(float)sharpness
+                    duration:(NSTimeInterval)duration
+                 triggerKick:(float)triggerKick
+                  controller:(GCController *)ctrl {
+    if (!ctrl) return;
+    [self ensureEnginesStarted];
+
+    leftLow   = fminf(1.0f, fmaxf(0.0f, leftLow));
+    rightLow  = fminf(1.0f, fmaxf(0.0f, rightLow));
+    leftHigh  = fminf(1.0f, fmaxf(0.0f, leftHigh));
+    rightHigh = fminf(1.0f, fmaxf(0.0f, rightHigh));
+    transL    = fminf(1.0f, fmaxf(0.0f, transL));
+    transR    = fminf(1.0f, fmaxf(0.0f, transR));
+    sharpness = fminf(1.0f, fmaxf(0.0f, sharpness));
+    triggerKick = fminf(1.0f, fmaxf(0.0f, triggerKick));
+    if (duration < 0.025) duration = 0.025;
+    if (duration > 0.250) duration = 0.250;
+
+    // Combine low + high bands per palm with gentle cross-bleed so stereo hits stay directional yet full
+    float leftAmp = fminf(1.0f, leftLow + leftHigh * 0.68f);
+    float rightAmp = fminf(1.0f, rightLow * 0.80f + rightHigh);
+    if (leftAmp < 0.05f && rightAmp >= 0.30f) leftAmp = rightAmp * 0.24f;
+    if (rightAmp < 0.05f && leftAmp >= 0.30f) rightAmp = leftAmp * 0.26f;
+
+    const float leftSharp = fminf(1.0f, fmaxf(0.12f,
+        (leftLow + leftHigh > 0.01f)
+            ? ((leftLow * 0.24f + leftHigh * (0.68f + 0.28f * sharpness)) / (leftLow + leftHigh))
+            : sharpness));
+    const float rightSharp = fminf(1.0f, fmaxf(0.18f,
+        (rightLow + rightHigh > 0.01f)
+            ? ((rightLow * 0.30f + rightHigh * (0.72f + 0.26f * sharpness)) / (rightLow + rightHigh))
+            : sharpness));
+
+    if (_leftEngine || _rightEngine) {
+        if (_leftEngine) {
+            [self playPatternOnEngine:_leftEngine
+                            intensity:leftAmp
+                            sharpness:leftSharp
+                             duration:duration
+                   transientIntensity:transL
+                   transientSharpness:fmaxf(0.26f, sharpness * 0.85f)];
+        }
+        if (_rightEngine) {
+            [self playPatternOnEngine:_rightEngine
+                            intensity:rightAmp
+                            sharpness:rightSharp
+                             duration:duration
+                   transientIntensity:transR
+                   transientSharpness:fmaxf(0.45f, sharpness)];
+        }
+    } else if (_defaultEngine) {
+        const float monoAmp = fminf(1.0f, fmaxf(leftAmp, rightAmp) + 0.22f * fminf(leftAmp, rightAmp));
+        const float monoTrans = fmaxf(transL, transR);
+        const float monoSharp = (rightAmp > leftAmp) ? rightSharp : leftSharp;
+        [self playPatternOnEngine:_defaultEngine
+                        intensity:monoAmp
+                        sharpness:monoSharp
+                         duration:duration
+               transientIntensity:monoTrans
+               transientSharpness:sharpness];
+    }
+
+    // Xbox Wireless / Series / Elite Impulse Triggers (independent left & right trigger motors!)
+    if (_leftTriggerEngine || _rightTriggerEngine) {
+        const float ltAmp = fminf(1.0f, fmaxf(triggerKick * 0.70f, leftHigh * 0.58f + transL * 0.45f));
+        const float rtAmp = fminf(1.0f, fmaxf(triggerKick * 0.85f, rightHigh * 0.65f + transR * 0.52f));
+        if (_leftTriggerEngine && ltAmp >= 0.14f) {
+            [self playPatternOnEngine:_leftTriggerEngine
+                            intensity:ltAmp
+                            sharpness:fmaxf(0.45f, leftSharp)
+                             duration:fmin(duration, 0.095)
+                   transientIntensity:transL * 0.72f
+                   transientSharpness:0.82f];
+        }
+        if (_rightTriggerEngine && rtAmp >= 0.14f) {
+            [self playPatternOnEngine:_rightTriggerEngine
+                            intensity:rtAmp
+                            sharpness:fmaxf(0.55f, rightSharp)
+                             duration:fmin(duration, 0.095)
+                   transientIntensity:transR * 0.80f
+                   transientSharpness:0.90f];
+        }
+    }
+
+    // DualSense Adaptive Trigger dynamic pulse coupled to attack/impact kick
+    if (_isDualSense && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+        GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
+        const float peak = fmaxf(triggerKick, fmaxf(fmaxf(leftAmp, rightAmp), fmaxf(transL, transR)));
+        if (peak >= 0.22f && !_inMenuSoftTriggers) {
+            _triggersVibrating = YES;
+            const float vibAmp = fminf(0.90f, peak * 0.88f);
+            const float vibFreq = fminf(1.0f, 0.22f + sharpness * 0.72f);
+            const float ltResist = fminf(0.74f, 0.20f + fmaxf(leftLow, triggerKick) * 0.52f);
+            [ds.rightTrigger setModeVibrationWithStartPosition:0.20f amplitude:vibAmp frequency:vibFreq];
+            [ds.leftTrigger setModeFeedbackWithStartPosition:0.32f resistiveStrength:ltResist];
+
+            const uint64_t tok = ++_triggerRestoreToken;
+            __weak typeof(self) weakSelf = self;
+            __weak GCController *weakCtrl = ctrl;
+            const NSTimeInterval restoreDelay = fmax(0.11, duration + 0.065);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(restoreDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(self) strongSelf = weakSelf;
+                GCController *strongCtrl = weakCtrl;
+                if (!strongSelf || !strongCtrl || strongSelf->_triggerRestoreToken != tok) return;
+                if ([strongCtrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+                    [strongSelf applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)strongCtrl.extendedGamepad];
+                }
+            });
         }
     }
 }
@@ -7646,82 +8057,26 @@ static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
         return;
     }
 
-    const BOOL lowSpike = (low - _prevLow) > 0.26f;
-    const BOOL highSpike = (high - _prevHigh) > 0.20f;
+    const BOOL lowSpike = (low - _prevLow) > 0.24f;
+    const BOOL highSpike = (high - _prevHigh) > 0.18f;
     _prevLow = low;
     _prevHigh = high;
 
-    if (_isDualSense && (_leftEngine || _rightEngine)) {
-        // Stereo DualSense voice-coil actuators:
-        // Left handle = deep bass impacts (lowFreq), Right handle = high-definition crisp textures (highFreq)
-        if (_leftEngine && low >= 0.04f) {
-            [self playPatternOnEngine:_leftEngine
-                            intensity:low
-                            sharpness:(0.16f + 0.22f * low)
-                             duration:0.090
-                       withTransient:lowSpike
-                    transientSharpness:0.28f];
-        }
-        if (_rightEngine && high >= 0.04f) {
-            [self playPatternOnEngine:_rightEngine
-                            intensity:high
-                            sharpness:(0.64f + 0.34f * high)
-                             duration:0.085
-                       withTransient:highSpike
-                    transientSharpness:0.92f];
-        }
-        // Subtle stereo cross-bleed so strong mono hits still feel balanced in both palms
-        if (_leftEngine && low < 0.04f && high >= 0.35f) {
-            [self playPatternOnEngine:_leftEngine
-                            intensity:(high * 0.35f)
-                            sharpness:0.75f
-                             duration:0.070
-                       withTransient:highSpike
-                    transientSharpness:0.85f];
-        }
-        if (_rightEngine && high < 0.04f && low >= 0.35f) {
-            [self playPatternOnEngine:_rightEngine
-                            intensity:(low * 0.42f)
-                            sharpness:0.25f
-                             duration:0.080
-                       withTransient:lowSpike
-                    transientSharpness:0.32f];
-        }
-    } else if (_defaultEngine) {
-        const float combined = fminf(1.0f, low + high);
-        const float sharpness = (high > low) ? 0.75f : 0.32f;
-        [self playPatternOnEngine:_defaultEngine
-                        intensity:combined
-                        sharpness:sharpness
-                         duration:0.085
-                   withTransient:(lowSpike || highSpike)
-                transientSharpness:sharpness];
-    }
+    const float transL = lowSpike ? fminf(1.0f, low * 1.15f) : 0.0f;
+    const float transR = highSpike ? fminf(1.0f, high * 1.15f) : (lowSpike ? low * 0.45f : 0.0f);
+    const float sharp = (high > low) ? (0.64f + 0.34f * high) : (0.22f + 0.26f * low);
+    const float trigKick = fmaxf(low * 0.80f, high * 0.90f);
 
-    // Dynamic DualSense Adaptive Trigger feedback coupled to rumble intensity
-    if (ds) {
-        const float peak = fmaxf(low, high);
-        if (peak >= 0.20f) {
-            _triggersVibrating = YES;
-            const float vibAmp = fminf(0.85f, peak * 0.85f);
-            const float vibFreq = fminf(1.0f, 0.24f + high * 0.68f);
-            const float ltResist = fminf(0.68f, 0.22f + low * 0.46f);
-            [ds.rightTrigger setModeVibrationWithStartPosition:0.22f amplitude:vibAmp frequency:vibFreq];
-            [ds.leftTrigger setModeFeedbackWithStartPosition:0.35f resistiveStrength:ltResist];
-
-            const uint64_t tok = ++_triggerRestoreToken;
-            __weak typeof(self) weakSelf = self;
-            __weak GCController *weakCtrl = ctrl;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                __strong typeof(self) strongSelf = weakSelf;
-                GCController *strongCtrl = weakCtrl;
-                if (!strongSelf || !strongCtrl || strongSelf->_triggerRestoreToken != tok) return;
-                if ([strongCtrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
-                    [strongSelf applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)strongCtrl.extendedGamepad];
-                }
-            });
-        }
-    }
+    [self playHDTactileLeftLow:low
+                      rightLow:low * 0.45f
+                      leftHigh:high * 0.35f
+                     rightHigh:high
+                 transientLeft:transL
+                transientRight:transR
+                     sharpness:sharp
+                      duration:0.095
+                   triggerKick:trigKick
+                    controller:ctrl];
 }
 
 @end
@@ -7738,12 +8093,257 @@ static MarathonDualSenseHapticsContext *GetOrCreateHapticsContext(GCController *
 
 static void SyncDualSenseThemeOnAllControllers(int theme) {
     for (GCController *c in GetExtendedGamepads()) {
-        if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]] || c.light != nil) {
+        if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]] || c.light != nil || c.haptics != nil) {
             MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
             [ctx applyThemeLightAndBaselineTriggers:theme controller:c];
         }
     }
 }
+
+static void DispatchHDTactile(uint32_t playerIndex,
+                              bool broadcastAllIn1P,
+                              float leftLow,
+                              float rightLow,
+                              float leftHigh,
+                              float rightHigh,
+                              float transL,
+                              float transR,
+                              float sharpness,
+                              double durationSec,
+                              float triggerKick) {
+    if (MarathonIOS_IsAppSuspended() || g_genericMapperOpen.load(std::memory_order_acquire)) return;
+
+    const float peak = std::fmax(std::fmax(leftLow, rightLow),
+                       std::fmax(std::fmax(leftHigh, rightHigh), std::fmax(transL, transR)));
+    if (peak < 0.04f) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (MarathonIOS_IsAppSuspended() || g_genericMapperOpen.load(std::memory_order_acquire)) return;
+
+        NSArray<GCController *> *pads = GetExtendedGamepads();
+        const bool hasP2Phys = (SelectGCControllerForPlayer(1) != nil);
+
+        if (broadcastAllIn1P && !hasP2Phys) {
+            // 1P mode: deliver tactile simulation to EVERY connected physical controller
+            for (GCController *c in pads) {
+                MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
+                [ctx playHDTactileLeftLow:leftLow
+                                 rightLow:rightLow
+                                 leftHigh:leftHigh
+                                rightHigh:rightHigh
+                            transientLeft:transL
+                           transientRight:transR
+                                sharpness:sharpness
+                                 duration:durationSec
+                              triggerKick:triggerKick
+                               controller:c];
+            }
+        } else {
+            GCController *target = SelectGCControllerForPlayer(playerIndex);
+            if (!target && playerIndex == 0) target = pads.firstObject;
+            if (target) {
+                MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(target);
+                [ctx playHDTactileLeftLow:leftLow
+                                 rightLow:rightLow
+                                 leftHigh:leftHigh
+                                rightHigh:rightHigh
+                            transientLeft:transL
+                           transientRight:transR
+                                sharpness:sharpness
+                                 duration:durationSec
+                              triggerKick:triggerKick
+                               controller:target];
+            }
+        }
+
+        // Also enrich iPhone Taptic Engine when playing with Touch controls
+        if (playerIndex == 0 && g_overlayView && !g_overlayView.hidden && g_overlayView.hapticsEnabled && peak >= 0.24f) {
+            uint64_t nowMs = TouchMonotonicNowMs();
+            uint64_t last = g_lastRumbleMs.load(std::memory_order_relaxed);
+            if (nowMs - last >= 55 && g_lastRumbleMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) {
+                [g_overlayView playRumbleHaptic:std::fmin(1.0f, peak * 0.92f) sharpness:sharpness];
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Layer 3: Character-Aware Action & Attack Tactile Simulator
+// Sonic (Spin Dash / Homing Snap / Gem), Shadow (Chaos Attack / Chaos Boost),
+// Silver (Psychokinesis Grab + Float Hum + Throw Release / Levitation / ESP)
+// ============================================================================
+struct PlayerActionHapticsState {
+    uint32_t prevButtons = 0;
+    uint8_t prevLT = 0;
+    uint8_t prevRT = 0;
+    uint64_t lastAPressMs = 0;
+    uint64_t aHoldStartMs = 0;
+    uint64_t lastAHoldTickMs = 0;
+    uint64_t xHoldStartMs = 0;
+    uint64_t lastXHoldTickMs = 0;
+    uint32_t holdCycleParity = 0;
+    bool inAirChain = false;
+};
+
+static PlayerActionHapticsState g_playerActionHaptics[2]{};
+
+static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTouchGamepadState& st) {
+    if (playerIndex > 1) return;
+    PlayerActionHapticsState& ps = g_playerActionHaptics[playerIndex];
+
+    const bool activeGameplay = g_hapticsInGameplay.load(std::memory_order_acquire) &&
+                                !g_hapticsPausedOrMenu.load(std::memory_order_acquire) &&
+                                !MarathonIOS_IsAppSuspended() &&
+                                !g_genericMapperOpen.load(std::memory_order_acquire);
+    if (!activeGameplay) {
+        ps.prevButtons = st.buttons;
+        ps.prevLT = st.leftTrigger;
+        ps.prevRT = st.rightTrigger;
+        ps.inAirChain = false;
+        ps.xHoldStartMs = 0;
+        ps.aHoldStartMs = 0;
+        return;
+    }
+
+    const uint32_t curB = st.buttons;
+    const uint32_t pressed = curB & ~ps.prevButtons;
+    const uint32_t released = ps.prevButtons & ~curB;
+    const bool rtRising = (st.rightTrigger >= 110 && ps.prevRT < 110);
+    const bool ltRising = (st.leftTrigger >= 110 && ps.prevLT < 110);
+
+    ps.prevButtons = curB;
+    ps.prevLT = st.leftTrigger;
+    ps.prevRT = st.rightTrigger;
+
+    const uint64_t nowMs = TouchMonotonicNowMs();
+    const int theme = g_currentTheme.load(std::memory_order_acquire);
+
+    // Subtle steering stereo bias based on Left Stick X
+    const float pan = std::fmax(-1.0f, std::fmin(1.0f, static_cast<float>(st.thumbLX) / 32767.0f));
+    const float biasL = 1.0f - 0.20f * std::fmax(0.0f, pan);
+    const float biasR = 1.0f - 0.20f * std::fmax(0.0f, -pan);
+
+    auto emitAction = [&](float lL, float rL, float lH, float rH,
+                          float tL, float tR, float sharp, double dur, float trig,
+                          uint64_t minGapMs) {
+        uint64_t last = g_lastActionHapticMs[playerIndex].load(std::memory_order_relaxed);
+        if (nowMs - last < minGapMs) return;
+        g_lastActionHapticMs[playerIndex].store(nowMs, std::memory_order_relaxed);
+        DispatchHDTactile(playerIndex, (playerIndex == 0),
+                          lL * biasL, rL * biasR,
+                          lH * biasL, rH * biasR,
+                          tL * biasL, tR * biasR,
+                          sharp, dur, trig);
+    };
+
+    // 1. A button: Jump (#1) -> Homing Attack / Chaos Snap / Psychokinetic Levitation (#2)
+    if (pressed & kBtnA) {
+        const bool isMidAirAction = (ps.lastAPressMs != 0 && (nowMs - ps.lastAPressMs) <= 1150ULL);
+        ps.lastAPressMs = nowMs;
+        ps.aHoldStartMs = nowMs;
+        ps.lastAHoldTickMs = nowMs;
+        ps.inAirChain = isMidAirAction;
+
+        if (isMidAirAction) {
+            if (theme == MARATHON_THEME_SHADOW) {
+                // Shadow: heavy Chaos Snap / Homing strike
+                emitAction(0.72f, 0.58f, 0.52f, 0.64f, 0.88f, 0.78f, 0.62f, 0.095, 0.72f, 35);
+            } else if (theme == MARATHON_THEME_SILVER) {
+                // Silver: crystalline Levitation burst
+                emitAction(0.28f, 0.30f, 0.64f, 0.74f, 0.44f, 0.58f, 0.88f, 0.085, 0.38f, 35);
+            } else {
+                // Sonic: supersonic Homing Attack lock-on snap
+                emitAction(0.48f, 0.44f, 0.70f, 0.84f, 0.76f, 0.88f, 0.92f, 0.080, 0.60f, 35);
+            }
+        } else {
+            // Crisp Jump spring pop
+            emitAction(0.24f, 0.20f, 0.34f, 0.42f, 0.42f, 0.48f, 0.74f, 0.048, 0.24f, 35);
+        }
+    } else if ((curB & kBtnA) && theme == MARATHON_THEME_SILVER && ps.inAirChain) {
+        // Silver continuous Psychokinetic Levitation shimmer while holding A in mid-air
+        if (nowMs - ps.lastAHoldTickMs >= 110ULL) {
+            ps.lastAHoldTickMs = nowMs;
+            ps.holdCycleParity ^= 1U;
+            const float shimmerL = ps.holdCycleParity ? 0.26f : 0.18f;
+            const float shimmerR = ps.holdCycleParity ? 0.20f : 0.30f;
+            emitAction(0.14f, 0.14f, shimmerL, shimmerR, 0.0f, 0.0f, 0.86f, 0.085, 0.24f, 80);
+        }
+    } else if (released & kBtnA) {
+        ps.aHoldStartMs = 0;
+    }
+
+    // 2. X button: Spin Dash / Chaos Attack / Psychokinesis Grab & Throw
+    if (pressed & kBtnX) {
+        ps.xHoldStartMs = nowMs;
+        ps.lastXHoldTickMs = nowMs;
+        if (theme == MARATHON_THEME_SHADOW) {
+            // Shadow: heavy melee Chaos Attack punch
+            emitAction(0.74f, 0.58f, 0.48f, 0.60f, 0.86f, 0.74f, 0.56f, 0.090, 0.68f, 35);
+        } else if (theme == MARATHON_THEME_SILVER) {
+            // Silver: Telekinetic Grab pulse
+            emitAction(0.36f, 0.38f, 0.60f, 0.68f, 0.52f, 0.62f, 0.86f, 0.075, 0.48f, 35);
+        } else {
+            // Sonic: Spin Dash / Bounce kick
+            emitAction(0.46f, 0.40f, 0.52f, 0.60f, 0.58f, 0.64f, 0.76f, 0.070, 0.46f, 35);
+        }
+    } else if ((curB & kBtnX) && ps.xHoldStartMs != 0) {
+        const uint64_t heldMs = nowMs - ps.xHoldStartMs;
+        if (heldMs >= 130ULL && (nowMs - ps.lastXHoldTickMs) >= 90ULL) {
+            ps.lastXHoldTickMs = nowMs;
+            ps.holdCycleParity ^= 1U;
+            const float ramp = std::fmin(1.0f, static_cast<float>(heldMs) / 700.0f);
+            if (theme == MARATHON_THEME_SILVER) {
+                // Silver: smooth floating Psychokinesis energy field hum
+                const float hL = ps.holdCycleParity ? 0.36f : 0.26f;
+                const float hR = ps.holdCycleParity ? 0.28f : 0.42f;
+                emitAction(0.22f, 0.24f, hL, hR, 0.0f, 0.0f, 0.84f, 0.085, 0.32f, 75);
+            } else if (theme == MARATHON_THEME_SHADOW) {
+                // Shadow: charging Chaos energy rumble
+                emitAction(0.36f + 0.24f * ramp, 0.32f + 0.22f * ramp, 0.26f, 0.32f, 0.0f, 0.0f, 0.44f, 0.080, 0.36f + 0.20f * ramp, 75);
+            } else {
+                // Sonic: accelerating Spin Dash turbine rev
+                const float revL = (0.28f + 0.38f * ramp) * (ps.holdCycleParity ? 1.0f : 0.72f);
+                const float revR = (0.28f + 0.42f * ramp) * (ps.holdCycleParity ? 0.72f : 1.0f);
+                emitAction(revL, revR * 0.85f, revL * 0.75f, revR, 0.16f * ramp, 0.20f * ramp, 0.58f + 0.28f * ramp, 0.080, 0.28f + 0.36f * ramp, 75);
+            }
+        }
+    } else if (released & kBtnX) {
+        const uint64_t heldMs = (ps.xHoldStartMs != 0) ? (nowMs - ps.xHoldStartMs) : 0;
+        ps.xHoldStartMs = 0;
+        if (theme == MARATHON_THEME_SILVER && heldMs >= 130ULL) {
+            // Silver: crisp Psychokinesis Throw kinetic release!
+            emitAction(0.68f, 0.64f, 0.76f, 0.86f, 0.82f, 0.90f, 0.88f, 0.095, 0.76f, 35);
+        } else if (theme == MARATHON_THEME_SONIC && heldMs >= 160ULL) {
+            // Sonic: explosive Spin Dash launch burst!
+            emitAction(0.76f, 0.66f, 0.66f, 0.74f, 0.86f, 0.82f, 0.82f, 0.095, 0.78f, 35);
+        }
+    }
+
+    // 3. B button: Slide / Ground Sweep / Action Roll
+    if (pressed & kBtnB) {
+        emitAction(0.44f, 0.38f, 0.32f, 0.38f, 0.48f, 0.42f, 0.46f, 0.075, 0.30f, 40);
+    }
+
+    // 4. Y / RB / RT: Custom Gem / Chaos Boost / Chaos Blast / ESP Shockwave
+    if ((pressed & (kBtnY | kBtnRB)) || rtRising) {
+        if (theme == MARATHON_THEME_SHADOW) {
+            // Shadow: deep Chaos Boost / Chaos Blast shockwave
+            emitAction(0.92f, 0.86f, 0.62f, 0.70f, 0.96f, 0.90f, 0.48f, 0.125, 0.88f, 45);
+        } else if (theme == MARATHON_THEME_SILVER) {
+            // Silver: resonant ESP Shockwave
+            emitAction(0.62f, 0.66f, 0.84f, 0.90f, 0.76f, 0.88f, 0.86f, 0.110, 0.74f, 45);
+        } else {
+            // Sonic: bright Gem / Action Gauge boost burst
+            emitAction(0.48f, 0.52f, 0.78f, 0.86f, 0.68f, 0.84f, 0.92f, 0.090, 0.64f, 45);
+        }
+    }
+
+    // 5. LT rising: Camera snap / Brake tactile detent
+    if (ltRising) {
+        emitAction(0.22f, 0.16f, 0.22f, 0.24f, 0.34f, 0.24f, 0.74f, 0.038, 0.22f, 45);
+    }
+}
+
 
 static void MarathonIOS_RefreshConnectedInputHardware(void) {
     NSArray<GCController *> *pads = GetExtendedGamepads();
@@ -8402,18 +9002,24 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
     if (playerIndex == 0) {
         if (dev == MARATHON_INPUT_TOUCH) return false;
         if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
-            return ReadGCKeyboardMouseState(outState);
+            const bool ok = ReadGCKeyboardMouseState(outState);
+            if (ok) ProcessGameplayActionHaptics(0, *outState);
+            return ok;
         }
         GCController *ctrl = SelectGCControllerForPlayer(0);
         if (!ctrl) return false;
         const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
-        return ReadGCControllerState(ctrl, useGenericMap, outState);
+        const bool ok = ReadGCControllerState(ctrl, useGenericMap, outState);
+        if (ok) ProcessGameplayActionHaptics(0, *outState);
+        return ok;
     }
     if (playerIndex == 1) {
         GCController *ctrl = SelectGCControllerForPlayer(1);
         if (!ctrl) return false;
         // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
-        return ReadGCControllerState(ctrl, false, outState);
+        const bool ok = ReadGCControllerState(ctrl, false, outState);
+        if (ok) ProcessGameplayActionHaptics(1, *outState);
+        return ok;
     }
     return false;
 }
@@ -8447,17 +9053,86 @@ void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqM
     const bool isZero = (low < 0.04f && high < 0.04f);
 
     uint64_t nowMs = TouchMonotonicNowMs();
+    if (!isZero) {
+        g_lastNativeRumbleActiveMs.store(nowMs, std::memory_order_relaxed);
+    }
     uint64_t last = g_lastPhysRumbleMs[playerIndex].load(std::memory_order_relaxed);
-    if (!isZero && (nowMs - last < 55)) return;
-    if (isZero && (nowMs - last < 30)) return;
+    if (!isZero && (nowMs - last < 45)) return;
+    if (isZero && (nowMs - last < 25)) return;
     if (!g_lastPhysRumbleMs[playerIndex].compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray<GCController *> *pads = GetExtendedGamepads();
+        if (playerIndex == 0 && SelectGCControllerForPlayer(1) == nil) {
+            // In 1P mode, drive native Xbox 360 rumble on ALL connected controllers
+            for (GCController *c in pads) {
+                MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
+                [ctx playRumbleLow:low high:high controller:c];
+            }
+            return;
+        }
         GCController *ctrl = SelectGCControllerForPlayer(playerIndex);
+        if (!ctrl && playerIndex == 0) ctrl = pads.firstObject;
         if (!ctrl) return;
         MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(ctrl);
         [ctx playRumbleLow:low high:high controller:ctrl];
     });
+}
+
+void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu) {
+    g_hapticsInGameplay.store(inGameplay, std::memory_order_release);
+    g_hapticsInCutscene.store(inCutscene, std::memory_order_release);
+    const bool prevPaused = g_hapticsPausedOrMenu.exchange(pausedOrMenu, std::memory_order_acq_rel);
+    if (prevPaused != pausedOrMenu) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (GCController *c in GetExtendedGamepads()) {
+                if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+                    MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
+                    [ctx setMenuSoftTriggers:pausedOrMenu ? YES : NO controller:c];
+                }
+            }
+        });
+    }
+}
+
+void MarathonIOS_OnAudioHapticsPulse(float leftLow,
+                                     float rightLow,
+                                     float leftHigh,
+                                     float rightHigh,
+                                     float transientLeft,
+                                     float transientRight,
+                                     float transientSharpness) {
+    if (MarathonIOS_IsAppSuspended() || g_genericMapperOpen.load(std::memory_order_acquire)) return;
+    if (g_hapticsPausedOrMenu.load(std::memory_order_acquire)) return;
+
+    const bool inGameplay = g_hapticsInGameplay.load(std::memory_order_acquire);
+    const bool inCutscene = g_hapticsInCutscene.load(std::memory_order_acquire);
+    if (!inGameplay && !inCutscene) return;
+
+    const uint64_t nowMs = TouchMonotonicNowMs();
+    uint64_t last = g_lastAudioHapticDispatchMs.load(std::memory_order_relaxed);
+    if (nowMs - last < 24ULL) return;
+    if (!g_lastAudioHapticDispatchMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
+
+    // Cinematic 5.1 tactile response during cutscenes (0.78x), full dynamic range in gameplay (1.0x)
+    const float modeScale = inGameplay ? 1.0f : 0.78f;
+
+    // If native Xbox 360 rumble fired within the last 160ms, duck low-band slightly so
+    // native impacts stay clean without saturating the motors
+    const uint64_t lastNative = g_lastNativeRumbleActiveMs.load(std::memory_order_relaxed);
+    const float lowDuck = (lastNative != 0 && (nowMs - lastNative) < 160ULL) ? 0.58f : 1.0f;
+
+    const float lL = leftLow * modeScale * lowDuck;
+    const float rL = rightLow * modeScale * lowDuck;
+    const float lH = leftHigh * modeScale;
+    const float rH = rightHigh * modeScale;
+    const float tL = transientLeft * modeScale;
+    const float tR = transientRight * modeScale;
+
+    const float triggerKick = std::fmin(1.0f,
+        (lL + rL) * 0.42f + std::fmax(tL, tR) * 0.48f);
+
+    DispatchHDTactile(0, true, lL, rL, lH, rH, tL, tR, transientSharpness, 0.068, triggerKick);
 }
 
 void MarathonIOS_OpenGenericButtonMapper(void) {
@@ -8530,6 +9205,7 @@ void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) 
     outState->thumbLY      = g_ly.load(std::memory_order_acquire);
     outState->thumbRX      = g_rx.load(std::memory_order_acquire);
     outState->thumbRY      = g_ry.load(std::memory_order_acquire);
+    ProcessGameplayActionHaptics(0, *outState);
 }
 
 void MarathonIOS_ResetVirtualControllerInputs(void) {

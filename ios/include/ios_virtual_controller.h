@@ -107,6 +107,12 @@ int MarathonIOS_GetActiveSpatialAudioProfile(void);
 bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved);
+void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu);
+void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount);
+void MarathonIOS_OnAudioHapticsPulse(float leftLow, float rightLow,
+                                     float leftHigh, float rightHigh,
+                                     float transientLeft, float transientRight,
+                                     float transientSharpness);
 void MarathonIOS_SetTargetFPS(int fps);
 int MarathonIOS_GetTargetFPS(void);
 int MarathonIOS_GetEffectiveTargetFPS(void);

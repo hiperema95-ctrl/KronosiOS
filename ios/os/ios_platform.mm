@@ -1154,6 +1154,208 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
     return true;
 }
 
+// ============================================================================
+// Real-Time 5.1 Surround Acoustic-to-Haptics DSP Analyzer (Lock-Free, Zero-Alloc)
+// Converts Sonic '06's 6-channel 5.1 XAudio2 PCM (FL, FR, C, LFE, SL, SR) into
+// directional stereo HD tactile cues (explosions/LFE, directional attack impacts,
+// springs/rings/rail sparks) while filtering out steady BGM music via adaptive
+// slow-baseline crest rejection!
+// ============================================================================
+struct MarathonAudioHapticsAnalyzer {
+    // 1-pole filter states (48 kHz)
+    float lpSubL = 0.0f, lpSubR = 0.0f;
+    float lpMidL = 0.0f, lpMidR = 0.0f;
+    float lpHiL  = 0.0f, lpHiR  = 0.0f;
+
+    // Fast envelopes vs slow adaptive BGM floor baselines
+    float fastSubL = 0.0f, fastSubR = 0.0f;
+    float slowSubL = 0.02f, slowSubR = 0.02f;
+    float fastMidL = 0.0f, fastMidR = 0.0f;
+    float slowMidL = 0.02f, slowMidR = 0.02f;
+    float fastHiL  = 0.0f, fastHiR  = 0.0f;
+    float slowHiL  = 0.015f, slowHiR = 0.015f;
+
+    // Rate-limited pulse accumulator (~45 Hz emission)
+    float peakLeftLow = 0.0f, peakRightLow = 0.0f;
+    float peakLeftHigh = 0.0f, peakRightHigh = 0.0f;
+    float peakTransL = 0.0f, peakTransR = 0.0f;
+    float peakTransSharp = 0.5f;
+    uint32_t samplesAccum = 0;
+    bool wasActive = false;
+
+    void Reset() {
+        lpSubL = lpSubR = lpMidL = lpMidR = lpHiL = lpHiR = 0.0f;
+        fastSubL = fastSubR = fastMidL = fastMidR = fastHiL = fastHiR = 0.0f;
+        slowSubL = slowSubR = slowMidL = slowMidR = 0.02f;
+        slowHiL = slowHiR = 0.015f;
+        peakLeftLow = peakRightLow = peakLeftHigh = peakRightHigh = 0.0f;
+        peakTransL = peakTransR = 0.0f;
+        peakTransSharp = 0.5f;
+        samplesAccum = 0;
+        wasActive = false;
+    }
+
+    void ProcessFrame(const float* in6chPlanar, uint32_t frameCount) {
+        if (!in6chPlanar || frameCount == 0) return;
+
+        // 1-pole coefficients at 48 kHz:
+        //   sub LP  ~105 Hz -> alpha = 0.0136
+        //   mid LP ~1100 Hz -> alpha = 0.134
+        //   hi  LP ~2100 Hz -> alpha = 0.240 (HP = x - lpHi)
+        constexpr float kSubA = 0.0136f;
+        constexpr float kMidA = 0.1340f;
+        constexpr float kHiA  = 0.2400f;
+
+        const float* chFL  = in6chPlanar + 0 * frameCount;
+        const float* chFR  = in6chPlanar + 1 * frameCount;
+        const float* chC   = in6chPlanar + 2 * frameCount;
+        const float* chLFE = in6chPlanar + 3 * frameCount;
+        const float* chSL  = in6chPlanar + 4 * frameCount;
+        const float* chSR  = in6chPlanar + 5 * frameCount;
+
+        float sumSubL = 0.0f, sumSubR = 0.0f;
+        float sumMidL = 0.0f, sumMidR = 0.0f;
+        float sumHiL  = 0.0f, sumHiR  = 0.0f;
+        float sumLfe  = 0.0f;
+
+        for (uint32_t i = 0; i < frameCount; ++i) {
+            const float c = chC[i] * 0.65f;
+            const float lfe = chLFE[i];
+            const float inL = chFL[i] + chSL[i] * 0.72f + c;
+            const float inR = chFR[i] + chSR[i] * 0.72f + c;
+
+            lpSubL += kSubA * (inL - lpSubL);
+            lpSubR += kSubA * (inR - lpSubR);
+            lpMidL += kMidA * (inL - lpMidL);
+            lpMidR += kMidA * (inR - lpMidR);
+            lpHiL  += kHiA  * (inL - lpHiL);
+            lpHiR  += kHiA  * (inR - lpHiR);
+
+            const float subL = lpSubL + lfe * 1.15f;
+            const float subR = lpSubR + lfe * 1.15f;
+            const float midL = lpMidL - lpSubL;
+            const float midR = lpMidR - lpSubR;
+            const float hiL  = inL - lpHiL;
+            const float hiR  = inR - lpHiR;
+
+            sumSubL += subL * subL;
+            sumSubR += subR * subR;
+            sumMidL += midL * midL;
+            sumMidR += midR * midR;
+            sumHiL  += hiL  * hiL;
+            sumHiR  += hiR  * hiR;
+            sumLfe  += lfe  * lfe;
+        }
+
+        const float invN = 1.0f / static_cast<float>(frameCount);
+        const float rmsSubL = std::sqrt(sumSubL * invN);
+        const float rmsSubR = std::sqrt(sumSubR * invN);
+        const float rmsMidL = std::sqrt(sumMidL * invN);
+        const float rmsMidR = std::sqrt(sumMidR * invN);
+        const float rmsHiL  = std::sqrt(sumHiL  * invN);
+        const float rmsHiR  = std::sqrt(sumHiR  * invN);
+        const float rmsLfe  = std::sqrt(sumLfe  * invN);
+
+        // Fast envelopes (tau ~ 14ms) vs slow adaptive BGM floor (tau ~ 950ms)
+        const float prevFastMidL = fastMidL;
+        const float prevFastMidR = fastMidR;
+        const float prevFastSubL = fastSubL;
+        const float prevFastSubR = fastSubR;
+        const float prevFastHiL  = fastHiL;
+        const float prevFastHiR  = fastHiR;
+
+        fastSubL += 0.34f * (rmsSubL - fastSubL);
+        fastSubR += 0.34f * (rmsSubR - fastSubR);
+        slowSubL += 0.008f * (rmsSubL - slowSubL);
+        slowSubR += 0.008f * (rmsSubR - slowSubR);
+
+        fastMidL += 0.42f * (rmsMidL - fastMidL);
+        fastMidR += 0.42f * (rmsMidR - fastMidR);
+        slowMidL += 0.010f * (rmsMidL - slowMidL);
+        slowMidR += 0.010f * (rmsMidR - slowMidR);
+
+        fastHiL  += 0.48f * (rmsHiL  - fastHiL);
+        fastHiR  += 0.48f * (rmsHiR  - fastHiR);
+        slowHiL  += 0.012f * (rmsHiL  - slowHiL);
+        slowHiR  += 0.012f * (rmsHiR  - slowHiR);
+
+        // Excess above adaptive BGM music floor (rejects steady BGM, keeps explosions/attacks/SFX!)
+        const float subExL = std::max(0.0f, fastSubL - std::max(0.045f, slowSubL * 1.24f));
+        const float subExR = std::max(0.0f, fastSubR - std::max(0.045f, slowSubR * 1.24f));
+        const float lfeBoost = std::max(0.0f, rmsLfe - 0.055f) * 2.10f;
+
+        const float midExL = std::max(0.0f, fastMidL - std::max(0.050f, slowMidL * 1.38f));
+        const float midExR = std::max(0.0f, fastMidR - std::max(0.050f, slowMidR * 1.38f));
+        const float hiExL  = std::max(0.0f, fastHiL  - std::max(0.045f, slowHiL  * 1.55f));
+        const float hiExR  = std::max(0.0f, fastHiR  - std::max(0.045f, slowHiR  * 1.55f));
+
+        // Positive onset flux (sharp attacks, impacts, springs, rings, Chaos Spear, Homing Attack!)
+        const float subOnsetL = std::max(0.0f, fastSubL - prevFastSubL);
+        const float subOnsetR = std::max(0.0f, fastSubR - prevFastSubR);
+        const float midOnsetL = std::max(0.0f, fastMidL - prevFastMidL);
+        const float midOnsetR = std::max(0.0f, fastMidR - prevFastMidR);
+        const float hiOnsetL  = std::max(0.0f, fastHiL  - prevFastHiL);
+        const float hiOnsetR  = std::max(0.0f, fastHiR  - prevFastHiR);
+
+        // Map to normalized 0..1 stereo tactile channels
+        const float leftLow   = std::min(1.0f, subExL * 3.1f + lfeBoost * 0.90f);
+        const float rightLow  = std::min(1.0f, subExR * 3.1f + lfeBoost * 0.80f);
+        const float leftHigh  = std::min(1.0f, midExL * 2.4f + hiExL * 1.5f);
+        const float rightHigh = std::min(1.0f, midExR * 2.4f + hiExR * 1.5f);
+
+        const float transL = std::min(1.0f, subOnsetL * 5.2f + midOnsetL * 5.8f + hiOnsetL * 3.8f);
+        const float transR = std::min(1.0f, subOnsetR * 5.2f + midOnsetR * 5.8f + hiOnsetR * 3.8f);
+        const float hiWeight = (hiOnsetL + hiOnsetR) * 1.4f + (midOnsetL + midOnsetR) * 0.7f;
+        const float loWeight = (subOnsetL + subOnsetR) * 1.6f + lfeBoost * 0.6f + 0.001f;
+        const float sharpness = std::clamp(0.22f + 0.72f * (hiWeight / (hiWeight + loWeight)), 0.18f, 0.95f);
+
+        peakLeftLow   = std::max(peakLeftLow,   leftLow);
+        peakRightLow  = std::max(peakRightLow,  rightLow);
+        peakLeftHigh  = std::max(peakLeftHigh,  leftHigh);
+        peakRightHigh = std::max(peakRightHigh, rightHigh);
+        if (transL > peakTransL || transR > peakTransR) {
+            peakTransL = std::max(peakTransL, transL);
+            peakTransR = std::max(peakTransR, transR);
+            peakTransSharp = sharpness;
+        }
+
+        samplesAccum += frameCount;
+        // Emit every ~1024 samples (~21.3ms -> ~46 Hz smooth tactile stream)
+        if (samplesAccum >= 1024u) {
+            const float maxSig = std::max(
+                std::max(peakLeftLow, peakRightLow),
+                std::max(std::max(peakLeftHigh, peakRightHigh), std::max(peakTransL, peakTransR)));
+            const bool activeNow = (maxSig >= 0.06f);
+            if (activeNow || wasActive) {
+                MarathonIOS_OnAudioHapticsPulse(
+                    activeNow ? peakLeftLow : 0.0f,
+                    activeNow ? peakRightLow : 0.0f,
+                    activeNow ? peakLeftHigh : 0.0f,
+                    activeNow ? peakRightHigh : 0.0f,
+                    activeNow ? peakTransL : 0.0f,
+                    activeNow ? peakTransR : 0.0f,
+                    peakTransSharp);
+                wasActive = activeNow;
+            }
+            peakLeftLow = peakRightLow = peakLeftHigh = peakRightHigh = 0.0f;
+            peakTransL = peakTransR = 0.0f;
+            peakTransSharp = 0.5f;
+            samplesAccum = 0;
+        }
+    }
+};
+
+static MarathonAudioHapticsAnalyzer g_audioHapticsAnalyzer;
+
+void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount) {
+    if (!in6chPlanar || frameCount == 0) return;
+    if (g_appSuspended.load(std::memory_order_acquire)) {
+        g_audioHapticsAnalyzer.Reset();
+        return;
+    }
+    g_audioHapticsAnalyzer.ProcessFrame(in6chPlanar, frameCount);
+}
+
 void MarathonIOS_SetAppSuspended(bool suspended) {
     EnsureDiagnosticsInitialized();
     bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);

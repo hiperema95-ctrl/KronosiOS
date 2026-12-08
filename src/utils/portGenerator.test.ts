@@ -1449,7 +1449,7 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Gener
   assert.match(vcMm, /static NSString \*MarathonIOSMapperLocalizedString\(NSString \*key\)/);
   assert.match(vcMm, /kPrefGenericButtonMap\s*=\s*@"MarathonIOS_GenericButtonMap"/);
   assert.match(vcMm, /case MARATHON_INPUT_TOUCH:\s*\n\s*\/\/ Touch stays primary P1/);
-  assert.match(vcMm, /return ReadGCControllerState\(ctrl, false, outState\);/);
+  assert.match(vcMm, /ReadGCControllerState\(ctrl, false, outState\);/);
   assert.match(vcMm, /ReadGCKeyboardMouseState\(/);
   assert.match(vcMm, /GCKeyboardDidConnectNotification/);
   assert.match(vcMm, /GCMouseDidConnectNotification/);
@@ -1564,6 +1564,63 @@ test('Zero video freeze on 60->120Hz Ultra switch + locked 60 FPS with visible T
   assert.match(patcher, /case Backend::METAL:\s*\n#if defined\(MARATHON_IOS_PORT\)\s*\n\s*bufferCount = 3;/);
   assert.match(vcMm, /_gearRingView\.layer\.shouldRasterize = YES;/);
   assert.match(vcMm, /_emblemView\.layer\.shouldRasterize = YES;/);
+});
+
+test('Universal HD Tactile & Vibration Engine: unlocked Xbox 360 rumble, playsHapticsOnly=YES, all-controller stereo/trigger motors, 5.1 Audio-to-Haptics DSP, and Sonic/Shadow/Silver action feedback', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Root Cause #1 fixed: XamInputGetCapabilities advertises non-zero Vibration motors so Sonic '06 sends native rumble
+  assert.match(patcher, /\.Vibration = \{ 0xFFFF, 0xFFFF \}/);
+  assert.doesNotMatch(patcher, /\.Vibration = \{\}/);
+  assert.match(patcher, /if \(MarathonIOS_HasPhysicalController\(\)\)\s+MarathonIOS_SetPhysicalPlayerRumble\(0, in_pVibration->wLeftMotorSpeed, in_pVibration->wRightMotorSpeed\);/);
+
+  // 2. Root Cause #2 & #3 fixed: playsHapticsOnly = YES (no AVAudioSession mute) + universal supportedLocalities probing
+  //    (DualSense, DualShock 4, Xbox Wireless/Series/Elite Impulse Triggers, Switch Pro, Backbone, Razer Kishi, Generic MFi)
+  assert.match(vcMm, /eng\.playsHapticsOnly = YES;/);
+  assert.match(vcMm, /eng\.isAutoShutdownEnabled = NO;/);
+  assert.match(vcMm, /NSSet<GCHapticsLocality> \*locs = ctrl\.haptics\.supportedLocalities;/);
+  assert.match(vcMm, /GCHapticsLocalityLeftHandle/);
+  assert.match(vcMm, /GCHapticsLocalityRightHandle/);
+  assert.match(vcMm, /GCHapticsLocalityLeftTrigger/);
+  assert.match(vcMm, /GCHapticsLocalityRightTrigger/);
+  assert.match(vcMm, /GCHapticsLocalityDefault/);
+  assert.match(vcMm, /playHDTactileLeftLow:/);
+  assert.match(vcMm, /if \(\[c\.extendedGamepad isKindOfClass:\[GCDualSenseGamepad class\]\] \|\| c\.light != nil \|\| c\.haptics != nil\)/);
+
+  // 3. Layer 2: Lock-free 5.1 Surround Acoustic-to-Haptics DSP fed on EVERY XAudio2 frame (even when 3D Audio is Off)
+  assert.match(vcHeader, /void MarathonIOS_SetGameplayHapticsContext\(bool inGameplay, bool inCutscene, bool pausedOrMenu\);/);
+  assert.match(vcHeader, /void MarathonIOS_FeedAudioHaptics\(const float\* in6chPlanar, uint32_t frameCount\);/);
+  assert.match(vcHeader, /void MarathonIOS_OnAudioHapticsPulse\(/);
+  assert.match(platformMm, /struct MarathonAudioHapticsAnalyzer/);
+  assert.match(platformMm, /void MarathonIOS_FeedAudioHaptics\(const float\* in6chPlanar, uint32_t frameCount\)/);
+  assert.match(platformMm, /MarathonIOS_OnAudioHapticsPulse\(/);
+  assert.match(patcher, /MarathonIOS_FeedAudioHaptics\(planar6\.data\(\), XAUDIO_NUM_SAMPLES\);/);
+
+  // 4. Layer 3: Gameplay/Cutscene/Menu context hook in app.cpp + Sonic/Shadow/Silver action & attack tactile simulator
+  assert.match(patcher, /#include <ui\/options_menu\.h>/);
+  assert.match(patcher, /MarathonIOS_SetGameplayHapticsContext\(iosInGameplay, iosInCutscene, iosPausedOrMenu\);/);
+  assert.match(vcMm, /static void ProcessGameplayActionHaptics\(uint32_t playerIndex, const MarathonTouchGamepadState& st\)/);
+  assert.match(vcMm, /static void DispatchHDTactile\(/);
+  assert.match(vcMm, /void MarathonIOS_SetGameplayHapticsContext\(bool inGameplay, bool inCutscene, bool pausedOrMenu\)/);
+  assert.match(vcMm, /void MarathonIOS_OnAudioHapticsPulse\(/);
+  assert.match(vcMm, /setMenuSoftTriggers:/);
+  assert.match(vcMm, /if \(ok\) ProcessGameplayActionHaptics\(0, \*outState\);/);
+  assert.match(vcMm, /if \(ok\) ProcessGameplayActionHaptics\(1, \*outState\);/);
+  assert.match(vcMm, /ProcessGameplayActionHaptics\(0, \*outState\);/);
+
+  // 5. Zero ObjC++ block trailing-return syntax, zero proprietary trademarks, 100% byte-for-byte parity across all 23 files
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
 });
 
 
