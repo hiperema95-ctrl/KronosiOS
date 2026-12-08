@@ -54,16 +54,14 @@ typedef enum MarathonIOSInputDevice {
     MARATHON_INPUT_KEYBOARD_MOUSE = 1, // Hardware Keyboard & Mouse is P1 (KB+M icons)
     MARATHON_INPUT_XBOX           = 2, // Xbox Controller is P1 (Xbox icons)
     MARATHON_INPUT_PS             = 3, // PS Controller is P1 (PS icons)
-    MARATHON_INPUT_SWITCH         = 4, // Nintendo Switch Controller is P1 (Switch icons & face layout)
-    MARATHON_INPUT_GENERIC        = 5  // Generic Controller is P1 (custom button mapping or Xbox fallback)
+    MARATHON_INPUT_GENERIC        = 4  // Generic Controller is P1 (custom button mapping or Xbox fallback)
 } MarathonIOSInputDevice;
 
 typedef enum MarathonIOSControllerStyle {
     MARATHON_CTRL_STYLE_XBOX    = 0,
     MARATHON_CTRL_STYLE_PS      = 1,
-    MARATHON_CTRL_STYLE_SWITCH  = 2,
-    MARATHON_CTRL_STYLE_KBM     = 3,
-    MARATHON_CTRL_STYLE_GENERIC = 4
+    MARATHON_CTRL_STYLE_KBM     = 2,
+    MARATHON_CTRL_STYLE_GENERIC = 3
 } MarathonIOSControllerStyle;
 
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);

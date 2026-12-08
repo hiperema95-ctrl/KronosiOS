@@ -1377,10 +1377,15 @@ static CGFloat MarathonOverlayRasterScale(void) {
         self.backgroundColor = [UIColor clearColor];
         self.layer.allowsGroupOpacity = NO;
 
+        const CGFloat rasterScale = MarathonOverlayRasterScale();
         _gearRingView = [[Sonic06GearRingView alloc] initWithFrame:CGRectZero];
+        _gearRingView.layer.shouldRasterize = YES;
+        _gearRingView.layer.rasterizationScale = rasterScale;
         [self addSubview:_gearRingView];
 
         _emblemView = [[Sonic06CharacterEmblemView alloc] initWithFrame:CGRectZero];
+        _emblemView.layer.shouldRasterize = YES;
+        _emblemView.layer.rasterizationScale = rasterScale;
         [self addSubview:_emblemView];
     }
     return self;
@@ -4929,12 +4934,6 @@ static int DetectGCControllerStyle(GCController *ctrl) {
         [gpClass containsString:@"dualsense"] || [gpClass containsString:@"dualshock"]) {
         return MARATHON_CTRL_STYLE_PS;
     }
-    if ([vendor containsString:@"switch"] || [vendor containsString:@"joy-con"] ||
-        [vendor containsString:@"joycon"] || [vendor containsString:@"nintendo"] ||
-        [category containsString:@"switch"] || [category containsString:@"joy-con"] ||
-        [category containsString:@"nintendo"] || [vendor containsString:@"pro controller"]) {
-        return MARATHON_CTRL_STYLE_SWITCH;
-    }
     if ([vendor containsString:@"xbox"] || [vendor containsString:@"microsoft"] ||
         [category containsString:@"xbox"] || [gpClass containsString:@"xbox"]) {
         return MARATHON_CTRL_STYLE_XBOX;
@@ -4964,7 +4963,6 @@ static GCController *SelectGCControllerForPlayer(uint32_t playerIndex) {
         }
         int wantedStyle = MARATHON_CTRL_STYLE_XBOX;
         if (dev == MARATHON_INPUT_PS) wantedStyle = MARATHON_CTRL_STYLE_PS;
-        else if (dev == MARATHON_INPUT_SWITCH) wantedStyle = MARATHON_CTRL_STYLE_SWITCH;
         else if (dev == MARATHON_INPUT_GENERIC) wantedStyle = MARATHON_CTRL_STYLE_GENERIC;
         for (GCController *c in pads) {
             if (DetectGCControllerStyle(c) == wantedStyle) return c;
@@ -5285,7 +5283,6 @@ static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode) {
             return g_hasKeyboardOrMouse.load(std::memory_order_acquire) ? YES : NO;
         case MARATHON_INPUT_XBOX:
         case MARATHON_INPUT_PS:
-        case MARATHON_INPUT_SWITCH:
         case MARATHON_INPUT_GENERIC:
             return (g_physicalControllerCount.load(std::memory_order_acquire) > 0) ? YES : NO;
         default:
@@ -5316,7 +5313,7 @@ static inline int16_t ClampAxisToS16(float v) {
     return static_cast<int16_t>(std::lround(v * 32767.0f));
 }
 
-static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, bool swapSwitchFaceButtons, MarathonTouchGamepadState *outState) {
+static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, MarathonTouchGamepadState *outState) {
     if (!ctrl || !ctrl.extendedGamepad || !outState) return false;
     GCExtendedGamepad *gp = ctrl.extendedGamepad;
     uint32_t buttons = 0;
@@ -5330,15 +5327,6 @@ static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, 
     SampleGCPhysicalSlots(gp, physPressed, physAnalog);
 
     const bool applyCustom = useGenericCustomMap && g_genericCustomMapActive.load(std::memory_order_acquire);
-    if (swapSwitchFaceButtons && !applyCustom) {
-        // Apple GameController maps Switch face buttons by letter (A=East, B=South, X=North, Y=West).
-        // Swap A<->B and X<->Y so physical South(B)->kBtnA(Select), East(A)->kBtnB(Back),
-        // West(Y)->kBtnX(Reset/Attack), North(X)->kBtnY matching on-screen Switch prompts.
-        std::swap(physPressed[0], physPressed[1]);
-        std::swap(physAnalog[0],  physAnalog[1]);
-        std::swap(physPressed[2], physPressed[3]);
-        std::swap(physAnalog[2],  physAnalog[3]);
-    }
     auto slotFor = [&](int logicalAction) -> int {
         if (!applyCustom) return logicalAction;
         int s = g_genericActionToPhys[logicalAction].load(std::memory_order_acquire);
@@ -5921,17 +5909,13 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
         GCController *ctrl = SelectGCControllerForPlayer(0);
         if (!ctrl) return false;
         const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
-        const bool swapSwitch = (dev == MARATHON_INPUT_SWITCH) ||
-                                (!useGenericMap && DetectGCControllerStyle(ctrl) == MARATHON_CTRL_STYLE_SWITCH);
-        return ReadGCControllerState(ctrl, useGenericMap, swapSwitch, outState);
+        return ReadGCControllerState(ctrl, useGenericMap, outState);
     }
     if (playerIndex == 1) {
         GCController *ctrl = SelectGCControllerForPlayer(1);
         if (!ctrl) return false;
-        // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping,
-        // while an auto-detected Nintendo Switch P2 controller swaps A<->B / X<->Y to match Switch prompts.
-        const bool swapSwitch = (DetectGCControllerStyle(ctrl) == MARATHON_CTRL_STYLE_SWITCH);
-        return ReadGCControllerState(ctrl, false, swapSwitch, outState);
+        // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
+        return ReadGCControllerState(ctrl, false, outState);
     }
     return false;
 }
@@ -5942,7 +5926,6 @@ int MarathonIOS_GetPlayerControllerStyle(uint32_t playerIndex) {
         switch (dev) {
             case MARATHON_INPUT_KEYBOARD_MOUSE: return MARATHON_CTRL_STYLE_KBM;
             case MARATHON_INPUT_PS:             return MARATHON_CTRL_STYLE_PS;
-            case MARATHON_INPUT_SWITCH:         return MARATHON_CTRL_STYLE_SWITCH;
             case MARATHON_INPUT_GENERIC:        return MARATHON_CTRL_STYLE_GENERIC;
             case MARATHON_INPUT_TOUCH:
             case MARATHON_INPUT_XBOX:

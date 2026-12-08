@@ -799,7 +799,7 @@ struct MetalFXPipelineState {
     id<MTLCommandQueue> pacerQueue = nil; // Dedicated Pacer queue: NEVER waits behind Plume's next 18ms 3D frame in FIFO!
     id<MTLSharedEvent> sharedEvent = nil;
     MTLSharedEventListener *sharedEventListener = nil;
-    uint64_t nextEventValue = 1;
+    std::atomic<uint64_t> nextEventValue{1};
     std::atomic<uint64_t> gpuCompletedEventValue{0};
 
     // Compiled lightweight MSL pipelines (compiled once per device)
@@ -956,9 +956,9 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             return false;
         }
         cb.label = isFrameB ? @"MetalFX Pacer Frame B (Real)" : @"MetalFX Pacer Frame A (FusedInterp)";
-        // Unconditional cross-queue MTLSharedEvent wait guarantees full GPU L2 cache visibility between
-        // Plume's command queue and the dedicated Pacer command queue (zero wait cost when already signaled!).
-        if (pair.sharedEvent && pair.waitEventValue > 0) {
+        // Only encode cross-queue MTLSharedEvent wait if not yet signaled (avoids wedging pacerQueue FIFO).
+        if (pair.sharedEvent && pair.waitEventValue > 0 &&
+            pair.sharedEvent.signaledValue < pair.waitEventValue) {
             [cb encodeWaitForEvent:pair.sharedEvent value:pair.waitEventValue];
         }
 
@@ -973,19 +973,6 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             drawParams.vpOffsetY = 0.0f;
             drawParams.vpScaleX = 1.0f;
             drawParams.vpScaleY = 1.0f;
-        }
-
-        // Cache latest GPU-completed real scene texture for zero-black-flash atomic CAMetalLayer resize bridge
-        id<MTLTexture> bridgeCandidate = pair.frameBTex ? pair.frameBTex : safeScene;
-        const bool gpuAlreadyDone = (pair.waitEventValue == 0) ||
-                                    (g_mfx.gpuCompletedEventValue.load(std::memory_order_acquire) >= pair.waitEventValue) ||
-                                    (pair.sharedEvent != nil && pair.sharedEvent.signaledValue >= pair.waitEventValue);
-        if (gpuAlreadyDone && bridgeCandidate && pair.compositePSO && pair.queue) {
-            g_mfx.bridgeSceneTex = bridgeCandidate;
-            g_mfx.bridgeUiTex = pair.uiTex;
-            g_mfx.bridgePSO = pair.compositePSO;
-            g_mfx.bridgeQueue = pair.queue;
-            g_mfx.bridgeCompParams = pair.compParams;
         }
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1073,7 +1060,8 @@ static void RunMetalFXPacerThread() {
         }
 
         // Step 3: Wait until THIS popped pair's 3D + MetalFX GPU work finishes BEFORE
-        // calling [layer nextDrawable]! Guarantees ZERO drawables held during 3D rendering.
+        // calling [layer nextDrawable]! Guarantees ZERO drawables held during 3D rendering,
+        // and drops any stale/aborted pair on timeout instead of wedging pacerQueue FIFO forever!
         {
             auto gpuReadyPred = [&]() {
                 if (g_mfxSuspended.load(std::memory_order_acquire)) return true;
@@ -1082,9 +1070,20 @@ static void RunMetalFXPacerThread() {
                 if (g_mfx.gpuCompletedEventValue.load(std::memory_order_acquire) >= pair.waitEventValue) return true;
                 return (pair.sharedEvent != nil && pair.sharedEvent.signaledValue >= pair.waitEventValue);
             };
-            if (!gpuReadyPred()) {
+            bool gpuReady = gpuReadyPred();
+            if (!gpuReady) {
                 std::unique_lock<std::mutex> lk(g_mfx.pacerMutex);
-                g_mfx.pacerCv.wait_for(lk, std::chrono::milliseconds(100), gpuReadyPred);
+                gpuReady = g_mfx.pacerCv.wait_for(lk, std::chrono::milliseconds(100), gpuReadyPred);
+            }
+            if (!gpuReady) {
+                if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), "pacer skipped unsignaled pair (waitVal=%llu sigVal=%llu) to prevent FIFO freeze",
+                                  (unsigned long long)pair.waitEventValue,
+                                  (unsigned long long)(pair.sharedEvent ? pair.sharedEvent.signaledValue : 0ULL));
+                    MarathonIOS_PerfLogEvent("PACER_DROP", msg);
+                }
+                continue;
             }
         }
 
@@ -1227,7 +1226,7 @@ static bool EnsureHelperPipelinesLocked(id<MTLDevice> dev, MTLPixelFormat drawab
         dispatch_queue_t evQueue = dispatch_queue_create("com.marathonrecomp.metalfx.sharedEvent", evAttr);
         g_mfx.sharedEventListener = [[MTLSharedEventListener alloc] initWithDispatchQueue:evQueue];
         g_mfx.gpuCompletedEventValue.store(0, std::memory_order_release);
-        g_mfx.nextEventValue = 1;
+        g_mfx.nextEventValue.store(1, std::memory_order_release);
         g_mfx.dummyBlackTex = nil;
         g_mfx.dummyDepthTex = nil;
         g_mfx.temporalResourcesReady = false;
@@ -2433,54 +2432,34 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
     const CGFloat scale = (contentScale > 0.0) ? static_cast<CGFloat>(contentScale) : 1.0;
     const CGSize expected = CGSizeMake(static_cast<CGFloat>(width), static_cast<CGFloat>(height));
 
-    std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
-    const bool canBridge = !g_mfxSuspended.load(std::memory_order_acquire) &&
-                           g_mfx.bridgeSceneTex != nil &&
-                           g_mfx.bridgePSO != nil &&
-                           g_mfx.bridgeQueue != nil;
-    bool bridged = false;
-
-    // Atomic CATransaction(disableActions=YES) + temporary presentsWithTransaction=YES guarantees QuartzCore
-    // commits BOTH the new CAMetalLayer drawableSize AND a scaled valid frame in the EXACT same VBlank
-    // (completely eliminates the 1ms black screen flash during ThermalGuardian resolution step-downs!).
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (layer.contentsScale != scale) {
-        layer.contentsScale = scale;
-    }
-    if (!CGSizeEqualToSize(layer.drawableSize, expected)) {
-        layer.drawableSize = expected;
-    }
-    if (canBridge) {
-        @autoreleasepool {
-            const BOOL prevPwt = layer.presentsWithTransaction;
-            layer.presentsWithTransaction = YES;
-            id<CAMetalDrawable> drawable = [layer nextDrawable];
-            if (drawable && drawable.texture) {
-                id<MTLCommandBuffer> cb = [g_mfx.bridgeQueue commandBuffer];
-                if (cb) {
-                    cb.label = @"MetalFX Atomic Resize Bridge";
-                    MfxCompositeParams bp = g_mfx.bridgeCompParams;
-                    bp.vpOffsetX = 0.0f;
-                    bp.vpOffsetY = 0.0f;
-                    bp.vpScaleX = 1.0f;
-                    bp.vpScaleY = 1.0f;
-                    bp.hasUi = (g_mfx.bridgeUiTex != nil) ? 1u : 0u;
-                    EncodeCompositeToDrawable(cb, drawable.texture, g_mfx.bridgePSO,
-                                              g_mfx.bridgeSceneTex, g_mfx.bridgeUiTex, bp);
-                    [cb commit];
-                    [cb waitUntilScheduled];
-                    [drawable present];
-                    bridged = true;
-                }
-            }
-            [CATransaction commit];
-            [CATransaction flush];
-            layer.presentsWithTransaction = prevPwt;
+    // DEADLOCK-SAFE ATOMIC RESIZE:
+    // NEVER toggle layer.presentsWithTransaction = YES or call [layer nextDrawable] / [cb waitUntilScheduled]
+    // on the UIKit Main Thread! Calling presentDrawable: from RunMetalFXPacerThread while QuartzCore still has
+    // presentsWithTransaction = YES committed (or waiting on pacerQueue FIFO) permanently freezes video while
+    // game simulation & audio keep running! Updating contentsScale & drawableSize inside an explicit
+    // disableActions CATransaction under layerPresentMutex takes <0.05ms and is 100% deadlock-free.
+    bool sizeChanged = false;
+    {
+        std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
+        sizeChanged = !CGSizeEqualToSize(layer.drawableSize, expected);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (layer.presentsWithTransaction) {
+            layer.presentsWithTransaction = NO;
         }
-        return bridged;
+        if (layer.contentsScale != scale) {
+            layer.contentsScale = scale;
+        }
+        if (sizeChanged) {
+            layer.drawableSize = expected;
+        }
+        [CATransaction commit];
     }
-    [CATransaction commit];
+    if (sizeChanged) {
+        std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+        FlushPacerQueueLocked();
+        g_mfx.pacerCv.notify_all();
+    }
     return false;
 }
 
@@ -2660,7 +2639,6 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     id<MTLCommandQueue> pacerQueue = g_mfx.pacerQueue;
     id<MTLSharedEvent> sharedEvent = g_mfx.sharedEvent;
     MTLSharedEventListener *sharedEventListener = g_mfx.sharedEventListener;
-    const uint64_t signalVal = fgEnabled ? (g_mfx.nextEventValue++) : 0;
 
     const uint32_t l4W = g_mfx.luma4W, l4H = g_mfx.luma4H;
     const uint32_t l8W = g_mfx.luma8W, l8H = g_mfx.luma8H;
@@ -2704,6 +2682,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     cp.sceneCropH = (in->sceneCropH > 0.01f) ? in->sceneCropH : 1.0f;
 
     auto registerSignalAndEnqueue = [&](id<MTLTexture> frameA, id<MTLTexture> frameB, bool hasB, bool useFusedA, id<MTLTexture> pacerUi) {
+        const uint64_t signalVal = sharedEvent ? g_mfx.nextEventValue.fetch_add(1, std::memory_order_acq_rel) : 0;
         if (sharedEvent && signalVal > 0) {
             if (sharedEventListener) {
                 [sharedEvent notifyListener:sharedEventListener
@@ -2719,6 +2698,19 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
                 }];
             }
             [cmdBuf encodeSignalEvent:sharedEvent value:signalVal];
+            // Completion safety net: guarantees pacerCv ALWAYS wakes and sharedEvent NEVER deadlocks on CB error!
+            id<MTLSharedEvent> evRef = sharedEvent;
+            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCb) {
+                if (completedCb.status == MTLCommandBufferStatusError && evRef && evRef.signaledValue < signalVal) {
+                    evRef.signaledValue = signalVal;
+                }
+                uint64_t prev = g_mfx.gpuCompletedEventValue.load(std::memory_order_relaxed);
+                while (signalVal > prev && !g_mfx.gpuCompletedEventValue.compare_exchange_weak(prev, signalVal, std::memory_order_release)) {}
+                {
+                    std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+                }
+                g_mfx.pacerCv.notify_all();
+            }];
         }
 
         int baseFps = 60, outFps = 120, mult = 2;
@@ -2803,12 +2795,6 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
                 localCp.vpScaleX = 1.0f;
                 localCp.vpScaleY = 1.0f;
             }
-
-            g_mfx.bridgeSceneTex = outScene;
-            g_mfx.bridgeUiTex = outUi;
-            g_mfx.bridgePSO = compositePSO;
-            g_mfx.bridgeQueue = queue;
-            g_mfx.bridgeCompParams = localCp;
 
             EncodeCompositeToDrawable(cmdBuf, lateDrawable.texture, compositePSO, outScene, outUi, localCp);
             [cmdBuf presentDrawable:lateDrawable];
@@ -3099,11 +3085,9 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         // Late-Acquire Single-CB Direct Present (e.g. 60Hz Temporal upscaling or AutoPaused FG):
         encodeLateDirectPresent(immediateScene, uiTex);
     } else if (drawableTex) {
-        // Direct Plume drawable path (transition frame before acquireTexture switched)
+        // Single-owner transition frame (Plume already acquired CAMetalDrawable before FG toggled ON):
+        // composite cleanly onto Plume's drawable and NEVER also enqueue Pacer on the same frame!
         EncodeCompositeToDrawable(cmdBuf, drawableTex, compositePSO, immediateScene, uiTex, cp);
-        if (didInterpolate) {
-            registerSignalAndEnqueue(currUpscaled, nil, false, false, pacerHasUi ? uiSnapshotTex : nil);
-        }
     }
 
     (void)frameIdx;

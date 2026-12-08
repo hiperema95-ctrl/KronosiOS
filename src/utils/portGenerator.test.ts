@@ -405,7 +405,7 @@ test('iPhone 16 Pro 120 FPS ProMotion driver, Thermal Guardian, Metal useResourc
   assert.match(patcher, /g_iosMetalLastSyncSec/);
   assert.match(patcher, /getIOSNativeScaleFactor/);
   assert.match(patcher, /setVal\(Config::TripleBuffering, ETripleBuffering::On\);/);
-  assert.match(patcher, /bufferCount = \(iosHw\.maxRefreshHz >= 100\) \? 3 : 2;/);
+  assert.match(patcher, /#if defined\(MARATHON_IOS_PORT\)\s*\n\s*bufferCount = 3;/);
 
   // 3. Zero-busy-spin audio + 1024-frame CoreAudio buffer + Apple Silicon P-core QoS + autorelease pools + Jetsam MADV_FREE
   assert.match(patcher, /MARATHON_IOS_AUDIO_OPT/);
@@ -644,8 +644,8 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(lsMm, /id<MTLTexture> bridgeSceneTex = nil;/);
   assert.match(lsMm, /bool MarathonIOS_MetalFXResizeLayerAtomically\(/);
   assert.match(lsMm, /\[CATransaction setDisableActions:YES\];/);
-  assert.match(lsMm, /layer\.presentsWithTransaction = YES;/);
-  assert.match(lsMm, /\[CATransaction flush\];/);
+  assert.match(lsMm, /layer\.presentsWithTransaction = NO;/);
+  assert.match(lsMm, /\[CATransaction commit\];/);
   assert.match(patcher, /MarathonIOS_MetalFXResizeLayerAtomically\(/);
   assert.match(patcher, /if \(!metalLayer\.opaque\)/);
   assert.match(platformMm, /const int normalized = 60;/);
@@ -883,7 +883,7 @@ test('v0.8.1 60Hz A13-A16 (iPhone 12 Pro) locked 60 FPS optimizations: no 60Hz C
   assert.match(lsHeader, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\);/);
   assert.match(lsMm, /bool MarathonIOS_ShouldUseCpuBasePacer\(bool vsyncEnabled\)[\s\S]*?return true;/);
   assert.match(patcher, /const auto wake = s_iosPaceNext - 500us;/);
-  assert.match(patcher, /bufferCount = \(iosHw\.maxRefreshHz >= 100\) \? 3 : 2;/);
+  assert.match(patcher, /#if defined\(MARATHON_IOS_PORT\)\s*\n\s*bufferCount = 3;/);
 
   // 5. v0.8.1: Native CAMetalLayer.contentsScale + scaled drawableSize (in plume_apple.mm & SDL_uikitmetalview.m) + 2.0s layout throttle
   assert.match(patcher, /static CGFloat getIOSNativeScaleFactor\(UIWindow \*uiWindow\)/);
@@ -1416,7 +1416,7 @@ test('v1.0.0 full multi-language localization audit: 6-language in-game options 
   }
 });
 
-test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switch/Generic selector, custom Generic remapper, and per-player controller icons', () => {
+test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Generic selector, custom Generic remapper, and per-player controller icons', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
 
@@ -1424,13 +1424,13 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switc
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. C bridge enums & 13 multi-device input functions
+  // 1. C bridge enums (no Nintendo Switch) & multi-device input functions
   assert.match(vcHeader, /MARATHON_INPUT_TOUCH\s*=\s*0/);
   assert.match(vcHeader, /MARATHON_INPUT_KEYBOARD_MOUSE\s*=\s*1/);
   assert.match(vcHeader, /MARATHON_INPUT_XBOX\s*=\s*2/);
   assert.match(vcHeader, /MARATHON_INPUT_PS\s*=\s*3/);
-  assert.match(vcHeader, /MARATHON_INPUT_SWITCH\s*=\s*4/);
-  assert.match(vcHeader, /MARATHON_INPUT_GENERIC\s*=\s*5/);
+  assert.match(vcHeader, /MARATHON_INPUT_GENERIC\s*=\s*4/);
+  assert.doesNotMatch(vcHeader, /MARATHON_INPUT_SWITCH|MARATHON_CTRL_STYLE_SWITCH/);
   assert.match(vcHeader, /int MarathonIOS_GetPhysicalControllerCount\(void\);/);
   assert.match(vcHeader, /bool MarathonIOS_HasKeyboardOrMouse\(void\);/);
   assert.match(vcHeader, /void MarathonIOS_SetInputDevice\(int device\);/);
@@ -1449,19 +1449,20 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switc
   assert.match(vcMm, /static NSString \*MarathonIOSMapperLocalizedString\(NSString \*key\)/);
   assert.match(vcMm, /kPrefGenericButtonMap\s*=\s*@"MarathonIOS_GenericButtonMap"/);
   assert.match(vcMm, /case MARATHON_INPUT_TOUCH:\s*\n\s*\/\/ Touch stays primary P1/);
-  assert.match(vcMm, /return ReadGCControllerState\(ctrl, false, swapSwitch, outState\);/);
+  assert.match(vcMm, /return ReadGCControllerState\(ctrl, false, outState\);/);
   assert.match(vcMm, /ReadGCKeyboardMouseState\(/);
   assert.match(vcMm, /GCKeyboardDidConnectNotification/);
   assert.match(vcMm, /GCMouseDidConnectNotification/);
   assert.match(vcMm, /@"dualsense"/);
   assert.match(vcMm, /@"dualshock"/);
-  assert.match(vcMm, /@"nintendo"/);
+  assert.doesNotMatch(vcMm, /MARATHON_INPUT_SWITCH|MARATHON_CTRL_STYLE_SWITCH|swapSwitchFaceButtons/);
 
-  // 3. In-game Input Settings (Options -> Input): InputDevice + conditional GenericButtonMap + 6-language locales
+  // 3. In-game Input Settings (Options -> Input): InputDevice + conditional GenericButtonMap (no redundant ControllerIcons row, no Switch)
   assert.match(patcher, /enum class EInputDevice : uint32_t/);
   assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Input", EInputDevice, InputDevice, EInputDevice::Touch, false\);/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("Input", bool, GenericButtonMap, false, false\);/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::InputDevice, true\);/);
+  assert.match(patcher, /#if !defined\(MARATHON_IOS_PORT\)\n\s*DrawOption\(rowCount\+\+, &Config::ControllerIcons,/);
   assert.match(patcher, /const bool canMapGeneric = \(Config::InputDevice == EInputDevice::Generic\) &&\s*\(MarathonIOS_GetPhysicalControllerCount\(\) > 0\);/);
   assert.match(patcher, /MarathonIOS_OpenGenericButtonMapper\(\);/);
   assert.match(patcher, /MarathonIOS_ResetGenericButtonMap\(\);/);
@@ -1469,17 +1470,14 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switc
   assert.match(patcher, /"Tastiera e Mouse"/);
   assert.match(patcher, /"Controller Xbox"/);
   assert.match(patcher, /"Controller PS"/);
-  assert.match(patcher, /"Nintendo Switch"/);
   assert.match(patcher, /"Controller Generico"/);
   assert.match(patcher, /"Mappatura Bottoni Generico"/);
+  assert.doesNotMatch(patcher, /"Nintendo Switch"|EInputDevice::Switch|EControllerIcons::Switch|g_buttonCropsSwitch|SwapSwitchFaceButtonVars/);
 
-  // 4. Controller-matching button icons (Xbox / PS / Switch / KB+M) + per-player P1/P2 GetPreferredControllerIcons + Switch hint adaptation
-  assert.match(patcher, /g_buttonCropsSwitch/);
-  assert.match(patcher, /EControllerIcons::Switch/);
+  // 4. Controller-matching button icons (Xbox / PS / KB+M) + per-player P1/P2 GetPreferredControllerIcons always driven by Input Style on iOS
   assert.match(patcher, /EControllerIcons::KeyboardMouse/);
   assert.match(patcher, /static_cast<EControllerIcons>\(2\)/);
   assert.match(patcher, /MarathonIOS_GetPlayerControllerStyle\(in_userId\)/);
-  assert.match(patcher, /SwapSwitchFaceButtonVars/);
 
   // 5. Strict zero-trademark check + byte-for-byte parity across all 23 generated files
   for (const file of files) {
@@ -1489,7 +1487,7 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switc
   }
 });
 
-test('Input Style rename, 3D PC keycap icons (zero red squares), and DualSense stereo CoreHaptics + adaptive triggers + lightbar', () => {
+test('Input Style rename, 3D PC keycap icons (zero red squares), DualSense haptics/triggers/lightbar, and xexshaderextract host tool', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
@@ -1527,13 +1525,8 @@ test('Input Style rename, 3D PC keycap icons (zero red squares), and DualSense s
   assert.match(vcMm, /ctrl\.light\.color/);
   assert.match(vcMm, /SyncDualSenseThemeOnAllControllers/);
 
-  // 4. Zero ObjC++ block trailing-return syntax (Xcode 16 safety) + Switch A<->B / X<->Y physical button swap
+  // 4. Zero ObjC++ block trailing-return syntax (Xcode 16 safety)
   assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
-  assert.match(vcMm, /#include <utility>/);
-  assert.match(vcMm, /if \(swapSwitchFaceButtons && !applyCustom\)/);
-  assert.match(vcMm, /std::swap\(physPressed\[0\], physPressed\[1\]\);/);
-  assert.match(vcMm, /std::swap\(physPressed\[2\], physPressed\[3\]\);/);
-  assert.match(vcMm, /const bool swapSwitch = \(dev == MARATHON_INPUT_SWITCH\)/);
 
   // 5. Upstream xexshaderextract host tool wired in CMake & GitHub Actions workflow (cache key v2)
   const iosCmake = files.find((f) => f.path === 'cmake/MarathonRecompIOS.cmake')!.content;
@@ -1542,6 +1535,35 @@ test('Input Style rename, 3D PC keycap icons (zero red squares), and DualSense s
   assert.match(workflow, /key: host-tools-v2-/);
   assert.match(workflow, /--target XenonRecomp XenosRecomp u8extract file_to_c xexshaderextract --parallel/);
   assert.match(workflow, /-DMARATHON_HOST_XEXSHADEREXTRACT="\$\{HOST_XEXSHADER\}"/);
+});
+
+test('Zero video freeze on 60->120Hz Ultra switch + locked 60 FPS with visible Touch UI on 60Hz iPhones (iPhone 12 Pro)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Bug A: Deadlock-free CAMetalLayer resize (NEVER sets presentsWithTransaction = YES or calls nextDrawable/waitUntilScheduled on main thread)
+  assert.doesNotMatch(lsMm, /^\s*layer\.presentsWithTransaction\s*=\s*YES;/m);
+  assert.doesNotMatch(lsMm, /^\s*\[cb waitUntilScheduled\];/m);
+  assert.match(lsMm, /if \(layer\.presentsWithTransaction\)\s*\{\s*layer\.presentsWithTransaction = NO;/);
+
+  // 2. Bug A: Zero pacerQueue FIFO wedge on unsignaled/errored MTLSharedEvent + atomic nextEventValue + completedHandler safety net
+  assert.match(lsMm, /std::atomic<uint64_t> nextEventValue\{1\};/);
+  assert.match(lsMm, /const uint64_t signalVal = sharedEvent \? g_mfx\.nextEventValue\.fetch_add\(1, std::memory_order_acq_rel\) : 0;/);
+  assert.match(lsMm, /if \(completedCb\.status == MTLCommandBufferStatusError && evRef && evRef\.signaledValue < signalVal\)/);
+  assert.match(lsMm, /pacer skipped unsignaled pair \(waitVal=%llu sigVal=%llu\) to prevent FIFO freeze/);
+  assert.match(lsMm, /pair\.sharedEvent\.signaledValue < pair\.waitEventValue/);
+
+  // 3. Bug A: Single-owner transition frame (never dual-enqueue Pacer when Plume already owns drawableTex)
+  assert.match(lsMm, /Single-owner transition frame \(Plume already acquired CAMetalDrawable before FG toggled ON\)/);
+
+  // 4. Bug B: Triple-buffered 3-drawable swapchain on ALL on-device iOS displays (including 60Hz iPhone 12 Pro)
+  //    so UIKit touch-overlay compositing by backboardd never causes 2-VBlank 33.3ms (40 FPS) nextDrawable stalls
+  assert.match(patcher, /if \(!isTVExternal && metalLayer\.maximumDrawableCount != 3\)\s*\{\s*metalLayer\.maximumDrawableCount = 3;/);
+  assert.match(patcher, /case Backend::METAL:\s*\n#if defined\(MARATHON_IOS_PORT\)\s*\n\s*bufferCount = 3;/);
+  assert.match(vcMm, /_gearRingView\.layer\.shouldRasterize = YES;/);
+  assert.match(vcMm, /_emblemView\.layer\.shouldRasterize = YES;/);
 });
 
 

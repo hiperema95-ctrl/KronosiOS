@@ -1138,20 +1138,6 @@ static void DrawIOSKbmKeycapIcon(ImDrawList* drawList, const ImFont* pFont, cons
         assert ret_pos != -1, "Failed to locate GetHidInterpTextData return in ui/imgui_utils.cpp"
         orig_body = isrc[fn_pos:ret_pos + len(ret_marker)]
         switch_crops_and_fn = '''// MARATHON_IOS_INSTALLER_HID_ICONS
-static const xxHashMap<ImGuiTextPictureCrop> g_buttonCropsSwitch =
-{
-    { HashStr("button_a"),     { 28, 0, 28, 28 } },
-    { HashStr("button_b"),     { 0, 0, 28, 28 } },
-    { HashStr("button_x"),     { 84, 0, 28, 28 } },
-    { HashStr("button_y"),     { 56, 0, 28, 28 } },
-    { HashStr("button_lb"),    { 112, 0, 53, 28 } },
-    { HashStr("button_rb"),    { 168, 0, 53, 28 } },
-    { HashStr("button_lt"),    { 56, 29, 55, 28 } },
-    { HashStr("button_rt"),    { 0, 29, 55, 28 } },
-    { HashStr("button_start"), { 112, 28, 28, 28 } },
-    { HashStr("button_back"),  { 140, 28, 28, 28 } }
-};
-
 #if defined(MARATHON_IOS_PORT)
 ImGuiTextInterpData GetHidInterpTextData()
 {
@@ -1164,10 +1150,6 @@ ImGuiTextInterpData GetHidInterpTextData()
     if (icons == static_cast<EControllerIcons>(2))
     {
         buttonCrops = &g_buttonCropsPS3;
-    }
-    else if (icons == EControllerIcons::Switch)
-    {
-        buttonCrops = &g_buttonCropsSwitch;
     }
     else if (icons == EControllerIcons::KeyboardMouse)
     {
@@ -1191,7 +1173,7 @@ ImGuiTextInterpData GetHidInterpTextData()
 #endif'''
         isrc = isrc[:fn_pos] + switch_crops_and_fn + isrc[ret_pos + len(ret_marker):]
         imu_c.write_text(isrc, encoding="utf-8")
-        print("Patched ui/imgui_utils.cpp: wired Xbox/PS/Switch/KeyboardMouse icons + 3D PC keycaps (zero red squares).")
+        print("Patched ui/imgui_utils.cpp: wired Xbox/PS/KeyboardMouse icons + 3D PC keycaps (zero red squares).")
 
 # 5h. ui/options_menu.cpp: Modalità prestazioni (Normale / Eco / Boost / Ultra / Avanzate) + opzioni esperto dinamiche su iOS
 if opt_c.exists():
@@ -1257,7 +1239,9 @@ if opt_c.exists():
             DrawOption(rowCount++, &Config::MouseSensitivity, true, nullptr, 0.01f, 0.5f, 1.0f);
             DrawOption(rowCount++, &Config::MouseAutoCenter, true);
             DrawOption(rowCount++, &Config::AllowBackgroundInput, true);
+#if !defined(MARATHON_IOS_PORT)
             DrawOption(rowCount++, &Config::ControllerIcons, !OptionsMenu::s_isPause, cmnReason);
+#endif
             DrawOption(rowCount++, &Config::LightDash, true, nullptr, ENUM_VALUE(ELightDash), false, true);
             break;'''
         assert old_inp_case in osrc, "Failed to locate Input case DrawOption block in ui/options_menu.cpp"
@@ -1592,7 +1576,6 @@ enum class EInputDevice : uint32_t
     KeyboardMouse,
     Xbox,
     PS,
-    Switch,
     Generic
 };'''
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
@@ -1602,9 +1585,9 @@ enum class EInputDevice : uint32_t
         ci_end = chsrc.find("\n};", ci_start)
         assert ci_end != -1, "Failed to locate EControllerIcons closing brace in user/config.h"
         if "KeyboardMouse" not in chsrc[ci_start:ci_end]:
-            chsrc = chsrc[:ci_end] + ",\n    Switch,\n    KeyboardMouse" + chsrc[ci_end:]
+            chsrc = chsrc[:ci_end] + ",\n    KeyboardMouse" + chsrc[ci_end:]
         cfg_h.write_text(chsrc, encoding="utf-8")
-        print("Patched user/config.h: added EInputDevice, Switch/KeyboardMouse EControllerIcons, EPerformanceMode & EAudio3DMode enums.")
+        print("Patched user/config.h: added EInputDevice, KeyboardMouse EControllerIcons, EPerformanceMode & EAudio3DMode enums.")
 
 # 5j. user/config_def.h: aggiungi Multiplayer 2P in "System", InputDevice + GenericButtonMap in "Input", Audio3DMode in "Audio" + controlli prestazioni in "Video"
 if cfg_def_h.exists():
@@ -2120,7 +2103,6 @@ CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
             { EInputDevice::KeyboardMouse, { "Keyboard & Mouse", "Play with a connected hardware Keyboard & Mouse (WASD + Mouse camera + KB/M icons)." } },
             { EInputDevice::Xbox,          { "Xbox Controller", "Play with an Xbox controller as Player 1 using classic Xbox button icons." } },
             { EInputDevice::PS,            { "PS Controller", "Play with a PS controller as Player 1 using PS button icons." } },
-            { EInputDevice::Switch,        { "Nintendo Switch", "Play with a Nintendo Switch controller as Player 1 using Switch button prompts." } },
             { EInputDevice::Generic,       { "Generic Controller", "Play with any third-party controller. Uses classic Xbox layout by default, or customize below." } }
         }
     },
@@ -2131,7 +2113,6 @@ CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
             { EInputDevice::KeyboardMouse, { "キーボード＆マウス", "外付けキーボード＆マウスでプレイします（WASD＋マウスカメラ＋KB/Mアイコン）。" } },
             { EInputDevice::Xbox,          { "Xboxコントローラー", "Xboxコントローラーをプレイヤー1として使用し、Xboxアイコンを表示します。" } },
             { EInputDevice::PS,            { "PSコントローラー", "PSコントローラーをプレイヤー1として使用し、PSアイコンを表示します。" } },
-            { EInputDevice::Switch,        { "Nintendo Switch", "Nintendo Switchコントローラーをプレイヤー1として使用し、Switch表記で表示します。" } },
             { EInputDevice::Generic,       { "汎用コントローラー", "汎用コントローラーを使用します。標準はXbox配置で、下の設定から自由に割り当てできます。" } }
         }
     },
@@ -2142,7 +2123,6 @@ CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
             { EInputDevice::KeyboardMouse, { "Tastatur & Maus", "Spiele mit angeschlossener Tastatur und Maus (WASD + Maus-Kamera + KB/M-Symbole)." } },
             { EInputDevice::Xbox,          { "Xbox-Controller", "Spiele mit einem Xbox-Controller als Spieler 1 mit klassischen Xbox-Symbolen." } },
             { EInputDevice::PS,            { "PS-Controller", "Spiele mit einem PS-Controller als Spieler 1 mit PS-Symbolen." } },
-            { EInputDevice::Switch,        { "Nintendo Switch", "Spiele mit einem Nintendo Switch-Controller als Spieler 1 mit Switch-Tastensymbolen." } },
             { EInputDevice::Generic,       { "Generischer Controller", "Für beliebige Controller. Nutzt standardmäßig das Xbox-Layout oder eigene Tastenbelegung unten." } }
         }
     },
@@ -2153,7 +2133,6 @@ CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
             { EInputDevice::KeyboardMouse, { "Clavier et Souris", "Jouez avec un clavier et une souris connectés (WASD + caméra souris + icônes clavier)." } },
             { EInputDevice::Xbox,          { "Manette Xbox", "Jouez avec une manette Xbox en joueur 1 avec les icônes Xbox classiques." } },
             { EInputDevice::PS,            { "Manette PS", "Jouez avec une manette PS en joueur 1 avec les icônes PS." } },
-            { EInputDevice::Switch,        { "Nintendo Switch", "Jouez avec une manette Nintendo Switch en joueur 1 avec les icônes Switch." } },
             { EInputDevice::Generic,       { "Manette Générique", "Pour toute manette tierce. Utilise le schéma Xbox par défaut ou personnalisez les boutons ci-dessous." } }
         }
     },
@@ -2164,7 +2143,6 @@ CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
             { EInputDevice::KeyboardMouse, { "Teclado y Ratón", "Juega con teclado y ratón conectados (WASD + cámara con ratón + iconos de teclado)." } },
             { EInputDevice::Xbox,          { "Mando Xbox", "Juega con un mando Xbox como jugador 1 con los iconos clásicos de Xbox." } },
             { EInputDevice::PS,            { "Mando PS", "Juega con un mando PS como jugador 1 con los iconos de PS." } },
-            { EInputDevice::Switch,        { "Nintendo Switch", "Juega con un mando Nintendo Switch como jugador 1 con los iconos de Switch." } },
             { EInputDevice::Generic,       { "Mando Genérico", "Para cualquier mando genérico. Usa la distribución Xbox por defecto o personaliza los botones abajo." } }
         }
     },
@@ -2175,7 +2153,6 @@ CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
             { EInputDevice::KeyboardMouse, { "Tastiera e Mouse", "Gioca con Tastiera e Mouse collegati (WASD + camera mouse + icone tastiera)." } },
             { EInputDevice::Xbox,          { "Controller Xbox", "Gioca con un Controller Xbox come Giocatore 1 con le classiche icone Xbox." } },
             { EInputDevice::PS,            { "Controller PS", "Gioca con un Controller PS come Giocatore 1 con le icone PS." } },
-            { EInputDevice::Switch,        { "Nintendo Switch", "Gioca con un controller Nintendo Switch come Giocatore 1 con le icone Switch." } },
             { EInputDevice::Generic,       { "Controller Generico", "Per qualsiasi controller generico. Usa la mappatura Xbox classica di default o personalizzala qui sotto." } }
         }
     }
@@ -2195,88 +2172,31 @@ CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
 
-        # Extend EControllerIcons locale with Switch & KeyboardMouse for all 6 game languages
+        # Extend EControllerIcons locale with KeyboardMouse for all 6 game languages
         ci_loc_start = clsrc.find("CONFIG_DEFINE_ENUM_LOCALE(EControllerIcons)")
         if ci_loc_start != -1:
             ci_loc_end = clsrc.find("\n};", ci_loc_start)
             assert ci_loc_end != -1, "Failed to locate end of CONFIG_DEFINE_ENUM_LOCALE(EControllerIcons)"
             ci_block = clsrc[ci_loc_start:ci_loc_end]
             extra_by_lang = {
-                "ELanguage::English":  '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\n            { EControllerIcons::KeyboardMouse, { "Keyboard & Mouse", "" } }',
-                "ELanguage::Japanese": '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\n            { EControllerIcons::KeyboardMouse, { "キーボード＆マウス", "" } }',
-                "ELanguage::German":   '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\n            { EControllerIcons::KeyboardMouse, { "Tastatur & Maus", "" } }',
-                "ELanguage::French":   '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\n            { EControllerIcons::KeyboardMouse, { "Clavier et Souris", "" } }',
-                "ELanguage::Spanish":  '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\n            { EControllerIcons::KeyboardMouse, { "Teclado y Ratón", "" } }',
-                "ELanguage::Italian":  '            { EControllerIcons::Switch,        { "Nintendo Switch", "" } },\n            { EControllerIcons::KeyboardMouse, { "Tastiera e Mouse", "" } }',
+                "ELanguage::English":  '            { EControllerIcons::KeyboardMouse, { "Keyboard & Mouse", "" } }',
+                "ELanguage::Japanese": '            { EControllerIcons::KeyboardMouse, { "キーボード＆マウス", "" } }',
+                "ELanguage::German":   '            { EControllerIcons::KeyboardMouse, { "Tastatur & Maus", "" } }',
+                "ELanguage::French":   '            { EControllerIcons::KeyboardMouse, { "Clavier et Souris", "" } }',
+                "ELanguage::Spanish":  '            { EControllerIcons::KeyboardMouse, { "Teclado y Ratón", "" } }',
+                "ELanguage::Italian":  '            { EControllerIcons::KeyboardMouse, { "Tastiera e Mouse", "" } }',
             }
             for lang_tok, extra_lines in extra_by_lang.items():
                 lpos = ci_block.find(lang_tok)
                 if lpos == -1:
                     continue
                 close_pos = ci_block.find("\n        }", lpos)
-                if close_pos != -1 and "EControllerIcons::Switch" not in ci_block[lpos:close_pos]:
+                if close_pos != -1 and "EControllerIcons::KeyboardMouse" not in ci_block[lpos:close_pos]:
                     ci_block = ci_block[:close_pos] + ",\n" + extra_lines + ci_block[close_pos:]
             clsrc = clsrc[:ci_loc_start] + ci_block + clsrc[ci_loc_end:]
 
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
-        print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, Switch/KB+M icons, PerformanceMode, Multiplayer 2P & Audio3DMode.")
-
-# 5l. patches/text_patches.cpp: adatta i suggerimenti 3D in-game al layout tasti Nintendo Switch (A<->B, X<->Y)
-if tp_c.exists():
-    tsrc = tp_c.read_text(encoding="utf-8")
-    if "MARATHON_IOS_SWITCH_HINTS" not in tsrc:
-        assert '#include "text_patches.h"' in tsrc, "Failed to locate #include \"text_patches.h\" in patches/text_patches.cpp"
-        tsrc = tsrc.replace(
-            '#include "text_patches.h"',
-            '#include "text_patches.h"\n'
-            '#if defined(MARATHON_IOS_PORT)\n'
-            '#define MARATHON_IOS_SWITCH_HINTS 1\n'
-            '#include <unordered_set>\n'
-            'static void SwapSwitchFaceButtonVars(char* vars)\n'
-            '{\n'
-            '    if (!vars) return;\n'
-            '    char* p = vars;\n'
-            '    while ((p = strstr(p, "picture(button_")) != nullptr)\n'
-            '    {\n'
-            '        char& ch = p[15];\n'
-            '        if (p[16] == \')\')\n'
-            '        {\n'
-            '            if (ch == \'a\') ch = \'b\';\n'
-            '            else if (ch == \'b\') ch = \'a\';\n'
-            '            else if (ch == \'x\') ch = \'y\';\n'
-            '            else if (ch == \'y\') ch = \'x\';\n'
-            '        }\n'
-            '        p += 16;\n'
-            '    }\n'
-            '}\n'
-            '#endif',
-            1
-        )
-        old_tc_anchor = '    const auto pspTextCard = reinterpret_cast<boost::shared_ptr<Sonicteam::TextCard>*>(base + ctx.r3.u32);'
-        new_tc_anchor = '''    const auto pspTextCard = reinterpret_cast<boost::shared_ptr<Sonicteam::TextCard>*>(base + ctx.r3.u32);
-#if defined(MARATHON_IOS_PORT)
-    if (pspTextCard && *pspTextCard && (*pspTextCard)->m_pVariables.get())
-    {
-        static std::unordered_set<const char*> s_switchSwappedVars;
-        char* pVars = const_cast<char*>((*pspTextCard)->m_pVariables.get());
-        const bool wantSwitch = (Config::GetPreferredControllerIcons(0) == EControllerIcons::Switch);
-        const bool isSwapped = (s_switchSwappedVars.find(pVars) != s_switchSwappedVars.end());
-        if (wantSwitch && !isSwapped)
-        {
-            SwapSwitchFaceButtonVars(pVars);
-            s_switchSwappedVars.insert(pVars);
-        }
-        else if (!wantSwitch && isSwapped)
-        {
-            SwapSwitchFaceButtonVars(pVars);
-            s_switchSwappedVars.erase(pVars);
-        }
-    }
-#endif'''
-        assert old_tc_anchor in tsrc, "Failed to locate pspTextCard in patches/text_patches.cpp"
-        tsrc = tsrc.replace(old_tc_anchor, new_tc_anchor, 1)
-        tp_c.write_text(tsrc, encoding="utf-8")
-        print("Patched patches/text_patches.cpp: Nintendo Switch A<->B / X<->Y hint prompt adaptation.")
+        print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, KB+M icons, PerformanceMode, Multiplayer 2P & Audio3DMode.")
 PY_WIZ
 
 echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
@@ -2645,7 +2565,6 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
     { "KeyboardMouse", EInputDevice::KeyboardMouse },
     { "Xbox",          EInputDevice::Xbox },
     { "PS",            EInputDevice::PS },
-    { "Switch",        EInputDevice::Switch },
     { "Generic",       EInputDevice::Generic }
 };'''
         assert old_enum_tpl in csrc, "Failed to locate EUIAlignmentMode enum template in user/config.cpp"
@@ -2658,7 +2577,7 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
             if "KeyboardMouse" not in csrc[ci_tpl_start:ci_tpl_end]:
                 csrc = (
                     csrc[:ci_tpl_end]
-                    + ',\n    { "Switch",        EControllerIcons::Switch },\n    { "KeyboardMouse", EControllerIcons::KeyboardMouse }'
+                    + ',\n    { "KeyboardMouse", EControllerIcons::KeyboardMouse }'
                     + csrc[ci_tpl_end:]
                 )
 
@@ -2946,16 +2865,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
         orig_gpci_body = csrc[brace_open + 1:brace_close]
         new_gpci_body = '''
 #if defined(MARATHON_IOS_PORT)
-    if (Config::ControllerIcons != EControllerIcons::Auto)
-        return Config::ControllerIcons;
-
     const int style = MarathonIOS_GetPlayerControllerStyle(in_userId);
     switch (style)
     {
         case MARATHON_CTRL_STYLE_PS:
             return static_cast<EControllerIcons>(2);
-        case MARATHON_CTRL_STYLE_SWITCH:
-            return EControllerIcons::Switch;
         case MARATHON_CTRL_STYLE_KBM:
             return EControllerIcons::KeyboardMouse;
         case MARATHON_CTRL_STYLE_XBOX:
@@ -4719,13 +4633,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     }
 
     CGRect bounds = metalView ? metalView.bounds : metalLayer.bounds;
-    const NSInteger maxHz = scr ? [scr maximumFramesPerSecond] : 60;
     CGFloat nativeScale = isTVExternal ? ((scr && scr.scale > 0.0) ? scr.scale : 1.0) : getIOSNativeScaleFactor(win);
     CGFloat drawScale = isTVExternal ? nativeScale : getIOSScaleFactor(win);
     if (drawScale <= 0.0) drawScale = 1.0;
-    // Keep triple buffering (3 drawables) on 120Hz ProMotion; leave 60Hz displays at system default.
-    // ALWAYS keep framebufferOnly = YES + opaque = YES for full Apple Silicon AFBC compression & Direct-to-Display scanout!
-    if (!isTVExternal && maxHz >= 100 && metalLayer.maximumDrawableCount != 3) {
+    // Always enforce triple buffering (3 drawables) on ALL on-device iOS screens (60Hz & 120Hz ProMotion)!
+    // When UIKit touch controls are visible over CAMetalLayer, backboardd must GPU-composite them: with only
+    // 2 drawables, nextDrawable() stalls for 2 VBlanks (33.3ms -> 40 FPS) on 60Hz iPhones (e.g. iPhone 12 Pro)!
+    // ALWAYS keep framebufferOnly = YES + opaque = YES for full Apple Silicon AFBC & Direct-to-Display scanout!
+    if (!isTVExternal && metalLayer.maximumDrawableCount != 3) {
         metalLayer.maximumDrawableCount = 3;
     }
     if (!metalLayer.framebufferOnly) {
@@ -6667,17 +6582,14 @@ if vid_cpp.exists():
             "#elif defined(MARATHON_RECOMP_METAL)\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateVulkanInterface : CreateMetalInterface);\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateMetalInterface : CreateVulkanInterface);",
             "#elif defined(MARATHON_IOS_NATIVE_METAL)\n    interfaceFunctions.push_back(CreateMetalInterface);\n#elif defined(MARATHON_RECOMP_METAL)\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateVulkanInterface : CreateMetalInterface);\n    interfaceFunctions.push_back((g_backend == Backend::VULKAN) ? CreateMetalInterface : CreateVulkanInterface);"
         )
-        # Triple buffering (3 drawables) on 120Hz ProMotion; classic 2-buffer swapchain on 60Hz displays (matches upstream Plume)
+        # Triple buffering (3 drawables) on ALL iOS displays (60Hz & 120Hz) so UIKit touch overlay compositing
+        # by backboardd never starves CAMetalLayer into a 2-VBlank 40 FPS nextDrawable() stall on 60Hz iPhones!
         old_metal_tb = '''        case Backend::METAL:
             bufferCount = 2;
             break;'''
         new_metal_tb = '''        case Backend::METAL:
 #if defined(MARATHON_IOS_PORT)
-        {
-            MarathonIOSHardwareProfile iosHw{};
-            MarathonIOS_GetHardwareProfile(&iosHw);
-            bufferCount = (iosHw.maxRefreshHz >= 100) ? 3 : 2;
-        }
+            bufferCount = 3;
 #else
             bufferCount = 2;
 #endif
