@@ -233,7 +233,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/ios-deps/host-tools-bin
-          key: host-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.apply_patch.outputs.tools_hash }}
+          key: host-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.apply_patch.outputs.tools_hash }}
 
       - name: 7b. Compila Host Tools nativi macOS arm64 (se non in cache)
         if: ${{ steps.cache_host_tools.outputs.cache-hit != 'true' }}
@@ -246,11 +246,11 @@ jobs:
             -DMARATHON_IOS_HOST_TOOLS_ONLY=ON \
             -DXENOS_RECOMP_METAL_IOS=ON
           cmake --build "${GITHUB_WORKSPACE}/build-host" \
-            --target XenonRecomp XenosRecomp u8extract file_to_c --parallel
+            --target XenonRecomp XenosRecomp u8extract file_to_c xexshaderextract --parallel
 
           BIN_DIR="${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
           mkdir -p "${BIN_DIR}"
-          for TOOL in XenonRecomp XenosRecomp u8extract file_to_c; do
+          for TOOL in XenonRecomp XenosRecomp u8extract file_to_c xexshaderextract; do
             FOUND="$(find "${GITHUB_WORKSPACE}/build-host" -type f -name "${TOOL}" -perm +111 | head -n 1)"
             if [ -z "${FOUND}" ]; then
               echo "::error::Host tool ${TOOL} non trovato in build-host!"
@@ -506,22 +506,24 @@ jobs:
           FFMPEG_ROOT="${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install"
           BIN_DIR="${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
 
-          # Localizza i 4 host tool nativi macOS (dalla cache o appena compilati allo Step 7b)
+          # Localizza i 5 host tool nativi macOS (dalla cache o appena compilati allo Step 7b)
           HOST_XENON="${BIN_DIR}/XenonRecomp"
           HOST_XENOS="${BIN_DIR}/XenosRecomp"
           HOST_U8="${BIN_DIR}/u8extract"
           HOST_F2C="${BIN_DIR}/file_to_c"
-          for BIN in "${HOST_XENON}" "${HOST_XENOS}" "${HOST_U8}" "${HOST_F2C}"; do
+          HOST_XEXSHADER="${BIN_DIR}/xexshaderextract"
+          for BIN in "${HOST_XENON}" "${HOST_XENOS}" "${HOST_U8}" "${HOST_F2C}" "${HOST_XEXSHADER}"; do
             if [ ! -x "${BIN}" ]; then
               echo "::error::Host tool macOS mancante (${BIN})! Verifica lo Step 7."
               exit 1
             fi
           done
           echo "==> Host tools pronti (cache-hit=${{ steps.cache_host_tools.outputs.cache-hit || 'false' }}):"
-          echo "    XenonRecomp: ${HOST_XENON}"
-          echo "    XenosRecomp: ${HOST_XENOS}"
-          echo "    u8extract:   ${HOST_U8}"
-          echo "    file_to_c:   ${HOST_F2C}"
+          echo "    XenonRecomp:      ${HOST_XENON}"
+          echo "    XenosRecomp:      ${HOST_XENOS}"
+          echo "    u8extract:        ${HOST_U8}"
+          echo "    file_to_c:        ${HOST_F2C}"
+          echo "    xexshaderextract: ${HOST_XEXSHADER}"
 
           mkdir -p "${CCACHE_DIR}"
           ccache --zero-stats || true
@@ -556,6 +558,7 @@ jobs:
             -DMARATHON_HOST_XENOS_RECOMP="${HOST_XENOS}" \
             -DMARATHON_HOST_U8EXTRACT="${HOST_U8}" \
             -DMARATHON_HOST_FILE_TO_C="${HOST_F2C}" \
+            -DMARATHON_HOST_XEXSHADEREXTRACT="${HOST_XEXSHADER}" \
             -DMARATHON_IOS_FFMPEG_ROOT="${FFMPEG_ROOT}" \
             -DMARATHON_IOS_FREETYPE_ROOT="${FREETYPE_ROOT}" \
             -DCMAKE_PREFIX_PATH="${FREETYPE_ROOT};${FFMPEG_ROOT}"

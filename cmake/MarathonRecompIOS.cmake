@@ -125,6 +125,7 @@ macro(marathon_setup_ios_host_tools)
         set(_HOST_TOOL_MAP
             "file_to_c:MARATHON_HOST_FILE_TO_C"
             "u8extract:MARATHON_HOST_U8EXTRACT"
+            "xexshaderextract:MARATHON_HOST_XEXSHADEREXTRACT"
             "XenonRecomp:MARATHON_HOST_XENON_RECOMP"
             "XenosRecomp:MARATHON_HOST_XENOS_RECOMP"
         )

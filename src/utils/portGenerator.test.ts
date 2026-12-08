@@ -1534,6 +1534,14 @@ test('Input Style rename, 3D PC keycap icons (zero red squares), and DualSense s
   assert.match(vcMm, /std::swap\(physPressed\[0\], physPressed\[1\]\);/);
   assert.match(vcMm, /std::swap\(physPressed\[2\], physPressed\[3\]\);/);
   assert.match(vcMm, /const bool swapSwitch = \(dev == MARATHON_INPUT_SWITCH\)/);
+
+  // 5. Upstream xexshaderextract host tool wired in CMake & GitHub Actions workflow (cache key v2)
+  const iosCmake = files.find((f) => f.path === 'cmake/MarathonRecompIOS.cmake')!.content;
+  const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  assert.match(iosCmake, /"xexshaderextract:MARATHON_HOST_XEXSHADEREXTRACT"/);
+  assert.match(workflow, /key: host-tools-v2-/);
+  assert.match(workflow, /--target XenonRecomp XenosRecomp u8extract file_to_c xexshaderextract --parallel/);
+  assert.match(workflow, /-DMARATHON_HOST_XEXSHADEREXTRACT="\$\{HOST_XEXSHADER\}"/);
 });
 
 
