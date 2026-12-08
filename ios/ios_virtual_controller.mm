@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <utility>
 #include <time.h>
 
 static std::atomic<uint32_t> g_buttons{0};
@@ -4996,6 +4997,258 @@ static void AttachMouseHandlersIfNeeded(void) {
     }
 }
 
+// ============================================================================
+// DualSense HD Stereo CoreHaptics + Adaptive Triggers + Dynamic Lightbar
+// ============================================================================
+static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
+
+@interface MarathonDualSenseHapticsContext : NSObject {
+    CHHapticEngine *_leftEngine;
+    CHHapticEngine *_rightEngine;
+    CHHapticEngine *_defaultEngine;
+    BOOL _isDualSense;
+    BOOL _enginesStopped;
+    BOOL _triggersVibrating;
+    float _prevLow;
+    float _prevHigh;
+    uint64_t _triggerRestoreToken;
+}
+- (instancetype)initWithController:(GCController *)ctrl;
+- (void)applyThemeLightAndBaselineTriggers:(int)theme controller:(GCController *)ctrl;
+- (void)playRumbleLow:(float)low high:(float)high controller:(GCController *)ctrl;
+- (void)releaseAdaptiveTriggers:(GCController *)ctrl;
+@end
+
+@implementation MarathonDualSenseHapticsContext
+
+- (CHHapticEngine *)createEngineForController:(GCController *)ctrl locality:(GCHapticsLocality)locality {
+    if (!ctrl || !ctrl.haptics) return nil;
+    CHHapticEngine *eng = [ctrl.haptics createEngineWithLocality:locality];
+    if (!eng) return nil;
+    __weak typeof(self) weakSelf = self;
+    eng.stoppedHandler = ^(__unused CHHapticEngineStoppedReason reason) {
+        __strong typeof(self) strongSelf = weakSelf;
+        if (strongSelf) strongSelf->_enginesStopped = YES;
+    };
+    eng.resetHandler = ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (strongSelf) strongSelf->_enginesStopped = YES;
+    };
+    NSError *err = nil;
+    [eng startAndReturnError:&err];
+    return eng;
+}
+
+- (instancetype)initWithController:(GCController *)ctrl {
+    self = [super init];
+    if (!self) return nil;
+    _isDualSense = [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]];
+    _enginesStopped = NO;
+    _triggersVibrating = NO;
+    _prevLow = 0.0f;
+    _prevHigh = 0.0f;
+    _triggerRestoreToken = 0;
+
+    if (ctrl.haptics) {
+        if (_isDualSense) {
+            _leftEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityLeftHandle];
+            _rightEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityRightHandle];
+        }
+        if (!_leftEngine && !_rightEngine) {
+            _defaultEngine = [self createEngineForController:ctrl locality:GCHapticsLocalityDefault];
+        }
+    }
+    return self;
+}
+
+- (void)ensureEnginesStarted {
+    if (!_enginesStopped) return;
+    _enginesStopped = NO;
+    if (_leftEngine) [_leftEngine startAndReturnError:nil];
+    if (_rightEngine) [_rightEngine startAndReturnError:nil];
+    if (_defaultEngine) [_defaultEngine startAndReturnError:nil];
+}
+
+- (void)applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ds {
+    if (!ds) return;
+    _triggersVibrating = NO;
+    [ds.leftTrigger setModeFeedbackWithStartPosition:0.45f resistiveStrength:0.22f];
+    [ds.rightTrigger setModeFeedbackWithStartPosition:0.35f resistiveStrength:0.30f];
+}
+
+- (void)applyThemeLightAndBaselineTriggers:(int)theme controller:(GCController *)ctrl {
+    if (!ctrl) return;
+    if (ctrl.light) {
+        float r = 0.08f, g = 0.45f, b = 1.0f; // Sonic Cobalt Blue
+        if (theme == MARATHON_THEME_SHADOW) {
+            r = 0.95f; g = 0.08f; b = 0.12f;  // Shadow Crimson
+        } else if (theme == MARATHON_THEME_SILVER) {
+            r = 0.15f; g = 0.92f; b = 0.98f;  // Silver Cyan
+        }
+        ctrl.light.color = [[GCColor alloc] initWithRed:r green:g blue:b];
+    }
+    if ([ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+        [self applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ctrl.extendedGamepad];
+    }
+}
+
+- (void)releaseAdaptiveTriggers:(GCController *)ctrl {
+    _triggersVibrating = NO;
+    _triggerRestoreToken++;
+    if (ctrl && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+        GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
+        [ds.leftTrigger setModeOff];
+        [ds.rightTrigger setModeOff];
+    }
+}
+
+- (void)playPatternOnEngine:(CHHapticEngine *)engine
+                  intensity:(float)intensity
+                  sharpness:(float)sharpness
+                   duration:(NSTimeInterval)duration
+             withTransient:(BOOL)withTransient
+          transientSharpness:(float)transientSharpness {
+    if (!engine || intensity < 0.04f) return;
+    NSMutableArray<CHHapticEvent *> *events = [NSMutableArray arrayWithCapacity:withTransient ? 2 : 1];
+    CHHapticEventParameter *cInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, intensity)];
+    CHHapticEventParameter *cShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, sharpness))];
+    [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                    parameters:@[cInt, cShp]
+                                                  relativeTime:0.0
+                                                      duration:duration]];
+    if (withTransient) {
+        CHHapticEventParameter *tInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, intensity * 1.15f)];
+        CHHapticEventParameter *tShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, transientSharpness))];
+        [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
+                                                        parameters:@[tInt, tShp]
+                                                      relativeTime:0.0]];
+    }
+    NSError *err = nil;
+    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&err];
+    if (pat && !err) {
+        id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
+        if (player && !err) {
+            [player startAtTime:CHHapticTimeImmediate error:nil];
+        }
+    }
+}
+
+- (void)playRumbleLow:(float)low high:(float)high controller:(GCController *)ctrl {
+    if (!ctrl) return;
+    [self ensureEnginesStarted];
+
+    GCDualSenseGamepad *ds = [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]
+        ? (GCDualSenseGamepad *)ctrl.extendedGamepad
+        : nil;
+
+    if (low < 0.04f && high < 0.04f) {
+        _prevLow = 0.0f;
+        _prevHigh = 0.0f;
+        if (ds && _triggersVibrating) {
+            [self applyBaselineTriggersOnDualSense:ds];
+        }
+        return;
+    }
+
+    const BOOL lowSpike = (low - _prevLow) > 0.26f;
+    const BOOL highSpike = (high - _prevHigh) > 0.20f;
+    _prevLow = low;
+    _prevHigh = high;
+
+    if (_isDualSense && (_leftEngine || _rightEngine)) {
+        // Stereo DualSense voice-coil actuators:
+        // Left handle = deep bass impacts (lowFreq), Right handle = high-definition crisp textures (highFreq)
+        if (_leftEngine && low >= 0.04f) {
+            [self playPatternOnEngine:_leftEngine
+                            intensity:low
+                            sharpness:(0.16f + 0.22f * low)
+                             duration:0.090
+                       withTransient:lowSpike
+                    transientSharpness:0.28f];
+        }
+        if (_rightEngine && high >= 0.04f) {
+            [self playPatternOnEngine:_rightEngine
+                            intensity:high
+                            sharpness:(0.64f + 0.34f * high)
+                             duration:0.085
+                       withTransient:highSpike
+                    transientSharpness:0.92f];
+        }
+        // Subtle stereo cross-bleed so strong mono hits still feel balanced in both palms
+        if (_leftEngine && low < 0.04f && high >= 0.35f) {
+            [self playPatternOnEngine:_leftEngine
+                            intensity:(high * 0.35f)
+                            sharpness:0.75f
+                             duration:0.070
+                       withTransient:highSpike
+                    transientSharpness:0.85f];
+        }
+        if (_rightEngine && high < 0.04f && low >= 0.35f) {
+            [self playPatternOnEngine:_rightEngine
+                            intensity:(low * 0.42f)
+                            sharpness:0.25f
+                             duration:0.080
+                       withTransient:lowSpike
+                    transientSharpness:0.32f];
+        }
+    } else if (_defaultEngine) {
+        const float combined = fminf(1.0f, low + high);
+        const float sharpness = (high > low) ? 0.75f : 0.32f;
+        [self playPatternOnEngine:_defaultEngine
+                        intensity:combined
+                        sharpness:sharpness
+                         duration:0.085
+                   withTransient:(lowSpike || highSpike)
+                transientSharpness:sharpness];
+    }
+
+    // Dynamic DualSense Adaptive Trigger feedback coupled to rumble intensity
+    if (ds) {
+        const float peak = fmaxf(low, high);
+        if (peak >= 0.20f) {
+            _triggersVibrating = YES;
+            const float vibAmp = fminf(0.85f, peak * 0.85f);
+            const float vibFreq = fminf(1.0f, 0.24f + high * 0.68f);
+            const float ltResist = fminf(0.68f, 0.22f + low * 0.46f);
+            [ds.rightTrigger setModeVibrationWithStartPosition:0.22f amplitude:vibAmp frequency:vibFreq];
+            [ds.leftTrigger setModeFeedbackWithStartPosition:0.35f resistiveStrength:ltResist];
+
+            const uint64_t tok = ++_triggerRestoreToken;
+            __weak typeof(self) weakSelf = self;
+            __weak GCController *weakCtrl = ctrl;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(self) strongSelf = weakSelf;
+                GCController *strongCtrl = weakCtrl;
+                if (!strongSelf || !strongCtrl || strongSelf->_triggerRestoreToken != tok) return;
+                if ([strongCtrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+                    [strongSelf applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)strongCtrl.extendedGamepad];
+                }
+            });
+        }
+    }
+}
+
+@end
+
+static MarathonDualSenseHapticsContext *GetOrCreateHapticsContext(GCController *ctrl) {
+    if (!ctrl) return nil;
+    MarathonDualSenseHapticsContext *ctx = objc_getAssociatedObject(ctrl, kDualSenseHapticsCtxAssocKey);
+    if (!ctx) {
+        ctx = [[MarathonDualSenseHapticsContext alloc] initWithController:ctrl];
+        objc_setAssociatedObject(ctrl, kDualSenseHapticsCtxAssocKey, ctx, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return ctx;
+}
+
+static void SyncDualSenseThemeOnAllControllers(int theme) {
+    for (GCController *c in GetExtendedGamepads()) {
+        if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]] || c.light != nil) {
+            MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
+            [ctx applyThemeLightAndBaselineTriggers:theme controller:c];
+        }
+    }
+}
+
 static void MarathonIOS_RefreshConnectedInputHardware(void) {
     NSArray<GCController *> *pads = GetExtendedGamepads();
     const int count = static_cast<int>(pads.count);
@@ -5014,6 +5267,10 @@ static void MarathonIOS_RefreshConnectedInputHardware(void) {
     GCController *p2 = SelectGCControllerForPlayer(1);
     if (p1) p1.playerIndex = GCControllerPlayerIndex1;
     if (p2) p2.playerIndex = GCControllerPlayerIndex2;
+
+    // Auto-initialize DualSense stereo CoreHaptics, adaptive triggers & character lightbar on connect
+    const int activeTheme = g_currentTheme.load(std::memory_order_relaxed);
+    SyncDualSenseThemeOnAllControllers(activeTheme);
 }
 
 static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode) {
@@ -5059,7 +5316,7 @@ static inline int16_t ClampAxisToS16(float v) {
     return static_cast<int16_t>(std::lround(v * 32767.0f));
 }
 
-static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, MarathonTouchGamepadState *outState) {
+static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, bool swapSwitchFaceButtons, MarathonTouchGamepadState *outState) {
     if (!ctrl || !ctrl.extendedGamepad || !outState) return false;
     GCExtendedGamepad *gp = ctrl.extendedGamepad;
     uint32_t buttons = 0;
@@ -5073,6 +5330,15 @@ static bool ReadGCControllerState(GCController *ctrl, bool useGenericCustomMap, 
     SampleGCPhysicalSlots(gp, physPressed, physAnalog);
 
     const bool applyCustom = useGenericCustomMap && g_genericCustomMapActive.load(std::memory_order_acquire);
+    if (swapSwitchFaceButtons && !applyCustom) {
+        // Apple GameController maps Switch face buttons by letter (A=East, B=South, X=North, Y=West).
+        // Swap A<->B and X<->Y so physical South(B)->kBtnA(Select), East(A)->kBtnB(Back),
+        // West(Y)->kBtnX(Reset/Attack), North(X)->kBtnY matching on-screen Switch prompts.
+        std::swap(physPressed[0], physPressed[1]);
+        std::swap(physAnalog[0],  physAnalog[1]);
+        std::swap(physPressed[2], physPressed[3]);
+        std::swap(physAnalog[2],  physAnalog[3]);
+    }
     auto slotFor = [&](int logicalAction) -> int {
         if (!applyCustom) return logicalAction;
         int s = g_genericActionToPhys[logicalAction].load(std::memory_order_acquire);
@@ -5655,13 +5921,17 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
         GCController *ctrl = SelectGCControllerForPlayer(0);
         if (!ctrl) return false;
         const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
-        return ReadGCControllerState(ctrl, useGenericMap, outState);
+        const bool swapSwitch = (dev == MARATHON_INPUT_SWITCH) ||
+                                (!useGenericMap && DetectGCControllerStyle(ctrl) == MARATHON_CTRL_STYLE_SWITCH);
+        return ReadGCControllerState(ctrl, useGenericMap, swapSwitch, outState);
     }
     if (playerIndex == 1) {
         GCController *ctrl = SelectGCControllerForPlayer(1);
         if (!ctrl) return false;
-        // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
-        return ReadGCControllerState(ctrl, false, outState);
+        // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping,
+        // while an auto-detected Nintendo Switch P2 controller swaps A<->B / X<->Y to match Switch prompts.
+        const bool swapSwitch = (DetectGCControllerStyle(ctrl) == MARATHON_CTRL_STYLE_SWITCH);
+        return ReadGCControllerState(ctrl, false, swapSwitch, outState);
     }
     return false;
 }
@@ -5691,40 +5961,21 @@ int MarathonIOS_GetPlayerControllerStyle(uint32_t playerIndex) {
 
 void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqMotor, uint16_t highFreqMotor) {
     if (playerIndex > 1) return;
-    float intensity = std::fmin(1.0f, (static_cast<float>(lowFreqMotor) + static_cast<float>(highFreqMotor)) / 65535.0f);
-    if (intensity < 0.12f) return;
+    const float low = std::fmin(1.0f, static_cast<float>(lowFreqMotor) / 65535.0f);
+    const float high = std::fmin(1.0f, static_cast<float>(highFreqMotor) / 65535.0f);
+    const bool isZero = (low < 0.04f && high < 0.04f);
 
     uint64_t nowMs = TouchMonotonicNowMs();
     uint64_t last = g_lastPhysRumbleMs[playerIndex].load(std::memory_order_relaxed);
-    if (nowMs - last < 65) return;
+    if (!isZero && (nowMs - last < 55)) return;
+    if (isZero && (nowMs - last < 30)) return;
     if (!g_lastPhysRumbleMs[playerIndex].compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
 
-    const float sharpness = (highFreqMotor > lowFreqMotor) ? 0.75f : 0.32f;
     dispatch_async(dispatch_get_main_queue(), ^{
         GCController *ctrl = SelectGCControllerForPlayer(playerIndex);
-        if (!ctrl || !ctrl.haptics) return;
-        static const void *kHapticEngineAssocKey = &kHapticEngineAssocKey;
-        CHHapticEngine *engine = objc_getAssociatedObject(ctrl, kHapticEngineAssocKey);
-        if (!engine) {
-            engine = [ctrl.haptics createEngineWithLocality:GCHapticsLocalityDefault];
-            if (!engine) return;
-            [engine startAndReturnError:nil];
-            objc_setAssociatedObject(ctrl, kHapticEngineAssocKey, engine, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        CHHapticEventParameter *intParam = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:intensity];
-        CHHapticEventParameter *shpParam = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
-        CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                                          parameters:@[intParam, shpParam]
-                                                        relativeTime:0.0
-                                                            duration:0.08];
-        NSError *err = nil;
-        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
-        if (pat && !err) {
-            id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
-            if (player && !err) {
-                [player startAtTime:CHHapticTimeImmediate error:nil];
-            }
-        }
+        if (!ctrl) return;
+        MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(ctrl);
+        [ctx playRumbleLow:low high:high controller:ctrl];
     });
 }
 
@@ -5732,6 +5983,10 @@ void MarathonIOS_OpenGenericButtonMapper(void) {
     MarathonIOS_LoadSavedGenericButtonMap();
     g_genericMapperOpen.store(true, std::memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
+        for (GCController *c in GetExtendedGamepads()) {
+            MarathonDualSenseHapticsContext *ctx = objc_getAssociatedObject(c, kDualSenseHapticsCtxAssocKey);
+            if (ctx) [ctx releaseAdaptiveTriggers:c];
+        }
         if (g_genericMapperView) {
             [g_genericMapperView.superview bringSubviewToFront:g_genericMapperView];
             return;
@@ -5781,6 +6036,7 @@ void MarathonIOS_SetCharacterTheme(int theme) {
         if (g_overlayView) {
             [g_overlayView applyTheme:theme animated:YES];
         }
+        SyncDualSenseThemeOnAllControllers(theme);
     });
 }
 

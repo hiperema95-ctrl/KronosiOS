@@ -1449,7 +1449,7 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switc
   assert.match(vcMm, /static NSString \*MarathonIOSMapperLocalizedString\(NSString \*key\)/);
   assert.match(vcMm, /kPrefGenericButtonMap\s*=\s*@"MarathonIOS_GenericButtonMap"/);
   assert.match(vcMm, /case MARATHON_INPUT_TOUCH:\s*\n\s*\/\/ Touch stays primary P1/);
-  assert.match(vcMm, /return ReadGCControllerState\(ctrl, false, outState\);/);
+  assert.match(vcMm, /return ReadGCControllerState\(ctrl, false, swapSwitch, outState\);/);
   assert.match(vcMm, /ReadGCKeyboardMouseState\(/);
   assert.match(vcMm, /GCKeyboardDidConnectNotification/);
   assert.match(vcMm, /GCMouseDidConnectNotification/);
@@ -1488,6 +1488,54 @@ test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Switc
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Input Style rename, 3D PC keycap icons (zero red squares), and DualSense stereo CoreHaptics + adaptive triggers + lightbar', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Renamed Input Style labels across all 6 in-game languages
+  assert.match(patcher, /"Input Style"/);
+  assert.match(patcher, /"入力スタイル"/);
+  assert.match(patcher, /"Eingabestil"/);
+  assert.match(patcher, /"Style d'entrée"/);
+  assert.match(patcher, /"Estilo de entrada"/);
+  assert.match(patcher, /"Stile Input"/);
+  assert.doesNotMatch(patcher, /"Dispositivo di Input"/);
+  assert.doesNotMatch(patcher, /"Input Device"/);
+
+  // 2. 3D bevelled PC keycap renderer for all missing Keyboard & Mouse crops (eliminates red square)
+  assert.match(patcher, /MARATHON_IOS_KBM_KEYCAPS/);
+  assert.match(patcher, /GetIOSKbmKeycapSpec/);
+  assert.match(patcher, /DrawIOSKbmKeycapIcon/);
+  assert.match(patcher, /HashStr\("button_y"\)\)\s*\{\s*outLabel = "R";/);
+  assert.match(patcher, /HashStr\("button_x"\)\)\s*\{\s*outLabel = "E";/);
+  assert.match(patcher, /HashStr\("button_lb"\)\)\s*\{\s*outLabel = "Q";/);
+  assert.match(patcher, /HashStr\("button_rb"\)\)\s*\{\s*outLabel = "Tab";/);
+  assert.match(patcher, /HashStr\("button_lt"\)\)\s*\{\s*outLabel = "Z";/);
+  assert.match(patcher, /HashStr\("button_rt"\)\)\s*\{\s*outLabel = "X";/);
+  assert.match(patcher, /HashStr\("button_start"\)\)\s*\{\s*outLabel = "P";/);
+  assert.match(patcher, /HashStr\("button_back"\)\)\s*\{\s*outLabel = "M";/);
+
+  // 3. Native DualSense HD stereo CoreHaptics + Adaptive Triggers + Character-Synced Lightbar
+  assert.match(vcMm, /@interface MarathonDualSenseHapticsContext : NSObject/);
+  assert.match(vcMm, /GCHapticsLocalityLeftHandle/);
+  assert.match(vcMm, /GCHapticsLocalityRightHandle/);
+  assert.match(vcMm, /GCDualSenseGamepad/);
+  assert.match(vcMm, /setModeFeedbackWithStartPosition:/);
+  assert.match(vcMm, /setModeVibrationWithStartPosition:/);
+  assert.match(vcMm, /ctrl\.light\.color/);
+  assert.match(vcMm, /SyncDualSenseThemeOnAllControllers/);
+
+  // 4. Zero ObjC++ block trailing-return syntax (Xcode 16 safety) + Switch A<->B / X<->Y physical button swap
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  assert.match(vcMm, /#include <utility>/);
+  assert.match(vcMm, /if \(swapSwitchFaceButtons && !applyCustom\)/);
+  assert.match(vcMm, /std::swap\(physPressed\[0\], physPressed\[1\]\);/);
+  assert.match(vcMm, /std::swap\(physPressed\[2\], physPressed\[3\]\);/);
+  assert.match(vcMm, /const bool swapSwitch = \(dev == MARATHON_INPUT_SWITCH\)/);
+});
+
 
 
 

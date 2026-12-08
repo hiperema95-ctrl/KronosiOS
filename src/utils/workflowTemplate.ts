@@ -1718,7 +1718,7 @@ if loc_c.exists():
         loc_c.write_text(lsrc, encoding="utf-8")
         print("Patched locale/locale.cpp with multilingual iOS port credits (hiperema).")
 
-# 5g. ui/imgui_utils.cpp: simboli icone controller completi su iOS (Xbox/Touch/Generico, PS, Nintendo Switch, Tastiera e Mouse)
+# 5g. ui/imgui_utils.cpp: simboli icone controller completi su iOS (Xbox/Touch/Generico, PS, Nintendo Switch, Tastiera e Mouse + keycap PC 3D senza quadrati rossi)
 if imu_c.exists():
     isrc = imu_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_INSTALLER_HID_ICONS" not in isrc:
@@ -1728,6 +1728,172 @@ if imu_c.exists():
             "#include <ui/black_bar.h>\\n#if defined(MARATHON_IOS_PORT)\\n#include <ui/button_window.h>\\n#endif",
             1
         )
+
+        # Inietta helper keycap PC 3D stile MarathonRecomp prima di MeasureInterpolatedText per sostituire il quadrato rosso mancante
+        measure_sig = "ImVec2 MeasureInterpolatedText(const ImFont* pFont, float fontSize, const char* pText, ImGuiTextInterpData* pInterpData)"
+        assert measure_sig in isrc, "Failed to locate MeasureInterpolatedText in ui/imgui_utils.cpp"
+        kbm_keycap_helpers = '''#if defined(MARATHON_IOS_PORT)
+// MARATHON_IOS_KBM_KEYCAPS
+static bool GetIOSKbmKeycapSpec(decltype(HashStr("button_y")) pictureNameHash, const char*& outLabel, float& outLogicalW)
+{
+    if (pictureNameHash == HashStr("button_a"))     { outLabel = "Enter"; outLogicalW = 48.0f; return true; }
+    if (pictureNameHash == HashStr("button_b"))     { outLabel = "Esc";   outLogicalW = 36.0f; return true; }
+    if (pictureNameHash == HashStr("button_x"))     { outLabel = "E";     outLogicalW = 28.0f; return true; }
+    if (pictureNameHash == HashStr("button_y"))     { outLabel = "R";     outLogicalW = 28.0f; return true; }
+    if (pictureNameHash == HashStr("button_lb"))    { outLabel = "Q";     outLogicalW = 28.0f; return true; }
+    if (pictureNameHash == HashStr("button_rb"))    { outLabel = "Tab";   outLogicalW = 40.0f; return true; }
+    if (pictureNameHash == HashStr("button_lt"))    { outLabel = "Z";     outLogicalW = 28.0f; return true; }
+    if (pictureNameHash == HashStr("button_rt"))    { outLabel = "X";     outLogicalW = 28.0f; return true; }
+    if (pictureNameHash == HashStr("button_start")) { outLabel = "P";     outLogicalW = 28.0f; return true; }
+    if (pictureNameHash == HashStr("button_back"))  { outLabel = "M";     outLogicalW = 28.0f; return true; }
+    outLabel = "?";
+    outLogicalW = 28.0f;
+    return false;
+}
+
+static void DrawIOSKbmKeycapIcon(ImDrawList* drawList, const ImFont* pFont, const ImVec2& minPt, float width, float height, const char* label, ImU32 tintColour)
+{
+    const uint32_t alphaByte = (tintColour >> 24) & 0xFFu;
+    if (alphaByte == 0)
+        return;
+
+    auto withAlpha = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> ImU32
+    {
+        const uint32_t scaledA = (static_cast<uint32_t>(a) * alphaByte) / 255u;
+        return IM_COL32(r, g, b, static_cast<uint8_t>(scaledA));
+    };
+
+    const ImVec2 maxPt = { minPt.x + width, minPt.y + height };
+    const float rounding = std::max(2.0f, height * 0.19f);
+    const float shadowOff = std::max(1.0f, height * 0.05f);
+    const float bevelBottom = std::max(2.0f, height * 0.145f);
+    const float faceInsetX = std::max(1.0f, height * 0.06f);
+    const float faceInsetTop = std::max(1.0f, height * 0.045f);
+    const float borderThick = std::max(1.0f, height * 0.045f);
+
+    // 1. Subtle drop shadow matching upstream Enter/Esc PC keycap sprites
+    drawList->AddRectFilled(
+        { minPt.x + shadowOff * 0.5f, minPt.y + shadowOff },
+        { maxPt.x + shadowOff * 0.5f, maxPt.y + shadowOff },
+        withAlpha(0, 0, 0, 128),
+        rounding
+    );
+
+    // 2. 3D bevelled lower skirt (cool metallic silver-grey)
+    drawList->AddRectFilled(minPt, maxPt, withAlpha(148, 158, 170, 255), rounding);
+
+    // 3. Crisp white-silver upper keycap face
+    const ImVec2 faceMin = { minPt.x + faceInsetX, minPt.y + faceInsetTop };
+    const ImVec2 faceMax = { maxPt.x - faceInsetX, maxPt.y - bevelBottom };
+    const float faceRounding = std::max(1.5f, rounding - faceInsetX * 0.6f);
+    drawList->AddRectFilled(faceMin, faceMax, withAlpha(246, 248, 251, 255), faceRounding);
+
+    // 4. Inner subtle top specular edge & face outline
+    drawList->AddRect(faceMin, faceMax, withAlpha(212, 218, 226, 230), faceRounding, 0, std::max(0.8f, borderThick * 0.7f));
+    drawList->AddLine(
+        { faceMin.x + faceRounding * 0.7f, faceMin.y + 0.5f },
+        { faceMax.x - faceRounding * 0.7f, faceMin.y + 0.5f },
+        withAlpha(255, 255, 255, 255),
+        std::max(1.0f, borderThick * 0.75f)
+    );
+
+    // 5. Crisp dark outer border
+    drawList->AddRect(minPt, maxPt, withAlpha(24, 28, 36, 235), rounding, 0, borderThick);
+
+    // 6. Centered bold charcoal key legend inside the upper keycap face
+    if (pFont && label && label[0] != '\\\\0')
+    {
+        const bool isSingleChar = (label[1] == '\\\\0');
+        const float keyFontSize = std::max(8.0f, height * (isSingleChar ? 0.58f : 0.41f));
+        const ImVec2 textSize = pFont->CalcTextSizeA(keyFontSize, FLT_MAX, 0.0f, label);
+        const float faceW = faceMax.x - faceMin.x;
+        const float faceH = faceMax.y - faceMin.y;
+        const ImVec2 textPos = {
+            std::floor(faceMin.x + (faceW - textSize.x) * 0.5f),
+            std::floor(faceMin.y + (faceH - textSize.y) * 0.5f)
+        };
+        const ImU32 textCol = withAlpha(22, 26, 34, 255);
+        // Subtle 0.45px horizontal bolding pass for authentic keycap legend weight
+        drawList->AddText(pFont, keyFontSize, textPos, textCol, label);
+        drawList->AddText(pFont, keyFontSize, { textPos.x + 0.45f, textPos.y }, textCol, label);
+    }
+}
+#endif
+
+''' + measure_sig
+        isrc = isrc.replace(measure_sig, kbm_keycap_helpers, 1)
+
+        old_measure_missing = '''                if (!pInterpData || !pInterpData->Picture.pupTexture || !pInterpData->pPictureCrops || !pInterpData->pPictureCrops->contains(pictureNameHash))
+                {
+                    const auto placeholderScale = Scale(28, true);
+
+                    result.x += placeholderScale;
+                    result.y = std::max(result.y, placeholderScale);
+
+                    continue;
+                }'''
+        new_measure_missing = '''                if (!pInterpData || !pInterpData->Picture.pupTexture || !pInterpData->pPictureCrops || !pInterpData->pPictureCrops->contains(pictureNameHash))
+                {
+#if defined(MARATHON_IOS_PORT)
+                    const char* kbmLabel = nullptr;
+                    float kbmLogicalW = 28.0f;
+                    GetIOSKbmKeycapSpec(pictureNameHash, kbmLabel, kbmLogicalW);
+                    const auto keyW = Scale(kbmLogicalW, true);
+                    const auto keyH = Scale(28, true);
+
+                    result.x += keyW + paddingX;
+                    result.y = std::max(result.y, keyH);
+#else
+                    const auto placeholderScale = Scale(28, true);
+
+                    result.x += placeholderScale;
+                    result.y = std::max(result.y, placeholderScale);
+#endif
+                    continue;
+                }'''
+        assert old_measure_missing in isrc, "Failed to locate missing picture measurement block in ui/imgui_utils.cpp"
+        isrc = isrc.replace(old_measure_missing, new_measure_missing, 1)
+
+        old_draw_missing = '''                if (!pInterpData || !pInterpData->Picture.pupTexture || !pInterpData->pPictureCrops || !pInterpData->pPictureCrops->contains(pictureNameHash))
+                {
+                    const auto placeholderScale = Scale(28, true);
+
+                    const ImVec2 placeholderMin = { pos.x + advanceX, pos.y };
+                    const ImVec2 placeholderMax = { placeholderMin.x + placeholderScale, placeholderMin.y + placeholderScale };
+
+                    advanceX += placeholderScale;
+
+                    drawList->AddRectFilled(placeholderMin, placeholderMax, IM_COL32(255, 0, 0, 255));
+
+                    continue;
+                }'''
+        new_draw_missing = '''                if (!pInterpData || !pInterpData->Picture.pupTexture || !pInterpData->pPictureCrops || !pInterpData->pPictureCrops->contains(pictureNameHash))
+                {
+#if defined(MARATHON_IOS_PORT)
+                    const char* kbmLabel = nullptr;
+                    float kbmLogicalW = 28.0f;
+                    GetIOSKbmKeycapSpec(pictureNameHash, kbmLabel, kbmLogicalW);
+                    const auto keyW = Scale(kbmLogicalW, true);
+                    const auto keyH = Scale(28, true);
+                    const ImVec2 keyMin = { pos.x + advanceX, pos.y };
+
+                    DrawIOSKbmKeycapIcon(drawList, pFont, keyMin, keyW, keyH, kbmLabel, colour);
+                    advanceX += keyW + paddingX;
+#else
+                    const auto placeholderScale = Scale(28, true);
+
+                    const ImVec2 placeholderMin = { pos.x + advanceX, pos.y };
+                    const ImVec2 placeholderMax = { placeholderMin.x + placeholderScale, placeholderMin.y + placeholderScale };
+
+                    advanceX += placeholderScale;
+
+                    drawList->AddRectFilled(placeholderMin, placeholderMax, IM_COL32(255, 0, 0, 255));
+#endif
+                    continue;
+                }'''
+        assert old_draw_missing in isrc, "Failed to locate missing picture draw block in ui/imgui_utils.cpp"
+        isrc = isrc.replace(old_draw_missing, new_draw_missing, 1)
+
         fn_marker = "ImGuiTextInterpData GetHidInterpTextData()"
         ret_marker = "return { { buttonTexture, buttonTextureWidth, buttonTextureHeight }, buttonCrops };"
         fn_pos = isrc.find(fn_marker)
@@ -1789,7 +1955,7 @@ ImGuiTextInterpData GetHidInterpTextData()
 #endif'''
         isrc = isrc[:fn_pos] + switch_crops_and_fn + isrc[ret_pos + len(ret_marker):]
         imu_c.write_text(isrc, encoding="utf-8")
-        print("Patched ui/imgui_utils.cpp: wired Xbox/PS/Switch/KeyboardMouse button icons + iOS installer mode.")
+        print("Patched ui/imgui_utils.cpp: wired Xbox/PS/Switch/KeyboardMouse icons + 3D PC keycaps (zero red squares).")
 
 # 5h. ui/options_menu.cpp: Modalità prestazioni (Normale / Eco / Boost / Ultra / Avanzate) + opzioni esperto dinamiche su iOS
 if opt_c.exists():
@@ -2701,12 +2867,12 @@ CONFIG_DEFINE_ENUM_LOCALE(EAudio3DMode)
 
 CONFIG_DEFINE_LOCALE(InputDevice)
 {
-    { ELanguage::English,  { "Input Device", "Choose Player 1's input device. With Touch selected, any connected controller automatically joins as Player 2." } },
-    { ELanguage::Japanese, { "入力デバイス", "プレイヤー1の操作方法を選択します。タッチ選択時は接続したコントローラーが自動的にプレイヤー2になります。" } },
-    { ELanguage::German,   { "Eingabegerät", "Wähle das Eingabegerät für Spieler 1. Bei Touch wird ein verbundener Controller automatisch Spieler 2." } },
-    { ELanguage::French,   { "Périphérique d'entrée", "Choisissez l'entrée du joueur 1. En mode Tactile, toute manette connectée devient automatiquement le joueur 2." } },
-    { ELanguage::Spanish,  { "Dispositivo de entrada", "Elige el control del jugador 1. Con Táctil, cualquier mando conectado pasa automáticamente al jugador 2." } },
-    { ELanguage::Italian,  { "Dispositivo di Input", "Scegli il dispositivo del Giocatore 1. Con Touch attivo, qualsiasi controller collegato diventa automaticamente Giocatore 2." } }
+    { ELanguage::English,  { "Input Style", "Choose Player 1's input style and prompts. With Touch selected, any connected controller automatically joins as Player 2." } },
+    { ELanguage::Japanese, { "入力スタイル", "プレイヤー1の操作スタイルとボタン表示を選択します。タッチ選択時は接続したコントローラーが自動的にプレイヤー2になります。" } },
+    { ELanguage::German,   { "Eingabestil", "Wähle den Eingabestil für Spieler 1. Bei Touch wird ein verbundener Controller automatisch Spieler 2." } },
+    { ELanguage::French,   { "Style d'entrée", "Choisissez le style d'entrée du joueur 1. En mode Tactile, toute manette connectée devient automatiquement le joueur 2." } },
+    { ELanguage::Spanish,  { "Estilo de entrada", "Elige el estilo de entrada del jugador 1. Con Táctil, cualquier mando conectado pasa automáticamente al jugador 2." } },
+    { ELanguage::Italian,  { "Stile Input", "Scegli lo stile di input del Giocatore 1. Con Touch attivo, qualsiasi controller collegato diventa automaticamente Giocatore 2." } }
 };
 
 CONFIG_DEFINE_ENUM_LOCALE(EInputDevice)
