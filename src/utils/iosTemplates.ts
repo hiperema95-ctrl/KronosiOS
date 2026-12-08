@@ -7755,7 +7755,7 @@ static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
     // CRITICAL: playsHapticsOnly = YES prevents AVAudioSession / CoreAudio contention
     // with SDL3 game audio, which otherwise silently mutes controller motors!
     eng.playsHapticsOnly = YES;
-    eng.isAutoShutdownEnabled = NO;
+    eng.autoShutdownEnabled = NO;
     __weak typeof(self) weakSelf = self;
     eng.stoppedHandler = ^(__unused CHHapticEngineStoppedReason reason) {
         __strong typeof(self) strongSelf = weakSelf;

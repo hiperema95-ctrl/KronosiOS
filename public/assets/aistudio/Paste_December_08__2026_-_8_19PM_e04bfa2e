@@ -1,0 +1,1231 @@
+2026-12-08T16:42:00.3029200Z ##[group]Run CONFIG="Release"
+2026-12-08T16:42:00.3031240Z [36;1mCONFIG="Release"[0m
+2026-12-08T16:42:00.3032440Z [36;1mIOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"[0m
+2026-12-08T16:42:00.3033880Z [36;1mFREETYPE_ROOT="${GITHUB_WORKSPACE}/ios-deps/freetype-install"[0m
+2026-12-08T16:42:00.3035440Z [36;1mFFMPEG_ROOT="${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install"[0m
+2026-12-08T16:42:00.3037420Z [36;1mBIN_DIR="${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"[0m
+2026-12-08T16:42:00.3039700Z [36;1m[0m
+2026-12-08T16:42:00.3040980Z [36;1m# Localizza i 5 host tool nativi macOS (dalla cache o appena compilati allo Step 7b)[0m
+2026-12-08T16:42:00.3042530Z [36;1mHOST_XENON="${BIN_DIR}/XenonRecomp"[0m
+2026-12-08T16:42:00.3043650Z [36;1mHOST_XENOS="${BIN_DIR}/XenosRecomp"[0m
+2026-12-08T16:42:00.3044620Z [36;1mHOST_U8="${BIN_DIR}/u8extract"[0m
+2026-12-08T16:42:00.3046610Z [36;1mHOST_F2C="${BIN_DIR}/file_to_c"[0m
+2026-12-08T16:42:00.3047810Z [36;1mHOST_XEXSHADER="${BIN_DIR}/xexshaderextract"[0m
+2026-12-08T16:42:00.3050600Z [36;1mfor BIN in "${HOST_XENON}" "${HOST_XENOS}" "${HOST_U8}" "${HOST_F2C}" "${HOST_XEXSHADER}"; do[0m
+2026-12-08T16:42:00.3052560Z [36;1m  if [ ! -x "${BIN}" ]; then[0m
+2026-12-08T16:42:00.3077840Z [36;1m    echo "::error::Host tool macOS mancante (${BIN})! Verifica lo Step 7."[0m
+2026-12-08T16:42:00.3079400Z [36;1m    exit 1[0m
+2026-12-08T16:42:00.3080160Z [36;1m  fi[0m
+2026-12-08T16:42:00.3080840Z [36;1mdone[0m
+2026-12-08T16:42:00.3081930Z [36;1mecho "==> Host tools pronti (cache-hit=true):"[0m
+2026-12-08T16:42:00.3083190Z [36;1mecho "    XenonRecomp:      ${HOST_XENON}"[0m
+2026-12-08T16:42:00.3084260Z [36;1mecho "    XenosRecomp:      ${HOST_XENOS}"[0m
+2026-12-08T16:42:00.3085380Z [36;1mecho "    u8extract:        ${HOST_U8}"[0m
+2026-12-08T16:42:00.3086460Z [36;1mecho "    file_to_c:        ${HOST_F2C}"[0m
+2026-12-08T16:42:00.3087600Z [36;1mecho "    xexshaderextract: ${HOST_XEXSHADER}"[0m
+2026-12-08T16:42:00.3088600Z [36;1m[0m
+2026-12-08T16:42:00.3089870Z [36;1mmkdir -p "${CCACHE_DIR}"[0m
+2026-12-08T16:42:00.3090710Z [36;1mccache --zero-stats || true[0m
+2026-12-08T16:42:00.3092130Z [36;1m[0m
+2026-12-08T16:42:00.3092980Z [36;1mcmake -S . -B "${GITHUB_WORKSPACE}/build-ios" -G Ninja \[0m
+2026-12-08T16:42:00.3094310Z [36;1m  -DCMAKE_SYSTEM_NAME=iOS \[0m
+2026-12-08T16:42:00.3095420Z [36;1m  -DCMAKE_OSX_SYSROOT="${IOS_SDK}" \[0m
+2026-12-08T16:42:00.3096590Z [36;1m  -DCMAKE_OSX_ARCHITECTURES=arm64 \[0m
+2026-12-08T16:42:00.3098070Z [36;1m  -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \[0m
+2026-12-08T16:42:00.3099440Z [36;1m  -DCMAKE_BUILD_TYPE="${CONFIG}" \[0m
+2026-12-08T16:42:00.3100600Z [36;1m  -DCMAKE_C_COMPILER_LAUNCHER=ccache \[0m
+2026-12-08T16:42:00.3101820Z [36;1m  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \[0m
+2026-12-08T16:42:00.3103050Z [36;1m  -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \[0m
+2026-12-08T16:42:00.3105450Z [36;1m  -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \[0m
+2026-12-08T16:42:00.3107080Z [36;1m  -DCMAKE_FIND_ROOT_PATH="${IOS_SDK};${FREETYPE_ROOT};${FFMPEG_ROOT}" \[0m
+2026-12-08T16:42:00.3109090Z [36;1m  -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \[0m
+2026-12-08T16:42:00.3110340Z [36;1m  -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \[0m
+2026-12-08T16:42:00.3111560Z [36;1m  -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \[0m
+2026-12-08T16:42:00.3113690Z [36;1m  -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \[0m
+2026-12-08T16:42:00.3115350Z [36;1m  -DFREETYPE_LIBRARY="${FREETYPE_ROOT}/lib/libfreetype.a" \[0m
+2026-12-08T16:42:00.3117300Z [36;1m  -DFREETYPE_INCLUDE_DIRS="${FREETYPE_ROOT}/include/freetype2" \[0m
+2026-12-08T16:42:00.3118660Z [36;1m  -DFREETYPE_INCLUDE_DIR_ft2build="${FREETYPE_ROOT}/include/freetype2" \[0m
+2026-12-08T16:42:00.3120270Z [36;1m  -DFREETYPE_INCLUDE_DIR_freetype2="${FREETYPE_ROOT}/include/freetype2" \[0m
+2026-12-08T16:42:00.3121490Z [36;1m  -DMARATHON_IOS_PORT=ON \[0m
+2026-12-08T16:42:00.3122150Z [36;1m  -DMARATHON_RECOMP_METAL=ON \[0m
+2026-12-08T16:42:00.3122940Z [36;1m  -DSDL_HIDAPI_LIBUSB=OFF \[0m
+2026-12-08T16:42:00.3124200Z [36;1m  -DSDL_HIDAPI_LIBUSB_SHARED=OFF \[0m
+2026-12-08T16:42:00.3124890Z [36;1m  -DSDL_HIDAPI_JOYSTICK=OFF \[0m
+2026-12-08T16:42:00.3125590Z [36;1m  -DSDL_VULKAN=OFF \[0m
+2026-12-08T16:42:00.3126170Z [36;1m  -DSDL_RENDER_VULKAN=OFF \[0m
+2026-12-08T16:42:00.3126830Z [36;1m  -DMARATHON_HOST_XENON_RECOMP="${HOST_XENON}" \[0m
+2026-12-08T16:42:00.3127600Z [36;1m  -DMARATHON_HOST_XENOS_RECOMP="${HOST_XENOS}" \[0m
+2026-12-08T16:42:00.3128310Z [36;1m  -DMARATHON_HOST_U8EXTRACT="${HOST_U8}" \[0m
+2026-12-08T16:42:00.3128990Z [36;1m  -DMARATHON_HOST_FILE_TO_C="${HOST_F2C}" \[0m
+2026-12-08T16:42:00.3129770Z [36;1m  -DMARATHON_HOST_XEXSHADEREXTRACT="${HOST_XEXSHADER}" \[0m
+2026-12-08T16:42:00.3130580Z [36;1m  -DMARATHON_IOS_FFMPEG_ROOT="${FFMPEG_ROOT}" \[0m
+2026-12-08T16:42:00.3131380Z [36;1m  -DMARATHON_IOS_FREETYPE_ROOT="${FREETYPE_ROOT}" \[0m
+2026-12-08T16:42:00.3132220Z [36;1m  -DCMAKE_PREFIX_PATH="${FREETYPE_ROOT};${FFMPEG_ROOT}"[0m
+2026-12-08T16:42:00.3132900Z [36;1m[0m
+2026-12-08T16:42:00.3133610Z [36;1mcmake --build "${GITHUB_WORKSPACE}/build-ios" --target MarathonRecomp --parallel[0m
+2026-12-08T16:42:00.3134540Z [36;1mccache --show-stats || true[0m
+2026-12-08T16:42:00.3206690Z shell: /bin/bash -e {0}
+2026-12-08T16:42:00.3207150Z env:
+2026-12-08T16:42:00.3207540Z   IOS_DEPLOYMENT_TARGET: 17.0
+2026-12-08T16:42:00.3208050Z   FREETYPE_VERSION: 2.13.3
+2026-12-08T16:42:00.3208500Z   FFMPEG_VERSION: 7.1
+2026-12-08T16:42:00.3208940Z   APP_DISPLAY_NAME: KronosiOS
+2026-12-08T16:42:00.3209460Z   APP_BUNDLE_ID: com.hiperema.kronos06.ios
+2026-12-08T16:42:00.3210020Z   APP_VERSION: 1.0.0
+2026-12-08T16:42:00.3210460Z   HOMEBREW_NO_AUTO_UPDATE: 1
+2026-12-08T16:42:00.3210950Z   HOMEBREW_NO_INSTALL_CLEANUP: 1
+2026-12-08T16:42:00.3211440Z   HOMEBREW_NO_ENV_HINTS: 1
+2026-12-08T16:42:00.3212120Z   CCACHE_DIR: /Users/runner/work/KronosiOS/KronosiOS/.ccache
+2026-12-08T16:42:00.3213010Z   CCACHE_MAXSIZE: 2G
+2026-12-08T16:42:00.3213450Z   CCACHE_COMPRESS: 1
+2026-12-08T16:42:00.3213890Z   CCACHE_COMPRESSLEVEL: 6
+2026-12-08T16:42:00.3214510Z   CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime
+2026-12-08T16:42:00.3215480Z   VCPKG_ROOT: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/vcpkg-ios-stub
+2026-12-08T16:42:00.3216280Z ##[endgroup]
+2026-12-08T16:42:03.5668340Z ==> Host tools pronti (cache-hit=true):
+2026-12-08T16:42:03.6498490Z     XenonRecomp:      /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/XenonRecomp
+2026-12-08T16:42:03.6501770Z     XenosRecomp:      /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/XenosRecomp
+2026-12-08T16:42:03.6533370Z     u8extract:        /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/u8extract
+2026-12-08T16:42:03.6541280Z     file_to_c:        /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/file_to_c
+2026-12-08T16:42:03.6547360Z     xexshaderextract: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/xexshaderextract
+2026-12-08T16:42:03.8978480Z Statistics zeroed
+2026-12-08T16:42:06.2519500Z -- The C compiler identification is AppleClang 16.0.0.16000026
+2026-12-08T16:42:10.0613470Z -- The CXX compiler identification is AppleClang 16.0.0.16000026
+2026-12-08T16:42:10.1326070Z -- Detecting C compiler ABI info
+2026-12-08T16:42:11.1598520Z -- Detecting C compiler ABI info - done
+2026-12-08T16:42:11.2278500Z -- Check for working C compiler: /usr/bin/cc - skipped
+2026-12-08T16:42:11.2299320Z -- Detecting C compile features
+2026-12-08T16:42:11.2319470Z -- Detecting C compile features - done
+2026-12-08T16:42:11.2559480Z -- Detecting CXX compiler ABI info
+2026-12-08T16:42:11.5326700Z -- Detecting CXX compiler ABI info - done
+2026-12-08T16:42:11.6025070Z -- Check for working CXX compiler: /usr/bin/c++ - skipped
+2026-12-08T16:42:11.6031610Z -- Detecting CXX compile features
+2026-12-08T16:42:11.6055280Z -- Detecting CXX compile features - done
+2026-12-08T16:42:11.9339280Z -- The OBJC compiler identification is AppleClang 16.0.0.16000026
+2026-12-08T16:42:12.1883960Z -- The OBJCXX compiler identification is AppleClang 16.0.0.16000026
+2026-12-08T16:42:12.2161780Z -- Detecting OBJC compiler ABI info
+2026-12-08T16:42:12.6701230Z -- Detecting OBJC compiler ABI info - done
+2026-12-08T16:42:12.7455670Z -- Check for working OBJC compiler: /usr/bin/cc - skipped
+2026-12-08T16:42:12.7685850Z -- Detecting OBJCXX compiler ABI info
+2026-12-08T16:42:13.1205500Z -- Detecting OBJCXX compiler ABI info - done
+2026-12-08T16:42:13.1987650Z -- Check for working OBJCXX compiler: /usr/bin/c++ - skipped
+2026-12-08T16:42:13.2079830Z -- Detected architecture: arm64
+2026-12-08T16:42:13.2083470Z -- Configuring MarathonRecomp v1.0.0 for iOS arm64 (Deployment Target: 17.0)
+2026-12-08T16:42:13.2088980Z -- Using static iOS FreeType: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/freetype-install/lib/libfreetype.a
+2026-12-08T16:42:13.2090800Z -- Using static iOS FFmpeg (XMA decoder): /Users/runner/work/KronosiOS/KronosiOS/ios-deps/ffmpeg-install
+2026-12-08T16:42:13.2381720Z -- Found Freetype: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/freetype-install/lib/libfreetype.a (found version "2.13.3")
+2026-12-08T16:42:13.2467980Z -- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+2026-12-08T16:42:13.7166470Z -- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+2026-12-08T16:42:13.7512270Z -- Found Threads: TRUE
+2026-12-08T16:42:14.0248800Z -- Found PkgConfig: /usr/local/bin/pkg-config (found version "3.0.5")
+2026-12-08T16:42:14.0631270Z -- Performing Test HAVE_GCC_WALL
+2026-12-08T16:42:14.3847680Z -- Performing Test HAVE_GCC_WALL - Success
+2026-12-08T16:42:14.3861040Z -- Performing Test HAVE_GCC_WUNDEF
+2026-12-08T16:42:14.6488700Z -- Performing Test HAVE_GCC_WUNDEF - Success
+2026-12-08T16:42:14.6500640Z -- Performing Test HAVE_GCC_WFLOAT_CONVERSION
+2026-12-08T16:42:14.9241660Z -- Performing Test HAVE_GCC_WFLOAT_CONVERSION - Success
+2026-12-08T16:42:14.9259320Z -- Performing Test HAVE_GCC_NO_STRICT_ALIASING
+2026-12-08T16:42:15.6219090Z -- Performing Test HAVE_GCC_NO_STRICT_ALIASING - Success
+2026-12-08T16:42:15.6532920Z -- Performing Test HAVE_GCC_WDOCUMENTATION
+2026-12-08T16:42:16.0179960Z -- Performing Test HAVE_GCC_WDOCUMENTATION - Success
+2026-12-08T16:42:16.0196330Z -- Performing Test HAVE_GCC_WDOCUMENTATION_UNKNOWN_COMMAND
+2026-12-08T16:42:16.2929010Z -- Performing Test HAVE_GCC_WDOCUMENTATION_UNKNOWN_COMMAND - Success
+2026-12-08T16:42:16.2930930Z -- Performing Test HAVE_GCC_COMMENT_BLOCK_COMMANDS
+2026-12-08T16:42:16.6206970Z -- Performing Test HAVE_GCC_COMMENT_BLOCK_COMMANDS - Success
+2026-12-08T16:42:16.6209740Z -- Performing Test HAVE_GCC_WSHADOW
+2026-12-08T16:42:17.3011860Z -- Performing Test HAVE_GCC_WSHADOW - Success
+2026-12-08T16:42:17.3119930Z -- Performing Test HAVE_GCC_WUNUSED_LOCAL_TYPEDEFS
+2026-12-08T16:42:17.5990060Z -- Performing Test HAVE_GCC_WUNUSED_LOCAL_TYPEDEFS - Success
+2026-12-08T16:42:17.6009990Z -- Performing Test HAVE_GCC_WIMPLICIT_FALLTHROUGH
+2026-12-08T16:42:17.8493230Z -- Performing Test HAVE_GCC_WIMPLICIT_FALLTHROUGH - Success
+2026-12-08T16:42:17.8505180Z -- Performing Test COMPILER_SUPPORTS_FCOLOR_DIAGNOSTICS
+2026-12-08T16:42:18.2028410Z -- Performing Test COMPILER_SUPPORTS_FCOLOR_DIAGNOSTICS - Success
+2026-12-08T16:42:18.2082370Z -- Looking for __GLIBC__
+2026-12-08T16:42:18.5270070Z -- Looking for __GLIBC__ - not found
+2026-12-08T16:42:18.5277800Z -- Performing Test HAVE_WL_VERSION_SCRIPT
+2026-12-08T16:42:18.8889040Z -- Performing Test HAVE_WL_VERSION_SCRIPT - Failed
+2026-12-08T16:42:18.8892330Z -- Performing Test COMPILER_SUPPORTS_GCC_ATOMICS
+2026-12-08T16:42:19.3528140Z -- Performing Test COMPILER_SUPPORTS_GCC_ATOMICS - Success
+2026-12-08T16:42:19.3544070Z -- Performing Test HAVE_GCC_FVISIBILITY
+2026-12-08T16:42:20.2625960Z -- Performing Test HAVE_GCC_FVISIBILITY - Success
+2026-12-08T16:42:20.2667160Z -- Performing Test COMPILER_SUPPORTS_WNO_ERROR_DEPRECATED_DECLARATIONS
+2026-12-08T16:42:20.7908010Z -- Performing Test COMPILER_SUPPORTS_WNO_ERROR_DEPRECATED_DECLARATIONS - Success
+2026-12-08T16:42:20.7936970Z -- Performing Test COMPILER_SUPPORTS_WNO_DEPRECATED_DECLARATIONS
+2026-12-08T16:42:21.2833100Z -- Performing Test COMPILER_SUPPORTS_WNO_DEPRECATED_DECLARATIONS - Success
+2026-12-08T16:42:21.2856260Z -- Performing Test LINKER_SUPPORTS_WL_NO_UNDEFINED
+2026-12-08T16:42:21.6590400Z -- Performing Test LINKER_SUPPORTS_WL_NO_UNDEFINED - Failed
+2026-12-08T16:42:21.6599410Z -- Performing Test COMPILER_SUPPORTS_ARMNEON
+2026-12-08T16:42:22.2835370Z -- Performing Test COMPILER_SUPPORTS_ARMNEON - Success
+2026-12-08T16:42:22.3172480Z -- Looking for alloca.h
+2026-12-08T16:42:22.7851820Z -- Looking for alloca.h - found
+2026-12-08T16:42:22.7854610Z -- Looking for float.h
+2026-12-08T16:42:23.1851410Z -- Looking for float.h - found
+2026-12-08T16:42:23.1863810Z -- Looking for iconv.h
+2026-12-08T16:42:24.1146000Z -- Looking for iconv.h - found
+2026-12-08T16:42:24.1210510Z -- Looking for inttypes.h
+2026-12-08T16:42:24.5632780Z -- Looking for inttypes.h - found
+2026-12-08T16:42:24.5669730Z -- Looking for limits.h
+2026-12-08T16:42:25.3260500Z -- Looking for limits.h - found
+2026-12-08T16:42:25.3289820Z -- Looking for malloc.h
+2026-12-08T16:42:25.6107990Z -- Looking for malloc.h - not found
+2026-12-08T16:42:25.6569440Z -- Looking for math.h
+2026-12-08T16:42:26.0674230Z -- Looking for math.h - found
+2026-12-08T16:42:26.0715610Z -- Looking for memory.h
+2026-12-08T16:42:26.9100440Z -- Looking for memory.h - found
+2026-12-08T16:42:26.9414460Z -- Looking for signal.h
+2026-12-08T16:42:27.3786540Z -- Looking for signal.h - found
+2026-12-08T16:42:27.3816930Z -- Looking for stdarg.h
+2026-12-08T16:42:28.1732270Z -- Looking for stdarg.h - found
+2026-12-08T16:42:28.1746470Z -- Looking for stdbool.h
+2026-12-08T16:42:28.6411600Z -- Looking for stdbool.h - found
+2026-12-08T16:42:28.6695290Z -- Looking for stddef.h
+2026-12-08T16:42:29.5902970Z -- Looking for stddef.h - found
+2026-12-08T16:42:29.5904940Z -- Looking for stdint.h
+2026-12-08T16:42:30.1213620Z -- Looking for stdint.h - found
+2026-12-08T16:42:30.1241930Z -- Looking for stdio.h
+2026-12-08T16:42:30.8646120Z -- Looking for stdio.h - found
+2026-12-08T16:42:30.8666270Z -- Looking for stdlib.h
+2026-12-08T16:42:31.5052080Z -- Looking for stdlib.h - found
+2026-12-08T16:42:31.5059350Z -- Looking for string.h
+2026-12-08T16:42:32.0076650Z -- Looking for string.h - found
+2026-12-08T16:42:32.0079520Z -- Looking for strings.h
+2026-12-08T16:42:32.5102660Z -- Looking for strings.h - found
+2026-12-08T16:42:32.5103520Z -- Looking for sys/types.h
+2026-12-08T16:42:32.8852810Z -- Looking for sys/types.h - found
+2026-12-08T16:42:32.8896500Z -- Looking for time.h
+2026-12-08T16:42:33.2288440Z -- Looking for time.h - found
+2026-12-08T16:42:33.2319240Z -- Looking for wchar.h
+2026-12-08T16:42:33.5297940Z -- Looking for wchar.h - found
+2026-12-08T16:42:33.5299180Z -- Looking for pow in m
+2026-12-08T16:42:34.1805720Z -- Looking for pow in m - found
+2026-12-08T16:42:34.1812290Z -- Looking for abs
+2026-12-08T16:42:34.5567120Z -- Looking for abs - found
+2026-12-08T16:42:34.5576430Z -- Looking for acos
+2026-12-08T16:42:35.1294520Z -- Looking for acos - found
+2026-12-08T16:42:35.1397420Z -- Looking for acosf
+2026-12-08T16:42:35.5593680Z -- Looking for acosf - found
+2026-12-08T16:42:35.5637670Z -- Looking for asin
+2026-12-08T16:42:36.0324760Z -- Looking for asin - found
+2026-12-08T16:42:36.0349780Z -- Looking for asinf
+2026-12-08T16:42:36.6249460Z -- Looking for asinf - found
+2026-12-08T16:42:36.6252090Z -- Looking for atan
+2026-12-08T16:42:36.9844420Z -- Looking for atan - found
+2026-12-08T16:42:36.9855770Z -- Looking for atan2
+2026-12-08T16:42:37.4368400Z -- Looking for atan2 - found
+2026-12-08T16:42:37.5106770Z -- Looking for atan2f
+2026-12-08T16:42:37.8211530Z -- Looking for atan2f - found
+2026-12-08T16:42:37.8229500Z -- Looking for atanf
+2026-12-08T16:42:38.2342400Z -- Looking for atanf - found
+2026-12-08T16:42:38.2356600Z -- Looking for atof
+2026-12-08T16:42:38.8660920Z -- Looking for atof - found
+2026-12-08T16:42:38.8716480Z -- Looking for atoi
+2026-12-08T16:42:39.5045840Z -- Looking for atoi - found
+2026-12-08T16:42:39.5175910Z -- Looking for bcopy
+2026-12-08T16:42:39.8798310Z -- Looking for bcopy - found
+2026-12-08T16:42:39.8800990Z -- Looking for ceil
+2026-12-08T16:42:40.5212980Z -- Looking for ceil - found
+2026-12-08T16:42:40.5230030Z -- Looking for ceilf
+2026-12-08T16:42:40.9173820Z -- Looking for ceilf - found
+2026-12-08T16:42:40.9179740Z -- Looking for copysign
+2026-12-08T16:42:41.3903180Z -- Looking for copysign - found
+2026-12-08T16:42:41.3921010Z -- Looking for copysignf
+2026-12-08T16:42:41.8572190Z -- Looking for copysignf - found
+2026-12-08T16:42:41.8576310Z -- Looking for cos
+2026-12-08T16:42:42.1738820Z -- Looking for cos - found
+2026-12-08T16:42:42.1744010Z -- Looking for cosf
+2026-12-08T16:42:42.8031790Z -- Looking for cosf - found
+2026-12-08T16:42:42.8034950Z -- Looking for _Exit
+2026-12-08T16:42:43.1378520Z -- Looking for _Exit - found
+2026-12-08T16:42:43.1382870Z -- Looking for exp
+2026-12-08T16:42:43.4636200Z -- Looking for exp - found
+2026-12-08T16:42:43.4640960Z -- Looking for expf
+2026-12-08T16:42:44.0872520Z -- Looking for expf - found
+2026-12-08T16:42:44.0918690Z -- Looking for fabs
+2026-12-08T16:42:44.4371750Z -- Looking for fabs - found
+2026-12-08T16:42:44.4398860Z -- Looking for fabsf
+2026-12-08T16:42:45.0285020Z -- Looking for fabsf - found
+2026-12-08T16:42:45.0314420Z -- Looking for floor
+2026-12-08T16:42:45.5528910Z -- Looking for floor - found
+2026-12-08T16:42:45.5589700Z -- Looking for floorf
+2026-12-08T16:42:46.0017800Z -- Looking for floorf - found
+2026-12-08T16:42:46.0025120Z -- Looking for fmod
+2026-12-08T16:42:46.5040790Z -- Looking for fmod - found
+2026-12-08T16:42:46.5046990Z -- Looking for fmodf
+2026-12-08T16:42:46.9682890Z -- Looking for fmodf - found
+2026-12-08T16:42:46.9757770Z -- Looking for fopen64
+2026-12-08T16:42:47.1711850Z -- Looking for fopen64 - not found
+2026-12-08T16:42:47.1716620Z -- Looking for fseeko
+2026-12-08T16:42:47.6426140Z -- Looking for fseeko - found
+2026-12-08T16:42:47.6486110Z -- Looking for fseeko64
+2026-12-08T16:42:47.9513390Z -- Looking for fseeko64 - not found
+2026-12-08T16:42:47.9519920Z -- Looking for getenv
+2026-12-08T16:42:48.2294140Z -- Looking for getenv - found
+2026-12-08T16:42:48.2298590Z -- Looking for _i64toa
+2026-12-08T16:42:48.4366150Z -- Looking for _i64toa - not found
+2026-12-08T16:42:48.4371270Z -- Looking for index
+2026-12-08T16:42:48.7621690Z -- Looking for index - found
+2026-12-08T16:42:48.7678730Z -- Looking for itoa
+2026-12-08T16:42:49.3458080Z -- Looking for itoa - not found
+2026-12-08T16:42:49.3997450Z -- Looking for log
+2026-12-08T16:42:49.7976660Z -- Looking for log - found
+2026-12-08T16:42:49.8070950Z -- Looking for log10
+2026-12-08T16:42:50.4066620Z -- Looking for log10 - found
+2026-12-08T16:42:50.4533970Z -- Looking for log10f
+2026-12-08T16:42:51.1675240Z -- Looking for log10f - found
+2026-12-08T16:42:51.1678600Z -- Looking for logf
+2026-12-08T16:42:51.5018710Z -- Looking for logf - found
+2026-12-08T16:42:51.5019700Z -- Looking for lround
+2026-12-08T16:42:52.2479200Z -- Looking for lround - found
+2026-12-08T16:42:52.2523970Z -- Looking for lroundf
+2026-12-08T16:42:52.5794950Z -- Looking for lroundf - found
+2026-12-08T16:42:52.5799300Z -- Looking for _ltoa
+2026-12-08T16:42:52.7830910Z -- Looking for _ltoa - not found
+2026-12-08T16:42:52.7865960Z -- Looking for malloc
+2026-12-08T16:42:53.1619070Z -- Looking for malloc - found
+2026-12-08T16:42:53.1640080Z -- Looking for memcmp
+2026-12-08T16:42:53.7403970Z -- Looking for memcmp - found
+2026-12-08T16:42:53.7412490Z -- Looking for memcpy
+2026-12-08T16:42:54.1790930Z -- Looking for memcpy - found
+2026-12-08T16:42:54.1807710Z -- Looking for memmove
+2026-12-08T16:42:54.6234680Z -- Looking for memmove - found
+2026-12-08T16:42:54.6239140Z -- Looking for memset
+2026-12-08T16:42:55.4256710Z -- Looking for memset - found
+2026-12-08T16:42:55.4263170Z -- Looking for modf
+2026-12-08T16:42:56.1417940Z -- Looking for modf - found
+2026-12-08T16:42:56.1430070Z -- Looking for modff
+2026-12-08T16:42:56.9859430Z -- Looking for modff - found
+2026-12-08T16:42:56.9861240Z -- Looking for pow
+2026-12-08T16:42:57.5062680Z -- Looking for pow - found
+2026-12-08T16:42:57.5069240Z -- Looking for powf
+2026-12-08T16:42:57.9651140Z -- Looking for powf - found
+2026-12-08T16:42:57.9740300Z -- Looking for putenv
+2026-12-08T16:42:58.4564820Z -- Looking for putenv - found
+2026-12-08T16:42:58.4570130Z -- Looking for rindex
+2026-12-08T16:42:58.9278780Z -- Looking for rindex - found
+2026-12-08T16:42:58.9398460Z -- Looking for round
+2026-12-08T16:42:59.7658890Z -- Looking for round - found
+2026-12-08T16:42:59.7764270Z -- Looking for roundf
+2026-12-08T16:43:00.7082640Z -- Looking for roundf - found
+2026-12-08T16:43:00.7871750Z -- Looking for scalbn
+2026-12-08T16:43:01.4837450Z -- Looking for scalbn - found
+2026-12-08T16:43:01.4892450Z -- Looking for scalbnf
+2026-12-08T16:43:02.3097350Z -- Looking for scalbnf - found
+2026-12-08T16:43:02.3919080Z -- Looking for setenv
+2026-12-08T16:43:03.5926400Z -- Looking for setenv - found
+2026-12-08T16:43:03.5987160Z -- Looking for sin
+2026-12-08T16:43:04.2962940Z -- Looking for sin - found
+2026-12-08T16:43:04.2974010Z -- Looking for sinf
+2026-12-08T16:43:04.7178270Z -- Looking for sinf - found
+2026-12-08T16:43:04.7185480Z -- Looking for sqr
+2026-12-08T16:43:05.0793280Z -- Looking for sqr - not found
+2026-12-08T16:43:05.0918420Z -- Looking for sqrt
+2026-12-08T16:43:05.5420550Z -- Looking for sqrt - found
+2026-12-08T16:43:05.5432200Z -- Looking for sqrtf
+2026-12-08T16:43:05.9107040Z -- Looking for sqrtf - found
+2026-12-08T16:43:05.9113130Z -- Looking for sscanf
+2026-12-08T16:43:06.2903390Z -- Looking for sscanf - found
+2026-12-08T16:43:06.2910620Z -- Looking for strchr
+2026-12-08T16:43:06.6539360Z -- Looking for strchr - found
+2026-12-08T16:43:06.6544760Z -- Looking for strcmp
+2026-12-08T16:43:06.9797290Z -- Looking for strcmp - found
+2026-12-08T16:43:06.9804380Z -- Looking for strlcat
+2026-12-08T16:43:07.3626800Z -- Looking for strlcat - found
+2026-12-08T16:43:07.3631670Z -- Looking for strlcpy
+2026-12-08T16:43:07.7424120Z -- Looking for strlcpy - found
+2026-12-08T16:43:07.7441080Z -- Looking for strlen
+2026-12-08T16:43:08.1843050Z -- Looking for strlen - found
+2026-12-08T16:43:08.1867560Z -- Looking for strncmp
+2026-12-08T16:43:08.5138980Z -- Looking for strncmp - found
+2026-12-08T16:43:08.5144300Z -- Looking for strnlen
+2026-12-08T16:43:08.8153380Z -- Looking for strnlen - found
+2026-12-08T16:43:08.8160510Z -- Looking for strpbrk
+2026-12-08T16:43:09.1891870Z -- Looking for strpbrk - found
+2026-12-08T16:43:09.1896590Z -- Looking for strrchr
+2026-12-08T16:43:09.5034810Z -- Looking for strrchr - found
+2026-12-08T16:43:09.5042370Z -- Looking for strstr
+2026-12-08T16:43:09.8377320Z -- Looking for strstr - found
+2026-12-08T16:43:09.8381420Z -- Looking for strnstr
+2026-12-08T16:43:10.1215790Z -- Looking for strnstr - found
+2026-12-08T16:43:10.1221540Z -- Looking for strtod
+2026-12-08T16:43:10.4707340Z -- Looking for strtod - found
+2026-12-08T16:43:10.4721370Z -- Looking for strtok_r
+2026-12-08T16:43:11.0182210Z -- Looking for strtok_r - found
+2026-12-08T16:43:11.0227410Z -- Looking for strtol
+2026-12-08T16:43:11.5258240Z -- Looking for strtol - found
+2026-12-08T16:43:11.5259220Z -- Looking for strtoll
+2026-12-08T16:43:11.9385470Z -- Looking for strtoll - found
+2026-12-08T16:43:11.9399410Z -- Looking for strtoul
+2026-12-08T16:43:12.3265020Z -- Looking for strtoul - found
+2026-12-08T16:43:12.3279130Z -- Looking for strtoull
+2026-12-08T16:43:12.7145890Z -- Looking for strtoull - found
+2026-12-08T16:43:12.7173700Z -- Looking for tan
+2026-12-08T16:43:13.1119170Z -- Looking for tan - found
+2026-12-08T16:43:13.1149600Z -- Looking for tanf
+2026-12-08T16:43:13.4993960Z -- Looking for tanf - found
+2026-12-08T16:43:13.5049560Z -- Looking for trunc
+2026-12-08T16:43:13.9113160Z -- Looking for trunc - found
+2026-12-08T16:43:13.9146560Z -- Looking for truncf
+2026-12-08T16:43:14.4472490Z -- Looking for truncf - found
+2026-12-08T16:43:14.4498370Z -- Looking for unsetenv
+2026-12-08T16:43:15.0873630Z -- Looking for unsetenv - found
+2026-12-08T16:43:15.0924040Z -- Looking for vsnprintf
+2026-12-08T16:43:15.4996040Z -- Looking for vsnprintf - found
+2026-12-08T16:43:15.5009200Z -- Looking for vsscanf
+2026-12-08T16:43:16.1017880Z -- Looking for vsscanf - found
+2026-12-08T16:43:16.1034510Z -- Looking for wcsnlen
+2026-12-08T16:43:16.5765560Z -- Looking for wcsnlen - found
+2026-12-08T16:43:16.5792420Z -- Looking for wcscmp
+2026-12-08T16:43:16.9835090Z -- Looking for wcscmp - found
+2026-12-08T16:43:16.9850150Z -- Looking for wcsdup
+2026-12-08T16:43:17.5860210Z -- Looking for wcsdup - found
+2026-12-08T16:43:17.6219100Z -- Looking for wcslcat
+2026-12-08T16:43:17.9858910Z -- Looking for wcslcat - found
+2026-12-08T16:43:17.9885080Z -- Looking for wcslcpy
+2026-12-08T16:43:18.3640100Z -- Looking for wcslcpy - found
+2026-12-08T16:43:18.3657320Z -- Looking for wcslen
+2026-12-08T16:43:18.6571690Z -- Looking for wcslen - found
+2026-12-08T16:43:18.6576160Z -- Looking for wcsncmp
+2026-12-08T16:43:18.9537420Z -- Looking for wcsncmp - found
+2026-12-08T16:43:18.9715740Z -- Looking for wcsstr
+2026-12-08T16:43:19.3688910Z -- Looking for wcsstr - found
+2026-12-08T16:43:19.3700150Z -- Looking for wcstol
+2026-12-08T16:43:19.6591580Z -- Looking for wcstol - found
+2026-12-08T16:43:19.6595890Z -- Looking for strcasestr
+2026-12-08T16:43:19.9632570Z -- Looking for strcasestr - found
+2026-12-08T16:43:19.9649850Z -- Performing Test LIBC_HAS_ISINF
+2026-12-08T16:43:20.4692520Z -- Performing Test LIBC_HAS_ISINF - Success
+2026-12-08T16:43:20.4722630Z -- Performing Test LIBC_ISINF_HANDLES_FLOAT
+2026-12-08T16:43:20.8275870Z -- Performing Test LIBC_ISINF_HANDLES_FLOAT - Success
+2026-12-08T16:43:20.8278100Z -- Performing Test LIBC_HAS_ISINFF
+2026-12-08T16:43:21.0290610Z -- Performing Test LIBC_HAS_ISINFF - Failed
+2026-12-08T16:43:21.0295040Z -- Performing Test LIBC_HAS_ISNAN
+2026-12-08T16:43:21.2647400Z -- Performing Test LIBC_HAS_ISNAN - Success
+2026-12-08T16:43:21.2648710Z -- Performing Test LIBC_ISNAN_HANDLES_FLOAT
+2026-12-08T16:43:21.5723560Z -- Performing Test LIBC_ISNAN_HANDLES_FLOAT - Success
+2026-12-08T16:43:21.5725550Z -- Performing Test LIBC_HAS_ISNANF
+2026-12-08T16:43:21.7658500Z -- Performing Test LIBC_HAS_ISNANF - Failed
+2026-12-08T16:43:21.7663990Z -- Looking for fdatasync
+2026-12-08T16:43:21.9382800Z -- Looking for fdatasync - not found
+2026-12-08T16:43:21.9388610Z -- Looking for gethostname
+2026-12-08T16:43:22.3352880Z -- Looking for gethostname - found
+2026-12-08T16:43:22.3369580Z -- Looking for getpagesize
+2026-12-08T16:43:22.8559030Z -- Looking for getpagesize - found
+2026-12-08T16:43:22.8872070Z -- Looking for getresgid
+2026-12-08T16:43:23.0998350Z -- Looking for getresgid - not found
+2026-12-08T16:43:23.1004680Z -- Looking for getresuid
+2026-12-08T16:43:23.2781480Z -- Looking for getresuid - not found
+2026-12-08T16:43:23.3015860Z -- Looking for sigaction
+2026-12-08T16:43:23.6440310Z -- Looking for sigaction - found
+2026-12-08T16:43:23.6793480Z -- Looking for sigtimedwait
+2026-12-08T16:43:24.0149890Z -- Looking for sigtimedwait - not found
+2026-12-08T16:43:24.0171790Z -- Looking for setjmp
+2026-12-08T16:43:24.4008900Z -- Looking for setjmp - found
+2026-12-08T16:43:24.4029790Z -- Looking for nanosleep
+2026-12-08T16:43:24.8106000Z -- Looking for nanosleep - found
+2026-12-08T16:43:24.8157150Z -- Looking for gmtime_r
+2026-12-08T16:43:25.2103790Z -- Looking for gmtime_r - found
+2026-12-08T16:43:25.2135920Z -- Looking for localtime_r
+2026-12-08T16:43:26.0984750Z -- Looking for localtime_r - found
+2026-12-08T16:43:26.1044260Z -- Looking for nl_langinfo
+2026-12-08T16:43:26.4713120Z -- Looking for nl_langinfo - found
+2026-12-08T16:43:26.4720600Z -- Looking for sysconf
+2026-12-08T16:43:26.7994590Z -- Looking for sysconf - found
+2026-12-08T16:43:26.8000000Z -- Looking for sysctlbyname
+2026-12-08T16:43:27.2141170Z -- Looking for sysctlbyname - found
+2026-12-08T16:43:27.2145540Z -- Looking for getauxval
+2026-12-08T16:43:27.4162360Z -- Looking for getauxval - not found
+2026-12-08T16:43:27.4168820Z -- Looking for elf_aux_info
+2026-12-08T16:43:27.6076130Z -- Looking for elf_aux_info - not found
+2026-12-08T16:43:27.6329990Z -- Looking for ppoll
+2026-12-08T16:43:27.8483810Z -- Looking for ppoll - not found
+2026-12-08T16:43:27.8487320Z -- Looking for memfd_create
+2026-12-08T16:43:27.9981060Z -- Looking for memfd_create - not found
+2026-12-08T16:43:27.9985880Z -- Looking for posix_fallocate
+2026-12-08T16:43:28.1476590Z -- Looking for posix_fallocate - not found
+2026-12-08T16:43:28.1480450Z -- Looking for posix_spawn_file_actions_addchdir
+2026-12-08T16:43:28.3244760Z -- Looking for posix_spawn_file_actions_addchdir - not found
+2026-12-08T16:43:28.3248160Z -- Looking for posix_spawn_file_actions_addchdir_np
+2026-12-08T16:43:28.4695280Z -- Looking for posix_spawn_file_actions_addchdir_np - not found
+2026-12-08T16:43:28.4851360Z -- Looking for dlopen
+2026-12-08T16:43:28.7241900Z -- Looking for dlopen - found
+2026-12-08T16:43:28.7249070Z -- Performing Test HAVE_O_CLOEXEC
+2026-12-08T16:43:28.9971110Z -- Performing Test HAVE_O_CLOEXEC - Success
+2026-12-08T16:43:29.0025980Z -- Performing Test HAVE_FRAMEWORK_METAL
+2026-12-08T16:43:30.2102230Z -- Performing Test HAVE_FRAMEWORK_METAL - Success
+2026-12-08T16:43:30.2579930Z -- Performing Test HAVE_PTHREADS
+2026-12-08T16:43:30.5628510Z -- Performing Test HAVE_PTHREADS - Success
+2026-12-08T16:43:30.5635650Z -- Performing Test HAVE_RECURSIVE_MUTEXES
+2026-12-08T16:43:30.8695680Z -- Performing Test HAVE_RECURSIVE_MUTEXES - Success
+2026-12-08T16:43:30.8701600Z -- Performing Test HAVE_PTHREADS_SEM
+2026-12-08T16:43:31.1355900Z -- Performing Test HAVE_PTHREADS_SEM - Success
+2026-12-08T16:43:31.1357640Z -- Performing Test COMPILER_HAS_SEM_TIMEDWAIT
+2026-12-08T16:43:31.3100900Z -- Performing Test COMPILER_HAS_SEM_TIMEDWAIT - Failed
+2026-12-08T16:43:31.3102370Z -- Looking for pthread.h
+2026-12-08T16:43:31.5635290Z -- Looking for pthread.h - found
+2026-12-08T16:43:31.5650670Z -- Looking for pthread_np.h
+2026-12-08T16:43:31.7514020Z -- Looking for pthread_np.h - not found
+2026-12-08T16:43:31.7515990Z -- Performing Test HAVE_PTHREAD_SETNAME_NP
+2026-12-08T16:43:31.9851820Z -- Performing Test HAVE_PTHREAD_SETNAME_NP - Success
+2026-12-08T16:43:31.9863170Z -- Performing Test HAVE_POSIX_SPAWN
+2026-12-08T16:43:32.2661790Z -- Performing Test HAVE_POSIX_SPAWN - Success
+2026-12-08T16:43:32.3832230Z -- Performing Test COMPILER_SUPPORTS_FOBJC_ARC
+2026-12-08T16:43:32.6220970Z -- Performing Test COMPILER_SUPPORTS_FOBJC_ARC - Success
+2026-12-08T16:43:32.6583860Z -- 
+2026-12-08T16:43:32.6590450Z -- SDL3 was configured with the following options:
+2026-12-08T16:43:32.6592430Z -- 
+2026-12-08T16:43:32.6594710Z -- Platform: iOS
+2026-12-08T16:43:32.6596080Z -- 64-bit:   TRUE
+2026-12-08T16:43:32.6597510Z -- Compiler: /usr/bin/cc
+2026-12-08T16:43:32.6598850Z -- Revision: SDL-3.4.16-fa2c02b
+2026-12-08T16:43:32.6600210Z -- Vendor:   
+2026-12-08T16:43:32.6601380Z -- 
+2026-12-08T16:43:32.6602530Z -- Subsystems:
+2026-12-08T16:43:32.6605040Z --   Audio:    ON
+2026-12-08T16:43:32.6607070Z --   Video:    ON
+2026-12-08T16:43:32.6609530Z --   GPU:      ON
+2026-12-08T16:43:32.6610980Z --   Render:   ON
+2026-12-08T16:43:32.6612070Z --   Camera:   ON
+2026-12-08T16:43:32.6613040Z --   Joystick: ON
+2026-12-08T16:43:32.6627260Z --   Haptic:   ON
+2026-12-08T16:43:32.6628170Z --   Hidapi:   ON
+2026-12-08T16:43:32.6629240Z --   Power:    ON
+2026-12-08T16:43:32.6630830Z --   Sensor:   ON
+2026-12-08T16:43:32.6631900Z --   Dialog:   ON
+2026-12-08T16:43:32.6632450Z --   Tray:     ON
+2026-12-08T16:43:32.6632980Z -- 
+2026-12-08T16:43:32.6633360Z -- Options:
+2026-12-08T16:43:32.6634260Z --   SDL_ALSA                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6635100Z --   SDL_ALSA_SHARED             (Wanted: OFF): OFF
+2026-12-08T16:43:32.6637070Z --   SDL_ALTIVEC                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6638040Z --   SDL_ARMNEON                 (Wanted: ON): ON
+2026-12-08T16:43:32.6638940Z --   SDL_ASAN                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6639810Z --   SDL_ASSEMBLY                (Wanted: ON): ON
+2026-12-08T16:43:32.6640640Z --   SDL_ASSERTIONS              (Wanted: auto): auto
+2026-12-08T16:43:32.6641310Z --   SDL_AVX                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6641930Z --   SDL_AVX2                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6642540Z --   SDL_AVX512F                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6643730Z --   SDL_BACKGROUNDING_SIGNAL    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6644370Z --   SDL_CCACHE                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6644990Z --   SDL_CLANG_TIDY              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6645610Z --   SDL_CLOCK_GETTIME           (Wanted: OFF): OFF
+2026-12-08T16:43:32.6646250Z --   SDL_COCOA                   (Wanted: ON): OFF
+2026-12-08T16:43:32.6646860Z --   SDL_DBUS                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6647480Z --   SDL_DEPS_SHARED             (Wanted: ON): OFF
+2026-12-08T16:43:32.6648100Z --   SDL_DIRECTX                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6648700Z --   SDL_DISKAUDIO               (Wanted: ON): ON
+2026-12-08T16:43:32.6649320Z --   SDL_DLOPEN_NOTES            (Wanted: OFF): OFF
+2026-12-08T16:43:32.6650010Z --   SDL_DUMMYAUDIO              (Wanted: ON): ON
+2026-12-08T16:43:32.6650740Z --   SDL_DUMMYCAMERA             (Wanted: ON): ON
+2026-12-08T16:43:32.6651410Z --   SDL_DUMMYVIDEO              (Wanted: ON): ON
+2026-12-08T16:43:32.6652030Z --   SDL_EXAMPLES                (Wanted: OFF): OFF
+2026-12-08T16:43:32.6652670Z --   SDL_EXAMPLES_LINK_SHARED    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6653320Z --   SDL_FOREGROUNDING_SIGNAL    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6653970Z --   SDL_FRIBIDI                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6655060Z --   SDL_FRIBIDI_SHARED          (Wanted: OFF): OFF
+2026-12-08T16:43:32.6655970Z --   SDL_GCC_ATOMICS             (Wanted: ON): ON
+2026-12-08T16:43:32.6657040Z --   SDL_HIDAPI                  (Wanted: ON): ON
+2026-12-08T16:43:32.6658060Z --   SDL_HIDAPI_JOYSTICK         (Wanted: OFF): OFF
+2026-12-08T16:43:32.6659040Z --   SDL_HIDAPI_LIBUSB           (Wanted: OFF): OFF
+2026-12-08T16:43:32.6660000Z --   SDL_HIDAPI_LIBUSB_SHARED    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6661360Z --   SDL_IBUS                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6665710Z --   SDL_INSTALL                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6668960Z --   SDL_INSTALL_TESTS           (Wanted: OFF): OFF
+2026-12-08T16:43:32.6670520Z --   SDL_JACK                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6671720Z --   SDL_JACK_SHARED             (Wanted: OFF): OFF
+2026-12-08T16:43:32.6672850Z --   SDL_KMSDRM                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6674070Z --   SDL_KMSDRM_SHARED           (Wanted: OFF): OFF
+2026-12-08T16:43:32.6675250Z --   SDL_LASX                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6676220Z --   SDL_LIBC                    (Wanted: ON): ON
+2026-12-08T16:43:32.6677100Z --   SDL_LIBICONV                (Wanted: OFF): OFF
+2026-12-08T16:43:32.6678170Z --   SDL_LIBTHAI                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6679210Z --   SDL_LIBTHAI_SHARED          (Wanted: OFF): OFF
+2026-12-08T16:43:32.6680660Z --   SDL_LIBUDEV                 (Wanted: ON): OFF
+2026-12-08T16:43:32.6681780Z --   SDL_LIBURING                (Wanted: OFF): OFF
+2026-12-08T16:43:32.6682820Z --   SDL_LSX                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6683690Z --   SDL_METAL                   (Wanted: ON): ON
+2026-12-08T16:43:32.6684520Z --   SDL_MMX                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6685360Z --   SDL_OFFSCREEN               (Wanted: ON): ON
+2026-12-08T16:43:32.6686210Z --   SDL_OPENGL                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6688000Z --   SDL_OPENGLES                (Wanted: ON): ON
+2026-12-08T16:43:32.6688810Z --   SDL_OPENVR                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6689610Z --   SDL_OSS                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6690340Z --   SDL_PIPEWIRE                (Wanted: OFF): OFF
+2026-12-08T16:43:32.6691380Z --   SDL_PIPEWIRE_SHARED         (Wanted: OFF): OFF
+2026-12-08T16:43:32.6692190Z --   SDL_PTHREADS                (Wanted: ON): ON
+2026-12-08T16:43:32.6693390Z --   SDL_PTHREADS_SEM            (Wanted: ON): ON
+2026-12-08T16:43:32.6694290Z --   SDL_PULSEAUDIO              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6694960Z --   SDL_PULSEAUDIO_SHARED       (Wanted: OFF): OFF
+2026-12-08T16:43:32.6696240Z --   SDL_RENDER_D3D              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6696930Z --   SDL_RENDER_D3D11            (Wanted: OFF): OFF
+2026-12-08T16:43:32.6697630Z --   SDL_RENDER_D3D12            (Wanted: OFF): OFF
+2026-12-08T16:43:32.6698320Z --   SDL_RENDER_GPU              (Wanted: ON): ON
+2026-12-08T16:43:32.6699020Z --   SDL_RENDER_METAL            (Wanted: ON): ON
+2026-12-08T16:43:32.6699690Z --   SDL_RENDER_VULKAN           (Wanted: OFF): OFF
+2026-12-08T16:43:32.6700440Z --   SDL_ROCKCHIP                (Wanted: OFF): OFF
+2026-12-08T16:43:32.6701100Z --   SDL_RPATH                   (Wanted: ON): OFF
+2026-12-08T16:43:32.6701820Z --   SDL_RPI                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6702440Z --   SDL_SNDIO                   (Wanted: OFF): OFF
+2026-12-08T16:43:32.6703150Z --   SDL_SNDIO_SHARED            (Wanted: OFF): OFF
+2026-12-08T16:43:32.6703870Z --   SDL_SSE                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6704580Z --   SDL_SSE2                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6705280Z --   SDL_SSE3                    (Wanted: OFF): OFF
+2026-12-08T16:43:32.6706010Z --   SDL_SSE4_1                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6706710Z --   SDL_SSE4_2                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6707540Z --   SDL_SYSTEM_ICONV            (Wanted: OFF): OFF
+2026-12-08T16:43:32.6708190Z --   SDL_TESTS                   (Wanted: OFF): OFF
+2026-12-08T16:43:32.6708880Z --   SDL_TESTS_LINK_SHARED       (Wanted: OFF): OFF
+2026-12-08T16:43:32.6709530Z --   SDL_UNINSTALL               (Wanted: OFF): OFF
+2026-12-08T16:43:32.6710160Z --   SDL_VIRTUAL_JOYSTICK        (Wanted: ON): ON
+2026-12-08T16:43:32.6710840Z --   SDL_VIVANTE                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6711480Z --   SDL_VULKAN                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6712540Z --   SDL_WASAPI                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6713370Z --   SDL_WAYLAND                 (Wanted: OFF): OFF
+2026-12-08T16:43:32.6714120Z --   SDL_WAYLAND_LIBDECOR        (Wanted: OFF): OFF
+2026-12-08T16:43:32.6714850Z --   SDL_WAYLAND_LIBDECOR_SHARED (Wanted: OFF): OFF
+2026-12-08T16:43:32.6715990Z --   SDL_WAYLAND_SHARED          (Wanted: OFF): OFF
+2026-12-08T16:43:32.6717750Z --   SDL_X11                     (Wanted: OFF): OFF
+2026-12-08T16:43:32.6719010Z --   SDL_X11_SHARED              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6719690Z --   SDL_X11_XCURSOR             (Wanted: OFF): OFF
+2026-12-08T16:43:32.6720330Z --   SDL_X11_XDBE                (Wanted: OFF): OFF
+2026-12-08T16:43:32.6720970Z --   SDL_X11_XFIXES              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6721700Z --   SDL_X11_XINPUT              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6722330Z --   SDL_X11_XRANDR              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6723080Z --   SDL_X11_XSCRNSAVER          (Wanted: OFF): OFF
+2026-12-08T16:43:32.6723710Z --   SDL_X11_XSHAPE              (Wanted: OFF): OFF
+2026-12-08T16:43:32.6724330Z --   SDL_X11_XSYNC               (Wanted: OFF): OFF
+2026-12-08T16:43:32.6725070Z --   SDL_X11_XTEST               (Wanted: OFF): OFF
+2026-12-08T16:43:32.6725720Z --   SDL_XINPUT                  (Wanted: OFF): OFF
+2026-12-08T16:43:32.6726270Z -- 
+2026-12-08T16:43:32.6727150Z --  Build Shared Library: OFF
+2026-12-08T16:43:32.6727770Z --  Build Static Library: ON
+2026-12-08T16:43:32.6728780Z --  Build libraries as Apple Framework: OFF
+2026-12-08T16:43:32.6729310Z -- 
+2026-12-08T16:43:32.6729960Z -- Enabled backends:
+2026-12-08T16:43:32.6883020Z --   Video drivers: dummy offscreen uikit
+2026-12-08T16:43:32.7027240Z --   Render drivers: gpu metal ogl_es2
+2026-12-08T16:43:32.7162260Z --   GPU drivers: metal
+2026-12-08T16:43:32.7302630Z --   Audio drivers: coreaudio disk dummy
+2026-12-08T16:43:32.7442370Z --   Joystick drivers: mfi virtual
+2026-12-08T16:43:32.7585030Z --   Camera drivers: coremedia dummy
+2026-12-08T16:43:32.7586170Z -- 
+2026-12-08T16:43:32.7586710Z -- If something was not detected, although the libraries
+2026-12-08T16:43:32.7587550Z -- were installed, then make sure you have set the
+2026-12-08T16:43:32.7589740Z -- CMAKE_C_FLAGS and CMAKE_PREFIX_PATH CMake variables correctly.
+2026-12-08T16:43:32.7591460Z -- 
+2026-12-08T16:43:32.7682260Z -- Configuring SDL3_mixer 3.2.4
+2026-12-08T16:43:32.7776980Z -- Performing Test LINKER_SUPPORTS_VERSION_SCRIPT
+2026-12-08T16:43:32.9769050Z -- Performing Test LINKER_SUPPORTS_VERSION_SCRIPT - Failed
+2026-12-08T16:43:32.9772760Z -- Using vendored libogg
+2026-12-08T16:43:33.0335120Z -- Configuring libogg 1.3.5
+2026-12-08T16:43:33.0338240Z -- Looking for include file inttypes.h
+2026-12-08T16:43:33.2734190Z -- Looking for include file inttypes.h - found
+2026-12-08T16:43:33.2737230Z -- Looking for include file stdint.h
+2026-12-08T16:43:33.5062620Z -- Looking for include file stdint.h - found
+2026-12-08T16:43:33.5065040Z -- Looking for include file sys/types.h
+2026-12-08T16:43:33.7798730Z -- Looking for include file sys/types.h - found
+2026-12-08T16:43:33.8195130Z -- Looking for sys/types.h
+2026-12-08T16:43:34.0712900Z -- Looking for sys/types.h - found
+2026-12-08T16:43:34.0713580Z -- Looking for stdint.h
+2026-12-08T16:43:34.3185540Z -- Looking for stdint.h - found
+2026-12-08T16:43:34.3187010Z -- Looking for stddef.h
+2026-12-08T16:43:34.5790930Z -- Looking for stddef.h - found
+2026-12-08T16:43:34.5791720Z -- Check size of int16_t
+2026-12-08T16:43:34.9368520Z -- Check size of int16_t - done
+2026-12-08T16:43:34.9371220Z -- Check size of uint16_t
+2026-12-08T16:43:35.1950360Z -- Check size of uint16_t - done
+2026-12-08T16:43:35.1953610Z -- Check size of u_int16_t
+2026-12-08T16:43:35.4602910Z -- Check size of u_int16_t - done
+2026-12-08T16:43:35.4605820Z -- Check size of int32_t
+2026-12-08T16:43:35.7312440Z -- Check size of int32_t - done
+2026-12-08T16:43:35.7315510Z -- Check size of uint32_t
+2026-12-08T16:43:35.9860250Z -- Check size of uint32_t - done
+2026-12-08T16:43:35.9862840Z -- Check size of u_int32_t
+2026-12-08T16:43:36.2453430Z -- Check size of u_int32_t - done
+2026-12-08T16:43:36.2457420Z -- Check size of int64_t
+2026-12-08T16:43:36.5126330Z -- Check size of int64_t - done
+2026-12-08T16:43:36.5129210Z -- Check size of short
+2026-12-08T16:43:36.7674740Z -- Check size of short - done
+2026-12-08T16:43:36.7678200Z -- Check size of int
+2026-12-08T16:43:37.0294130Z -- Check size of int - done
+2026-12-08T16:43:37.0297150Z -- Check size of long
+2026-12-08T16:43:37.3214930Z -- Check size of long - done
+2026-12-08T16:43:37.3224560Z -- Check size of long long
+2026-12-08T16:43:37.5863110Z -- Check size of long long - done
+2026-12-08T16:43:37.6022120Z -- Using vendored vorbis + vorbisfile
+2026-12-08T16:43:37.6071900Z -- Configuring vorbis 1.3.7
+2026-12-08T16:43:37.6109840Z -- Using vendored libgme
+2026-12-08T16:43:37.6200220Z -- VGM/GYM: Nuked OPN2 emulator will be used
+2026-12-08T16:43:37.6211680Z -- Zlib-Compressed formats excluded
+2026-12-08T16:43:37.6221970Z -- Performing Test LIBM_NOT_NEEDED
+2026-12-08T16:43:38.2397000Z -- Performing Test LIBM_NOT_NEEDED - Success
+2026-12-08T16:43:38.3000200Z -- SDL3_mixer backends:
+2026-12-08T16:43:38.3000870Z -- - enabled:  vorbis_vorbisfile gme wave aiff voc au
+2026-12-08T16:43:38.3002190Z -- - disabled: opus vorbis_stb vorbis_tremor flac_libflac flac_drflac mod_xmp mp3_drmp3 mp3_mpg123 midi_fluidsynth midi_timidity wavpack
+2026-12-08T16:43:38.3024060Z -- Plume - Building with backends: Vulkan=1 Metal=1 D3D12=
+2026-12-08T16:43:38.3025510Z -- Plume - SDL2 Vulkan integration: OFF
+2026-12-08T16:43:38.3026110Z -- Plume - SDL3 Vulkan integration: OFF
+2026-12-08T16:43:38.3026680Z -- Plume - D3D12 Agility SDK: OFF
+2026-12-08T16:43:38.3027210Z -- Plume - Building examples: OFF
+2026-12-08T16:43:38.3125510Z -- {fmt} version: 11.0.2
+2026-12-08T16:43:38.3126100Z -- Build type: Release
+2026-12-08T16:43:38.3142090Z -- Performing Test HAS_NULLPTR_WARNING
+2026-12-08T16:43:38.5382190Z -- Performing Test HAS_NULLPTR_WARNING - Success
+2026-12-08T16:43:38.5811040Z CMake Warning (deprecated) at tools/XenonRecomp/thirdparty/xxHash/cmake_unofficial/CMakeLists.txt:8 (cmake_minimum_required):
+2026-12-08T16:43:38.5813070Z   Compatibility with CMake < 3.10 will be removed from a future version of
+2026-12-08T16:43:38.5813810Z   CMake.
+2026-12-08T16:43:38.5814010Z 
+2026-12-08T16:43:38.5814480Z   Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+2026-12-08T16:43:38.5815780Z   to tell CMake that the project requires at least <min> but has been updated
+2026-12-08T16:43:38.5816650Z   to work with policies introduced by <max> or earlier.
+2026-12-08T16:43:38.5817490Z This warning is for project developers.  Use -Wno-author or -Wno-deprecated
+2026-12-08T16:43:38.5818250Z to suppress it.
+2026-12-08T16:43:38.5818480Z 
+2026-12-08T16:43:38.6130210Z -- xxHash build type: Release
+2026-12-08T16:43:38.6677280Z -- Architecture: x86_64
+2026-12-08T16:43:38.7810630Z -- The ASM compiler identification is AppleClang
+2026-12-08T16:43:38.7853790Z -- Found assembler: /usr/bin/cc
+2026-12-08T16:43:38.7942690Z -- ZSTD VERSION: 1.5.7
+2026-12-08T16:43:38.7996900Z -- Performing Test C_FLAG_WALL
+2026-12-08T16:43:39.0483800Z -- Performing Test C_FLAG_WALL - Success
+2026-12-08T16:43:39.0492090Z -- Performing Test CXX_FLAG_WALL
+2026-12-08T16:43:39.3375990Z -- Performing Test CXX_FLAG_WALL - Success
+2026-12-08T16:43:39.3391500Z -- Performing Test C_FLAG_WEXTRA
+2026-12-08T16:43:39.5628250Z -- Performing Test C_FLAG_WEXTRA - Success
+2026-12-08T16:43:39.5640550Z -- Performing Test CXX_FLAG_WEXTRA
+2026-12-08T16:43:39.8338380Z -- Performing Test CXX_FLAG_WEXTRA - Success
+2026-12-08T16:43:39.8350140Z -- Performing Test C_FLAG_WUNDEF
+2026-12-08T16:43:40.1178700Z -- Performing Test C_FLAG_WUNDEF - Success
+2026-12-08T16:43:40.1198740Z -- Performing Test CXX_FLAG_WUNDEF
+2026-12-08T16:43:40.3877000Z -- Performing Test CXX_FLAG_WUNDEF - Success
+2026-12-08T16:43:40.3891120Z -- Performing Test C_FLAG_WSHADOW
+2026-12-08T16:43:40.6614290Z -- Performing Test C_FLAG_WSHADOW - Success
+2026-12-08T16:43:40.6631680Z -- Performing Test CXX_FLAG_WSHADOW
+2026-12-08T16:43:40.9979990Z -- Performing Test CXX_FLAG_WSHADOW - Success
+2026-12-08T16:43:41.0627160Z -- Performing Test C_FLAG_WCAST_ALIGN
+2026-12-08T16:43:41.2395370Z -- Performing Test C_FLAG_WCAST_ALIGN - Success
+2026-12-08T16:43:41.2407030Z -- Performing Test CXX_FLAG_WCAST_ALIGN
+2026-12-08T16:43:41.4739560Z -- Performing Test CXX_FLAG_WCAST_ALIGN - Success
+2026-12-08T16:43:41.4752400Z -- Performing Test C_FLAG_WCAST_QUAL
+2026-12-08T16:43:41.7204460Z -- Performing Test C_FLAG_WCAST_QUAL - Success
+2026-12-08T16:43:41.7218770Z -- Performing Test CXX_FLAG_WCAST_QUAL
+2026-12-08T16:43:42.0015160Z -- Performing Test CXX_FLAG_WCAST_QUAL - Success
+2026-12-08T16:43:42.0026660Z -- Performing Test C_FLAG_WSTRICT_PROTOTYPES
+2026-12-08T16:43:42.2703330Z -- Performing Test C_FLAG_WSTRICT_PROTOTYPES - Success
+2026-12-08T16:43:42.2717110Z -- Performing Test LD_FLAG_Z_NOEXECSTACK
+2026-12-08T16:43:42.5001810Z -- Performing Test LD_FLAG_Z_NOEXECSTACK - Failed
+2026-12-08T16:43:42.5014010Z -- Performing Test C_FLAG_QUNUSED_ARGUMENTS
+2026-12-08T16:43:42.7722440Z -- Performing Test C_FLAG_QUNUSED_ARGUMENTS - Success
+2026-12-08T16:43:42.7734380Z -- Performing Test CXX_FLAG_QUNUSED_ARGUMENTS
+2026-12-08T16:43:43.0123430Z -- Performing Test CXX_FLAG_QUNUSED_ARGUMENTS - Success
+2026-12-08T16:43:43.0135690Z -- Performing Test C_FLAG_WA_NOEXECSTACK
+2026-12-08T16:43:43.2668160Z -- Performing Test C_FLAG_WA_NOEXECSTACK - Success
+2026-12-08T16:43:43.2680790Z -- Performing Test CXX_FLAG_WA_NOEXECSTACK
+2026-12-08T16:43:43.5836240Z -- Performing Test CXX_FLAG_WA_NOEXECSTACK - Success
+2026-12-08T16:43:43.5837780Z -- CMAKE_INSTALL_PREFIX: /usr/local
+2026-12-08T16:43:43.5839250Z -- CMAKE_INSTALL_LIBDIR: lib
+2026-12-08T16:43:43.5840820Z -- ZSTD_LEGACY_SUPPORT defined!
+2026-12-08T16:43:43.5842450Z -- ZSTD_MULTITHREAD_SUPPORT is enabled
+2026-12-08T16:43:43.6262610Z -- Generating version information...
+2026-12-08T16:43:43.6267200Z -- Build: v1.0.1
+2026-12-08T16:43:43.6269170Z -- Creating /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/version.h
+2026-12-08T16:43:43.6284280Z -- Creating /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/version.cpp
+2026-12-08T16:43:43.6721430Z -- Configuring done (99.6s)
+2026-12-08T16:43:43.9942660Z -- Generating done (0.3s)
+2026-12-08T16:43:43.9965580Z -- Build files have been written to: /Users/runner/work/KronosiOS/KronosiOS/build-ios
+2026-12-08T16:43:44.0544960Z [0/2] Re-checking globbed directories...
+2026-12-08T16:43:44.1458250Z [1/846] Building C object thirdparty/SDL_mixer/external/ogg-build/CMakeFiles/ogg.dir/src/bitwise.c.o
+2026-12-08T16:43:44.2009490Z [2/846] Building C object thirdparty/SDL_mixer/external/ogg-build/CMakeFiles/ogg.dir/src/framing.c.o
+2026-12-08T16:43:44.2011310Z [3/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/DistanceMapping.cpp.o
+2026-12-08T16:43:44.2018820Z [4/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/EdgeHolder.cpp.o
+2026-12-08T16:43:44.2622960Z [5/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Projection.cpp.o
+2026-12-08T16:43:44.6715310Z [6/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Contour.cpp.o
+2026-12-08T16:43:44.7730570Z [7/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/contour-combiners.cpp.o
+2026-12-08T16:43:44.8760190Z [8/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Shape.cpp.o
+2026-12-08T16:43:44.9845810Z [9/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Scanline.cpp.o
+2026-12-08T16:43:45.0853650Z [10/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/MSDFErrorCorrection.cpp.o
+2026-12-08T16:43:45.1858690Z [11/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-coloring.cpp.o
+2026-12-08T16:43:45.2880270Z [12/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-selectors.cpp.o
+2026-12-08T16:43:45.3884840Z [13/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-segments.cpp.o
+2026-12-08T16:43:45.4886580Z [14/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/equation-solver.cpp.o
+2026-12-08T16:43:45.5890730Z [15/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/render-sdf.cpp.o
+2026-12-08T16:43:45.6892920Z [16/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/export-svg.cpp.o
+2026-12-08T16:43:45.7894760Z [17/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/msdf-error-correction.cpp.o
+2026-12-08T16:43:45.8898650Z [18/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/msdfgen.cpp.o
+2026-12-08T16:43:45.9901360Z [19/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/rasterization.cpp.o
+2026-12-08T16:43:46.0909850Z [20/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-bmp.cpp.o
+2026-12-08T16:43:46.1912960Z [21/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-fl32.cpp.o
+2026-12-08T16:43:46.2915030Z [22/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-tiff.cpp.o
+2026-12-08T16:43:46.3917590Z [23/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-rgba.cpp.o
+2026-12-08T16:43:46.4922470Z [24/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/sdf-error-estimation.cpp.o
+2026-12-08T16:43:46.5922270Z [25/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/mdct.c.o
+2026-12-08T16:43:46.6924920Z [26/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/smallft.c.o
+2026-12-08T16:43:46.7928280Z [27/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/shape-description.cpp.o
+2026-12-08T16:43:46.8932050Z [28/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/block.c.o
+2026-12-08T16:43:46.9933310Z [29/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/envelope.c.o
+2026-12-08T16:43:47.0935210Z [30/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/window.c.o
+2026-12-08T16:43:47.1939480Z [31/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lsp.c.o
+2026-12-08T16:43:47.2946270Z [32/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lpc.c.o
+2026-12-08T16:43:47.3948730Z [33/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/analysis.c.o
+2026-12-08T16:43:47.4952010Z [34/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/synthesis.c.o
+2026-12-08T16:43:47.5955590Z [35/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/psy.c.o
+2026-12-08T16:43:47.6958220Z [36/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/info.c.o
+2026-12-08T16:43:47.7965610Z [37/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/floor1.c.o
+2026-12-08T16:43:47.8968450Z [38/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/floor0.c.o
+2026-12-08T16:43:47.9972000Z [39/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/res0.c.o
+2026-12-08T16:43:48.0978420Z [40/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/mapping0.c.o
+2026-12-08T16:43:48.1981060Z [41/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/codebook.c.o
+2026-12-08T16:43:48.2993540Z [42/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/registry.c.o
+2026-12-08T16:43:48.4044080Z [42/846] Generating generated/ppc/ppc_config.h, generated/ppc/ppc_context.h, generated/ppc/ppc_func_mapping.cpp, generated/ppc/ppc_recomp_shared.h, generated/ppc/ppc_recomp.0.cpp, generated/ppc/ppc_recomp.1.cpp, generated/ppc/ppc_recomp.2.cpp, generated/ppc/ppc_recomp.3.cpp, generated/ppc/ppc_recomp.4.cpp, generated/ppc/ppc_recomp.5.cpp, generated/ppc/ppc_recomp.6.cpp, generated/ppc/ppc_recomp.7.cpp, generated/ppc/ppc_recomp.8.cpp, generated/ppc/ppc_recomp.9.cpp, generated/ppc/ppc_recomp.10.cpp, generated/ppc/ppc_recomp.11.cpp, generated/ppc/ppc_recomp.12.cpp, generated/ppc/ppc_recomp.13.cpp, generated/ppc/ppc_recomp.14.cpp, generated/ppc/ppc_recomp.15.cpp, generated/ppc/ppc_recomp.16.cpp, generated/ppc/ppc_recomp.17.cpp, generated/ppc/ppc_recomp.18.cpp, generated/ppc/ppc_recomp.19.cpp, generated/ppc/ppc_recomp.20.cpp, generated/ppc/ppc_recomp.21.cpp, generated/ppc/ppc_recomp.22.cpp, generated/ppc/ppc_recomp.23.cpp, generated/ppc/ppc_recomp.24.cpp, generated/ppc/ppc_recomp.25.cpp, generated/ppc/ppc_recomp.26.cpp, generated/ppc/ppc_recomp.27.cpp, generated/ppc/ppc_recomp.28.cpp, generated/ppc/ppc_recomp.29.cpp, generated/ppc/ppc_recomp.30.cpp, generated/ppc/ppc_recomp.31.cpp, generated/ppc/ppc_recomp.32.cpp, generated/ppc/ppc_recomp.33.cpp, generated/ppc/ppc_recomp.34.cpp, generated/ppc/ppc_recomp.35.cpp, generated/ppc/ppc_recomp.36.cpp, generated/ppc/ppc_recomp.37.cpp, generated/ppc/ppc_recomp.38.cpp, generated/ppc/ppc_recomp.39.cpp, generated/ppc/ppc_recomp.40.cpp, generated/ppc/ppc_recomp.41.cpp, generated/ppc/ppc_recomp.42.cpp, generated/ppc/ppc_recomp.43.cpp, generated/ppc/ppc_recomp.44.cpp, generated/ppc/ppc_recomp.45.cpp, generated/ppc/ppc_recomp.46.cpp, generated/ppc/ppc_recomp.47.cpp, generated/ppc/ppc_recomp.48.cpp, generated/ppc/ppc_recomp.49.cpp, generated/ppc/ppc_recomp.50.cpp, generated/ppc/ppc_recomp.51.cpp, generated/ppc/ppc_recomp.52.cpp, generated/ppc/ppc_recomp.53.cpp, generated/ppc/ppc_recomp.54.cpp, generated/ppc/ppc_recomp.55.cpp, generated/ppc/ppc_recomp.56.cpp, generated/ppc/ppc_recomp.57.cpp, generated/ppc/ppc_recomp.58.cpp, generated/ppc/ppc_recomp.59.cpp, generated/ppc/ppc_recomp.60.cpp, generated/ppc/ppc_recomp.61.cpp, generated/ppc/ppc_recomp.62.cpp, generated/ppc/ppc_recomp.63.cpp, generated/ppc/ppc_recomp.64.cpp, generated/ppc/ppc_recomp.65.cpp, generated/ppc/ppc_recomp.66.cpp, generated/ppc/ppc_recomp.67.cpp, generated/ppc/ppc_recomp.68.cpp, generated/ppc/ppc_recomp.69.cpp, generated/ppc/ppc_recomp.70.cpp, generated/ppc/ppc_recomp.71.cpp, generated/ppc/ppc_recomp.72.cpp, generated/ppc/ppc_recomp.73.cpp, generated/ppc/ppc_recomp.74.cpp, generated/ppc/ppc_recomp.75.cpp, generated/ppc/ppc_recomp.76.cpp, generated/ppc/ppc_recomp.77.cpp, generated/ppc/ppc_recomp.78.cpp, generated/ppc/ppc_recomp.79.cpp, generated/ppc/ppc_recomp.80.cpp, generated/ppc/ppc_recomp.81.cpp, generated/ppc/ppc_recomp.82.cpp, generated/ppc/ppc_recomp.83.cpp, generated/ppc/ppc_recomp.84.cpp, generated/ppc/ppc_recomp.85.cpp, generated/ppc/ppc_recomp.86.cpp, generated/ppc/ppc_recomp.87.cpp, generated/ppc/ppc_recomp.88.cpp, generated/ppc/ppc_recomp.89.cpp, generated/ppc/ppc_recomp.90.cpp, generated/ppc/ppc_recomp.91.cpp, generated/ppc/ppc_recomp.92.cpp, generated/ppc/ppc_recomp.93.cpp, generated/ppc/ppc_recomp.94.cpp, generated/ppc/ppc_recomp.95.cpp, generated/ppc/ppc_recomp.96.cpp, generated/ppc/ppc_recomp.97.cpp, generated/ppc/ppc_recomp.98.cpp, generated/ppc/ppc_recomp.99.cpp, generated/ppc/ppc_recomp.100.cpp, generated/ppc/ppc_recomp.101.cpp, generated/ppc/ppc_recomp.102.cpp, generated/ppc/ppc_recomp.103.cpp, generated/ppc/ppc_recomp.104.cpp, generated/ppc/ppc_recomp.105.cpp, generated/ppc/ppc_recomp.106.cpp, generated/ppc/ppc_recomp.107.cpp, generated/ppc/ppc_recomp.108.cpp, generated/ppc/ppc_recomp.109.cpp, generated/ppc/ppc_recomp.110.cpp, generated/ppc/ppc_recomp.111.cpp, generated/ppc/ppc_recomp.112.cpp, generated/ppc/ppc_recomp.113.cpp, generated/ppc/ppc_recomp.114.cpp, generated/ppc/ppc_recomp.115.cpp, generated/ppc/ppc_recomp.116.cpp, generated/ppc/ppc_recomp.117.cpp, generated/ppc/ppc_recomp.118.cpp, generated/ppc/ppc_recomp.119.cpp, generated/ppc/ppc_recomp.120.cpp, generated/ppc/ppc_recomp.121.cpp, generated/ppc/ppc_recomp.122.cpp, generated/ppc/ppc_recomp.123.cpp, generated/ppc/ppc_recomp.124.cpp, generated/ppc/ppc_recomp.125.cpp, generated/ppc/ppc_recomp.126.cpp, generated/ppc/ppc_recomp.127.cpp, generated/ppc/ppc_recomp.128.cpp, generated/ppc/ppc_recomp.129.cpp, generated/ppc/ppc_recomp.130.cpp, generated/ppc/ppc_recomp.131.cpp, generated/ppc/ppc_recomp.132.cpp, generated/ppc/ppc_recomp.133.cpp, generated/ppc/ppc_recomp.134.cpp, generated/ppc/ppc_recomp.135.cpp, generated/ppc/ppc_recomp.136.cpp, generated/ppc/ppc_recomp.137.cpp, generated/ppc/ppc_recomp.138.cpp, generated/ppc/ppc_recomp.139.cpp, generated/ppc/ppc_recomp.140.cpp, generated/ppc/ppc_recomp.141.cpp, generated/ppc/ppc_recomp.142.cpp, generated/ppc/ppc_recomp.143.cpp, generated/ppc/ppc_recomp.144.cpp, generated/ppc/ppc_recomp.145.cpp
+2026-12-08T16:44:13.5454690Z Recompiling functions... 0.0026865832%
+2026-12-08T16:44:13.6456870Z Recompiling functions... 5.504809%
+2026-12-08T16:44:13.7461930Z Recompiling functions... 11.006931%
+2026-12-08T16:44:13.8465770Z Recompiling functions... 16.509052%
+2026-12-08T16:44:13.9466950Z Recompiling functions... 22.011175%
+2026-12-08T16:44:14.0468430Z Recompiling functions... 27.513298%
+2026-12-08T16:44:14.1471720Z Recompiling functions... 33.015423%
+2026-12-08T16:44:14.2474820Z Recompiling functions... 38.517544%
+2026-12-08T16:44:14.3477430Z Recompiling functions... 44.019665%
+2026-12-08T16:44:14.4480100Z Recompiling functions... 49.52179%
+2026-12-08T16:44:14.5482820Z Recompiling functions... 55.02391%
+2026-12-08T16:44:14.6484580Z Recompiling functions... 60.52603%
+2026-12-08T16:44:14.7487050Z Recompiling functions... 66.02815%
+2026-12-08T16:44:14.8489150Z Recompiling functions... 71.53027%
+2026-12-08T16:44:14.9491570Z Recompiling functions... 77.0324%
+2026-12-08T16:44:15.0493330Z Recompiling functions... 82.53452%
+2026-12-08T16:44:15.1495670Z Recompiling functions... 88.036644%
+2026-12-08T16:44:15.2497170Z Recompiling functions... 93.538765%
+2026-12-08T16:44:15.3500520Z Recompiling functions... 99.04089%
+2026-12-08T16:44:15.4502660Z Recompiling functions... 100%
+2026-12-08T16:44:15.5505920Z [96/846] Generating shader
+2026-12-08T16:44:15.6509340Z Extraction complete!
+2026-12-08T16:44:15.7512050Z Extraction complete!
+2026-12-08T16:44:15.8514280Z Extraction complete!
+2026-12-08T16:44:15.9516730Z [240/846] Building C object thirdparty/SDL/CMakeFiles/SDL3-static.dir/src/video/SDL_blit_1.c.o
+2026-12-08T16:44:16.0517820Z [241/846] Generating generated/shader/shader_cache.cpp
+2026-12-08T16:48:12.9080990Z Recompiling shaders with 4 threads
+2026-12-08T16:48:12.9583330Z Recompiling shaders... 1.0905125%
+2026-12-08T16:48:12.9664160Z Recompiling shaders... 2.181025%
+2026-12-08T16:48:12.9669650Z Recompiling shaders... 3.2715375%
+2026-12-08T16:48:12.9671680Z Recompiling shaders... 4.36205%
+2026-12-08T16:48:12.9673250Z Recompiling shaders... 5.452563%
+2026-12-08T16:48:12.9675350Z Recompiling shaders... 6.543075%
+2026-12-08T16:48:12.9677210Z Recompiling shaders... 7.633588%
+2026-12-08T16:48:12.9678760Z Recompiling shaders... 8.7241%
+2026-12-08T16:48:12.9680770Z Recompiling shaders... 9.814612%
+2026-12-08T16:48:12.9682090Z Recompiling shaders... 10.905126%
+2026-12-08T16:48:12.9684090Z Recompiling shaders... 11.995638%
+2026-12-08T16:48:12.9685840Z Recompiling shaders... 13.08615%
+2026-12-08T16:48:12.9687910Z Recompiling shaders... 14.176663%
+2026-12-08T16:48:12.9690440Z Recompiling shaders... 15.267176%
+2026-12-08T16:48:12.9692790Z Recompiling shaders... 16.357689%
+2026-12-08T16:48:12.9695350Z Recompiling shaders... 17.4482%
+2026-12-08T16:48:12.9697770Z Recompiling shaders... 18.538713%
+2026-12-08T16:48:12.9699110Z Recompiling shaders... 19.629225%
+2026-12-08T16:48:12.9701080Z Recompiling shaders... 20.719738%
+2026-12-08T16:48:12.9703910Z Recompiling shaders... 21.810251%
+2026-12-08T16:48:12.9705520Z Recompiling shaders... 22.900763%
+2026-12-08T16:48:12.9707380Z Recompiling shaders... 23.991276%
+2026-12-08T16:48:12.9709850Z Recompiling shaders... 25.081789%
+2026-12-08T16:48:12.9711870Z Recompiling shaders... 26.1723%
+2026-12-08T16:48:12.9713540Z Recompiling shaders... 27.262814%
+2026-12-08T16:48:12.9715440Z Recompiling shaders... 28.353327%
+2026-12-08T16:48:12.9717070Z Recompiling shaders... 29.44384%
+2026-12-08T16:48:12.9718410Z Recompiling shaders... 30.534351%
+2026-12-08T16:48:12.9721120Z Recompiling shaders... 31.624863%
+2026-12-08T16:48:12.9978320Z Recompiling shaders... 32.715378%
+2026-12-08T16:48:12.9979990Z Recompiling shaders... 33.80589%
+2026-12-08T16:48:13.0025380Z Recompiling shaders... 34.8964%
+2026-12-08T16:48:13.0039160Z Recompiling shaders... 35.986916%
+2026-12-08T16:48:13.0071310Z Recompiling shaders... 37.077427%
+2026-12-08T16:48:13.0072770Z Recompiling shaders... 38.16794%
+2026-12-08T16:48:13.0082830Z Recompiling shaders... 39.25845%
+2026-12-08T16:48:13.0084720Z Recompiling shaders... 40.348965%
+2026-12-08T16:48:13.0087520Z Recompiling shaders... 41.439476%
+2026-12-08T16:48:13.0090110Z Recompiling shaders... 42.529987%
+2026-12-08T16:48:13.0092100Z Recompiling shaders... 43.620502%
+2026-12-08T16:48:13.0098900Z Recompiling shaders... 44.711014%
+2026-12-08T16:48:13.0100820Z Recompiling shaders... 45.801525%
+2026-12-08T16:48:13.0102660Z Recompiling shaders... 46.892036%
+2026-12-08T16:48:13.0105550Z Recompiling shaders... 47.98255%
+2026-12-08T16:48:13.0110650Z Recompiling shaders... 49.073063%
+2026-12-08T16:48:13.0111240Z Recompiling shaders... 50.163578%
+2026-12-08T16:48:13.0112030Z Recompiling shaders... 51.25409%
+2026-12-08T16:48:13.0112820Z Recompiling shaders... 52.3446%
+2026-12-08T16:48:13.0113590Z Recompiling shaders... 53.435116%
+2026-12-08T16:48:13.0114380Z Recompiling shaders... 54.525627%
+2026-12-08T16:48:13.0115340Z Recompiling shaders... 55.616142%
+2026-12-08T16:48:13.0118010Z Recompiling shaders... 56.706654%
+2026-12-08T16:48:13.0118790Z Recompiling shaders... 57.797165%
+2026-12-08T16:48:13.0119700Z Recompiling shaders... 58.88768%
+2026-12-08T16:48:13.0121340Z Recompiling shaders... 59.978188%
+2026-12-08T16:48:13.0122160Z Recompiling shaders... 61.068703%
+2026-12-08T16:48:13.0123270Z Recompiling shaders... 62.159218%
+2026-12-08T16:48:13.0123980Z Recompiling shaders... 63.249725%
+2026-12-08T16:48:13.0124530Z Recompiling shaders... 64.34024%
+2026-12-08T16:48:13.0125070Z Recompiling shaders... 65.430756%
+2026-12-08T16:48:13.0125590Z Recompiling shaders... 66.52126%
+2026-12-08T16:48:13.0126110Z Recompiling shaders... 67.61178%
+2026-12-08T16:48:13.0126620Z Recompiling shaders... 68.70229%
+2026-12-08T16:48:13.0127230Z Recompiling shaders... 69.7928%
+2026-12-08T16:48:13.0127770Z Recompiling shaders... 70.883316%
+2026-12-08T16:48:13.0128290Z Recompiling shaders... 71.97383%
+2026-12-08T16:48:13.0128810Z Recompiling shaders... 73.06434%
+2026-12-08T16:48:13.0129330Z Recompiling shaders... 74.154854%
+2026-12-08T16:48:13.0129840Z Recompiling shaders... 75.24536%
+2026-12-08T16:48:13.0130360Z Recompiling shaders... 76.33588%
+2026-12-08T16:48:13.0130880Z Recompiling shaders... 77.42639%
+2026-12-08T16:48:13.0131400Z Recompiling shaders... 78.5169%
+2026-12-08T16:48:13.0132010Z Recompiling shaders... 79.607414%
+2026-12-08T16:48:13.0132650Z Recompiling shaders... 80.69793%
+2026-12-08T16:48:13.0133180Z Recompiling shaders... 81.78844%
+2026-12-08T16:48:13.0133690Z Recompiling shaders... 82.87895%
+2026-12-08T16:48:13.0134210Z Recompiling shaders... 83.96947%
+2026-12-08T16:48:13.0134730Z Recompiling shaders... 85.059975%
+2026-12-08T16:48:13.0135250Z Recompiling shaders... 86.15049%
+2026-12-08T16:48:13.0135760Z Recompiling shaders... 87.241005%
+2026-12-08T16:48:13.0136290Z Recompiling shaders... 88.33151%
+2026-12-08T16:48:13.0136810Z Recompiling shaders... 89.42203%
+2026-12-08T16:48:13.0137320Z Recompiling shaders... 90.512535%
+2026-12-08T16:48:13.0137840Z Recompiling shaders... 91.60305%
+2026-12-08T16:48:13.0138370Z Recompiling shaders... 92.693565%
+2026-12-08T16:48:13.0138890Z Recompiling shaders... 93.78407%
+2026-12-08T16:48:13.0139410Z Recompiling shaders... 94.87459%
+2026-12-08T16:48:13.0139930Z Recompiling shaders... 95.9651%
+2026-12-08T16:48:13.0140430Z Recompiling shaders... 97.05561%
+2026-12-08T16:48:13.0140950Z Recompiling shaders... 98.146126%
+2026-12-08T16:48:13.0141470Z Recompiling shaders... 99.23664%
+2026-12-08T16:48:13.0141980Z Recompiling shaders... 99.890945%
+2026-12-08T16:48:13.0142510Z Creating shader cache...
+2026-12-08T16:48:13.0142970Z Compressing DXIL cache...
+2026-12-08T16:48:13.0143450Z Compressing AIR cache...
+2026-12-08T16:48:13.0143930Z Compressing SPIRV cache...
+2026-12-08T16:48:13.0144640Z [431/846] Linking C static library thirdparty/SDL/libSDL3.a
+2026-12-08T16:48:16.0990530Z [433/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/cmake_pch.hxx.pch
+2026-12-08T16:48:25.6550340Z [434/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_func_mapping.cpp.o
+2026-12-08T16:48:28.3566980Z [435/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.4.cpp.o
+2026-12-08T16:48:31.4129270Z [436/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.0.cpp.o
+2026-12-08T16:48:33.1842130Z [437/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.5.cpp.o
+2026-12-08T16:48:33.3223360Z [438/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.3.cpp.o
+2026-12-08T16:48:34.2756840Z [439/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.2.cpp.o
+2026-12-08T16:48:37.0432330Z [440/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.1.cpp.o
+2026-12-08T16:48:38.1415000Z [441/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.8.cpp.o
+2026-12-08T16:48:38.3418390Z [442/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.6.cpp.o
+2026-12-08T16:48:39.3438950Z [443/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.9.cpp.o
+2026-12-08T16:48:39.4440990Z [444/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.7.cpp.o
+2026-12-08T16:48:40.4991620Z [445/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.10.cpp.o
+2026-12-08T16:48:49.9171040Z [446/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.12.cpp.o
+2026-12-08T16:48:50.1176850Z [447/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.11.cpp.o
+2026-12-08T16:48:50.8196680Z [448/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.15.cpp.o
+2026-12-08T16:48:51.2205700Z [449/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.13.cpp.o
+2026-12-08T16:48:52.8240650Z [450/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.14.cpp.o
+2026-12-08T16:48:53.7271160Z [451/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.16.cpp.o
+2026-12-08T16:49:06.2417550Z [452/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.18.cpp.o
+2026-12-08T16:49:08.4159790Z [453/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.19.cpp.o
+2026-12-08T16:49:08.6163770Z [454/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.22.cpp.o
+2026-12-08T16:49:08.7165630Z [455/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.20.cpp.o
+2026-12-08T16:49:09.0171570Z [456/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.17.cpp.o
+2026-12-08T16:49:10.8275050Z [457/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.21.cpp.o
+2026-12-08T16:49:19.9351300Z [458/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.23.cpp.o
+2026-12-08T16:49:24.0422270Z [459/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.24.cpp.o
+2026-12-08T16:49:26.4562930Z [460/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.28.cpp.o
+2026-12-08T16:49:28.1729560Z [461/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.27.cpp.o
+2026-12-08T16:49:33.7063190Z [462/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.26.cpp.o
+2026-12-08T16:49:57.3765460Z [463/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.25.cpp.o
+2026-12-08T16:49:59.1048410Z [464/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.29.cpp.o
+2026-12-08T16:50:00.1994710Z [465/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.30.cpp.o
+2026-12-08T16:50:05.9015720Z [466/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.31.cpp.o
+2026-12-08T16:50:07.2077380Z [467/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.32.cpp.o
+2026-12-08T16:50:08.2092670Z [468/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.33.cpp.o
+2026-12-08T16:50:16.9375330Z [469/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.36.cpp.o
+2026-12-08T16:50:19.7899000Z [470/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.37.cpp.o
+2026-12-08T16:50:20.8030340Z [471/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.39.cpp.o
+2026-12-08T16:50:22.3784880Z [472/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.35.cpp.o
+2026-12-08T16:50:23.5617860Z [473/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.38.cpp.o
+2026-12-08T16:50:24.1224360Z [474/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.34.cpp.o
+2026-12-08T16:50:29.8611840Z [475/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.40.cpp.o
+2026-12-08T16:50:33.5940640Z [476/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.41.cpp.o
+2026-12-08T16:50:36.0340330Z [477/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.42.cpp.o
+2026-12-08T16:50:38.8219520Z [478/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.45.cpp.o
+2026-12-08T16:50:39.8869890Z [479/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.43.cpp.o
+2026-12-08T16:50:41.1361110Z [480/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.44.cpp.o
+2026-12-08T16:50:46.1738310Z [481/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.46.cpp.o
+2026-12-08T16:50:46.4901420Z [482/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.51.cpp.o
+2026-12-08T16:50:48.6476870Z [483/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.47.cpp.o
+2026-12-08T16:50:49.1128850Z [484/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.48.cpp.o
+2026-12-08T16:50:51.1964770Z [485/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.52.cpp.o
+2026-12-08T16:50:53.1177460Z [486/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.50.cpp.o
+2026-12-08T16:50:53.8421320Z [487/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.53.cpp.o
+2026-12-08T16:50:57.9787370Z [488/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.49.cpp.o
+2026-12-08T16:50:59.3033700Z [489/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.55.cpp.o
+2026-12-08T16:50:59.8296170Z [490/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.54.cpp.o
+2026-12-08T16:51:11.4956750Z [491/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.57.cpp.o
+2026-12-08T16:51:12.6078250Z [492/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.56.cpp.o
+2026-12-08T16:51:16.3528240Z [493/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.58.cpp.o
+2026-12-08T16:51:16.8534700Z [494/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.59.cpp.o
+2026-12-08T16:51:20.3208160Z [495/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.60.cpp.o
+2026-12-08T16:51:25.3708780Z [496/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.66.cpp.o
+2026-12-08T16:51:27.1737340Z [497/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.63.cpp.o
+2026-12-08T16:51:28.0583780Z [498/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.64.cpp.o
+2026-12-08T16:51:28.8312030Z [499/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.65.cpp.o
+2026-12-08T16:51:30.1756650Z [500/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.61.cpp.o
+2026-12-08T16:51:32.8892520Z [501/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.62.cpp.o
+2026-12-08T16:51:36.9163930Z [502/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.70.cpp.o
+2026-12-08T16:51:39.3029980Z [503/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.72.cpp.o
+2026-12-08T16:51:40.4149340Z [504/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.68.cpp.o
+2026-12-08T16:51:41.3128730Z [505/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.71.cpp.o
+2026-12-08T16:51:42.5570790Z [506/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.67.cpp.o
+2026-12-08T16:51:47.8237820Z [507/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.75.cpp.o
+2026-12-08T16:51:49.4242830Z [508/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.76.cpp.o
+2026-12-08T16:51:50.3661180Z [509/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.73.cpp.o
+2026-12-08T16:51:51.3819440Z [510/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.74.cpp.o
+2026-12-08T16:51:53.2561980Z [511/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.77.cpp.o
+2026-12-08T16:51:56.9226450Z [512/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.79.cpp.o
+2026-12-08T16:51:57.0989810Z [513/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.78.cpp.o
+2026-12-08T16:52:01.0765990Z [514/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.81.cpp.o
+2026-12-08T16:52:01.2811720Z [515/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.69.cpp.o
+2026-12-08T16:52:01.3025850Z [516/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.80.cpp.o
+2026-12-08T16:52:05.6142390Z [517/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.82.cpp.o
+2026-12-08T16:52:06.1543050Z [518/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.83.cpp.o
+2026-12-08T16:52:07.9687320Z [519/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.84.cpp.o
+2026-12-08T16:52:08.9410360Z [520/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.87.cpp.o
+2026-12-08T16:52:09.0676490Z [521/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.86.cpp.o
+2026-12-08T16:52:09.4050930Z [522/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.85.cpp.o
+2026-12-08T16:52:14.3620230Z [523/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.89.cpp.o
+2026-12-08T16:52:14.7390010Z [524/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.88.cpp.o
+2026-12-08T16:52:17.1281440Z [525/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.93.cpp.o
+2026-12-08T16:52:17.2694760Z [526/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.90.cpp.o
+2026-12-08T16:52:19.5311150Z [527/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.91.cpp.o
+2026-12-08T16:52:20.0664490Z [528/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.92.cpp.o
+2026-12-08T16:52:28.1559070Z [529/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.99.cpp.o
+2026-12-08T16:52:28.7123170Z [530/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.94.cpp.o
+2026-12-08T16:52:30.1590030Z [531/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.95.cpp.o
+2026-12-08T16:52:34.1469700Z [532/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.96.cpp.o
+2026-12-08T16:52:34.3888960Z [533/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.97.cpp.o
+2026-12-08T16:52:34.7522580Z [534/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.98.cpp.o
+2026-12-08T16:52:42.6115380Z [535/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.100.cpp.o
+2026-12-08T16:52:43.4542340Z [536/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.103.cpp.o
+2026-12-08T16:52:48.3129710Z [537/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.102.cpp.o
+2026-12-08T16:52:48.5527800Z [538/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.104.cpp.o
+2026-12-08T16:52:50.1664210Z [539/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.101.cpp.o
+2026-12-08T16:52:56.7029530Z [540/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.105.cpp.o
+2026-12-08T16:52:58.5566110Z [541/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.109.cpp.o
+2026-12-08T16:53:04.2908000Z [542/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.110.cpp.o
+2026-12-08T16:53:16.3129980Z [543/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.112.cpp.o
+2026-12-08T16:53:19.9649830Z [544/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.111.cpp.o
+2026-12-08T16:53:23.6318160Z [545/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.106.cpp.o
+2026-12-08T16:53:32.9054230Z [546/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.116.cpp.o
+2026-12-08T16:53:36.7038050Z [547/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.115.cpp.o
+2026-12-08T16:53:46.7519800Z [548/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.107.cpp.o
+2026-12-08T16:53:48.6094710Z [549/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.117.cpp.o
+2026-12-08T16:53:49.3459500Z [550/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.118.cpp.o
+2026-12-08T16:53:54.3828020Z [551/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.113.cpp.o
+2026-12-08T16:53:55.8752690Z [552/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.120.cpp.o
+2026-12-08T16:53:58.0979220Z [553/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.121.cpp.o
+2026-12-08T16:53:58.5760450Z [554/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.114.cpp.o
+2026-12-08T16:54:01.4061400Z [555/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.108.cpp.o
+2026-12-08T16:54:04.0322000Z [556/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.122.cpp.o
+2026-12-08T16:54:04.5828360Z [557/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.119.cpp.o
+2026-12-08T16:54:05.8391520Z [558/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.123.cpp.o
+2026-12-08T16:54:11.0463430Z [559/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.124.cpp.o
+2026-12-08T16:54:18.9716550Z [560/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.126.cpp.o
+2026-12-08T16:54:25.0261950Z [561/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.130.cpp.o
+2026-12-08T16:54:25.1266750Z [562/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.129.cpp.o
+2026-12-08T16:54:29.4226270Z [563/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.125.cpp.o
+2026-12-08T16:54:30.3959480Z [564/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.127.cpp.o
+2026-12-08T16:54:42.2994850Z [565/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.131.cpp.o
+2026-12-08T16:54:46.6974230Z [566/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.134.cpp.o
+2026-12-08T16:54:48.4374020Z [567/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.135.cpp.o
+2026-12-08T16:54:54.0197700Z [568/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.133.cpp.o
+2026-12-08T16:54:55.7188980Z [569/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.128.cpp.o
+2026-12-08T16:54:59.1259540Z [570/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.136.cpp.o
+2026-12-08T16:54:59.8554490Z [571/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.137.cpp.o
+2026-12-08T16:55:05.2709060Z [572/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.142.cpp.o
+2026-12-08T16:55:06.0105260Z [573/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.132.cpp.o
+2026-12-08T16:55:07.0099920Z [574/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.140.cpp.o
+2026-12-08T16:55:07.7195700Z [575/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.138.cpp.o
+2026-12-08T16:55:10.0467370Z [576/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.143.cpp.o
+2026-12-08T16:55:10.3715870Z [577/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.139.cpp.o
+2026-12-08T16:55:11.2103290Z [578/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.141.cpp.o
+2026-12-08T16:55:13.3944530Z [579/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.144.cpp.o
+2026-12-08T16:55:23.0382400Z [580/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.145.cpp.o
+2026-12-08T16:55:29.3636530Z [581/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/shader/shader_cache.cpp.o
+2026-12-08T16:55:32.6020810Z [582/846] Linking CXX static library MarathonRecompLib/libMarathonRecompLib.a
+2026-12-08T16:55:33.4708900Z [583/846] Generating generated/gpu/shader/msl/copy_vs.metal.ir
+2026-12-08T16:55:35.0112750Z [584/846] Generating generated/gpu/shader/msl/copy_depth_ps.metal.ir
+2026-12-08T16:55:35.4282350Z [585/846] Generating generated/gpu/shader/msl/copy_color_ps.metal.ir
+2026-12-08T16:55:35.4759270Z [586/846] Generating generated/gpu/shader/msl/downsample_ps.metal.ir
+2026-12-08T16:55:35.5763690Z [587/846] Generating generated/gpu/shader/msl/conditional_survey_ps.metal.ir
+2026-12-08T16:55:35.6487070Z [588/846] Generating generated/gpu/shader/msl/movie_ps.metal.ir
+2026-12-08T16:55:35.6956500Z [589/846] Generating generated/gpu/shader/msl/imgui_vs.metal.ir
+2026-12-08T16:55:35.7517690Z [590/846] Generating generated/gpu/shader/msl/imgui_ps.metal.ir
+2026-12-08T16:55:35.7763760Z [591/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.ir
+2026-12-08T16:55:35.8767240Z [592/846] Generating generated/gpu/shader/msl/resolve_msaa_color_2x.metal.ir
+2026-12-08T16:55:35.9772090Z [593/846] Generating generated/gpu/shader/msl/resolve_msaa_color_4x.metal.ir
+2026-12-08T16:55:36.0796300Z [594/846] Generating generated/gpu/shader/msl/resolve_msaa_color_8x.metal.ir
+2026-12-08T16:55:36.1881220Z [595/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.ir
+2026-12-08T16:55:36.2912460Z [596/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.ir
+2026-12-08T16:55:36.3916690Z [597/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.ir
+2026-12-08T16:55:36.4920840Z [598/846] Generating generated/gpu/shader/msl/copy_vs.metal.metallib
+2026-12-08T16:55:36.5924470Z [599/846] Generating generated/gpu/shader/msl/copy_color_ps.metal.metallib
+2026-12-08T16:55:36.6955410Z [600/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.ir
+2026-12-08T16:55:36.7960480Z [601/846] Generating generated/gpu/shader/msl/copy_depth_ps.metal.metallib
+2026-12-08T16:55:36.8967930Z [602/846] Generating generated/gpu/shader/msl/downsample_ps.metal.metallib
+2026-12-08T16:55:36.9970850Z [603/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.metallib
+2026-12-08T16:55:37.0975430Z [604/846] Generating generated/gpu/shader/msl/conditional_survey_ps.metal.metallib
+2026-12-08T16:55:37.1982250Z [605/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.metallib
+2026-12-08T16:55:37.2983730Z [606/846] Generating generated/gpu/shader/msl/movie_ps.metal.metallib
+2026-12-08T16:55:37.3987550Z [607/846] Generating generated/gpu/shader/msl/imgui_vs.metal.metallib
+2026-12-08T16:55:37.4989550Z [608/846] Generating generated/gpu/shader/msl/resolve_msaa_color_2x.metal.metallib
+2026-12-08T16:55:37.5992520Z [609/846] Generating generated/gpu/shader/msl/imgui_ps.metal.metallib
+2026-12-08T16:55:37.6996150Z [610/846] Generating generated/gpu/shader/msl/resolve_msaa_color_4x.metal.metallib
+2026-12-08T16:55:37.7999760Z [611/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/conditional_survey_ps.metal.metallib...
+2026-12-08T16:55:37.9002240Z [612/846] Generating generated/gpu/shader/msl/resolve_msaa_color_8x.metal.metallib
+2026-12-08T16:55:38.0007400Z [613/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.metallib
+2026-12-08T16:55:38.1009110Z [614/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.metallib
+2026-12-08T16:55:38.2016920Z [615/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.metallib
+2026-12-08T16:55:38.3022440Z [616/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/copy_vs.metal.metallib...
+2026-12-08T16:55:38.5036680Z [617/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/copy_color_ps.metal.metallib...
+2026-12-08T16:55:38.6036620Z [618/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/copy_depth_ps.metal.metallib...
+2026-12-08T16:55:38.7038870Z [619/846] Generating generated/gpu/shader/hlsl/copy_vs.hlsl.spirv.h
+2026-12-08T16:55:38.7881230Z [620/846] Generating generated/gpu/shader/hlsl/copy_color_ps.hlsl.spirv.h
+2026-12-08T16:55:38.8304770Z [621/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/downsample_ps.metal.metallib...
+2026-12-08T16:55:38.9310050Z [622/846] Generating generated/gpu/shader/hlsl/copy_depth_ps.hlsl.spirv.h
+2026-12-08T16:55:38.9622130Z [623/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.metallib...
+2026-12-08T16:55:39.0629480Z [624/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.metallib...
+2026-12-08T16:55:39.1245090Z [625/846] Generating generated/gpu/shader/hlsl/downsample_ps.hlsl.spirv.h
+2026-12-08T16:55:39.2418130Z [626/846] Generating generated/gpu/shader/hlsl/enhanced_burnout_blur_vs.hlsl.spirv.h
+2026-12-08T16:55:39.3422870Z [627/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/movie_ps.metal.metallib...
+2026-12-08T16:55:39.3557000Z [628/846] Generating generated/gpu/shader/hlsl/enhanced_burnout_blur_ps.hlsl.spirv.h
+2026-12-08T16:55:39.4608120Z [629/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/imgui_ps.metal.metallib...
+2026-12-08T16:55:39.5613480Z [630/846] Generating generated/gpu/shader/hlsl/movie_ps.hlsl.spirv.h
+2026-12-08T16:55:39.6616030Z [631/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/imgui_vs.metal.metallib...
+2026-12-08T16:55:39.7287640Z [632/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_color_2x.metal.metallib...
+2026-12-08T16:55:39.8292670Z [633/846] Generating generated/gpu/shader/hlsl/imgui_vs.hlsl.spirv.h
+2026-12-08T16:55:39.9294410Z [634/846] Generating generated/gpu/shader/hlsl/gamma_correction_ps.hlsl.spirv.h
+2026-12-08T16:55:40.0299270Z [635/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_color_4x.metal.metallib...
+2026-12-08T16:55:40.1001480Z [636/846] Generating generated/gpu/shader/hlsl/conditional_survey_ps.hlsl.spirv.h
+2026-12-08T16:55:40.1188800Z [637/846] Generating generated/gpu/shader/hlsl/resolve_msaa_color_2x.hlsl.spirv.h
+2026-12-08T16:55:40.2194340Z [638/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_color_8x.metal.metallib...
+2026-12-08T16:55:40.3196470Z [639/846] Generating generated/gpu/shader/hlsl/resolve_msaa_color_4x.hlsl.spirv.h
+2026-12-08T16:55:40.3278380Z [640/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.metallib...
+2026-12-08T16:55:40.3319340Z [641/846] Generating generated/gpu/shader/hlsl/resolve_msaa_color_8x.hlsl.spirv.h
+2026-12-08T16:55:40.3379730Z [642/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.metallib...
+2026-12-08T16:55:40.3440510Z [643/846] Generating generated/gpu/shader/hlsl/resolve_msaa_depth_2x.hlsl.spirv.h
+2026-12-08T16:55:40.3527220Z [644/846] Generating generated/gpu/shader/hlsl/resolve_msaa_depth_4x.hlsl.spirv.h
+2026-12-08T16:55:40.3594890Z [645/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.metallib...
+2026-12-08T16:55:40.3627680Z [646/846] Generating generated/gpu/shader/hlsl/resolve_msaa_depth_8x.hlsl.spirv.h
+2026-12-08T16:55:40.3679050Z [647/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/button_window.dds...
+2026-12-08T16:55:40.3711560Z [648/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/controller.dds...
+2026-12-08T16:55:40.3761630Z [649/846] Generating generated/gpu/shader/hlsl/imgui_ps.hlsl.spirv.h
+2026-12-08T16:55:40.3813900Z [650/846] Generating generated/gpu/shader/msl/gamma_correction_ps.metal.ir
+2026-12-08T16:55:40.4063360Z [651/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/kbm.dds...
+2026-12-08T16:55:40.4069670Z [652/846] Generating generated/gpu/shader/msl/gamma_correction_ps.metal.metallib
+2026-12-08T16:55:40.4075540Z [653/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/gamma_correction_ps.metal.metallib...
+2026-12-08T16:55:40.4082490Z [654/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/bc_diff/button_bc_diff.bin...
+2026-12-08T16:55:40.4090900Z [655/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu8.dds...
+2026-12-08T16:55:40.4099030Z [656/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu1.dds...
+2026-12-08T16:55:40.4106980Z [657/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/arrow.dds...
+2026-12-08T16:55:40.4114930Z [658/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/window.dds...
+2026-12-08T16:55:40.4122650Z [659/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/select_arrow.dds...
+2026-12-08T16:55:40.4130230Z [660/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/res/csd_modifiers.json...
+2026-12-08T16:55:40.4137130Z [661/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu9.dds...
+2026-12-08T16:55:40.4144180Z [662/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/font/im_font_atlas.bin...
+2026-12-08T16:55:40.4150880Z [663/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_001.dds...
+2026-12-08T16:55:40.4158090Z [664/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_002.dds...
+2026-12-08T16:55:40.4165960Z [665/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_003.dds...
+2026-12-08T16:55:40.4174330Z [666/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu7.dds...
+2026-12-08T16:55:40.4183550Z [667/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_004.dds...
+2026-12-08T16:55:40.4191630Z [668/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_006.dds...
+2026-12-08T16:55:40.4199920Z [669/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_007.dds...
+2026-12-08T16:55:40.4208150Z [670/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_005.dds...
+2026-12-08T16:55:40.4217030Z [671/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/window_open.ogg...
+2026-12-08T16:55:40.4225190Z [672/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/window_close.ogg...
+2026-12-08T16:55:40.4232260Z [673/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/cursor.ogg...
+2026-12-08T16:55:40.4238960Z [674/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/deside.ogg...
+2026-12-08T16:55:40.4245710Z [675/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/move.ogg...
+2026-12-08T16:55:40.4253340Z [676/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/main_deside.ogg...
+2026-12-08T16:55:40.4260550Z [677/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/cannot_deside.ogg...
+2026-12-08T16:55:40.4267440Z [678/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/game_icon_mac.png...
+2026-12-08T16:55:40.4274300Z [679/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_008.dds...
+2026-12-08T16:55:40.4281360Z [680/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/sonicnext-dev.dds...
+2026-12-08T16:55:40.5991710Z [681/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/music/installer.ogg...
+2026-12-08T16:55:44.7055590Z [682/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/font/im_font_atlas.dds...
+2026-12-08T16:55:45.0813920Z [683/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/curl_ios_stub.mm.o
+2026-12-08T16:55:45.0977640Z [684/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_mod_manager.mm.o
+2026-12-08T16:55:45.2016480Z [685/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/nfd_ios.mm.o
+2026-12-08T16:55:45.5039470Z [686/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/backends/imgui_impl_sdl3.cpp.o
+2026-12-08T16:55:45.7480510Z [687/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui.cpp.o
+2026-12-08T16:55:46.2753740Z [688/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui_demo.cpp.o
+2026-12-08T16:55:46.5333770Z [689/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui_draw.cpp.o
+2026-12-08T16:55:47.1695070Z [690/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui_tables.cpp.o
+2026-12-08T16:55:47.4437270Z [691/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui_widgets.cpp.o
+2026-12-08T16:55:47.5442840Z [692/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/implot/implot.cpp.o
+2026-12-08T16:55:47.6446910Z [693/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/implot/implot_demo.cpp.o
+2026-12-08T16:55:47.9133260Z [694/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/implot/implot_items.cpp.o
+2026-12-08T16:55:48.0135540Z [695/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/tools/XenosRecomp/thirdparty/smol-v/source/smolv.cpp.o
+2026-12-08T16:55:48.1144200Z [696/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/conditional_survey_ps.metal.metallib.c.o
+2026-12-08T16:55:48.2146840Z [697/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/copy_vs.metal.metallib.c.o
+2026-12-08T16:55:48.2778350Z [698/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/copy_color_ps.metal.metallib.c.o
+2026-12-08T16:55:48.3783330Z [699/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/copy_depth_ps.metal.metallib.c.o
+2026-12-08T16:55:48.4789580Z [700/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/downsample_ps.metal.metallib.c.o
+2026-12-08T16:55:48.5792680Z [701/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.metallib.c.o
+2026-12-08T16:55:48.6797160Z [702/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.metallib.c.o
+2026-12-08T16:55:48.7805570Z [703/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/movie_ps.metal.metallib.c.o
+2026-12-08T16:55:48.8808050Z [704/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/gamma_correction_ps.metal.metallib.c.o
+2026-12-08T16:55:48.9087170Z [705/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/imgui_ps.metal.metallib.c.o
+2026-12-08T16:55:48.9090570Z [706/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/imgui_vs.metal.metallib.c.o
+2026-12-08T16:55:48.9137810Z [707/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/resolve_msaa_color_2x.metal.metallib.c.o
+2026-12-08T16:55:48.9141340Z [708/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/resolve_msaa_color_4x.metal.metallib.c.o
+2026-12-08T16:55:48.9145150Z [709/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/resolve_msaa_color_8x.metal.metallib.c.o
+2026-12-08T16:55:48.9191020Z [710/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.metallib.c.o
+2026-12-08T16:55:48.9795120Z [711/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.metallib.c.o
+2026-12-08T16:55:49.0016660Z [712/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.metallib.c.o
+2026-12-08T16:55:49.0210470Z [713/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/bc_diff/button_bc_diff.bin.c.o
+2026-12-08T16:55:49.0703090Z [714/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/font/im_font_atlas.bin.c.o
+2026-12-08T16:55:49.1014640Z [715/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/font/im_font_atlas.dds.c.o
+2026-12-08T16:55:49.1802540Z [716/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/button_window.dds.c.o
+2026-12-08T16:55:49.1844670Z [717/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/controller.dds.c.o
+2026-12-08T16:55:49.3123720Z [718/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/sonicnext-dev.dds.c.o
+2026-12-08T16:55:49.3587120Z [719/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/kbm.dds.c.o
+2026-12-08T16:55:49.3700960Z [720/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/main_menu1.dds.c.o
+2026-12-08T16:55:49.5531850Z [721/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/main_menu7.dds.c.o
+2026-12-08T16:55:49.6531410Z [722/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/main_menu8.dds.c.o
+2026-12-08T16:55:49.7538140Z [723/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/main_menu9.dds.c.o
+2026-12-08T16:55:49.8548140Z [724/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/arrow.dds.c.o
+2026-12-08T16:55:49.8666740Z [725/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/window.dds.c.o
+2026-12-08T16:55:49.8675360Z [726/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/common/select_arrow.dds.c.o
+2026-12-08T16:55:49.9124000Z [727/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/csd_modifiers.json.c.o
+2026-12-08T16:55:50.0128180Z [728/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_001.dds.c.o
+2026-12-08T16:55:50.1130900Z [729/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_002.dds.c.o
+2026-12-08T16:55:50.2132850Z [730/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_003.dds.c.o
+2026-12-08T16:55:50.3153680Z [731/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_004.dds.c.o
+2026-12-08T16:55:50.3282710Z [732/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_005.dds.c.o
+2026-12-08T16:55:50.3773450Z [733/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_006.dds.c.o
+2026-12-08T16:55:50.4778250Z [734/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_007.dds.c.o
+2026-12-08T16:55:50.5217860Z [735/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/installer/install_008.dds.c.o
+2026-12-08T16:55:50.6370070Z [736/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/images/game_icon_mac.png.c.o
+2026-12-08T16:55:50.9236190Z [737/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/music/installer.ogg.c.o
+2026-12-08T16:55:51.0240280Z [738/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/window_open.ogg.c.o
+2026-12-08T16:55:51.1246330Z [739/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/window_close.ogg.c.o
+2026-12-08T16:55:51.2255110Z [740/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/cursor.ogg.c.o
+2026-12-08T16:55:51.3259370Z [741/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/deside.ogg.c.o
+2026-12-08T16:55:51.3986230Z [742/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/move.ogg.c.o
+2026-12-08T16:55:51.4013670Z [743/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/main_deside.ogg.c.o
+2026-12-08T16:55:51.4502800Z [744/846] Building C object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/res/sounds/cannot_deside.ogg.c.o
+2026-12-08T16:55:55.1108500Z [745/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_virtual_controller.mm.o
+2026-12-08T16:55:55.1121770Z FAILED: [code=1] MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_virtual_controller.mm.o 
+2026-12-08T16:55:55.1611000Z ccache /usr/bin/c++ -DMARATHON_IOS_METALFX=1 -DMARATHON_IOS_NATIVE_METAL=1 -DMARATHON_IOS_PORT=1 -DMARATHON_IOS_PROMOTION_120HZ=1 -DMARATHON_IOS_STREAMING_XISO=1 -DMARATHON_RECOMP_METAL -DMARATHON_RECOMP_METAL=1 -DMSDFGEN_COPYRIGHT_YEAR=2026 -DMSDFGEN_DISABLE_PNG -DMSDFGEN_DISABLE_SVG -DMSDFGEN_EXTENSIONS -DMSDFGEN_EXT_PUBLIC="" -DMSDFGEN_PUBLIC="" -DMSDFGEN_USE_CPP11 -DMSDFGEN_VERSION=1.12.0 -DMSDFGEN_VERSION_MAJOR=1 -DMSDFGEN_VERSION_MINOR=12 -DMSDFGEN_VERSION_REVISION=0 -DMSDF_ATLAS_COPYRIGHT_YEAR=2026 -DMSDF_ATLAS_NO_ARTERY_FONT -DMSDF_ATLAS_PUBLIC="" -DMSDF_ATLAS_VERSION=1.3.0 -DMSDF_ATLAS_VERSION_MAJOR=1 -DMSDF_ATLAS_VERSION_MINOR=3 -DMSDF_ATLAS_VERSION_REVISION=0 -D_CRT_SECURE_NO_WARNINGS -D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/api -I/Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/concurrentqueue -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/ddspp -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/imgui -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/implot -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/json/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/magic_enum/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/stb -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/unordered_dense/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/bc_diff -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenosRecomp/thirdparty/smol-v/source -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/ios_compat/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/fmt/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenosRecomp/thirdparty/zstd/build/cmake/../../lib -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/msdf-atlas-gen -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/msdf-atlas-gen/msdfgen -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/o1heap/. -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/XenonUtils/. -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/simde -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/disasm/. -I/Users/runner/work/KronosiOS/KronosiOS/build-ios/thirdparty/SDL/include-revision -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/SDL/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/SDL_mixer/include -I/Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecompLib/generated -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/xxHash/cmake_unofficial/.. -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume/contrib/volk -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume/contrib/Vulkan-Headers/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume/contrib/VulkanMemoryAllocator/include -I/Users/runner/work/KronosiOS/KronosiOS/ios-deps/ffmpeg-install/include -isystem /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/tomlplusplus/include -x objective-c++ -O3 -DNDEBUG -std=gnu++2a -arch arm64 -isysroot /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk -miphoneos-version-min=17.0 -fPIE -g -mcpu=apple-a13 -fno-math-errno -fPIC -fno-strict-aliasing -Wno-switch -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-void-pointer-to-int-cast -Wno-int-to-void-pointer-cast -Wno-invalid-offsetof -Wno-null-arithmetic -Wno-null-conversion -Wno-tautological-undefined-compare -ffp-model=precise -fobjc-arc -MD -MT MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_virtual_controller.mm.o -MF MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_virtual_controller.mm.o.d -o MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_virtual_controller.mm.o -c /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/os/ios/ios_virtual_controller.mm
+2026-12-08T16:55:55.2003520Z /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/os/ios/ios_virtual_controller.mm:5052:31: error: no setter method 'setIsAutoShutdownEnabled:' for assignment to property
+2026-12-08T16:55:55.2140150Z  5052 |     eng.isAutoShutdownEnabled = NO;
+2026-12-08T16:55:55.2717870Z       |     ~~~~~~~~~~~~~~~~~~~~~~~~~ ^ ~~
+2026-12-08T16:55:55.3078680Z 1 error generated.
+2026-12-08T16:55:56.1000650Z [746/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_lossless_scaler.mm.o
+2026-12-08T16:55:57.0557810Z [747/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_p2_server.mm.o
+2026-12-08T16:55:57.0565860Z /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/os/ios/ios_p2_server.mm:2419:90: warning: bitwise operation between different enumeration types ('(unnamed enum at /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/CoreGraphics.framework/Headers/CGImage.h:53:9)' and 'CGImageAlphaInfo') is deprecated [-Wdeprecated-anon-enum-enum-conversion]
+2026-12-08T16:55:57.0584010Z  2419 |                                     static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst),
+2026-12-08T16:55:57.0586020Z       |                                                               ~~~~~~~~~~~~~~~~~~~~~~~~~~ ^ ~~~~~~~~~~~~~~~~~~~~~~~~~~
+2026-12-08T16:55:57.0587190Z 1 warning generated.
+2026-12-08T16:55:58.3944710Z [748/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_platform.mm.o
+2026-12-08T16:55:59.9605900Z [749/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/cmake_pch.hxx.pch
+2026-12-08T16:55:59.9660170Z ninja: build stopped: subcommand failed.
+2026-12-08T16:56:00.4657470Z ##[error]Process completed with exit code 1.

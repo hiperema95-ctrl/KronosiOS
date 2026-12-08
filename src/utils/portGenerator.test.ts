@@ -1583,7 +1583,8 @@ test('Universal HD Tactile & Vibration Engine: unlocked Xbox 360 rumble, playsHa
   // 2. Root Cause #2 & #3 fixed: playsHapticsOnly = YES (no AVAudioSession mute) + universal supportedLocalities probing
   //    (DualSense, DualShock 4, Xbox Wireless/Series/Elite Impulse Triggers, Switch Pro, Backbone, Razer Kishi, Generic MFi)
   assert.match(vcMm, /eng\.playsHapticsOnly = YES;/);
-  assert.match(vcMm, /eng\.isAutoShutdownEnabled = NO;/);
+  assert.match(vcMm, /eng\.autoShutdownEnabled = NO;/);
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
   assert.match(vcMm, /NSSet<GCHapticsLocality> \*locs = ctrl\.haptics\.supportedLocalities;/);
   assert.match(vcMm, /GCHapticsLocalityLeftHandle/);
   assert.match(vcMm, /GCHapticsLocalityRightHandle/);
