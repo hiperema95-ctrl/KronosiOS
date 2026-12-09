@@ -33,9 +33,9 @@ on:
           - Release
           - RelWithDebInfo
       upstream_ref:
-        description: "Branch o tag di sonicnext-dev/MarathonRecomp"
+        description: "Commit SHA, branch o tag di sonicnext-dev/MarathonRecomp"
         required: false
-        default: "main"
+        default: "048de7b788f575286277352c7c51b337dc24a68c"
         type: string
       clean_cache:
         description: "Forza rebuild pulito senza usare cache (FreeType/FFmpeg/HostTools/ccache)"
@@ -89,13 +89,17 @@ jobs:
       - name: 3. Clone Upstream sonicnext-dev/MarathonRecomp (v1.0.0 + Submodules)
         id: upstream
         run: |
-          REF="${{ inputs.upstream_ref || 'main' }}"
+          REF="${{ inputs.upstream_ref || '048de7b788f575286277352c7c51b337dc24a68c' }}"
           CLONED=0
           for ATTEMPT in 1 2 3; do
             echo "==> Clone upstream (tentativo ${ATTEMPT}/3, ref=${REF})..."
             rm -rf MarathonRecomp-Upstream
-            if git clone --depth 1 --branch "${REF}" --recurse-submodules --shallow-submodules \
-              "https://github.com/sonicnext-dev/MarathonRecomp.git" MarathonRecomp-Upstream; then
+            if git init MarathonRecomp-Upstream && \
+               git -C MarathonRecomp-Upstream remote add origin "https://github.com/sonicnext-dev/MarathonRecomp.git" && \
+               git -C MarathonRecomp-Upstream fetch --depth 1 origin "${REF}" && \
+               git -C MarathonRecomp-Upstream checkout --detach FETCH_HEAD && \
+               (git -C MarathonRecomp-Upstream submodule update --init --recursive --depth 1 || \
+                git -C MarathonRecomp-Upstream submodule update --init --recursive); then
               CLONED=1
               break
             fi

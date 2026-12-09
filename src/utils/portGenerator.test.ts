@@ -1743,3 +1743,27 @@ test('Fix Sonic Story SIGBUS crash (restore 14 deleted D3D9 stubs incl. sub_8255
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Pin upstream MarathonRecomp to stable pre-refactor commit 048de7b (prevents sub_82533F70 infinite heap spin & upstream regressions before launch)', () => {
+  assert.equal(DEFAULT_BUILD_CONFIG.upstreamRef, '048de7b788f575286277352c7c51b337dc24a68c');
+
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  const readme = files.find((f) => f.path === 'README.md')!.content;
+
+  assert.match(workflow, /default: "048de7b788f575286277352c7c51b337dc24a68c"/);
+  assert.match(workflow, /REF="\$\{\{ inputs\.upstream_ref \|\| '048de7b788f575286277352c7c51b337dc24a68c' \}\}"/);
+  assert.match(workflow, /git -C MarathonRecomp-Upstream fetch --depth 1 origin "\$\{REF\}"/);
+  assert.match(workflow, /git -C MarathonRecomp-Upstream checkout --detach FETCH_HEAD/);
+  assert.match(workflow, /git -C MarathonRecomp-Upstream submodule update --init --recursive --depth 1/);
+  assert.doesNotMatch(workflow, /git clone --depth 1 --branch "\$\{REF\}"/);
+  assert.match(readme, /048de7b788f575286277352c7c51b337dc24a68c/);
+
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

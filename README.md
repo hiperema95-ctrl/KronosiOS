@@ -3,7 +3,7 @@
 Porting nativo **clean-room** per iOS / iPadOS (`arm64` · Metal 3 Nativo (Plume) · 120Hz ProMotion) di [sonicnext-dev/MarathonRecomp](https://github.com/sonicnext-dev/MarathonRecomp.git) **v1.0.0** (*Sonic the Hedgehog 2006* Xbox 360 Static Recompilation).
 
 Progettato da zero con architettura **overlay pulita** ispirata a [hiperema95-ctrl/edgyios](https://github.com/hiperema95-ctrl/edgyios):
-- **Nessun fork obsoleto**: clona sempre `sonicnext-dev/MarathonRecomp` (main / v1.0.0) fresco in CI e applica le patch iOS in modo modulare.
+- **Nessun fork obsoleto**: clona sempre `sonicnext-dev/MarathonRecomp` (048de7b788f575286277352c7c51b337dc24a68c / v1.0.0) fresco in CI e applica le patch iOS in modo modulare.
 - **Zero file protetti da copyright nel repository pubblico**: `default.xex`, `shader.arc` e `shader_lt.arc` vengono scaricati in modo effimero solo durante la build GitHub Actions tramite GitHub Secrets e cancellati prima del packaging.
 - **Importazione diretta `.xiso` / `.iso` nel launcher iOS**: non serve scompattare l'immagine su PC! Il lettore streaming `pread()` legge immagini Xbox 360 da 6+ GB usando meno di 4 MB di RAM.
 - **DLC separati nel launcher**: tutti i 7 pacchetti DLC ufficiali Xbox 360 (*Very Hard* Sonic/Shadow/Silver, *Team Attack Amigo*, *Mission Packs*) si importano separatamente nello step dedicato del launcher.

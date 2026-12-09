@@ -215,7 +215,7 @@ on:
           - Release
           - RelWithDebInfo
       upstream_ref:
-        description: "Branch o tag di sonicnext-dev/MarathonRecomp"
+        description: "Commit SHA, branch o tag di sonicnext-dev/MarathonRecomp"
         required: false
         default: "${p.upstreamRef}"
         type: string
@@ -276,8 +276,12 @@ jobs:
           for ATTEMPT in 1 2 3; do
             echo "==> Clone upstream (tentativo \${ATTEMPT}/3, ref=\${REF})..."
             rm -rf MarathonRecomp-Upstream
-            if git clone --depth 1 --branch "\${REF}" --recurse-submodules --shallow-submodules \\
-              "${p.upstreamRepoUrl}" MarathonRecomp-Upstream; then
+            if git init MarathonRecomp-Upstream && \\
+               git -C MarathonRecomp-Upstream remote add origin "${p.upstreamRepoUrl}" && \\
+               git -C MarathonRecomp-Upstream fetch --depth 1 origin "\${REF}" && \\
+               git -C MarathonRecomp-Upstream checkout --detach FETCH_HEAD && \\
+               (git -C MarathonRecomp-Upstream submodule update --init --recursive --depth 1 || \\
+                git -C MarathonRecomp-Upstream submodule update --init --recursive); then
               CLONED=1
               break
             fi
