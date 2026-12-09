@@ -1040,7 +1040,8 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/user/config_def.h" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/locale/config_locale.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/user/config.h" \\
-  "\${UPSTREAM_DIR}/MarathonRecomp/patches/text_patches.cpp" << 'PY_WIZ'
+  "\${UPSTREAM_DIR}/MarathonRecomp/patches/text_patches.cpp" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/patches/MainMenuTask_patches.cpp" << 'PY_WIZ'
 import sys, pathlib
 
 wiz_p = pathlib.Path(sys.argv[1])
@@ -1056,6 +1057,7 @@ cfg_def_h = pathlib.Path(sys.argv[10])
 cfg_loc_c = pathlib.Path(sys.argv[11])
 cfg_h = pathlib.Path(sys.argv[12])
 tp_c  = pathlib.Path(sys.argv[13])
+mmt_c = pathlib.Path(sys.argv[14])
 
 # 5a. ui/button_window.h & .cpp: hit-test touch + modalità input iOS (Touch senza simboli mouse/tastiera, Keyboard solo su tasto reale, Gamepad su controller)
 if bw_h.exists() and bw_c.exists():
@@ -1489,14 +1491,17 @@ if hid_c.exists():
         else if (in_userIndex == 0)
         {
             const int inputDev = MarathonIOS_GetInputDevice();
-            if (inputDev == MARATHON_INPUT_TOUCH)
+            const int tvOverride = MarathonIOS_GetTVControllerOverride();
+            const bool useTouchP1 = (tvOverride == 1) || (tvOverride == 0 && inputDev == MARATHON_INPUT_TOUCH);
+            const bool useKbmP1 = (tvOverride == 0 && inputDev == MARATHON_INPUT_KEYBOARD_MOUSE);
+            if (useTouchP1)
             {
-                // Touch is primary Player 1; any connected physical controller belongs to Player 2!
+                // Touch (or TV Mode Virtual Controller) is primary Player 1; any connected physical controller belongs to Player 2!
                 MarathonTouchGamepadState vpad{};
                 MarathonIOS_GetVirtualControllerState(&vpad);
                 mergePad(vpad);
             }
-            else if (inputDev == MARATHON_INPUT_KEYBOARD_MOUSE)
+            else if (useKbmP1)
             {
                 MarathonTouchGamepadState kbm{};
                 if (MarathonIOS_GetPhysicalPlayerState(0, &kbm))
@@ -2472,6 +2477,35 @@ if opt_c.exists():
         assert old_else_val in osrc, "Failed to locate fallback valueText block in ui/options_menu.cpp"
         osrc = osrc.replace(old_else_val, new_else_val, 1)
 
+        # Hoist s_isProcessedMessages to file scope and reset it + edge flags on OptionsMenu::Open()
+        # so rapid open/close cycles NEVER skip MainCursorIntro/OptionsIntro or leak stale edges!
+        old_draw_sig = '''void OptionsMenu::Draw()'''
+        new_draw_sig = '''static bool s_isProcessedMessages{};
+
+void OptionsMenu::Draw()'''
+        assert old_draw_sig in osrc, "Failed to locate void OptionsMenu::Draw() in ui/options_menu.cpp"
+        osrc = osrc.replace(old_draw_sig, new_draw_sig, 1)
+
+        old_local_pm = '''            static bool s_isProcessedMessages{};
+
+            if (closingTime >= 0.5)'''
+        new_local_pm = '''            if (closingTime >= 0.5)'''
+        assert old_local_pm in osrc, "Failed to locate local s_isProcessedMessages in ui/options_menu.cpp"
+        osrc = osrc.replace(old_local_pm, new_local_pm, 1)
+
+        old_open_reset = '''    s_state = OptionsMenuState::Opening;
+    s_isVisible = true;
+    s_isPause = isPause;'''
+        new_open_reset = '''    s_state = OptionsMenuState::Opening;
+    s_isVisible = true;
+    s_isPause = isPause;
+    s_isProcessedMessages = false;
+    g_isAccepted = false;
+    g_isDeclined = false;
+    g_isReset = false;'''
+        assert old_open_reset in osrc, "Failed to locate OptionsMenu::Open state init in ui/options_menu.cpp"
+        osrc = osrc.replace(old_open_reset, new_open_reset, 1)
+
         # Fix upstream OptionsMenuState::Closing race: if Config::Save() or a slow frame causes
         # closingTime to jump directly from <0.5 to >=1.0, dispatch MainCursorIntro & OptionsIntro
         # BEFORE setting s_pMainMenuTask = nullptr / s_isVisible = false so MainMenuTask NEVER deadlocks!
@@ -3238,6 +3272,118 @@ CONFIG_DEFINE_LOCALE(Brightness)'''
 
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
         print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, KB+M icons, PerformanceMode, Multiplayer 2P & Audio3DMode.")
+
+# 5m. patches/MainMenuTask_patches.cpp: self-healing GuestThread watchdog on OptionsMenu return
+# Prevents permanent Main Menu command freeze when rapidly returning from Options after switching InputDevice!
+if mmt_c.exists():
+    msrc = mmt_c.read_text(encoding="utf-8")
+    if "s_optionsReturnFrames" not in msrc:
+        old_mmt_return = '''    static bool s_isReturningFromOptionsMenu{};
+
+    if (OptionsMenu::s_isVisible)
+    {
+        pMainMenuTask->m_PressedButtons = 0;
+
+        if (OptionsMenu::s_state == OptionsMenuState::Closing)
+            s_isReturningFromOptionsMenu = true;
+    }
+    else if (s_isReturningFromOptionsMenu)
+    {
+        if ((pHUDMainMenu->m_CursorFlags.get() & 2) != 0)
+        {
+            // Prevent inputs leaking from the
+            // options menu to the main menu.
+            pMainMenuTask->m_PressedButtons = 0;
+        }
+        else
+        {
+            s_isReturningFromOptionsMenu = false;
+        }
+    }'''
+        new_mmt_return = '''    static bool s_prevOptionsVisible{};
+    static bool s_isReturningFromOptionsMenu{};
+    static uint32_t s_optionsReturnFrames{};
+    static bool s_optionsReturnRetried{};
+
+    if (OptionsMenu::s_isVisible)
+    {
+        pMainMenuTask->m_PressedButtons = 0;
+        s_prevOptionsVisible = true;
+        s_optionsReturnFrames = 0;
+        s_optionsReturnRetried = false;
+
+        if (OptionsMenu::s_state == OptionsMenuState::Closing)
+            s_isReturningFromOptionsMenu = true;
+    }
+    else
+    {
+        if (s_prevOptionsVisible)
+        {
+            // Always arm return-guard on ANY OptionsMenu visible -> hidden transition,
+            // even if OptionsMenu closed rapidly in a single frame.
+            s_prevOptionsVisible = false;
+            s_isReturningFromOptionsMenu = true;
+            s_optionsReturnFrames = 0;
+            s_optionsReturnRetried = false;
+        }
+
+        if (s_isReturningFromOptionsMenu)
+        {
+            if (pHUDMainMenu && (pHUDMainMenu->m_CursorFlags.get() & 2) != 0)
+            {
+                ++s_optionsReturnFrames;
+
+                // At ~0.30s still locked, cleanly re-dispatch MainCursorIntro + OptionsIntro on
+                // the GuestThread in case the Render-thread dispatch raced or overlapped OptionsOutro.
+                if (!s_optionsReturnRetried && s_optionsReturnFrames == 18)
+                {
+                    s_optionsReturnRetried = true;
+
+                    guest_stack_var<Sonicteam::Message::HUDMainMenu::MsgSetCursor> msgSetCursor
+                    (
+                        Sonicteam::HUDMainMenu::HUDMainMenuState_MainCursorIntro,
+                        pMainMenuTask->m_MainMenuSelectedIndex
+                    );
+                    pHUDMainMenu->ProcessMessage(msgSetCursor.get());
+
+                    guest_stack_var<Sonicteam::Message::HUDMainMenu::MsgTransition> msgTransition
+                    (
+                        Sonicteam::HUDMainMenu::HUDMainMenuState_OptionsIntro, 3
+                    );
+                    pHUDMainMenu->ProcessMessage(msgTransition.get());
+                }
+
+                if (s_optionsReturnFrames >= 36)
+                {
+                    // Hard failsafe (~0.60s): NEVER allow Main Menu controls to freeze permanently!
+                    pHUDMainMenu->m_CursorFlags = pHUDMainMenu->m_CursorFlags.get() & ~2u;
+                    pMainMenuTask->m_IsChangingState = 0;
+                    MainMenuTaskPatches::s_hideButtonWindow = false;
+                    s_isReturningFromOptionsMenu = false;
+                    s_optionsReturnFrames = 0;
+                    s_optionsReturnRetried = false;
+                }
+                else
+                {
+                    // Prevent inputs leaking from the
+                    // options menu to the main menu.
+                    pMainMenuTask->m_PressedButtons = 0;
+                }
+            }
+            else
+            {
+                if (pMainMenuTask->m_State == Sonicteam::MainMenuTask::MainMenuState_MainMenu)
+                    pMainMenuTask->m_IsChangingState = 0;
+                s_isReturningFromOptionsMenu = false;
+                s_optionsReturnFrames = 0;
+                s_optionsReturnRetried = false;
+            }
+        }
+    }'''
+        assert old_mmt_return in msrc, "Failed to locate s_isReturningFromOptionsMenu block in patches/MainMenuTask_patches.cpp"
+        msrc = msrc.replace(old_mmt_return, new_mmt_return, 1)
+        mmt_c.write_text(msrc, encoding="utf-8")
+        print("Patched patches/MainMenuTask_patches.cpp: added GuestThread rapid-close cursor watchdog failsafe.")
 PY_WIZ
 
 echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, xboxkrnl.cpp/imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."

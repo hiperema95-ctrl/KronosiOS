@@ -2787,6 +2787,7 @@ void MarathonIOS_RequestSwapChainResync(void);
 bool MarathonIOS_ConsumeSwapChainResync(void);
 bool MarathonIOS_IsTVModeActive(void);
 void MarathonIOS_SetTVModeActive(bool active);
+int MarathonIOS_GetTVControllerOverride(void);
 void MarathonIOS_SetSpatialAudioMode(int mode);
 int MarathonIOS_GetSpatialAudioMode(void);
 int MarathonIOS_GetActiveSpatialAudioProfile(void);
@@ -2858,6 +2859,7 @@ static std::atomic<float> g_mouseSensitivity{0.5f};
 static std::atomic<float> g_mouseAccumX{0.0f};
 static std::atomic<float> g_mouseAccumY{0.0f};
 static std::atomic<bool> g_lastVirtualVisibleRequested{true};
+static std::atomic<int> g_tvControllerOverride{0}; // 0=normal, 1=TV virtual P1, 2=TV physical P1/P2
 static std::atomic<bool> g_genericMapperOpen{false};
 static std::atomic<bool> g_genericCustomMapActive{false};
 static constexpr int kGenericMapSlotCount = 12;
@@ -2895,9 +2897,11 @@ static constexpr NSInteger kQuickPillOpacity    = 1;
 static constexpr NSInteger kQuickPillHaptics    = 2;
 static constexpr NSInteger kQuickPillAutoFade   = 3;
 static constexpr NSInteger kQuickPillTVMode     = 4;
+static constexpr NSInteger kQuickPillTVInput    = 5;
 static constexpr NSInteger kQuickPillTwoPlayers = 6;
 
 static constexpr NSTimeInterval kP2ConnectedPillAutoHideSeconds = 4.5;
+static constexpr NSTimeInterval kTVOledBlackoutDelaySeconds     = 4.0;
 
 static NSString *const kPrefOverlayOpacity     = @"MarathonIOS_OverlayOpacity";
 static NSString *const kPrefHapticsEnabled     = @"MarathonIOS_HapticsOn";
@@ -2983,7 +2987,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI detected — TV Mode available",
                 @"tv_toast_not_ready": @"Video display not ready — try again in a moment",
                 @"tv_toast_active": @"TV Mode active • Video on TV, Controller on iPhone",
-                @"tv_toast_off": @"TV Mode off — video returned to iPhone"
+                @"tv_toast_off": @"TV Mode off — video returned to iPhone",
+                @"tv_input_virtual": @"Virtual",
+                @"tv_input_controller": @"Controller",
+                @"tv_toast_ctrl_mode": @"TV Mode • Controller active (OLED black in 4s)",
+                @"tv_toast_virt_mode": @"TV Mode • Virtual controller active",
+                @"tv_toast_ctrl_lost": @"Controller disconnected — switched to Virtual",
+                @"tv_toast_no_ctrl": @"Connect a controller to use this mode"
             },
             @"it": @{
                 @"opacity_fmt": @"Opacità %d%%",
@@ -3015,7 +3025,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI rilevato — Modalità TV disponibile",
                 @"tv_toast_not_ready": @"Schermo video non pronto — riprova tra un istante",
                 @"tv_toast_active": @"Modalità TV attiva • Gioco su TV, Controller su iPhone",
-                @"tv_toast_off": @"Modalità TV disattivata — gioco tornato su iPhone"
+                @"tv_toast_off": @"Modalità TV disattivata — gioco tornato su iPhone",
+                @"tv_input_virtual": @"Virtuale",
+                @"tv_input_controller": @"Controller",
+                @"tv_toast_ctrl_mode": @"Modalità TV • Controller attivo (schermo OLED nero tra 4s)",
+                @"tv_toast_virt_mode": @"Modalità TV • Controller virtuale attivo",
+                @"tv_toast_ctrl_lost": @"Controller disconnesso — passato a Virtuale",
+                @"tv_toast_no_ctrl": @"Collega un controller per usare questa modalità"
             },
             @"ja": @{
                 @"opacity_fmt": @"透過度 %d%%",
@@ -3047,7 +3063,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMIを検出 — TVモードが利用可能です",
                 @"tv_toast_not_ready": @"映像出力の準備ができていません — しばらくしてから再試行してください",
                 @"tv_toast_active": @"TVモード有効 • TVに映像、iPhoneがコントローラー",
-                @"tv_toast_off": @"TVモード終了 — 映像がiPhoneに戻りました"
+                @"tv_toast_off": @"TVモード終了 — 映像がiPhoneに戻りました",
+                @"tv_input_virtual": @"仮想パッド",
+                @"tv_input_controller": @"コントローラー",
+                @"tv_toast_ctrl_mode": @"TVモード • コントローラー有効（4秒後に画面消灯）",
+                @"tv_toast_virt_mode": @"TVモード • 仮想コントローラー有効",
+                @"tv_toast_ctrl_lost": @"コントローラー切断 — 仮想パッドに切替",
+                @"tv_toast_no_ctrl": @"このモードにはコントローラーを接続してください"
             },
             @"de": @{
                 @"opacity_fmt": @"Deckkraft %d%%",
@@ -3079,7 +3101,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI erkannt — TV-Modus verfügbar",
                 @"tv_toast_not_ready": @"Bildausgabe nicht bereit — gleich erneut versuchen",
                 @"tv_toast_active": @"TV-Modus aktiv • Bild auf TV, Controller auf iPhone",
-                @"tv_toast_off": @"TV-Modus aus — Bild zurück auf iPhone"
+                @"tv_toast_off": @"TV-Modus aus — Bild zurück auf iPhone",
+                @"tv_input_virtual": @"Virtuell",
+                @"tv_input_controller": @"Controller",
+                @"tv_toast_ctrl_mode": @"TV-Modus • Controller aktiv (OLED-Aus in 4s)",
+                @"tv_toast_virt_mode": @"TV-Modus • Virtueller Controller aktiv",
+                @"tv_toast_ctrl_lost": @"Controller getrennt — auf Virtuell gewechselt",
+                @"tv_toast_no_ctrl": @"Verbinde einen Controller für diesen Modus"
             },
             @"fr": @{
                 @"opacity_fmt": @"Opacité %d%%",
@@ -3111,7 +3139,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI détecté — Mode TV disponible",
                 @"tv_toast_not_ready": @"Affichage vidéo non prêt — réessayez dans un instant",
                 @"tv_toast_active": @"Mode TV actif • Image sur TV, Manette sur iPhone",
-                @"tv_toast_off": @"Mode TV désactivé — image de retour sur iPhone"
+                @"tv_toast_off": @"Mode TV désactivé — image de retour sur iPhone",
+                @"tv_input_virtual": @"Virtuel",
+                @"tv_input_controller": @"Manette",
+                @"tv_toast_ctrl_mode": @"Mode TV • Manette active (écran OLED noir dans 4s)",
+                @"tv_toast_virt_mode": @"Mode TV • Manette virtuelle active",
+                @"tv_toast_ctrl_lost": @"Manette déconnectée — passage en Virtuel",
+                @"tv_toast_no_ctrl": @"Connectez une manette pour utiliser ce mode"
             },
             @"es": @{
                 @"opacity_fmt": @"Opacidad %d%%",
@@ -3143,7 +3177,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI detectado — Modo TV disponible",
                 @"tv_toast_not_ready": @"Pantalla de vídeo no lista — inténtalo en un momento",
                 @"tv_toast_active": @"Modo TV activo • Vídeo en TV, Mando en iPhone",
-                @"tv_toast_off": @"Modo TV desactivado — vídeo de vuelta al iPhone"
+                @"tv_toast_off": @"Modo TV desactivado — vídeo de vuelta al iPhone",
+                @"tv_input_virtual": @"Virtual",
+                @"tv_input_controller": @"Mando",
+                @"tv_toast_ctrl_mode": @"Modo TV • Mando activo (pantalla OLED negra en 4s)",
+                @"tv_toast_virt_mode": @"Modo TV • Mando virtual activo",
+                @"tv_toast_ctrl_lost": @"Mando desconectado — cambiado a Virtual",
+                @"tv_toast_no_ctrl": @"Conecta un mando para usar este modo"
             },
             @"pt": @{
                 @"opacity_fmt": @"Opacidade %d%%",
@@ -3175,7 +3215,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI detectado — Modo TV disponível",
                 @"tv_toast_not_ready": @"Tela de vídeo não pronta — tente novamente em instantes",
                 @"tv_toast_active": @"Modo TV ativo • Vídeo na TV, Controle no iPhone",
-                @"tv_toast_off": @"Modo TV desativado — vídeo retornou ao iPhone"
+                @"tv_toast_off": @"Modo TV desativado — vídeo retornou ao iPhone",
+                @"tv_input_virtual": @"Virtual",
+                @"tv_input_controller": @"Controle",
+                @"tv_toast_ctrl_mode": @"Modo TV • Controle ativo (tela OLED preta em 4s)",
+                @"tv_toast_virt_mode": @"Modo TV • Controle virtual ativo",
+                @"tv_toast_ctrl_lost": @"Controle desconectado — alternado para Virtual",
+                @"tv_toast_no_ctrl": @"Conecte um controle para usar este modo"
             },
             @"zh-Hans": @{
                 @"opacity_fmt": @"透明度 %d%%",
@@ -3207,7 +3253,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"检测到 AirPlay/HDMI — 电视模式可用",
                 @"tv_toast_not_ready": @"视频画面未就绪 — 请稍后重试",
                 @"tv_toast_active": @"电视模式已开启 • 电视显示画面，iPhone 作手柄",
-                @"tv_toast_off": @"电视模式已关闭 — 画面已返回 iPhone"
+                @"tv_toast_off": @"电视模式已关闭 — 画面已返回 iPhone",
+                @"tv_input_virtual": @"虚拟手柄",
+                @"tv_input_controller": @"实体手柄",
+                @"tv_toast_ctrl_mode": @"电视模式 • 实体手柄已启用（4秒后息屏省电）",
+                @"tv_toast_virt_mode": @"电视模式 • 虚拟手柄已启用",
+                @"tv_toast_ctrl_lost": @"手柄已断开 — 已自动切换为虚拟手柄",
+                @"tv_toast_no_ctrl": @"请先连接手柄以使用此模式"
             },
             @"zh-Hant": @{
                 @"opacity_fmt": @"透明度 %d%%",
@@ -3239,7 +3291,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"偵測到 AirPlay/HDMI — 可使用電視模式",
                 @"tv_toast_not_ready": @"視訊畫面尚未就緒 — 請稍後再試",
                 @"tv_toast_active": @"電視模式已啟用 • 電視顯示畫面，iPhone 當控制器",
-                @"tv_toast_off": @"電視模式已關閉 — 畫面已回到 iPhone"
+                @"tv_toast_off": @"電視模式已關閉 — 畫面已回到 iPhone",
+                @"tv_input_virtual": @"虛擬手把",
+                @"tv_input_controller": @"實體手把",
+                @"tv_toast_ctrl_mode": @"電視模式 • 實體手把已啟用（4秒後全黑省電）",
+                @"tv_toast_virt_mode": @"電視模式 • 虛擬手把已啟用",
+                @"tv_toast_ctrl_lost": @"控制器已斷線 — 已自動切換為虛擬手把",
+                @"tv_toast_no_ctrl": @"請先連接控制器以使用此模式"
             },
             @"ko": @{
                 @"opacity_fmt": @"투명도 %d%%",
@@ -3271,7 +3329,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI 감지됨 — TV 모드 사용 가능",
                 @"tv_toast_not_ready": @"비디오 화면 준비 안 됨 — 잠시 후 다시 시도하세요",
                 @"tv_toast_active": @"TV 모드 활성 • TV에 영상, iPhone은 컨트롤러",
-                @"tv_toast_off": @"TV 모드 꺼짐 — 영상이 iPhone으로 돌아왔습니다"
+                @"tv_toast_off": @"TV 모드 꺼짐 — 영상이 iPhone으로 돌아왔습니다",
+                @"tv_input_virtual": @"가상 패드",
+                @"tv_input_controller": @"컨트롤러",
+                @"tv_toast_ctrl_mode": @"TV 모드 • 컨트롤러 활성 (4초 후 OLED 절전)",
+                @"tv_toast_virt_mode": @"TV 모드 • 가상 컨트롤러 활성",
+                @"tv_toast_ctrl_lost": @"컨트롤러 연결 해제 — 가상 패드로 전환됨",
+                @"tv_toast_no_ctrl": @"이 모드를 사용하려면 컨트롤러를 연결하세요"
             },
             @"ru": @{
                 @"opacity_fmt": @"Прозр. %d%%",
@@ -3303,7 +3367,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"Обнаружен AirPlay/HDMI — доступен режим ТВ",
                 @"tv_toast_not_ready": @"Экран видео не готов — повторите через секунду",
                 @"tv_toast_active": @"Режим ТВ активен • Видео на ТВ, Геймпад на iPhone",
-                @"tv_toast_off": @"Режим ТВ выключен — видео возвращено на iPhone"
+                @"tv_toast_off": @"Режим ТВ выключен — видео возвращено на iPhone",
+                @"tv_input_virtual": @"Вирт.",
+                @"tv_input_controller": @"Геймпад",
+                @"tv_toast_ctrl_mode": @"Режим ТВ • Геймпад активен (OLED-сон через 4с)",
+                @"tv_toast_virt_mode": @"Режим ТВ • Виртуальный геймпад активен",
+                @"tv_toast_ctrl_lost": @"Геймпад отключён — переключено на виртуальный",
+                @"tv_toast_no_ctrl": @"Подключите геймпад для этого режима"
             },
             @"nl": @{
                 @"opacity_fmt": @"Dekking %d%%",
@@ -3335,7 +3405,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI gedetecteerd — TV-modus beschikbaar",
                 @"tv_toast_not_ready": @"Videoscherm niet gereed — probeer het zo opnieuw",
                 @"tv_toast_active": @"TV-modus actief • Video op TV, Controller op iPhone",
-                @"tv_toast_off": @"TV-modus uit — video terug op iPhone"
+                @"tv_toast_off": @"TV-modus uit — video terug op iPhone",
+                @"tv_input_virtual": @"Virtueel",
+                @"tv_input_controller": @"Controller",
+                @"tv_toast_ctrl_mode": @"TV-modus • Controller actief (OLED zwart over 4s)",
+                @"tv_toast_virt_mode": @"TV-modus • Virtuele controller actief",
+                @"tv_toast_ctrl_lost": @"Controller losgekoppeld — overgeschakeld op Virtueel",
+                @"tv_toast_no_ctrl": @"Sluit een controller aan voor deze modus"
             },
             @"pl": @{
                 @"opacity_fmt": @"Krycie %d%%",
@@ -3367,7 +3443,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"Wykryto AirPlay/HDMI — Tryb TV dostępny",
                 @"tv_toast_not_ready": @"Ekran wideo nie jest gotowy — spróbuj za chwilę",
                 @"tv_toast_active": @"Tryb TV aktywny • Obraz na TV, Kontroler na iPhonie",
-                @"tv_toast_off": @"Tryb TV wyłączony — obraz wrócił na iPhone'a"
+                @"tv_toast_off": @"Tryb TV wyłączony — obraz wrócił na iPhone'a",
+                @"tv_input_virtual": @"Wirtualny",
+                @"tv_input_controller": @"Kontroler",
+                @"tv_toast_ctrl_mode": @"Tryb TV • Kontroler aktywny (wygaszenie OLED za 4s)",
+                @"tv_toast_virt_mode": @"Tryb TV • Wirtualny kontroler aktywny",
+                @"tv_toast_ctrl_lost": @"Kontroler rozłączony — przełączono na Wirtualny",
+                @"tv_toast_no_ctrl": @"Podłącz kontroler, aby użyć tego trybu"
             },
             @"tr": @{
                 @"opacity_fmt": @"Opaklık %%%d",
@@ -3399,7 +3481,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"AirPlay/HDMI algılandı — TV Modu kullanılabilir",
                 @"tv_toast_not_ready": @"Video ekranı hazır değil — birazdan tekrar deneyin",
                 @"tv_toast_active": @"TV Modu aktif • Görüntü TV'de, Kontrolcü iPhone'da",
-                @"tv_toast_off": @"TV Modu kapalı — görüntü iPhone'a döndü"
+                @"tv_toast_off": @"TV Modu kapalı — görüntü iPhone'a döndü",
+                @"tv_input_virtual": @"Sanal",
+                @"tv_input_controller": @"Kontrolcü",
+                @"tv_toast_ctrl_mode": @"TV Modu • Kontrolcü aktif (4 sn sonra OLED siyah)",
+                @"tv_toast_virt_mode": @"TV Modu • Sanal kontrolcü aktif",
+                @"tv_toast_ctrl_lost": @"Kontrolcü kesildi — Sanal moda geçildi",
+                @"tv_toast_no_ctrl": @"Bu mod için bir kontrolcü bağlayın"
             },
             @"ar": @{
                 @"opacity_fmt": @"الشفافية %d%%",
@@ -3431,7 +3519,13 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_detected": @"تم اكتشاف AirPlay/HDMI — وضع التلفاز متاح",
                 @"tv_toast_not_ready": @"شاشة الفيديو غير جاهزة — حاول مرة أخرى بعد لحظة",
                 @"tv_toast_active": @"وضع التلفاز مفعل • الفيديو على التلفاز والتحكم على iPhone",
-                @"tv_toast_off": @"تم إيقاف وضع التلفاز — عاد الفيديو إلى iPhone"
+                @"tv_toast_off": @"تم إيقاف وضع التلفاز — عاد الفيديو إلى iPhone",
+                @"tv_input_virtual": @"افتراضي",
+                @"tv_input_controller": @"يد تحكم",
+                @"tv_toast_ctrl_mode": @"وضع التلفاز • يد التحكم مفعلة (شاشة سوداء خلال 4ث)",
+                @"tv_toast_virt_mode": @"وضع التلفاز • التحكم الافتراضي مفعل",
+                @"tv_toast_ctrl_lost": @"انقطعت يد التحكم — تم التبديل إلى الافتراضي",
+                @"tv_toast_no_ctrl": @"صل يد تحكم لاستخدام هذا الوضع"
             }
         };
     });
@@ -4973,6 +5067,7 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) Sonic06QuickBarPill *pillOpacity;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillHaptics;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillAutoFade;
+@property (nonatomic, strong) Sonic06QuickBarPill *pillTVInput;
 @property (nonatomic, strong) Sonic06TVModeButton *tvModeButton;
 @property (nonatomic, strong) Sonic06TwoPlayersButton *twoPlayersButton;
 @property (nonatomic, strong) NSArray<Sonic06QuickBarPill *> *quickPills;
@@ -5005,6 +5100,11 @@ struct TrackedTouchSlot {
 
 // Crash-safe AirPlay / HDMI TV Mode state
 @property (nonatomic, assign) BOOL tvGamepadMode;
+@property (nonatomic, assign) BOOL tvPhysicalControllerMode;
+@property (nonatomic, assign) BOOL tvOledBlackoutActive;
+@property (nonatomic, assign) NSInteger tvConnectedControllerCount;
+@property (nonatomic, strong) UIView *tvOledBlackoutView;
+@property (nonatomic, strong) NSTimer *tvOledBlackoutTimer;
 @property (nonatomic, assign) BOOL tvDisplayAvailable;
 @property (nonatomic, assign) BOOL tvModeSuspendedForBackground;
 @property (nonatomic, assign) uint64_t tvResumeGeneration;
@@ -5059,6 +5159,10 @@ struct TrackedTouchSlot {
 - (void)enableTVMode;
 - (void)disableTVModeWithNotify:(BOOL)notify;
 - (void)toggleTVMode;
+- (void)cancelTVOledBlackoutTimer;
+- (void)scheduleTVOledBlackoutTimer;
+- (void)wakeTVOledScreenAnimated:(BOOL)animated;
+- (void)setTVPhysicalControllerMode:(BOOL)usePhysical animated:(BOOL)animated showToast:(BOOL)showToast;
 @end
 
 static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView);
@@ -5120,6 +5224,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // Keep root overlay alpha = 1.0 so hitTest: ALWAYS catches taps to wake faded controls!
         self.alpha = 1.0;
         self.controlsContainer.alpha = self.preferredOpacity;
+        self.gearButton.alpha = self.preferredOpacity;
         [self scheduleIdleFadeTimer];
     }
     return self;
@@ -5136,6 +5241,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     _toastTimer = nil;
     [_p2ConnectedAutoHideTimer invalidate];
     _p2ConnectedAutoHideTimer = nil;
+    [_tvOledBlackoutTimer invalidate];
+    _tvOledBlackoutTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -5318,9 +5425,18 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.btnBack, self.btnStart
     ];
 
-    // Top-Center Multifunction Clockwork Gear Button (centered cleanly between BACK and START)
+    // Pure #000000 OLED Blackout Curtain for TV Mode Physical Controller battery saving (4s auto-sleep)
+    self.tvOledBlackoutView = [[UIView alloc] initWithFrame:self.bounds];
+    self.tvOledBlackoutView.userInteractionEnabled = NO;
+    self.tvOledBlackoutView.backgroundColor = [UIColor blackColor];
+    self.tvOledBlackoutView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.tvOledBlackoutView.alpha = 0.0;
+    self.tvOledBlackoutView.hidden = YES;
+    [self addSubview:self.tvOledBlackoutView];
+
+    // Top-Center Multifunction Clockwork Gear Button (mounted on self so it stays wakeable over OLED black in TV Physical Controller mode)
     self.gearButton = [[Sonic06GearMenuButton alloc] initWithFrame:CGRectZero];
-    [self.controlsContainer addSubview:self.gearButton];
+    [self addSubview:self.gearButton];
 
     // Quick-HUD Drawer mounted directly on self (expands cleanly BELOW the Gear Button!)
     self.quickBarView = [[UIView alloc] initWithFrame:CGRectZero];
@@ -5337,7 +5453,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.pillOpacity  = [self makeQuickPillWithId:kQuickPillOpacity];
     self.pillHaptics  = [self makeQuickPillWithId:kQuickPillHaptics];
     self.pillAutoFade = [self makeQuickPillWithId:kQuickPillAutoFade];
-    self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade ];
+    self.pillTVInput  = [self makeQuickPillWithId:kQuickPillTVInput];
+    self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade, self.pillTVInput ];
 
     self.tvModeButton = [[Sonic06TVModeButton alloc] initWithFrame:CGRectZero];
     [self.quickBarView addSubview:self.tvModeButton];
@@ -5523,9 +5640,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)refreshQuickBarLabels {
     int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
 
-    // In TV Mode hide Opacity & Auto-Fade pills (3D Audio is now configured in-game in Audio Settings!)
+    // In TV Mode hide Opacity & Auto-Fade pills and show Virtual <-> Physical Controller switch pill
     self.pillOpacity.hidden  = self.tvGamepadMode;
     self.pillAutoFade.hidden = self.tvGamepadMode;
+    self.pillTVInput.hidden  = !self.tvGamepadMode;
 
     self.pillOpacity.titleLabel.text = [NSString stringWithFormat:MarathonIOSLocalizedString(@"opacity_fmt"), pct];
     self.pillOpacity.activeHighlight = (pct >= 75);
@@ -5542,6 +5660,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.pillAutoFade.titleLabel.text = MarathonIOSLocalizedString(@"fade_off");
         self.pillAutoFade.activeHighlight = NO;
     }
+
+    self.pillTVInput.titleLabel.text = self.tvPhysicalControllerMode
+        ? MarathonIOSLocalizedString(@"tv_input_controller")
+        : MarathonIOSLocalizedString(@"tv_input_virtual");
+    self.pillTVInput.activeHighlight = self.tvPhysicalControllerMode;
 
     self.tvModeButton.available = self.tvDisplayAvailable;
     self.tvModeButton.active = self.tvGamepadMode;
@@ -5598,10 +5721,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)applyControlsOpacityAnimated:(BOOL)animated {
+    if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+        self.controlsContainer.hidden = YES;
+        self.controlsContainer.alpha = 0.0;
+        return;
+    }
     CGFloat activeAlpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
     CGFloat targetAlpha = (self.isIdleFaded && !self.tvGamepadMode) ? 0.0 : activeAlpha;
     if (targetAlpha >= 0.01) {
         self.controlsContainer.hidden = NO;
+        self.gearButton.hidden = NO;
     }
     NSTimeInterval dur = animated ? (targetAlpha < 0.01 ? 0.60 : 0.20) : 0.0;
     [UIView animateWithDuration:dur
@@ -5609,10 +5738,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                         options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
                      animations:^{
         self.controlsContainer.alpha = targetAlpha;
+        self.gearButton.alpha = targetAlpha;
     } completion:^(BOOL finished) {
         if (finished && self.isIdleFaded && !self.tvGamepadMode && self.controlsContainer.alpha < 0.01) {
             // Hiding the faded container lets backboardd bypass UIKit compositing & enter Direct-to-Display scanout!
             self.controlsContainer.hidden = YES;
+            self.gearButton.hidden = YES;
         }
     }];
 }
@@ -5649,6 +5780,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)wakeControlsAnimated:(BOOL)animated {
     if (self.hidden) return;
+    if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+        return;
+    }
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
 
@@ -5663,6 +5797,154 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+- (void)cancelTVOledBlackoutTimer {
+    [self.tvOledBlackoutTimer invalidate];
+    self.tvOledBlackoutTimer = nil;
+}
+
+- (void)scheduleTVOledBlackoutTimer {
+    [self cancelTVOledBlackoutTimer];
+    if (!self.tvGamepadMode || !self.tvPhysicalControllerMode || self.quickBarOpen || self.p2PairingModalOpen) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.tvOledBlackoutTimer = [NSTimer scheduledTimerWithTimeInterval:kTVOledBlackoutDelaySeconds
+                                                               repeats:NO
+                                                                 block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.tvOledBlackoutTimer = nil;
+        if (!strongSelf.tvGamepadMode || !strongSelf.tvPhysicalControllerMode ||
+            strongSelf.quickBarOpen || strongSelf.p2PairingModalOpen) {
+            return;
+        }
+        strongSelf.tvOledBlackoutActive = YES;
+        strongSelf.tvOledBlackoutView.hidden = NO;
+        strongSelf.tvOledBlackoutView.alpha = 1.0;
+        [UIView animateWithDuration:0.55
+                              delay:0.0
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut)
+                         animations:^{
+            strongSelf.gearButton.alpha = 0.0;
+            strongSelf.p2StatusPillView.alpha = 0.0;
+            strongSelf.toastLabel.alpha = 0.0;
+            strongSelf.tvBackdropView.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            if (finished && strongSelf.tvOledBlackoutActive &&
+                strongSelf.tvGamepadMode && strongSelf.tvPhysicalControllerMode) {
+                strongSelf.gearButton.hidden = YES;
+                strongSelf.toastLabel.hidden = YES;
+                strongSelf.tvBackdropView.hidden = YES;
+            }
+        }];
+    }];
+}
+
+- (void)wakeTVOledScreenAnimated:(BOOL)animated {
+    if (!self.tvGamepadMode || !self.tvPhysicalControllerMode) return;
+    [self cancelTVOledBlackoutTimer];
+    self.tvOledBlackoutActive = NO;
+    self.tvOledBlackoutView.hidden = NO;
+    self.tvOledBlackoutView.alpha = 1.0;
+    self.gearButton.hidden = NO;
+    [self bringSubviewToFront:self.gearButton];
+    [self bringSubviewToFront:self.quickBarView];
+    if (self.twoPlayerEnabled) {
+        [self bringSubviewToFront:self.p2StatusPillView];
+    }
+    if (self.p2PairingModalOpen) {
+        [self bringSubviewToFront:self.p2PairingBackdropView];
+    }
+    [self bringSubviewToFront:self.toastLabel];
+    NSTimeInterval dur = animated ? 0.22 : 0.0;
+    [UIView animateWithDuration:dur
+                          delay:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        self.gearButton.alpha = 1.0;
+    } completion:nil];
+    if (self.twoPlayerEnabled) {
+        [self refreshP2StatusPillAnimated:animated];
+    }
+    [self scheduleTVOledBlackoutTimer];
+}
+
+- (void)setTVPhysicalControllerMode:(BOOL)usePhysical animated:(BOOL)animated showToast:(BOOL)showToast {
+    if (!self.tvGamepadMode) return;
+    MarathonIOS_RefreshConnectedInputHardware();
+    const int physCount = g_physicalControllerCount.load(std::memory_order_acquire);
+    if (usePhysical && physCount <= 0) {
+        if (showToast) {
+            [self showToast:MarathonIOSLocalizedString(@"tv_toast_no_ctrl") duration:2.4];
+        }
+        return;
+    }
+
+    self.tvPhysicalControllerMode = usePhysical;
+    self.tvOledBlackoutActive = NO;
+    g_tvControllerOverride.store(usePhysical ? 2 : 1, std::memory_order_release);
+    MarathonIOS_RefreshConnectedInputHardware();
+
+    if (usePhysical) {
+        self.tvConnectedControllerCount = g_physicalControllerCount.load(std::memory_order_acquire);
+        [self resetAllInputs];
+        [self cancelTVOledBlackoutTimer];
+        self.tvOledBlackoutView.hidden = NO;
+        self.tvOledBlackoutView.alpha = 1.0;
+        self.gearButton.hidden = NO;
+        self.gearButton.alpha = 1.0;
+        if (self.quickBarOpen) {
+            [self toggleQuickBarOpen:NO animated:animated];
+        }
+        NSTimeInterval dur = animated ? 0.28 : 0.0;
+        [UIView animateWithDuration:dur animations:^{
+            self.controlsContainer.alpha = 0.0;
+            self.tvBackdropView.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+                self.controlsContainer.hidden = YES;
+                self.tvBackdropView.hidden = YES;
+            }
+        }];
+        [self bringSubviewToFront:self.gearButton];
+        [self bringSubviewToFront:self.quickBarView];
+        [self bringSubviewToFront:self.toastLabel];
+        [self scheduleTVOledBlackoutTimer];
+        if (showToast) {
+            [self showToast:MarathonIOSLocalizedString(@"tv_toast_ctrl_mode") duration:3.0];
+        }
+        MarathonIOS_LogLine("TVMODE", "Switched to Physical Controller mode (OLED blackout armed for 4.0s)");
+    } else {
+        self.tvConnectedControllerCount = 0;
+        [self cancelTVOledBlackoutTimer];
+        self.tvBackdropView.hidden = NO;
+        self.controlsContainer.hidden = NO;
+        self.gearButton.hidden = NO;
+        NSTimeInterval dur = animated ? 0.24 : 0.0;
+        [UIView animateWithDuration:dur animations:^{
+            self.tvOledBlackoutView.alpha = 0.0;
+            self.tvBackdropView.alpha = 1.0;
+            self.controlsContainer.alpha = 1.0;
+            self.gearButton.alpha = 1.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (!self.tvPhysicalControllerMode) {
+                self.tvOledBlackoutView.hidden = YES;
+            }
+        }];
+        if (showToast) {
+            [self showToast:MarathonIOSLocalizedString(@"tv_toast_virt_mode") duration:2.6];
+        }
+        MarathonIOS_LogLine("TVMODE", "Switched to Virtual Controller mode on iPhone");
+    }
+
+    [self refreshQuickBarLabels];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
 - (void)toggleQuickBarOpen:(BOOL)open animated:(BOOL)animated {
     if (self.quickBarOpen == open) return;
     self.quickBarOpen = open;
@@ -5672,6 +5954,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self wakeControlsAnimated:YES];
         [self.idleFadeTimer invalidate];
         self.idleFadeTimer = nil;
+        [self cancelTVOledBlackoutTimer];
         [self cancelP2ConnectedPillAutoHide];
         [self refreshExternalDisplayAvailabilitySilent:YES];
         [self refreshQuickBarLabels];
@@ -5706,6 +5989,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.quickBarView.hidden = YES;
             self.quickBarView.transform = CGAffineTransformIdentity;
             [self scheduleIdleFadeTimer];
+            if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+                [self scheduleTVOledBlackoutTimer];
+            }
             if (self.twoPlayerEnabled && self.p2ClientConnected && !self.p2ConnectedPillDismissed) {
                 [self scheduleP2ConnectedPillAutoHideAfter:3.0];
             }
@@ -5771,6 +6057,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.isIdleFaded = NO;
         [self applyControlsOpacityAnimated:YES];
         [self triggerFastTapHaptic:NO];
+    } else if (pillId == kQuickPillTVInput) {
+        [self triggerFastTapHaptic:YES];
+        if (self.tvGamepadMode) {
+            [self setTVPhysicalControllerMode:!self.tvPhysicalControllerMode animated:YES showToast:YES];
+        }
     } else if (pillId == kQuickPillTVMode) {
         [self triggerFastTapHaptic:YES];
         [self toggleTVMode];
@@ -6353,19 +6644,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvResumeGeneration += 1;
     uint64_t gen = self.tvResumeGeneration;
 
-    // 5. Transform iPhone into a sleek dedicated full-screen controller pad (no auto-fade, 100% crisp, strong haptics primed)
+    // 5. Transform iPhone into either a Physical-Controller OLED-sleep console companion (if physical controller(s) are connected)
+    //    or a dedicated full-screen virtual controller pad (user can switch anytime from the TV Mode Gear menu!)
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
     self.isIdleFaded = NO;
     [self.tvHeavyTapHaptic prepare];
     [self.tvRigidTapHaptic prepare];
-    self.tvBackdropView.hidden = NO;
-    self.tvBackdropView.alpha = 1.0;
-    self.controlsContainer.hidden = NO;
-    self.controlsContainer.alpha = 1.0;
-    [self refreshQuickBarLabels];
-    [self setNeedsLayout];
-    [self layoutIfNeeded];
+    MarathonIOS_RefreshConnectedInputHardware();
+    const BOOL autoUsePhysical = (g_physicalControllerCount.load(std::memory_order_acquire) > 0);
+    [self setTVPhysicalControllerMode:autoUsePhysical animated:NO showToast:NO];
 
     // 6. Resume Metal rendering + force swapchain resync + follow-up AirPlay nudges
     if ([self isAppForegroundActive]) {
@@ -6373,8 +6661,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self scheduleTVSwapChainFollowUpNudgesForGeneration:gen];
     }
 
-    MarathonIOS_LogLine("TVMODE", "AirPlay/HDMI TV Mode ENABLED — video on TV, dedicated controller on iPhone");
-    [self showToast:MarathonIOSLocalizedString(@"tv_toast_active") duration:3.2];
+    MarathonIOS_LogLine("TVMODE", autoUsePhysical
+        ? "AirPlay/HDMI TV Mode ENABLED — video on TV, physical controller priority + 4s OLED sleep"
+        : "AirPlay/HDMI TV Mode ENABLED — video on TV, dedicated controller on iPhone");
+    [self showToast:MarathonIOSLocalizedString(autoUsePhysical ? @"tv_toast_ctrl_mode" : @"tv_toast_active") duration:3.2];
 }
 
 - (void)disableTVModeWithNotify:(BOOL)notify {
@@ -6451,8 +6741,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvOriginalMetalSuperview = nil;
     self.tvPhoneHostView = nil;
     self.tvGamepadMode = NO;
+    self.tvPhysicalControllerMode = NO;
+    self.tvOledBlackoutActive = NO;
+    self.tvConnectedControllerCount = 0;
+    g_tvControllerOverride.store(0, std::memory_order_release);
+    [self cancelTVOledBlackoutTimer];
     MarathonIOS_P2SetTVModeActive(false);
 
+    self.tvOledBlackoutView.alpha = 0.0;
+    self.tvOledBlackoutView.hidden = YES;
     self.tvBackdropView.alpha = 0.0;
     self.tvBackdropView.hidden = YES;
 
@@ -6460,6 +6757,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.hidden = MarathonIOS_ShouldHideTouchOverlay(NO);
     self.controlsContainer.alpha = self.preferredOpacity;
     self.controlsContainer.hidden = NO;
+    self.gearButton.alpha = self.preferredOpacity;
+    self.gearButton.hidden = NO;
 
     [self refreshQuickBarLabels];
     [self setNeedsLayout];
@@ -6608,6 +6907,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     self.tvBackdropView.frame = self.bounds;
+    self.tvOledBlackoutView.frame = self.bounds;
 
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat leftPad   = MAX(safe.left, 18.0) + 6.0;
@@ -6737,7 +7037,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     NSUInteger pillCount = visiblePills.count;
     CGFloat desiredW = tvMode
-        ? (isCompact ? 226.0 : 254.0)
+        ? (isCompact ? 324.0 : 368.0)
         : (isCompact ? 406.0 : 472.0);
     CGFloat qbW    = MIN(w - 24.0, desiredW);
     CGFloat qbX    = centerX - qbW * 0.5;
@@ -6860,6 +7160,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
         return nil;
+    }
+    if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+        // In TV Physical Controller mode, capture all taps on iPhone so tapping wakes OLED blackout or interacts with Gear/Quick-HUD
+        if (self.quickBarOpen && !CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), point) &&
+            !CGRectContainsPoint(self.gearHitZone, point) && !self.p2PairingModalOpen) {
+            [self toggleQuickBarOpen:NO animated:YES];
+        }
+        return self;
     }
     // Any tap anywhere on screen immediately wakes faded controls (useful during/after cutscenes!)
     [self wakeControlsAnimated:YES];
@@ -7145,6 +7453,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.tvGamepadMode && self.tvPhysicalControllerMode && self.tvOledBlackoutActive) {
+        [self wakeTVOledScreenAnimated:YES];
+        [self triggerFastTapHaptic:NO];
+        return;
+    }
+    if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+        [self scheduleTVOledBlackoutTimer];
+    }
     [self wakeControlsAnimated:YES];
     BOOL needButtonRecompute = [self pruneStaleTouchSlotsWithEvent:event];
     int pendingHaptic = 0; // 0=none, 1=light, 2=primary ABXY
@@ -7208,6 +7524,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [self toggleQuickBarOpen:!self.quickBarOpen animated:YES];
                 if (pendingHaptic == 0) pendingHaptic = 1;
             }
+            continue;
+        }
+
+        // In TV Physical Controller mode, virtual gamepad controls are hidden & disabled
+        if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
             continue;
         }
 
@@ -7298,6 +7619,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             // Seamless left-stick drag adoption: if a quick thumb re-press overlapped a previous touch
             // or recovered from a screen-edge gesture, adopt the drag immediately instead of dropping it!
             if (!self.p2PairingModalOpen &&
+                !(self.tvGamepadMode && self.tvPhysicalControllerMode) &&
                 ![self hasActiveRole:kRoleLeftStick] &&
                 ([self isPointNearLeftStickRing:pt] || CGRectContainsPoint(self.leftStickZone, pt)) &&
                 !CGRectContainsPoint(self.gearHitZone, pt) &&
@@ -7469,6 +7791,17 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)applyInputDeviceVisibility {
     MarathonIOS_RefreshConnectedInputHardware();
+    if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+        const int currentPhysCount = g_physicalControllerCount.load(std::memory_order_acquire);
+        if (currentPhysCount == 0 || (self.tvConnectedControllerCount > 0 && currentPhysCount < self.tvConnectedControllerCount)) {
+            // A physical controller disconnected while in TV Physical Controller mode:
+            // automatically wake the iPhone OLED screen and fall back to Virtual Controller!
+            [self setTVPhysicalControllerMode:NO animated:YES showToast:NO];
+            [self showToast:MarathonIOSLocalizedString(@"tv_toast_ctrl_lost") duration:3.0];
+        } else {
+            self.tvConnectedControllerCount = currentPhysCount;
+        }
+    }
     BOOL shouldHide = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
     if (shouldHide && !self.hidden) {
         [self toggleQuickBarOpen:NO animated:NO];
@@ -7774,21 +8107,26 @@ static GCController *SelectGCControllerForPlayer(uint32_t playerIndex) {
     NSArray<GCController *> *pads = GetExtendedGamepads();
     if (pads.count == 0) return nil;
     const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+    const int tvOverride = g_tvControllerOverride.load(std::memory_order_acquire);
+    const bool p1IsTouchOrKbm = (tvOverride == 1) ||
+                                (tvOverride == 0 && (dev == MARATHON_INPUT_TOUCH || dev == MARATHON_INPUT_KEYBOARD_MOUSE));
     if (playerIndex == 0) {
-        if (dev == MARATHON_INPUT_TOUCH || dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+        if (p1IsTouchOrKbm) {
             return nil; // Touch or KB+M is P1; physical controllers belong to P2+
         }
         int wantedStyle = MARATHON_CTRL_STYLE_XBOX;
         if (dev == MARATHON_INPUT_PS) wantedStyle = MARATHON_CTRL_STYLE_PS;
         else if (dev == MARATHON_INPUT_GENERIC) wantedStyle = MARATHON_CTRL_STYLE_GENERIC;
-        for (GCController *c in pads) {
-            if (DetectGCControllerStyle(c) == wantedStyle) return c;
+        if (tvOverride == 0 || dev == MARATHON_INPUT_PS || dev == MARATHON_INPUT_XBOX) {
+            for (GCController *c in pads) {
+                if (DetectGCControllerStyle(c) == wantedStyle) return c;
+            }
         }
         return pads[0];
     }
     if (playerIndex == 1) {
-        if (dev == MARATHON_INPUT_TOUCH || dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
-            // When InputDevice is Touch (default) or KB+M, first connected physical controller automatically becomes Player 2!
+        if (p1IsTouchOrKbm) {
+            // When P1 is Touch (or TV Virtual mode) or KB+M, first connected physical controller automatically becomes Player 2!
             return pads[0];
         }
         GCController *p1 = SelectGCControllerForPlayer(0);
@@ -9147,9 +9485,16 @@ void MarathonIOS_SetMouseSensitivity(float sensitivity) {
     g_mouseSensitivity.store(sensitivity, std::memory_order_release);
 }
 
+int MarathonIOS_GetTVControllerOverride(void) {
+    return g_tvControllerOverride.load(std::memory_order_acquire);
+}
+
 bool MarathonIOS_HasPhysicalPlayer(uint32_t playerIndex) {
     @autoreleasepool {
         if (playerIndex == 0) {
+            const int tvOverride = g_tvControllerOverride.load(std::memory_order_acquire);
+            if (tvOverride == 1) return false;
+            if (tvOverride == 2) return SelectGCControllerForPlayer(0) != nil;
             const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
             if (dev == MARATHON_INPUT_TOUCH) return false;
             if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
@@ -9172,9 +9517,11 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
     }
     @autoreleasepool {
         const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+        const int tvOverride = g_tvControllerOverride.load(std::memory_order_acquire);
         if (playerIndex == 0) {
-            if (dev == MARATHON_INPUT_TOUCH) return false;
-            if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+            if (tvOverride == 1) return false;
+            if (tvOverride == 0 && dev == MARATHON_INPUT_TOUCH) return false;
+            if (tvOverride == 0 && dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
                 const bool ok = ReadGCKeyboardMouseState(outState);
                 if (ok) ProcessGameplayActionHaptics(0, *outState);
                 return ok;
@@ -9201,11 +9548,28 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
 int MarathonIOS_GetPlayerControllerStyle(uint32_t playerIndex) {
     @autoreleasepool {
         const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+        const int tvOverride = g_tvControllerOverride.load(std::memory_order_acquire);
         if (playerIndex == 0) {
+            if (tvOverride == 1) {
+                return MARATHON_CTRL_STYLE_XBOX;
+            }
+            if (tvOverride == 2) {
+                GCController *ctrl = SelectGCControllerForPlayer(0);
+                if (ctrl) {
+                    const int detected = DetectGCControllerStyle(ctrl);
+                    return (detected == MARATHON_CTRL_STYLE_PS) ? MARATHON_CTRL_STYLE_PS : MARATHON_CTRL_STYLE_XBOX;
+                }
+            }
             switch (dev) {
                 case MARATHON_INPUT_KEYBOARD_MOUSE: return MARATHON_CTRL_STYLE_KBM;
                 case MARATHON_INPUT_PS:             return MARATHON_CTRL_STYLE_PS;
-                case MARATHON_INPUT_GENERIC:        return MARATHON_CTRL_STYLE_GENERIC;
+                case MARATHON_INPUT_GENERIC: {
+                    GCController *ctrl = SelectGCControllerForPlayer(0);
+                    if (ctrl && DetectGCControllerStyle(ctrl) == MARATHON_CTRL_STYLE_PS) {
+                        return MARATHON_CTRL_STYLE_PS;
+                    }
+                    return MARATHON_CTRL_STYLE_GENERIC;
+                }
                 case MARATHON_INPUT_TOUCH:
                 case MARATHON_INPUT_XBOX:
                 default:                            return MARATHON_CTRL_STYLE_XBOX;

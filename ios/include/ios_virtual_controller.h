@@ -117,6 +117,7 @@ void MarathonIOS_RequestSwapChainResync(void);
 bool MarathonIOS_ConsumeSwapChainResync(void);
 bool MarathonIOS_IsTVModeActive(void);
 void MarathonIOS_SetTVModeActive(bool active);
+int MarathonIOS_GetTVControllerOverride(void);
 void MarathonIOS_SetSpatialAudioMode(int mode);
 int MarathonIOS_GetSpatialAudioMode(void);
 int MarathonIOS_GetActiveSpatialAudioProfile(void);

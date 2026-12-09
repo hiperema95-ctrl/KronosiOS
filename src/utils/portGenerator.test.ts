@@ -635,7 +635,7 @@ test('native Apple MetalFX (MTLFXTemporalScaler + MTLFXSpatialScaler + MTLFXFram
   assert.match(vcMm, /- \(BOOL\)pruneStaleTouchSlotsWithEvent:\(UIEvent \*\)event/);
   assert.match(vcMm, /hitABXYButtonAtPoint:pt allowDiamondFallback:YES/);
   assert.match(vcMm, /bool MarathonIOS_HasPhysicalController\(void\)/);
-  assert.match(patcher, /if \(inputDev == MARATHON_INPUT_TOUCH\)/);
+  assert.match(patcher, /const bool useTouchP1 = \(tvOverride == 1\) \|\| \(tvOverride == 0 && inputDev == MARATHON_INPUT_TOUCH\);/);
 
   // 6. Atomic CATransaction + presentsWithTransaction CAMetalLayer resize bridge (zero 1ms black flash) & locked 1x speed
   assert.match(lsHeader, /bool MarathonIOS_MetalFXResizeLayerAtomically\(void\* metalLayerPtr, double contentScale, uint32_t width, uint32_t height\);/);
@@ -1853,4 +1853,61 @@ test('Independent per-player DS4/DualSense LED colors, adaptive triggers, and ac
   }
 });
 
+test('TV Mode Virtual/Physical Controller switch with 4s OLED blackout, tap-to-wake Gear, disconnect fallback, MainMenu rapid-return freeze watchdog, and DualSense PS auto-icons', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
 
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. C API bridge exposes TV controller override (0=normal, 1=TV virtual P1, 2=TV physical P1/P2)
+  assert.match(vcHeader, /int MarathonIOS_GetTVControllerOverride\(void\);/);
+  assert.match(vcMm, /static std::atomic<int> g_tvControllerOverride\{0\};/);
+  assert.match(vcMm, /int MarathonIOS_GetTVControllerOverride\(void\)/);
+  assert.match(vcMm, /static constexpr NSInteger kQuickPillTVInput\s*=\s*5;/);
+  assert.match(vcMm, /static constexpr NSTimeInterval kTVOledBlackoutDelaySeconds\s*=\s*4\.0;/);
+
+  // 2. TV Mode Gear Quick-HUD switch pill + pure #000000 OLED blackout overlay + tap-to-wake + disconnect fallback
+  assert.match(vcMm, /@property \(nonatomic, strong\) Sonic06QuickBarPill \*pillTVInput;/);
+  assert.match(vcMm, /@property \(nonatomic, strong\) UIView \*tvOledBlackoutView;/);
+  assert.match(vcMm, /@property \(nonatomic, assign\) BOOL tvPhysicalControllerMode;/);
+  assert.match(vcMm, /@property \(nonatomic, assign\) BOOL tvOledBlackoutActive;/);
+  assert.match(vcMm, /self\.tvOledBlackoutView\.backgroundColor = \[UIColor blackColor\];/);
+  assert.match(vcMm, /- \(void\)scheduleTVOledBlackoutTimer/);
+  assert.match(vcMm, /- \(void\)wakeTVOledScreenAnimated:\(BOOL\)animated/);
+  assert.match(vcMm, /- \(void\)setTVPhysicalControllerMode:\(BOOL\)usePhysical animated:\(BOOL\)animated showToast:\(BOOL\)showToast/);
+  assert.match(vcMm, /tv_input_virtual/);
+  assert.match(vcMm, /tv_input_controller/);
+  assert.match(vcMm, /tv_toast_ctrl_lost/);
+  assert.match(vcMm, /\[self setTVPhysicalControllerMode:autoUsePhysical animated:NO showToast:NO\];/);
+  assert.match(vcMm, /if \(currentPhysCount == 0 \|\| \(self\.tvConnectedControllerCount > 0 && currentPhysCount < self\.tvConnectedControllerCount\)\)/);
+
+  // 3. DualSense/DS4 auto-detects PS icons in TV Physical Controller mode and Generic Controller mode
+  assert.match(vcMm, /if \(tvOverride == 2\)/);
+  assert.match(vcMm, /case MARATHON_INPUT_GENERIC:/);
+  assert.match(vcMm, /DetectGCControllerStyle\(ctrl\)/);
+
+  // 4. hid/hid.cpp routes P1/P2 using MarathonIOS_GetTVControllerOverride()
+  assert.match(patcher, /const int tvOverride = MarathonIOS_GetTVControllerOverride\(\);/);
+  assert.match(patcher, /const bool useTouchP1 = \(tvOverride == 1\) \|\| \(tvOverride == 0 && inputDev == MARATHON_INPUT_TOUCH\);/);
+  assert.match(patcher, /const bool useKbmP1 = \(tvOverride == 0 && inputDev == MARATHON_INPUT_KEYBOARD_MOUSE\);/);
+
+  // 5. OptionsMenu::Open resets file-scope s_isProcessedMessages and MainMenuTask_patches.cpp self-heals stuck m_CursorFlags & 2
+  assert.match(patcher, /static bool s_isProcessedMessages\{\};/);
+  assert.match(patcher, /s_isProcessedMessages = false;\s*g_isAccepted = false;\s*g_isDeclined = false;\s*g_isReset = false;/);
+  assert.match(patcher, /MainMenuTask_patches\.cpp/);
+  assert.match(patcher, /static bool s_prevOptionsVisible\{\};/);
+  assert.match(patcher, /static uint32_t s_optionsReturnFrames\{\};/);
+  assert.match(patcher, /if \(!s_optionsReturnRetried && s_optionsReturnFrames == 18\)/);
+  assert.match(patcher, /pHUDMainMenu->m_CursorFlags = pHUDMainMenu->m_CursorFlags\.get\(\) & ~2u;/);
+
+  // 6. Xcode 16 safety, zero forbidden trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
