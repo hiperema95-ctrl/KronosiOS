@@ -5002,6 +5002,8 @@ static void AttachMouseHandlersIfNeeded(void) {
 static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
 
 static std::atomic<int> g_activeHUDChar{MARATHON_HUD_CHAR_NONE};
+static std::atomic<int> g_p2ControllerTheme{MARATHON_THEME_SONIC};
+static std::atomic<int> g_p2HUDChar{MARATHON_HUD_CHAR_NONE};
 static std::atomic<bool> g_hapticsInGameplay{false};
 static std::atomic<bool> g_hapticsInCutscene{false};
 static std::atomic<bool> g_hapticsPausedOrMenu{true};
@@ -5051,7 +5053,7 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
     uint64_t _triggerRestoreToken;
 }
 - (instancetype)initWithController:(GCController *)ctrl;
-- (void)applyThemeLightAndBaselineTriggers:(int)theme controller:(GCController *)ctrl;
+- (void)applyThemeLightAndBaselineTriggers:(int)theme hudChar:(int)hudChar controller:(GCController *)ctrl;
 - (void)setMenuSoftTriggers:(BOOL)soft controller:(GCController *)ctrl;
 - (void)playHDTactileLeftLow:(float)leftLow
                     rightLow:(float)rightLow
@@ -5170,12 +5172,11 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
     }
 }
 
-- (void)applyThemeLightAndBaselineTriggers:(int)theme controller:(GCController *)ctrl {
+- (void)applyThemeLightAndBaselineTriggers:(int)theme hudChar:(int)hudChar controller:(GCController *)ctrl {
     _activeTheme = theme;
     if (!ctrl) return;
     if (ctrl.light) {
         float r = 0.00f, g = 0.05f, b = 1.00f;
-        const int hudChar = g_activeHUDChar.load(std::memory_order_acquire);
         ResolveControllerLEDColor(hudChar, theme, &r, &g, &b);
         ctrl.light.color = [[GCColor alloc] initWithRed:r green:g blue:b];
     }
@@ -5409,11 +5410,20 @@ static MarathonDualSenseHapticsContext *GetOrCreateHapticsContext(GCController *
     return ctx;
 }
 
-static void SyncDualSenseThemeOnAllControllers(int theme) {
+static void SyncDualSenseThemeOnAllControllers(int p1Theme) {
+    GCController *p2Ctrl = SelectGCControllerForPlayer(1);
+    const int p1HudChar = g_activeHUDChar.load(std::memory_order_acquire);
+    const int p2ThemeRaw = g_p2ControllerTheme.load(std::memory_order_acquire);
+    const int p2HudCharRaw = g_p2HUDChar.load(std::memory_order_acquire);
+    const BOOL hasIndependentP2 = (p2HudCharRaw >= MARATHON_HUD_CHAR_SONIC && p2HudCharRaw <= MARATHON_HUD_CHAR_BLAZE);
+
     for (GCController *c in GetExtendedGamepads()) {
         if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]] || c.light != nil || c.haptics != nil) {
+            const BOOL isP2 = (p2Ctrl != nil && c == p2Ctrl && hasIndependentP2);
+            const int ctrlTheme = isP2 ? p2ThemeRaw : p1Theme;
+            const int ctrlHudChar = isP2 ? p2HudCharRaw : p1HudChar;
             MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
-            [ctx applyThemeLightAndBaselineTriggers:theme controller:c];
+            [ctx applyThemeLightAndBaselineTriggers:ctrlTheme hudChar:ctrlHudChar controller:c];
         }
     }
 }
@@ -5534,8 +5544,14 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
     ps.prevRT = st.rightTrigger;
 
     const uint64_t nowMs = TouchMonotonicNowMs();
-    const int theme = g_currentTheme.load(std::memory_order_acquire);
-    const int hudChar = g_activeHUDChar.load(std::memory_order_acquire);
+    const int p2HudRaw = (playerIndex == 1) ? g_p2HUDChar.load(std::memory_order_acquire) : MARATHON_HUD_CHAR_NONE;
+    const bool useP2Char = (playerIndex == 1 && p2HudRaw >= MARATHON_HUD_CHAR_SONIC && p2HudRaw <= MARATHON_HUD_CHAR_BLAZE);
+    const int theme = useP2Char
+        ? g_p2ControllerTheme.load(std::memory_order_acquire)
+        : g_currentTheme.load(std::memory_order_acquire);
+    const int hudChar = useP2Char
+        ? p2HudRaw
+        : g_activeHUDChar.load(std::memory_order_acquire);
     const int activeChar = (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
         ? hudChar
         : (theme == MARATHON_THEME_SHADOW ? MARATHON_HUD_CHAR_SHADOW
@@ -5695,12 +5711,15 @@ static void MarathonIOS_RefreshConnectedInputHardware(void) {
 
     GCController *p1 = SelectGCControllerForPlayer(0);
     GCController *p2 = SelectGCControllerForPlayer(1);
-    if (p1) p1.playerIndex = GCControllerPlayerIndex1;
-    if (p2) p2.playerIndex = GCControllerPlayerIndex2;
+    if (p1 && p1.playerIndex != GCControllerPlayerIndex1) p1.playerIndex = GCControllerPlayerIndex1;
+    if (p2 && p2.playerIndex != GCControllerPlayerIndex2) p2.playerIndex = GCControllerPlayerIndex2;
 
-    // Auto-initialize DualSense stereo CoreHaptics, adaptive triggers & character lightbar on connect
+    // Auto-initialize DualSense stereo CoreHaptics, adaptive triggers & character lightbar asynchronously
+    // so applyInputDeviceVisibility() NEVER blocks UIKit / OptionsMenu transitions on the main thread!
     const int activeTheme = g_currentTheme.load(std::memory_order_relaxed);
-    SyncDualSenseThemeOnAllControllers(activeTheme);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SyncDualSenseThemeOnAllControllers(activeTheme);
+    });
 }
 
 static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode) {
@@ -6312,18 +6331,20 @@ void MarathonIOS_SetMouseSensitivity(float sensitivity) {
 }
 
 bool MarathonIOS_HasPhysicalPlayer(uint32_t playerIndex) {
-    if (playerIndex == 0) {
-        const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
-        if (dev == MARATHON_INPUT_TOUCH) return false;
-        if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
-            return g_hasKeyboardOrMouse.load(std::memory_order_acquire);
+    @autoreleasepool {
+        if (playerIndex == 0) {
+            const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+            if (dev == MARATHON_INPUT_TOUCH) return false;
+            if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+                return g_hasKeyboardOrMouse.load(std::memory_order_acquire);
+            }
+            return SelectGCControllerForPlayer(0) != nil;
         }
-        return SelectGCControllerForPlayer(0) != nil;
+        if (playerIndex == 1) {
+            return SelectGCControllerForPlayer(1) != nil;
+        }
+        return false;
     }
-    if (playerIndex == 1) {
-        return SelectGCControllerForPlayer(1) != nil;
-    }
-    return false;
 }
 
 bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamepadState* outState) {
@@ -6332,52 +6353,56 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
     if (g_genericMapperOpen.load(std::memory_order_acquire)) {
         return true;
     }
-    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
-    if (playerIndex == 0) {
-        if (dev == MARATHON_INPUT_TOUCH) return false;
-        if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
-            const bool ok = ReadGCKeyboardMouseState(outState);
+    @autoreleasepool {
+        const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+        if (playerIndex == 0) {
+            if (dev == MARATHON_INPUT_TOUCH) return false;
+            if (dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
+                const bool ok = ReadGCKeyboardMouseState(outState);
+                if (ok) ProcessGameplayActionHaptics(0, *outState);
+                return ok;
+            }
+            GCController *ctrl = SelectGCControllerForPlayer(0);
+            if (!ctrl) return false;
+            const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
+            const bool ok = ReadGCControllerState(ctrl, useGenericMap, outState);
             if (ok) ProcessGameplayActionHaptics(0, *outState);
             return ok;
         }
-        GCController *ctrl = SelectGCControllerForPlayer(0);
-        if (!ctrl) return false;
-        const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
-        const bool ok = ReadGCControllerState(ctrl, useGenericMap, outState);
-        if (ok) ProcessGameplayActionHaptics(0, *outState);
-        return ok;
+        if (playerIndex == 1) {
+            GCController *ctrl = SelectGCControllerForPlayer(1);
+            if (!ctrl) return false;
+            // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
+            const bool ok = ReadGCControllerState(ctrl, false, outState);
+            if (ok) ProcessGameplayActionHaptics(1, *outState);
+            return ok;
+        }
+        return false;
     }
-    if (playerIndex == 1) {
-        GCController *ctrl = SelectGCControllerForPlayer(1);
-        if (!ctrl) return false;
-        // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
-        const bool ok = ReadGCControllerState(ctrl, false, outState);
-        if (ok) ProcessGameplayActionHaptics(1, *outState);
-        return ok;
-    }
-    return false;
 }
 
 int MarathonIOS_GetPlayerControllerStyle(uint32_t playerIndex) {
-    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
-    if (playerIndex == 0) {
-        switch (dev) {
-            case MARATHON_INPUT_KEYBOARD_MOUSE: return MARATHON_CTRL_STYLE_KBM;
-            case MARATHON_INPUT_PS:             return MARATHON_CTRL_STYLE_PS;
-            case MARATHON_INPUT_GENERIC:        return MARATHON_CTRL_STYLE_GENERIC;
-            case MARATHON_INPUT_TOUCH:
-            case MARATHON_INPUT_XBOX:
-            default:                            return MARATHON_CTRL_STYLE_XBOX;
+    @autoreleasepool {
+        const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+        if (playerIndex == 0) {
+            switch (dev) {
+                case MARATHON_INPUT_KEYBOARD_MOUSE: return MARATHON_CTRL_STYLE_KBM;
+                case MARATHON_INPUT_PS:             return MARATHON_CTRL_STYLE_PS;
+                case MARATHON_INPUT_GENERIC:        return MARATHON_CTRL_STYLE_GENERIC;
+                case MARATHON_INPUT_TOUCH:
+                case MARATHON_INPUT_XBOX:
+                default:                            return MARATHON_CTRL_STYLE_XBOX;
+            }
         }
-    }
-    if (playerIndex == 1) {
-        GCController *ctrl = SelectGCControllerForPlayer(1);
-        if (ctrl) {
-            return DetectGCControllerStyle(ctrl);
+        if (playerIndex == 1) {
+            GCController *ctrl = SelectGCControllerForPlayer(1);
+            if (ctrl) {
+                return DetectGCControllerStyle(ctrl);
+            }
+            return MARATHON_CTRL_STYLE_XBOX;
         }
         return MARATHON_CTRL_STYLE_XBOX;
     }
-    return MARATHON_CTRL_STYLE_XBOX;
 }
 
 void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqMotor, uint16_t highFreqMotor) {
@@ -6542,6 +6567,40 @@ void MarathonIOS_SetHUDCharacter(int hudCharId) {
     const int theme = g_currentTheme.load(std::memory_order_acquire);
     dispatch_async(dispatch_get_main_queue(), ^{
         SyncDualSenseThemeOnAllControllers(theme);
+    });
+}
+
+void MarathonIOS_SetPlayerCharacterTheme(uint32_t playerIndex, int theme) {
+    if (playerIndex == 0) {
+        MarathonIOS_SetCharacterTheme(theme);
+        return;
+    }
+    if (playerIndex != 1) return;
+    if (theme < MARATHON_THEME_SONIC || theme > MARATHON_THEME_SILVER) {
+        theme = MARATHON_THEME_SONIC;
+    }
+    int prev = g_p2ControllerTheme.exchange(theme, std::memory_order_acq_rel);
+    if (prev == theme) return;
+    const int p1Theme = g_currentTheme.load(std::memory_order_acquire);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SyncDualSenseThemeOnAllControllers(p1Theme);
+    });
+}
+
+void MarathonIOS_SetPlayerHUDCharacter(uint32_t playerIndex, int hudCharId) {
+    if (playerIndex == 0) {
+        MarathonIOS_SetHUDCharacter(hudCharId);
+        return;
+    }
+    if (playerIndex != 1) return;
+    if (hudCharId < MARATHON_HUD_CHAR_NONE || hudCharId > MARATHON_HUD_CHAR_BLAZE) {
+        hudCharId = MARATHON_HUD_CHAR_NONE;
+    }
+    int prev = g_p2HUDChar.exchange(hudCharId, std::memory_order_acq_rel);
+    if (prev == hudCharId) return;
+    const int p1Theme = g_currentTheme.load(std::memory_order_acquire);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SyncDualSenseThemeOnAllControllers(p1Theme);
     });
 }
 

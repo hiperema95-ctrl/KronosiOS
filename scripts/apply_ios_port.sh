@@ -684,6 +684,31 @@ if hid_c.exists():
             hasUser = true;
         };
 
+        auto mergeSDLGamepads = [&](uint32_t userIdx) -> bool
+        {
+            bool foundGamepad = false;
+            if (const auto pUser = GetManager()->GetUser(userIdx))
+            {
+                pUser->Walk([&](IPeripheral* in_pNode) -> bool
+                {
+                    if (!in_pNode || !in_pNode->GetActive() || in_pNode->GetType() != PeripheralType::Gamepad)
+                        return true;
+                    const auto sdlState = in_pNode->GetState();
+                    gamepad.wButtons |= sdlState.wButtons;
+                    gamepad.bLeftTrigger = std::max(gamepad.bLeftTrigger, sdlState.bLeftTrigger);
+                    gamepad.bRightTrigger = std::max(gamepad.bRightTrigger, sdlState.bRightTrigger);
+                    gamepad.sThumbLX = MergeTouchAxis(gamepad.sThumbLX, sdlState.sThumbLX);
+                    gamepad.sThumbLY = MergeTouchAxis(gamepad.sThumbLY, sdlState.sThumbLY);
+                    gamepad.sThumbRX = MergeTouchAxis(gamepad.sThumbRX, sdlState.sThumbRX);
+                    gamepad.sThumbRY = MergeTouchAxis(gamepad.sThumbRY, sdlState.sThumbRY);
+                    hasUser = true;
+                    foundGamepad = true;
+                    return true;
+                });
+            }
+            return foundGamepad;
+        };
+
         // While the native Generic Controller Button Remapper modal is open, keep game input neutral
         // so pressing controller buttons to assign actions never activates game menus behind the modal.
         if (MarathonIOS_IsGenericButtonMapperOpen())
@@ -732,17 +757,27 @@ if hid_c.exists():
             }
             else
             {
-                // External controller selected for P1 (Xbox / PS / Nintendo Switch / Generic with custom map)
+                // External controller selected for P1 (Xbox / PS / Generic with optional custom map).
+                // Dual-path read: Apple GCController + SDL3 GamepadSDL (when not using custom generic remap)
+                // so a controller is NEVER locked out if either path lags or re-enumerates.
+                bool hasPhys = false;
                 MarathonTouchGamepadState phys{};
                 if (MarathonIOS_GetPhysicalPlayerState(0, &phys))
                 {
                     mergePad(phys);
+                    hasPhys = true;
                 }
-                else
+                if (!(inputDev == MARATHON_INPUT_GENERIC && MarathonIOS_HasCustomGenericButtonMap()))
                 {
-                    // Zero-soft-lock fallback to Touch if controller disconnects
-                    MarathonTouchGamepadState vpad{};
-                    MarathonIOS_GetVirtualControllerState(&vpad);
+                    if (mergeSDLGamepads(0))
+                        hasPhys = true;
+                }
+                MarathonTouchGamepadState vpad{};
+                MarathonIOS_GetVirtualControllerState(&vpad);
+                const bool hasTouchActivity = (vpad.buttons != 0) || (vpad.leftTrigger != 0) || (vpad.rightTrigger != 0) ||
+                                              (vpad.thumbLX != 0) || (vpad.thumbLY != 0) || (vpad.thumbRX != 0) || (vpad.thumbRY != 0);
+                if (!hasPhys || hasTouchActivity)
+                {
                     mergePad(vpad);
                 }
             }
@@ -1666,8 +1701,82 @@ if opt_c.exists():
         assert old_else_val in osrc, "Failed to locate fallback valueText block in ui/options_menu.cpp"
         osrc = osrc.replace(old_else_val, new_else_val, 1)
 
+        # Fix upstream OptionsMenuState::Closing race: if Config::Save() or a slow frame causes
+        # closingTime to jump directly from <0.5 to >=1.0, dispatch MainCursorIntro & OptionsIntro
+        # BEFORE setting s_pMainMenuTask = nullptr / s_isVisible = false so MainMenuTask NEVER deadlocks!
+        old_closing_block = '''            if (closingTime >= 0.5)
+            {
+                if (closingTime >= 1.0)
+                {
+                    MainMenuTaskPatches::s_hideButtonWindow = false;
+                    g_isClosingButtonWindow = true;
+                    s_isProcessedMessages = false;
+                    s_pMainMenuTask = nullptr;
+                    s_isVisible = false;
+                    break;
+                }
+
+                if (!s_isProcessedMessages && s_pMainMenuTask)
+                {
+                    guest_stack_var<Sonicteam::Message::HUDMainMenu::MsgSetCursor> msgSetCursor
+                    (
+                        Sonicteam::HUDMainMenu::HUDMainMenuState_MainCursorIntro,
+                        s_pMainMenuTask->m_MainMenuSelectedIndex
+                    );
+
+                    // Play cursor intro animation.
+                    s_pMainMenuTask->m_pHUDMainMenu->ProcessMessage(msgSetCursor.get());
+
+                    guest_stack_var<Sonicteam::Message::HUDMainMenu::MsgTransition> msgTransition
+                    (
+                        Sonicteam::HUDMainMenu::HUDMainMenuState_OptionsIntro, 3
+                    );
+
+                    // Play options -> main menu transition.
+                    s_pMainMenuTask->m_pHUDMainMenu->ProcessMessage(msgTransition.get());
+
+                    s_isProcessedMessages = true;
+                }
+            }'''
+        new_closing_block = '''            if (closingTime >= 0.5)
+            {
+                if (!s_isProcessedMessages && s_pMainMenuTask)
+                {
+                    guest_stack_var<Sonicteam::Message::HUDMainMenu::MsgSetCursor> msgSetCursor
+                    (
+                        Sonicteam::HUDMainMenu::HUDMainMenuState_MainCursorIntro,
+                        s_pMainMenuTask->m_MainMenuSelectedIndex
+                    );
+
+                    // Play cursor intro animation.
+                    s_pMainMenuTask->m_pHUDMainMenu->ProcessMessage(msgSetCursor.get());
+
+                    guest_stack_var<Sonicteam::Message::HUDMainMenu::MsgTransition> msgTransition
+                    (
+                        Sonicteam::HUDMainMenu::HUDMainMenuState_OptionsIntro, 3
+                    );
+
+                    // Play options -> main menu transition.
+                    s_pMainMenuTask->m_pHUDMainMenu->ProcessMessage(msgTransition.get());
+
+                    s_isProcessedMessages = true;
+                }
+
+                if (closingTime >= 1.0)
+                {
+                    MainMenuTaskPatches::s_hideButtonWindow = false;
+                    g_isClosingButtonWindow = true;
+                    s_isProcessedMessages = false;
+                    s_pMainMenuTask = nullptr;
+                    s_isVisible = false;
+                    break;
+                }
+            }'''
+        assert old_closing_block in osrc, "Failed to locate OptionsMenuState::Closing block in ui/options_menu.cpp"
+        osrc = osrc.replace(old_closing_block, new_closing_block, 1)
+
         opt_c.write_text(osrc, encoding="utf-8")
-        print("Patched ui/options_menu.cpp: added InputDevice + GenericButtonMap modal + PerformanceMode + Audio3DMode.")
+        print("Patched ui/options_menu.cpp: added InputDevice + GenericButtonMap modal + PerformanceMode + Audio3DMode + Closing deadlock fix.")
 
 # 5i. user/config.h: aggiungi enum EPerformanceMode, EMetalFXUpscaling, EFrameGeneration ed EOutputResolutionScale
 if cfg_h.exists():
@@ -2808,7 +2917,7 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
         if (!def) return;
         MarathonIOS_SetSpatialAudioMode(static_cast<int>(def->Value));
     };
-    Config::InputDevice.Callback = [](ConfigDef<EInputDevice>* def)
+    Config::InputDevice.ApplyCallback = [](ConfigDef<EInputDevice>* def)
     {
         if (!def) return;
         MarathonIOS_SetInputDevice(static_cast<int>(def->Value));
@@ -3865,6 +3974,8 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         {
             MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_NONE);
             MarathonIOS_SetCharacterTheme(MARATHON_THEME_SONIC);
+            MarathonIOS_SetPlayerHUDCharacter(1, MARATHON_HUD_CHAR_NONE);
+            MarathonIOS_SetPlayerCharacterTheme(1, MARATHON_THEME_SONIC);
         }
     }
 #endif
@@ -3916,6 +4027,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 return {};
             };
 
+            const bool is2PMode = (pGame->m_Screens.size() >= 2);
             const std::string_view p1Name = readPlayerCharName(0);
             int theme = MARATHON_THEME_SONIC;
             if (!p1Name.empty())
@@ -3924,18 +4036,25 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 MarathonIOS_SetCharacterTheme(theme);
             }
 
-            // Authoritative Life-Counter HUD character (MainDisplayTask::m_pHUDMainDisplay -> true +0x00 HUDMainDisplay*)
-            // with fallback to Player 1's active ActorID (m_PlayerData[0].ActorID — never AI buddies).
+            // Authoritative Life-Counter HUD character in 1P (MainDisplayTask::m_pHUDMainDisplay -> true +0x00 HUDMainDisplay*)
+            // with direct Player 1 actor name priority in 2P mode so P1 & P2 LEDs never cross-contaminate.
             int resolvedHudChar = MARATHON_HUD_CHAR_NONE;
-            if (pDoc->m_pRootTask.get() != nullptr)
+            if (is2PMode && !p1Name.empty())
             {
-                if (const auto pMainDisplay = pDoc->m_pRootTask->FindTask<Sonicteam::MainDisplayTask>("MainDisplayTask"))
+                resolvedHudChar = resolveHudCharFromName(p1Name);
+            }
+            if (resolvedHudChar == MARATHON_HUD_CHAR_NONE)
+            {
+                if (pDoc->m_pRootTask.get() != nullptr)
                 {
-                    if (const auto pHUDMainDisplay = pMainDisplay->m_pHUDMainDisplay.get())
+                    if (const auto pMainDisplay = pDoc->m_pRootTask->FindTask<Sonicteam::MainDisplayTask>("MainDisplayTask"))
                     {
-                        const int hudChar = static_cast<int>(pHUDMainDisplay->m_Character.get());
-                        if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
-                            resolvedHudChar = hudChar;
+                        if (const auto pHUDMainDisplay = pMainDisplay->m_pHUDMainDisplay.get())
+                        {
+                            const int hudChar = static_cast<int>(pHUDMainDisplay->m_Character.get());
+                            if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+                                resolvedHudChar = hudChar;
+                        }
                     }
                 }
             }
@@ -3948,9 +4067,12 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 MarathonIOS_SetHUDCharacter(resolvedHudChar);
             }
 
-            // Player 2 gets its own active character theme (Sonic / Shadow / Silver), falling back to P1 in menus/1P
+            // Player 2 gets its own active character theme & DS4/DualSense LED color, falling back to P1 in menus/1P
             const std::string_view p2Name = readPlayerCharName(1);
             const int p2Theme = !p2Name.empty() ? resolveThemeFromName(p2Name) : theme;
+            const int p2HudChar = !p2Name.empty() ? resolveHudCharFromName(p2Name) : resolvedHudChar;
+            MarathonIOS_SetPlayerCharacterTheme(1, p2Theme);
+            MarathonIOS_SetPlayerHUDCharacter(1, p2HudChar);
             static int s_lastIOSP2Theme = -1;
             if (p2Theme != s_lastIOSP2Theme)
             {
@@ -8809,7 +8931,8 @@ if misc_patches_cpp.exists():
 {
     auto pHUDMainDisplay = (Sonicteam::HUDMainDisplay*)g_memory.Translate(r31.u32);
 #if defined(MARATHON_IOS_PORT)
-    if (pHUDMainDisplay != nullptr)
+    const bool isIOS2P = (App::s_pApp && App::s_pApp->GetGame() && App::s_pApp->GetGame()->m_Screens.size() >= 2);
+    if (!isIOS2P && pHUDMainDisplay != nullptr)
     {
         const int hudChar = static_cast<int>(pHUDMainDisplay->m_Character.get());
         if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
@@ -8826,11 +8949,14 @@ if misc_patches_cpp.exists():
 
         old_set_life_bar_branch = "    if (Config::RestoreContextualHUDColors)"
         new_set_life_bar_branch = '''#if defined(MARATHON_IOS_PORT)
-    if (auto pIOSHud = (Sonicteam::HUDMainDisplay*)g_memory.Translate(r31.u32))
+    if (!(App::s_pApp && App::s_pApp->GetGame() && App::s_pApp->GetGame()->m_Screens.size() >= 2))
     {
-        const int hudChar = static_cast<int>(pIOSHud->m_Character.get());
-        if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
-            MarathonIOS_SetHUDCharacter(hudChar);
+        if (auto pIOSHud = (Sonicteam::HUDMainDisplay*)g_memory.Translate(r31.u32))
+        {
+            const int hudChar = static_cast<int>(pIOSHud->m_Character.get());
+            if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+                MarathonIOS_SetHUDCharacter(hudChar);
+        }
     }
 #endif
     if (Config::RestoreContextualHUDColors)'''

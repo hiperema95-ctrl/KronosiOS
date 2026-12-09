@@ -81,6 +81,8 @@ void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
 void MarathonIOS_SetHUDCharacter(int hudCharId);
+void MarathonIOS_SetPlayerCharacterTheme(uint32_t playerIndex, int theme);
+void MarathonIOS_SetPlayerHUDCharacter(uint32_t playerIndex, int hudCharId);
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState);
 void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMotor);
 void MarathonIOS_ResetVirtualControllerInputs(void);

@@ -1767,3 +1767,90 @@ test('Pin upstream MarathonRecomp to stable pre-refactor commit 048de7b (prevent
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Fix live InputDevice switch + OptionsMenuState::Closing total input lockout (DualSense + Touch)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. OptionsMenuState::Closing dispatches HUDMainMenuState_MainCursorIntro & HUDMainMenuState_OptionsIntro
+  //    BEFORE checking closingTime >= 1.0 and clearing s_pMainMenuTask / s_isVisible.
+  assert.match(patcher, /old_closing_block\s*=/);
+  const newClosingIdx = patcher.indexOf('new_closing_block = \'\'\'');
+  assert.ok(newClosingIdx !== -1, 'Missing new_closing_block in apply_ios_port.sh');
+  const closingSlice = patcher.slice(newClosingIdx, newClosingIdx + 1600);
+  const processMsgPos = closingSlice.indexOf('if (!s_isProcessedMessages && s_pMainMenuTask)');
+  const finishClosePos = closingSlice.indexOf('if (closingTime >= 1.0)');
+  assert.ok(processMsgPos !== -1 && finishClosePos !== -1 && processMsgPos < finishClosePos,
+    'OptionsMenuState::Closing must dispatch MainCursorIntro/OptionsIntro before closingTime >= 1.0');
+
+  // 2. HID::GetState reads BOTH Apple GCController AND SDL3 GamepadSDL (filtering PeripheralType::Gamepad only)
+  //    for P1 external controllers, and merges active Touch fallback safely.
+  assert.match(patcher, /auto mergeSDLGamepads = \[&\]\(uint32_t userIdx\) -> bool/);
+  assert.match(patcher, /in_pNode->GetType\(\) != PeripheralType::Gamepad/);
+  assert.match(patcher, /if \(mergeSDLGamepads\(0\)\)/);
+  assert.match(patcher, /if \(!hasPhys \|\| hasTouchActivity\)/);
+
+  // 3. Config::InputDevice uses ApplyCallback so scrolling input modes never hides Touch before confirmation.
+  assert.match(patcher, /Config::InputDevice\.ApplyCallback = \[\]\(ConfigDef<EInputDevice>\* def\)/);
+  assert.doesNotMatch(patcher, /Config::InputDevice\.Callback\s*=/);
+
+  // 4. ios_virtual_controller.mm: non-blocking async SyncDualSenseThemeOnAllControllers in RefreshConnectedInputHardware
+  //    + @autoreleasepool around every GuestThread-polled controller function.
+  assert.match(vcMm, /if \(p1 && p1\.playerIndex != GCControllerPlayerIndex1\) p1\.playerIndex = GCControllerPlayerIndex1;/);
+  assert.match(vcMm, /dispatch_async\(dispatch_get_main_queue\(\), \^\{\s*SyncDualSenseThemeOnAllControllers\(activeTheme\);\s*\}\);/);
+  assert.match(vcMm, /bool MarathonIOS_HasPhysicalPlayer\(uint32_t playerIndex\) \{\s*@autoreleasepool \{/);
+  assert.match(vcMm, /bool MarathonIOS_GetPhysicalPlayerState\(uint32_t playerIndex, MarathonTouchGamepadState\* outState\) \{[\s\S]{0,220}@autoreleasepool \{/);
+  assert.match(vcMm, /int MarathonIOS_GetPlayerControllerStyle\(uint32_t playerIndex\) \{\s*@autoreleasepool \{/);
+
+  // 5. Xcode 16 safety, zero forbidden trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Independent per-player DS4/DualSense LED colors, adaptive triggers, and action haptics in 2P multiplayer', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. C bridge exposes independent per-player character theme & HUD character setters
+  assert.match(vcHeader, /void MarathonIOS_SetPlayerCharacterTheme\(uint32_t playerIndex, int theme\);/);
+  assert.match(vcHeader, /void MarathonIOS_SetPlayerHUDCharacter\(uint32_t playerIndex, int hudCharId\);/);
+
+  // 2. ios_virtual_controller.mm tracks P2 theme/character separately and applies each player's own LED & triggers
+  assert.match(vcMm, /static std::atomic<int> g_p2ControllerTheme\{MARATHON_THEME_SONIC\};/);
+  assert.match(vcMm, /static std::atomic<int> g_p2HUDChar\{MARATHON_HUD_CHAR_NONE\};/);
+  assert.match(vcMm, /GCController \*p2Ctrl = SelectGCControllerForPlayer\(1\);/);
+  assert.match(vcMm, /const BOOL isP2 = \(p2Ctrl != nil && c == p2Ctrl && hasIndependentP2\);/);
+  assert.match(vcMm, /\[ctx applyThemeLightAndBaselineTriggers:ctrlTheme hudChar:ctrlHudChar controller:c\];/);
+  assert.match(vcMm, /const bool useP2Char = \(playerIndex == 1 && p2HudRaw >= MARATHON_HUD_CHAR_SONIC && p2HudRaw <= MARATHON_HUD_CHAR_BLAZE\);/);
+  assert.match(vcMm, /void MarathonIOS_SetPlayerCharacterTheme\(uint32_t playerIndex, int theme\)/);
+  assert.match(vcMm, /void MarathonIOS_SetPlayerHUDCharacter\(uint32_t playerIndex, int hudCharId\)/);
+
+  // 3. app.cpp feeds P2's resolved character/theme to physical controller LEDs, resets on menu return, and misc_patches.cpp guards 2P HUD
+  assert.match(patcher, /MarathonIOS_SetPlayerCharacterTheme\(1, p2Theme\);/);
+  assert.match(patcher, /MarathonIOS_SetPlayerHUDCharacter\(1, p2HudChar\);/);
+  assert.match(patcher, /MarathonIOS_SetPlayerHUDCharacter\(1, MARATHON_HUD_CHAR_NONE\);/);
+  assert.match(patcher, /const bool isIOS2P = \(App::s_pApp && App::s_pApp->GetGame\(\) && App::s_pApp->GetGame\(\)->m_Screens\.size\(\) >= 2\);/);
+
+  // 4. Xcode 16 safety, zero forbidden trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
