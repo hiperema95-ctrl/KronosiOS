@@ -916,7 +916,65 @@ if gamepad_sdl_h.exists():
         gamepad_sdl_h.write_text(gsrc, encoding="utf-8")
         print("Patched hid/driver/sdl/peripheral/gamepad_sdl.h: disabled upstream SDL_SetGamepadLED on iOS (MARATHON_IOS_NATIVE_LED).")
 
+# 5d-bis. hid/event/loading_led_event.h: route Story/Stage loading screen character LED directly into iOS GameController
+# so selecting Silver's Story or Shadow's Story turns the DualSense lightbar Cyan/Red immediately on loading & intro cutscenes.
+loading_led_h = hid_c.parent / "event" / "loading_led_event.h"
+if loading_led_h.exists():
+    llsrc = loading_led_h.read_text(encoding="utf-8")
+    if "MARATHON_IOS_LOADING_LED" not in llsrc:
+        assert '#include <hid/hid.h>' in llsrc, "Failed to locate #include <hid/hid.h> in hid/event/loading_led_event.h"
+        llsrc = llsrc.replace(
+            '#include <hid/hid.h>',
+            '#include <hid/hid.h>\n#if defined(MARATHON_IOS_PORT)\n#include <ios_virtual_controller.h>\n#include <string_view>\n#endif',
+            1
+        )
+        old_prefix_call = "            GetManager()->BroadcastMessage<MsgSetCharacterLED>(GetCharacter(in_pThis));"
+        new_prefix_call = '''            const char* pLoadChar = GetCharacter(in_pThis);
+            GetManager()->BroadcastMessage<MsgSetCharacterLED>(pLoadChar);
+#if defined(MARATHON_IOS_PORT)
+            // MARATHON_IOS_LOADING_LED: sync calibrated iOS controller lightbar on loading screen & intro cutscenes.
+            if (pLoadChar != nullptr)
+            {
+                const std::string_view ch(pLoadChar);
+                if (ch == "shadow")
+                {
+                    MarathonIOS_SetCharacterTheme(MARATHON_THEME_SHADOW);
+                    MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_SHADOW);
+                }
+                else if (ch == "silver")
+                {
+                    MarathonIOS_SetCharacterTheme(MARATHON_THEME_SILVER);
+                    MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_SILVER);
+                }
+                else if (ch == "tails")
+                {
+                    MarathonIOS_SetCharacterTheme(MARATHON_THEME_SONIC);
+                    MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_TAILS);
+                }
+                else if (ch == "rouge")
+                {
+                    MarathonIOS_SetCharacterTheme(MARATHON_THEME_SHADOW);
+                    MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_ROUGE);
+                }
+                else if (ch == "blaze")
+                {
+                    MarathonIOS_SetCharacterTheme(MARATHON_THEME_SILVER);
+                    MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_BLAZE);
+                }
+                else
+                {
+                    MarathonIOS_SetCharacterTheme(MARATHON_THEME_SONIC);
+                    MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_SONIC);
+                }
+            }
+#endif'''
+        assert old_prefix_call in llsrc, "Failed to locate BroadcastMessage<MsgSetCharacterLED> in hid/event/loading_led_event.h"
+        llsrc = llsrc.replace(old_prefix_call, new_prefix_call, 1)
+        loading_led_h.write_text(llsrc, encoding="utf-8")
+        print("Patched hid/event/loading_led_event.h: routed loading-screen character LED to iOS GameController (MARATHON_IOS_LOADING_LED).")
+
 # 5e. kernel/memory.cpp: FIX CRASH IMMEDIATO SU FEATHER (mmap restituisce MAP_FAILED = (void*)-1, NON nullptr!)
+#     + Safe MADV_FREE Jetsam page reclamation on decommitted 64KB virtual pages & freed >=64KB physical blocks (post-c479536).
 if mem_c.exists():
     ksrc = mem_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_MMAP_GUARD" not in ksrc:
@@ -962,8 +1020,68 @@ if mem_c.exists():
             ksrc = ksrc.replace(old_mmap_old, new_mmap_old, 1)
         else:
             raise AssertionError("Failed to locate mmap guard in kernel/memory.cpp")
-        mem_c.write_text(ksrc, encoding="utf-8")
         print("Patched kernel/memory.cpp: fixed MAP_FAILED pre-main crash on Feather.")
+
+    if "MARATHON_IOS_JETSAM_VM_DISCARD" not in ksrc and "void Memory::FreePhysical(void* ptr)" in ksrc:
+        assert '#include "xdm.h"' in ksrc, "Failed to locate #include \"xdm.h\" in kernel/memory.cpp"
+        ksrc = ksrc.replace(
+            '#include "xdm.h"',
+            '#include "xdm.h"\n'
+            '#if defined(MARATHON_IOS_PORT)\n'
+            '#include <cstdint>\n'
+            '#include <sys/mman.h>\n'
+            '// MARATHON_IOS_JETSAM_VM_DISCARD: safely return freed interior 16KB physical pages and decommitted 64KB virtual pages to iOS Jetsam.\n'
+            'static inline void MarathonIOSDiscardFreedPhysicalPages(void* rawPtr, size_t payloadSize)\n'
+            '{\n'
+            '    if (!rawPtr || payloadSize < 65536) return;\n'
+            '    constexpr uintptr_t kPageSize = 16384;\n'
+            '    const uintptr_t start = (reinterpret_cast<uintptr_t>(rawPtr) + 64u + (kPageSize - 1u)) & ~(kPageSize - 1u);\n'
+            '    const uintptr_t end = (reinterpret_cast<uintptr_t>(rawPtr) + payloadSize) & ~(kPageSize - 1u);\n'
+            '    if (end > start)\n'
+            '        madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_FREE);\n'
+            '}\n'
+            '#endif',
+            1
+        )
+        old_free_phys = '''void Memory::FreePhysical(void* ptr)
+{
+    std::lock_guard lock(physicalMutex);
+    o1heapFree(physicalHeap, *((void**)ptr - 1));
+}'''
+        new_free_phys = '''void Memory::FreePhysical(void* ptr)
+{
+    if (!ptr) return;
+    std::lock_guard lock(physicalMutex);
+    void* rawPtr = *((void**)ptr - 1);
+#if defined(MARATHON_IOS_PORT)
+    const size_t rawSize = *((size_t*)ptr - 2) - O1HEAP_ALIGNMENT;
+#endif
+    o1heapFree(physicalHeap, rawPtr);
+#if defined(MARATHON_IOS_PORT)
+    MarathonIOSDiscardFreedPhysicalPages(rawPtr, rawSize);
+#endif
+}'''
+        if old_free_phys in ksrc:
+            ksrc = ksrc.replace(old_free_phys, new_free_phys, 1)
+
+        old_update_pages_zero = '''        if (Commit && zero)
+            memset(Translate(PPC_VIRTUAL_MEMORY_BEGIN + page * PPC_SMALL_PAGE_SIZE), 0, PPC_SMALL_PAGE_SIZE);'''
+        new_update_pages_zero = '''        if constexpr (Commit)
+        {
+            if (zero)
+                memset(Translate(PPC_VIRTUAL_MEMORY_BEGIN + page * PPC_SMALL_PAGE_SIZE), 0, PPC_SMALL_PAGE_SIZE);
+        }
+#if defined(MARATHON_IOS_PORT)
+        else
+        {
+            madvise(Translate(PPC_VIRTUAL_MEMORY_BEGIN + page * PPC_SMALL_PAGE_SIZE), PPC_SMALL_PAGE_SIZE, MADV_FREE);
+        }
+#endif'''
+        if old_update_pages_zero in ksrc:
+            ksrc = ksrc.replace(old_update_pages_zero, new_update_pages_zero, 1)
+        print("Patched kernel/memory.cpp: added safe MADV_FREE Jetsam reclamation for physical & virtual memory (MARATHON_IOS_JETSAM_VM_DISCARD).")
+
+    mem_c.write_text(ksrc, encoding="utf-8")
 
 # 5f. locale/locale.cpp: crediti multilingua del porting iOS ("Porting iOS creato da hiperema") nella schermata InstallSucceeded
 if loc_c.exists():
@@ -2242,14 +2360,14 @@ CONFIG_DEFINE_LOCALE(Brightness)'''
         print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, KB+M icons, PerformanceMode, Multiplayer 2P & Audio3DMode.")
 PY_WIZ
 
-echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
+echo "==> [6/8] Patch paths.cpp, paths.h, config.cpp, file_system.cpp, xboxkrnl.cpp/imports.cpp (FIX FREEZE ARM64!), xam.cpp (FIX XNotifyGetNext SIGSEGV!), app.cpp, sdl3_driver.cpp, audio.cpp, heap.cpp, guest_thread.cpp e stdafx.h..."
 python3 - \
   "${UPSTREAM_DIR}/MarathonRecomp/user/paths.cpp" \
   "${UPSTREAM_DIR}/MarathonRecomp/stdafx.h" \
   "${UPSTREAM_DIR}/MarathonRecomp/user/config.cpp" \
   "${UPSTREAM_DIR}/MarathonRecomp/user/paths.h" \
   "${UPSTREAM_DIR}/MarathonRecomp/kernel/io/file_system.cpp" \
-  "${UPSTREAM_DIR}/MarathonRecomp/kernel/imports.cpp" \
+  "${UPSTREAM_DIR}/MarathonRecomp/kernel/xboxkrnl.cpp" \
   "${UPSTREAM_DIR}/MarathonRecomp/app.cpp" \
   "${UPSTREAM_DIR}/MarathonRecomp/apu/driver/sdl3_driver.cpp" \
   "${UPSTREAM_DIR}/MarathonRecomp/kernel/heap.cpp" \
@@ -3008,8 +3126,10 @@ if fs_p.exists():
         fs_p.write_text(fsrc, encoding="utf-8")
         print("Patched kernel/io/file_system.cpp: case-insensitive APFS filePath update + non-throwing XGetFileAttributesA.")
 
-# 6b. kernel/imports.cpp: FIX CRITICO DEADLOCK CASUALE SU ARM64 (compare_exchange_weak spurious failure -> wait(true) / wait(0) infinito!)
+# 6b. kernel/xboxkrnl.cpp (or legacy kernel/imports.cpp): FIX CRITICO DEADLOCK CASUALE SU ARM64 (compare_exchange_weak spurious failure -> wait(true) / wait(0) infinito!)
 imp_p = pathlib.Path(sys.argv[6])
+if not imp_p.exists():
+    imp_p = imp_p.parent / "imports.cpp"
 if imp_p.exists():
     isrc = imp_p.read_text(encoding="utf-8")
     if "MARATHON_IOS_ARM64_CAS_FIX" not in isrc:
@@ -3222,7 +3342,7 @@ if imp_p.exists():
             "if (spinLockRef.compare_exchange_strong(expected, thisThread))"
         )
         imp_p.write_text(isrc, encoding="utf-8")
-        print("Patched kernel/imports.cpp: fixed ARM64 compare_exchange_weak spurious-failure deadlocks in Event::Wait, Semaphore::Wait, RtlEnterCriticalSection.")
+        print(f"Patched kernel/{imp_p.name}: fixed ARM64 compare_exchange_weak spurious-failure deadlocks in Event::Wait, Semaphore::Wait, RtlEnterCriticalSection.")
 
 # 6c. app.cpp: Heartbeat Freeze Watchdog + rilevamento dinamico personaggio Sonic / Shadow / Silver per il tema del controller
 app_p = pathlib.Path(sys.argv[7])
@@ -3741,8 +3861,11 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         const bool iosInGameplay = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage);
         const bool iosInCutscene = (pIOSGame != nullptr) && !iosPausedOrMenu && !iosInGameplay;
         MarathonIOS_SetGameplayHapticsContext(iosInGameplay, iosInCutscene, iosPausedOrMenu);
-        if (pIOSGame == nullptr || App::s_isLoading)
+        if (pIOSGame == nullptr && !App::s_isLoading)
+        {
             MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_NONE);
+            MarathonIOS_SetCharacterTheme(MARATHON_THEME_SONIC);
+        }
     }
 #endif
     if (const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode"))
@@ -3765,6 +3888,18 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 }
                 return MARATHON_THEME_SONIC;
             };
+            auto resolveHudCharFromName = [](std::string_view name) -> int {
+                if (name.find("tails") != std::string_view::npos) return MARATHON_HUD_CHAR_TAILS;
+                if (name.find("amy") != std::string_view::npos) return MARATHON_HUD_CHAR_AMY;
+                if (name.find("knuckles") != std::string_view::npos) return MARATHON_HUD_CHAR_KNUCKLES;
+                if (name.find("omega") != std::string_view::npos) return MARATHON_HUD_CHAR_OMEGA;
+                if (name.find("rouge") != std::string_view::npos) return MARATHON_HUD_CHAR_ROUGE;
+                if (name.find("blaze") != std::string_view::npos) return MARATHON_HUD_CHAR_BLAZE;
+                if (name.find("shadow") != std::string_view::npos) return MARATHON_HUD_CHAR_SHADOW;
+                if (name.find("silver") != std::string_view::npos) return MARATHON_HUD_CHAR_SILVER;
+                if (name.find("sonic") != std::string_view::npos || name.find("princess") != std::string_view::npos) return MARATHON_HUD_CHAR_SONIC;
+                return MARATHON_HUD_CHAR_NONE;
+            };
             auto readPlayerCharName = [&](uint32_t playerIdx) -> std::string_view {
                 if (pGame->m_spActorManager.get() != nullptr && pGame->m_PlayerData[playerIdx].ActorID != 0)
                 {
@@ -3786,12 +3921,31 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             if (!p1Name.empty())
             {
                 theme = resolveThemeFromName(p1Name);
-                static int s_lastIOSTheme = -1;
-                if (theme != s_lastIOSTheme)
+                MarathonIOS_SetCharacterTheme(theme);
+            }
+
+            // Authoritative Life-Counter HUD character (MainDisplayTask::m_pHUDMainDisplay -> true +0x00 HUDMainDisplay*)
+            // with fallback to Player 1's active ActorID (m_PlayerData[0].ActorID — never AI buddies).
+            int resolvedHudChar = MARATHON_HUD_CHAR_NONE;
+            if (pDoc->m_pRootTask.get() != nullptr)
+            {
+                if (const auto pMainDisplay = pDoc->m_pRootTask->FindTask<Sonicteam::MainDisplayTask>("MainDisplayTask"))
                 {
-                    s_lastIOSTheme = theme;
-                    MarathonIOS_SetCharacterTheme(theme);
+                    if (const auto pHUDMainDisplay = pMainDisplay->m_pHUDMainDisplay.get())
+                    {
+                        const int hudChar = static_cast<int>(pHUDMainDisplay->m_Character.get());
+                        if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+                            resolvedHudChar = hudChar;
+                    }
                 }
+            }
+            if (resolvedHudChar == MARATHON_HUD_CHAR_NONE && !p1Name.empty())
+            {
+                resolvedHudChar = resolveHudCharFromName(p1Name);
+            }
+            if (resolvedHudChar != MARATHON_HUD_CHAR_NONE)
+            {
+                MarathonIOS_SetHUDCharacter(resolvedHudChar);
             }
 
             // Player 2 gets its own active character theme (Sonic / Shadow / Silver), falling back to P1 in menus/1P
@@ -8627,24 +8781,64 @@ PPC_FUNC(sub_8264AC48)
         assert old_movie_crop in asrc, "Failed to locate MOVIE_CROP_WIDE branch in MovieObjectWmv::Draw"
         asrc = asrc.replace(old_movie_crop, new_movie_crop, 1)
 
-        # Authoritative Life-Counter HUD character LED tracking (Sonicteam::HUDMainDisplay::Update):
-        # Tracks the exact playable character shown on the life-counter icon (Sonic, Shadow, Silver,
-        # Tails, Amy, Knuckles, Omega, Rouge, Blaze) and never hijacks LEDs when AI buddies pass by.
-        old_hud_update_call = "    __imp__sub_824DCF40(ctx, base);"
-        new_hud_update_call = '''    __imp__sub_824DCF40(ctx, base);
+        aspect_cpp.write_text(asrc, encoding="utf-8")
+        print("Patched patches/aspect_ratio_patches.cpp: ultrawide cutscenes/EventCamera Hor+, loading/interlude CSDs, and WMV/SFD aspect-fill.")
+
+# 4b. patches/misc_patches.cpp: authoritative Life-Counter HUD character LED sync from proven +0x00 HUDMainDisplay* (r31)
+# in SetLifeBarAnimation & SetRingBarIndex (avoids multiple-inheritance +0x08 Task* offset bug in sub_824DCF40!).
+misc_patches_cpp = aspect_cpp.parent / "misc_patches.cpp"
+if misc_patches_cpp.exists():
+    msrc = misc_patches_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_HUD_CHAR_HOOK" not in msrc:
+        assert '#include <app.h>' in msrc, "Failed to locate #include <app.h> in patches/misc_patches.cpp"
+        msrc = msrc.replace(
+            '#include <app.h>',
+            '#include <app.h>\n#if defined(MARATHON_IOS_PORT)\n#define MARATHON_IOS_HUD_CHAR_HOOK 1\n#include <ios_virtual_controller.h>\n#endif',
+            1
+        )
+        old_set_ring_bar = '''void SetRingBarIndex(PPCRegister& r5, PPCRegister& r31)
+{
+    if (!Config::RestoreContextualHUDColors)
+        return;
+
+    auto pHUDMainDisplay = (Sonicteam::HUDMainDisplay*)g_memory.Translate(r31.u32);
+
+    r5.u32 = pHUDMainDisplay->m_Character;
+}'''
+        new_set_ring_bar = '''void SetRingBarIndex(PPCRegister& r5, PPCRegister& r31)
+{
+    auto pHUDMainDisplay = (Sonicteam::HUDMainDisplay*)g_memory.Translate(r31.u32);
 #if defined(MARATHON_IOS_PORT)
-    if (pHUDMainDisplay != nullptr && reinterpret_cast<uintptr_t>(pHUDMainDisplay) != reinterpret_cast<uintptr_t>(base))
+    if (pHUDMainDisplay != nullptr)
     {
         const int hudChar = static_cast<int>(pHUDMainDisplay->m_Character.get());
         if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
             MarathonIOS_SetHUDCharacter(hudChar);
     }
-#endif'''
-        assert old_hud_update_call in asrc, "Failed to locate HUDMainDisplay::Update (__imp__sub_824DCF40) in patches/aspect_ratio_patches.cpp"
-        asrc = asrc.replace(old_hud_update_call, new_hud_update_call, 1)
+#endif
+    if (!Config::RestoreContextualHUDColors)
+        return;
 
-        aspect_cpp.write_text(asrc, encoding="utf-8")
-        print("Patched patches/aspect_ratio_patches.cpp: ultrawide cutscenes/EventCamera Hor+, loading/interlude CSDs, WMV/SFD aspect-fill, and HUDMainDisplay life-counter LED tracking.")
+    r5.u32 = pHUDMainDisplay->m_Character;
+}'''
+        assert old_set_ring_bar in msrc, "Failed to locate SetRingBarIndex in patches/misc_patches.cpp"
+        msrc = msrc.replace(old_set_ring_bar, new_set_ring_bar, 1)
+
+        old_set_life_bar_branch = "    if (Config::RestoreContextualHUDColors)"
+        new_set_life_bar_branch = '''#if defined(MARATHON_IOS_PORT)
+    if (auto pIOSHud = (Sonicteam::HUDMainDisplay*)g_memory.Translate(r31.u32))
+    {
+        const int hudChar = static_cast<int>(pIOSHud->m_Character.get());
+        if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+            MarathonIOS_SetHUDCharacter(hudChar);
+    }
+#endif
+    if (Config::RestoreContextualHUDColors)'''
+        assert old_set_life_bar_branch in msrc, "Failed to locate Config::RestoreContextualHUDColors in patches/misc_patches.cpp"
+        msrc = msrc.replace(old_set_life_bar_branch, new_set_life_bar_branch, 1)
+
+        misc_patches_cpp.write_text(msrc, encoding="utf-8")
+        print("Patched patches/misc_patches.cpp: authoritative +0x00 HUDMainDisplay* life-counter LED sync (MARATHON_IOS_HUD_CHAR_HOOK).")
 
 # 5. gpu/video.cpp: unclamp any hardcoded 1280x720 or centered 16:9 pillarbox viewport/scissor on ultrawide render targets
 if video_cpp.exists():
@@ -8773,6 +8967,41 @@ if video_cpp.exists():
 
         video_cpp.write_text(vsrc, encoding="utf-8")
         print("Patched gpu/video.cpp: unclamped hardcoded 16:9/720p viewport and scissor rects on ultrawide render targets.")
+
+    # 5b. gpu/video.cpp: FIX FATAL SIGNAL 10 (SIGBUS) CRASH ON SONIC'S STORY / EVENT CUTSCENES (sub_82559928 -> sub_82554218)!
+    # Upstream commit 233d707 ("Cleanup kernel imports #542") removed GUEST_FUNCTION_STUB and deleted 14 unimplemented
+    # Xbox 360 D3D9 GPU command-buffer stubs, causing scripts/render/render_event.lua (e.g. Sonic's Story e0007) to fall
+    # into recompiled D3D9 hardware ring-buffer code (__imp__sub_82559928 -> __imp__sub_82554218) and SIGBUS on PROT_NONE memory.
+    # Restore safe no-op PPC_FUNC stubs ONLY for whichever of those 14 symbols are not yet implemented in video.cpp/guest_device.cpp.
+    vsrc = video_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_D3D9_STUBS_RESTORE" not in vsrc:
+        guest_dev_cpp = video_cpp.parent / "guest_device.cpp"
+        combined_gpu_src = vsrc + (guest_dev_cpp.read_text(encoding="utf-8") if guest_dev_cpp.exists() else "")
+        d3d9_deleted_stubs = [
+            "sub_8253EB38",
+            "sub_8253EB78",
+            "sub_82543BE0", # SetGammaRamp
+            "sub_82543C68", # SetGammaRamp
+            "sub_8272FAD0",
+            "sub_82558E00",
+            "sub_82559928", # Crashes render_event.lua (e0007 / Sonic's Story) with SIGBUS if unstubbed!
+            "sub_82559C18",
+            "sub_82700C18", # D3DXFilterTexture
+            "sub_8254D598", # BeginConditional
+            "sub_8254D7B0", # BeginConditional
+            "sub_8254D9D0", # BeginConditional
+            "sub_8254DB90", # BeginConditional
+            "sub_8254DD40", # SetScreenExtentQueryMode
+        ]
+        missing_stubs = [sym for sym in d3d9_deleted_stubs if sym not in combined_gpu_src]
+        if missing_stubs:
+            stub_block = "\n#if defined(MARATHON_IOS_PORT)\n// MARATHON_IOS_D3D9_STUBS_RESTORE: prevent SIGBUS in unimplemented Xbox 360 D3D9 GPU ring-buffer functions (upstream 233d707 regression)\n"
+            for sym in missing_stubs:
+                stub_block += f"PPC_FUNC({sym}) {{}}\n"
+            stub_block += "#endif\n"
+            vsrc = vsrc + stub_block
+            video_cpp.write_text(vsrc, encoding="utf-8")
+            print(f"Patched gpu/video.cpp: restored {len(missing_stubs)} deleted D3D9 GPU stubs ({', '.join(missing_stubs)}) to prevent SIGBUS crash.")
 
 # 6. gpu/render_resolution.cpp: allocate full-widescreen coframebuffer0/1 & codepthstencil in Dedicated Fullscreen 2P
 #    so both Smartphone 1 and Smartphone 2 render 3D scenes at native widescreen aspect ratio + 2x sharper horizontal detail!

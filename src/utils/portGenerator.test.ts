@@ -1661,7 +1661,7 @@ test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-cou
   assert.match(vcMm, /case MARATHON_HUD_CHAR_SONIC:\s*\n\s*default:\s*\*outR = 0\.00f; \*outG = 0\.05f; \*outB = 1\.00f;/);
   assert.match(vcMm, /void MarathonIOS_SetHUDCharacter\(int hudCharId\)/);
 
-  // 3. Upstream SDL_SetGamepadLED disabled on iOS (MARATHON_IOS_NATIVE_LED) + HUDMainDisplay::Update (sub_824DCF40) life-counter hook + loading/menu reset
+  // 3. Upstream SDL_SetGamepadLED disabled on iOS (MARATHON_IOS_NATIVE_LED) + authoritative +0x00 HUDMainDisplay* life-counter hook + menu reset
   assert.match(patcher, /MARATHON_IOS_NATIVE_LED/);
   assert.match(patcher, /gamepad_sdl_h = hid_c\.parent \/ "driver" \/ "sdl" \/ "peripheral" \/ "gamepad_sdl\.h"/);
   assert.match(patcher, /pHUDMainDisplay->m_Character\.get\(\)/);
@@ -1681,6 +1681,62 @@ test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-cou
   // 5. Strict Xcode 16 safety, zero trademarks, and 100% byte-for-byte parity across all 23 generated files
   assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
   assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Fix Sonic Story SIGBUS crash (restore 14 deleted D3D9 stubs incl. sub_82559928), fix Silver LED (+0x00 HUDMainDisplay* & loading LED), and restore xboxkrnl.cpp CAS + memory.cpp Jetsam MADV_FREE', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Upstream 233d707 SIGBUS fix: restore all 14 deleted D3D9 GPU command-buffer stubs conditionally in gpu/video.cpp
+  assert.match(patcher, /MARATHON_IOS_D3D9_STUBS_RESTORE/);
+  for (const sym of [
+    'sub_8253EB38',
+    'sub_8253EB78',
+    'sub_82543BE0',
+    'sub_82543C68',
+    'sub_8272FAD0',
+    'sub_82558E00',
+    'sub_82559928',
+    'sub_82559C18',
+    'sub_82700C18',
+    'sub_8254D598',
+    'sub_8254D7B0',
+    'sub_8254D9D0',
+    'sub_8254DB90',
+    'sub_8254DD40',
+  ]) {
+    assert.match(patcher, new RegExp(`"${sym}"`), `Missing restored D3D9 stub ${sym}`);
+  }
+  assert.match(patcher, /PPC_FUNC\(\{sym\}\) \{\{\}\}/);
+
+  // 2. Silver LED fix: remove broken +0x08 Task* multiple-inheritance hook from sub_824DCF40 in aspect_ratio_patches.cpp
+  assert.doesNotMatch(patcher, /old_hud_update\s*=\s*'''PPC_FUNC\(sub_824DCF40\)/);
+  // Authoritative +0x00 HUDMainDisplay* hooks in patches/misc_patches.cpp (SetLifeBarAnimation & SetRingBarIndex)
+  assert.match(patcher, /MARATHON_IOS_HUD_CHAR_HOOK/);
+  assert.match(patcher, /void SetRingBarIndex\(PPCRegister& r5, PPCRegister& r31\)/);
+  // MainDisplayTask::m_pHUDMainDisplay + GameImp::GetPlayer(0) fallback in app.cpp, without resetting LED during App::s_isLoading
+  assert.match(patcher, /FindTask<Sonicteam::MainDisplayTask>\("MainDisplayTask"\)/);
+  assert.match(patcher, /pMainDisplay->m_pHUDMainDisplay\.get\(\)/);
+  assert.match(patcher, /if \(pIOSGame == nullptr && !App::s_isLoading\)/);
+  assert.match(patcher, /if \(pDoc->m_pRootTask\.get\(\) != nullptr\)/);
+  // Loading-screen LED sync routed to iOS GameController (hid/event/loading_led_event.h)
+  assert.match(patcher, /MARATHON_IOS_LOADING_LED/);
+  assert.match(patcher, /loading_led_h = hid_c\.parent \/ "event" \/ "loading_led_event\.h"/);
+
+  // 3. Upstream 233d707 & c479536 compatibility: kernel/xboxkrnl.cpp ARM64 CAS fix & kernel/memory.cpp Jetsam MADV_FREE
+  assert.match(patcher, /xboxkrnl\.cpp/);
+  assert.match(patcher, /MARATHON_IOS_JETSAM_VM_DISCARD/);
+  assert.match(patcher, /MarathonIOSDiscardFreedPhysicalPages/);
+  assert.match(patcher, /madvise\(Translate\(PPC_VIRTUAL_MEMORY_BEGIN \+ page \* PPC_SMALL_PAGE_SIZE\), PPC_SMALL_PAGE_SIZE, MADV_FREE\)/);
+
+  // 4. Zero forbidden trademarks & byte-for-byte parity across all 23 generated files
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
     const onDisk = fs.readFileSync(file.path, 'utf8');
