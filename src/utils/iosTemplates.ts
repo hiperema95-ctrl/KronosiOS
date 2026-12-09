@@ -1984,56 +1984,68 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
 }
 
 // ============================================================================
-// Real-Time 5.1 Surround Acoustic-to-Haptics DSP Analyzer (Lock-Free, Zero-Alloc)
-// Converts Sonic '06's 6-channel 5.1 XAudio2 PCM (FL, FR, C, LFE, SL, SR) into
-// directional stereo HD tactile cues (explosions/LFE, directional attack impacts,
-// springs/rings/rail sparks) while filtering out steady BGM music via adaptive
-// slow-baseline crest rejection!
+// Real-Time 5.1 Surround Event-Driven Acoustic-to-Haptics DSP (Lock-Free)
+// - ZERO constant BGM buzzing during gameplay (strict LFE earthquake/machinery
+//   + high-crest isolated explosion/impact transient gating with cooldown)
+// - ZERO dialogue/voice triggers (Center vocal band 280Hz-3.8kHz is isolated
+//   and actively gates out speech like Tails talking in cutscenes!)
+// - Distance-graduated cutscene physics: footsteps (scaled softly by distance/
+//   loudness), character hits/clashes, earthquakes, destruction, loud machinery
 // ============================================================================
+static std::atomic<bool> g_audioHapticsInGameplay{false};
+static std::atomic<bool> g_audioHapticsInCutscene{false};
+
 struct MarathonAudioHapticsAnalyzer {
-    // 1-pole filter states (48 kHz)
-    float lpSubL = 0.0f, lpSubR = 0.0f;
-    float lpMidL = 0.0f, lpMidR = 0.0f;
-    float lpHiL  = 0.0f, lpHiR  = 0.0f;
+    // 1-pole filter states (48 kHz) — strictly separated stereo/surround vs Center voice
+    float lpSubL = 0.0f, lpSubR = 0.0f;       // ~95 Hz sub-bass
+    float lpPunchL = 0.0f, lpPunchR = 0.0f;   // ~235 Hz low kinetic thump (footsteps / punches / slams)
+    float lpHiL = 0.0f, lpHiR = 0.0f;         // ~1800 Hz high-band reference (spectral centroid check)
+    float lpCtrLo = 0.0f, lpCtrHi = 0.0f;     // Center channel vocal band-pass (280 Hz .. 3800 Hz)
 
-    // Fast envelopes vs slow adaptive BGM floor baselines
+    // Fast envelopes vs slow adaptive ambient/BGM floor baselines
     float fastSubL = 0.0f, fastSubR = 0.0f;
-    float slowSubL = 0.02f, slowSubR = 0.02f;
-    float fastMidL = 0.0f, fastMidR = 0.0f;
-    float slowMidL = 0.02f, slowMidR = 0.02f;
-    float fastHiL  = 0.0f, fastHiR  = 0.0f;
-    float slowHiL  = 0.015f, slowHiR = 0.015f;
+    float slowSubL = 0.025f, slowSubR = 0.025f;
+    float fastPunchL = 0.0f, fastPunchR = 0.0f;
+    float slowPunchL = 0.025f, slowPunchR = 0.025f;
+    float slowLfe = 0.025f;
 
-    // Rate-limited pulse accumulator (~45 Hz emission)
-    float peakLeftLow = 0.0f, peakRightLow = 0.0f;
-    float peakLeftHigh = 0.0f, peakRightHigh = 0.0f;
-    float peakTransL = 0.0f, peakTransR = 0.0f;
-    float peakTransSharp = 0.5f;
+    // Refractory cooldowns (in 48kHz samples) to prevent chatter on rhythmic drums or rapid speech
+    uint32_t transientCooldownSamples = 0;
     uint32_t samplesAccum = 0;
+
+    // Peak accumulator for ~32 Hz emission window
+    float peakLeftLow = 0.0f, peakRightLow = 0.0f;
+    float peakTransL = 0.0f, peakTransR = 0.0f;
+    float peakSharp = 0.30f;
     bool wasActive = false;
 
     void Reset() {
-        lpSubL = lpSubR = lpMidL = lpMidR = lpHiL = lpHiR = 0.0f;
-        fastSubL = fastSubR = fastMidL = fastMidR = fastHiL = fastHiR = 0.0f;
-        slowSubL = slowSubR = slowMidL = slowMidR = 0.02f;
-        slowHiL = slowHiR = 0.015f;
-        peakLeftLow = peakRightLow = peakLeftHigh = peakRightHigh = 0.0f;
-        peakTransL = peakTransR = 0.0f;
-        peakTransSharp = 0.5f;
+        lpSubL = lpSubR = lpPunchL = lpPunchR = lpHiL = lpHiR = 0.0f;
+        lpCtrLo = lpCtrHi = 0.0f;
+        fastSubL = fastSubR = fastPunchL = fastPunchR = 0.0f;
+        slowSubL = slowSubR = slowPunchL = slowPunchR = 0.025f;
+        slowLfe = 0.025f;
+        transientCooldownSamples = 0;
         samplesAccum = 0;
+        peakLeftLow = peakRightLow = peakTransL = peakTransR = 0.0f;
+        peakSharp = 0.30f;
         wasActive = false;
     }
 
-    void ProcessFrame(const float* in6chPlanar, uint32_t frameCount) {
+    void ProcessFrame(const float* in6chPlanar, uint32_t frameCount, bool inGameplay, bool inCutscene) {
         if (!in6chPlanar || frameCount == 0) return;
 
         // 1-pole coefficients at 48 kHz:
-        //   sub LP  ~105 Hz -> alpha = 0.0136
-        //   mid LP ~1100 Hz -> alpha = 0.134
-        //   hi  LP ~2100 Hz -> alpha = 0.240 (HP = x - lpHi)
-        constexpr float kSubA = 0.0136f;
-        constexpr float kMidA = 0.1340f;
-        constexpr float kHiA  = 0.2400f;
+        //   sub   ~95 Hz  -> 0.0124
+        //   punch ~235 Hz -> 0.0303
+        //   hi    ~1800 Hz -> 0.210
+        //   ctrLo ~280 Hz -> 0.0360
+        //   ctrHi ~3800 Hz -> 0.395
+        constexpr float kSubA   = 0.0124f;
+        constexpr float kPunchA = 0.0303f;
+        constexpr float kHiA    = 0.2100f;
+        constexpr float kCtrLoA = 0.0360f;
+        constexpr float kCtrHiA = 0.3950f;
 
         const float* chFL  = in6chPlanar + 0 * frameCount;
         const float* chFR  = in6chPlanar + 1 * frameCount;
@@ -2043,132 +2055,207 @@ struct MarathonAudioHapticsAnalyzer {
         const float* chSR  = in6chPlanar + 5 * frameCount;
 
         float sumSubL = 0.0f, sumSubR = 0.0f;
-        float sumMidL = 0.0f, sumMidR = 0.0f;
-        float sumHiL  = 0.0f, sumHiR  = 0.0f;
-        float sumLfe  = 0.0f;
+        float sumPunchL = 0.0f, sumPunchR = 0.0f;
+        float sumHiL = 0.0f, sumHiR = 0.0f;
+        float sumLfe = 0.0f;
+        float sumCtrVox = 0.0f;
 
         for (uint32_t i = 0; i < frameCount; ++i) {
-            const float c = chC[i] * 0.65f;
+            // NEVER mix Center channel (dialogue/voice) into impact detectors!
+            const float inL = chFL[i] + chSL[i] * 0.70f;
+            const float inR = chFR[i] + chSR[i] * 0.70f;
+            const float cRaw = chC[i];
             const float lfe = chLFE[i];
-            const float inL = chFL[i] + chSL[i] * 0.72f + c;
-            const float inR = chFR[i] + chSR[i] * 0.72f + c;
 
-            lpSubL += kSubA * (inL - lpSubL);
-            lpSubR += kSubA * (inR - lpSubR);
-            lpMidL += kMidA * (inL - lpMidL);
-            lpMidR += kMidA * (inR - lpMidR);
-            lpHiL  += kHiA  * (inL - lpHiL);
-            lpHiR  += kHiA  * (inR - lpHiR);
+            lpSubL   += kSubA   * (inL - lpSubL);
+            lpSubR   += kSubA   * (inR - lpSubR);
+            lpPunchL += kPunchA * (inL - lpPunchL);
+            lpPunchR += kPunchA * (inR - lpPunchR);
+            lpHiL    += kHiA    * (inL - lpHiL);
+            lpHiR    += kHiA    * (inR - lpHiR);
 
-            const float subL = lpSubL + lfe * 1.15f;
-            const float subR = lpSubR + lfe * 1.15f;
-            const float midL = lpMidL - lpSubL;
-            const float midR = lpMidR - lpSubR;
-            const float hiL  = inL - lpHiL;
-            const float hiR  = inR - lpHiR;
+            // Isolate Center dialogue band (280 Hz .. 3800 Hz)
+            lpCtrLo += kCtrLoA * (cRaw - lpCtrLo);
+            lpCtrHi += kCtrHiA * (cRaw - lpCtrHi);
+            const float ctrVox = lpCtrHi - lpCtrLo;
 
-            sumSubL += subL * subL;
-            sumSubR += subR * subR;
-            sumMidL += midL * midL;
-            sumMidR += midR * midR;
-            sumHiL  += hiL  * hiL;
-            sumHiR  += hiR  * hiR;
-            sumLfe  += lfe  * lfe;
+            const float subL   = lpSubL;
+            const float subR   = lpSubR;
+            const float punchL = lpPunchL - lpSubL;
+            const float punchR = lpPunchR - lpSubR;
+            const float hiL    = inL - lpHiL;
+            const float hiR    = inR - lpHiR;
+
+            sumSubL   += subL * subL;
+            sumSubR   += subR * subR;
+            sumPunchL += punchL * punchL;
+            sumPunchR += punchR * punchR;
+            sumHiL    += hiL * hiL;
+            sumHiR    += hiR * hiR;
+            sumLfe    += lfe * lfe;
+            sumCtrVox += ctrVox * ctrVox;
         }
 
         const float invN = 1.0f / static_cast<float>(frameCount);
-        const float rmsSubL = std::sqrt(sumSubL * invN);
-        const float rmsSubR = std::sqrt(sumSubR * invN);
-        const float rmsMidL = std::sqrt(sumMidL * invN);
-        const float rmsMidR = std::sqrt(sumMidR * invN);
-        const float rmsHiL  = std::sqrt(sumHiL  * invN);
-        const float rmsHiR  = std::sqrt(sumHiR  * invN);
-        const float rmsLfe  = std::sqrt(sumLfe  * invN);
+        const float rmsSubL   = std::sqrt(sumSubL * invN);
+        const float rmsSubR   = std::sqrt(sumSubR * invN);
+        const float rmsPunchL = std::sqrt(sumPunchL * invN);
+        const float rmsPunchR = std::sqrt(sumPunchR * invN);
+        const float rmsHiL    = std::sqrt(sumHiL * invN);
+        const float rmsHiR    = std::sqrt(sumHiR * invN);
+        const float rmsLfe    = std::sqrt(sumLfe * invN);
+        const float rmsCtrVox = std::sqrt(sumCtrVox * invN);
 
-        // Fast envelopes (tau ~ 14ms) vs slow adaptive BGM floor (tau ~ 950ms)
-        const float prevFastMidL = fastMidL;
-        const float prevFastMidR = fastMidR;
-        const float prevFastSubL = fastSubL;
-        const float prevFastSubR = fastSubR;
-        const float prevFastHiL  = fastHiL;
-        const float prevFastHiR  = fastHiR;
+        const float prevFastSubL   = fastSubL;
+        const float prevFastSubR   = fastSubR;
+        const float prevFastPunchL = fastPunchL;
+        const float prevFastPunchR = fastPunchR;
 
-        fastSubL += 0.34f * (rmsSubL - fastSubL);
-        fastSubR += 0.34f * (rmsSubR - fastSubR);
-        slowSubL += 0.008f * (rmsSubL - slowSubL);
-        slowSubR += 0.008f * (rmsSubR - slowSubR);
+        fastSubL   += 0.36f * (rmsSubL - fastSubL);
+        fastSubR   += 0.36f * (rmsSubR - fastSubR);
+        fastPunchL += 0.42f * (rmsPunchL - fastPunchL);
+        fastPunchR += 0.42f * (rmsPunchR - fastPunchR);
 
-        fastMidL += 0.42f * (rmsMidL - fastMidL);
-        fastMidR += 0.42f * (rmsMidR - fastMidR);
-        slowMidL += 0.010f * (rmsMidL - slowMidL);
-        slowMidR += 0.010f * (rmsMidR - slowMidR);
+        // Adaptive ambient/music floor tracks steady BGM smoothly
+        slowSubL   += 0.012f * (rmsSubL - slowSubL);
+        slowSubR   += 0.012f * (rmsSubR - slowSubR);
+        slowPunchL += 0.014f * (rmsPunchL - slowPunchL);
+        slowPunchR += 0.014f * (rmsPunchR - slowPunchR);
+        slowLfe    += 0.010f * (rmsLfe - slowLfe);
 
-        fastHiL  += 0.48f * (rmsHiL  - fastHiL);
-        fastHiR  += 0.48f * (rmsHiR  - fastHiR);
-        slowHiL  += 0.012f * (rmsHiL  - slowHiL);
-        slowHiR  += 0.012f * (rmsHiR  - slowHiR);
+        if (transientCooldownSamples > frameCount) {
+            transientCooldownSamples -= frameCount;
+        } else {
+            transientCooldownSamples = 0;
+        }
 
-        // Excess above adaptive BGM music floor (rejects steady BGM, keeps explosions/attacks/SFX!)
-        const float subExL = std::max(0.0f, fastSubL - std::max(0.045f, slowSubL * 1.24f));
-        const float subExR = std::max(0.0f, fastSubR - std::max(0.045f, slowSubR * 1.24f));
-        const float lfeBoost = std::max(0.0f, rmsLfe - 0.055f) * 2.10f;
+        const float rmsSubTotal   = 0.5f * (rmsSubL + rmsSubR) + rmsLfe;
+        const float rmsPunchTotal = 0.5f * (rmsPunchL + rmsPunchR);
+        const float rmsHiTotal    = 0.5f * (rmsHiL + rmsHiR);
 
-        const float midExL = std::max(0.0f, fastMidL - std::max(0.050f, slowMidL * 1.38f));
-        const float midExR = std::max(0.0f, fastMidR - std::max(0.050f, slowMidR * 1.38f));
-        const float hiExL  = std::max(0.0f, fastHiL  - std::max(0.045f, slowHiL  * 1.55f));
-        const float hiExR  = std::max(0.0f, fastHiR  - std::max(0.045f, slowHiR  * 1.55f));
+        // Absolute Dialogue / Voice Rejection:
+        // Character speech sits prominently in Center (280Hz-3.8kHz) with little true sub-bass.
+        const bool voiceActive = (rmsCtrVox > 0.026f) &&
+                                 (rmsCtrVox > (rmsSubTotal * 1.15f + rmsPunchTotal * 0.85f));
 
-        // Positive onset flux (sharp attacks, impacts, springs, rings, Chaos Spear, Homing Attack!)
-        const float subOnsetL = std::max(0.0f, fastSubL - prevFastSubL);
-        const float subOnsetR = std::max(0.0f, fastSubR - prevFastSubR);
-        const float midOnsetL = std::max(0.0f, fastMidL - prevFastMidL);
-        const float midOnsetR = std::max(0.0f, fastMidR - prevFastMidR);
-        const float hiOnsetL  = std::max(0.0f, fastHiL  - prevFastHiL);
-        const float hiOnsetR  = std::max(0.0f, fastHiR  - prevFastHiR);
+        // Footsteps, punches, slams, earthquakes & machinery are bottom-heavy (low > bright treble)
+        const bool bottomHeavy = (rmsSubTotal + rmsPunchTotal) > (rmsHiTotal * 1.40f + 0.010f);
 
-        // Map to normalized 0..1 stereo tactile channels
-        const float leftLow   = std::min(1.0f, subExL * 3.1f + lfeBoost * 0.90f);
-        const float rightLow  = std::min(1.0f, subExR * 3.1f + lfeBoost * 0.80f);
-        const float leftHigh  = std::min(1.0f, midExL * 2.4f + hiExL * 1.5f);
-        const float rightHigh = std::min(1.0f, midExR * 2.4f + hiExR * 1.5f);
+        float leftLow = 0.0f, rightLow = 0.0f;
+        float transL = 0.0f, transR = 0.0f;
+        float sharp = 0.28f;
 
-        const float transL = std::min(1.0f, subOnsetL * 5.2f + midOnsetL * 5.8f + hiOnsetL * 3.8f);
-        const float transR = std::min(1.0f, subOnsetR * 5.2f + midOnsetR * 5.8f + hiOnsetR * 3.8f);
-        const float hiWeight = (hiOnsetL + hiOnsetR) * 1.4f + (midOnsetL + midOnsetR) * 0.7f;
-        const float loWeight = (subOnsetL + subOnsetR) * 1.6f + lfeBoost * 0.6f + 0.001f;
-        const float sharpness = std::clamp(0.22f + 0.72f * (hiWeight / (hiWeight + loWeight)), 0.18f, 0.95f);
+        if (inGameplay) {
+            // GAMEPLAY MODE: 100% SILENT during normal running & stage BGM!
+            // 1) Sustained heavy rumble ONLY on massive LFE earthquakes / collapses / roaring machinery
+            const float lfeGate = std::max(0.22f, slowLfe * 2.25f);
+            if (rmsLfe > lfeGate) {
+                const float lfeMag = std::min(1.0f, (rmsLfe - lfeGate) * 3.2f);
+                const float balL = (rmsSubL + 0.02f) / (rmsSubL + rmsSubR + 0.04f);
+                const float balR = 1.0f - balL;
+                leftLow  = std::min(1.0f, lfeMag * (0.72f + 0.56f * balL));
+                rightLow = std::min(1.0f, lfeMag * (0.72f + 0.56f * balR));
+                sharp = 0.22f;
+            }
 
-        peakLeftLow   = std::max(peakLeftLow,   leftLow);
-        peakRightLow  = std::max(peakRightLow,  rightLow);
-        peakLeftHigh  = std::max(peakLeftHigh,  leftHigh);
-        peakRightHigh = std::max(peakRightHigh, rightHigh);
+            // 2) Isolated high-energy explosion / smash transient (high crest factor + 150ms cooldown)
+            if (transientCooldownSamples == 0 && !voiceActive && bottomHeavy) {
+                const float onsetL = std::max(0.0f, fastSubL - prevFastSubL) + std::max(0.0f, fastPunchL - prevFastPunchL) * 0.85f;
+                const float onsetR = std::max(0.0f, fastSubR - prevFastSubR) + std::max(0.0f, fastPunchR - prevFastPunchR) * 0.85f;
+                const float ratioL = (fastSubL + fastPunchL) / std::max(0.065f, slowSubL + slowPunchL);
+                const float ratioR = (fastSubR + fastPunchR) / std::max(0.065f, slowSubR + slowPunchR);
+                const float maxOnset = std::max(onsetL, onsetR);
+                const float maxRatio = std::max(ratioL, ratioR);
+
+                if (maxOnset > 0.055f && maxRatio > 2.85f && (rmsSubTotal + rmsPunchTotal) > 0.20f) {
+                    transL = std::min(1.0f, onsetL * 5.0f);
+                    transR = std::min(1.0f, onsetR * 5.0f);
+                    leftLow  = std::max(leftLow,  transL * 0.65f);
+                    rightLow = std::max(rightLow, transR * 0.65f);
+                    sharp = 0.38f;
+                    transientCooldownSamples = 7200u; // 150 ms refractory period (never chatters on BGM drums!)
+                }
+            }
+        } else if (inCutscene) {
+            // CUTSCENE MODE: Zero voice vibration + distance-graduated footsteps, hits, earthquakes & machinery
+            // 1) Earthquakes, collapsing structures, roaring Eggman machinery (pure LFE / <95 Hz sub-bass)
+            const float lfeThresh = voiceActive ? 0.17f : 0.11f;
+            const float subThreshL = std::max(0.11f, slowSubL * 1.85f);
+            const float subThreshR = std::max(0.11f, slowSubR * 1.85f);
+            const float subExL = (!voiceActive && fastSubL > subThreshL) ? (fastSubL - subThreshL) * 2.9f : 0.0f;
+            const float subExR = (!voiceActive && fastSubR > subThreshR) ? (fastSubR - subThreshR) * 2.9f : 0.0f;
+            const float lfeEx  = (rmsLfe > lfeThresh) ? (rmsLfe - lfeThresh) * 3.4f : 0.0f;
+
+            if (subExL > 0.0f || subExR > 0.0f || lfeEx > 0.0f) {
+                leftLow  = std::min(1.0f, subExL + lfeEx * 0.92f);
+                rightLow = std::min(1.0f, subExR + lfeEx * 0.88f);
+                sharp = 0.20f;
+            }
+
+            // 2) Distance-graduated footsteps & character strikes/impacts (strictly blocked during speech!)
+            if (transientCooldownSamples == 0 && !voiceActive && bottomHeavy) {
+                const float onsetL = std::max(0.0f, fastSubL - prevFastSubL) * 1.15f + std::max(0.0f, fastPunchL - prevFastPunchL);
+                const float onsetR = std::max(0.0f, fastSubR - prevFastSubR) * 1.15f + std::max(0.0f, fastPunchR - prevFastPunchR);
+                const float ratioL = (fastSubL + fastPunchL) / std::max(0.032f, slowSubL + slowPunchL);
+                const float ratioR = (fastSubR + fastPunchR) / std::max(0.032f, slowSubR + slowPunchR);
+                const float peakEnergy = std::max(fastSubL + fastPunchL, fastSubR + fastPunchR);
+                const float maxOnset = std::max(onsetL, onsetR);
+                const float maxRatio = std::max(ratioL, ratioR);
+
+                // Acoustic loudness encodes distance naturally:
+                //   0.055..0.11 -> distant footstep (gentle low tap 0.12..0.24)
+                //   0.11..0.24  -> close footstep / jump landing (grounded thump 0.25..0.48)
+                //   > 0.24      -> punch / clash / smash / mech stomp (strong stereo impact 0.52..0.92)
+                if (maxOnset > 0.022f && maxRatio > 2.20f && peakEnergy > 0.055f) {
+                    const float normMag = std::clamp((peakEnergy - 0.045f) / 0.38f, 0.0f, 1.0f);
+                    const float gradMag = 0.12f + 0.80f * std::pow(normMag, 1.30f);
+                    const float sumO = onsetL + onsetR + 0.0001f;
+                    const float panL = std::clamp(0.45f + 0.70f * (onsetL / sumO), 0.35f, 1.0f);
+                    const float panR = std::clamp(0.45f + 0.70f * (onsetR / sumO), 0.35f, 1.0f);
+
+                    transL = std::min(1.0f, gradMag * panL);
+                    transR = std::min(1.0f, gradMag * panR);
+                    leftLow  = std::max(leftLow,  transL * 0.42f);
+                    rightLow = std::max(rightLow, transR * 0.42f);
+                    sharp = (peakEnergy > 0.22f) ? 0.44f : 0.26f;
+                    transientCooldownSamples = 8160u; // 170 ms natural step/impact separation
+                }
+            }
+        }
+
+        peakLeftLow  = std::max(peakLeftLow,  leftLow);
+        peakRightLow = std::max(peakRightLow, rightLow);
         if (transL > peakTransL || transR > peakTransR) {
             peakTransL = std::max(peakTransL, transL);
             peakTransR = std::max(peakTransR, transR);
-            peakTransSharp = sharpness;
+            peakSharp  = sharp;
         }
 
         samplesAccum += frameCount;
-        // Emit every ~1024 samples (~21.3ms -> ~46 Hz smooth tactile stream)
-        if (samplesAccum >= 1024u) {
+        // Emit every ~1536 samples (~32ms -> ~31 Hz clean event-driven stream)
+        if (samplesAccum >= 1536u) {
             const float maxSig = std::max(
                 std::max(peakLeftLow, peakRightLow),
-                std::max(std::max(peakLeftHigh, peakRightHigh), std::max(peakTransL, peakTransR)));
-            const bool activeNow = (maxSig >= 0.06f);
-            if (activeNow || wasActive) {
+                std::max(peakTransL, peakTransR));
+            const bool activeNow = (maxSig >= 0.11f);
+            if (activeNow) {
                 MarathonIOS_OnAudioHapticsPulse(
-                    activeNow ? peakLeftLow : 0.0f,
-                    activeNow ? peakRightLow : 0.0f,
-                    activeNow ? peakLeftHigh : 0.0f,
-                    activeNow ? peakRightHigh : 0.0f,
-                    activeNow ? peakTransL : 0.0f,
-                    activeNow ? peakTransR : 0.0f,
-                    peakTransSharp);
-                wasActive = activeNow;
+                    peakLeftLow,
+                    peakRightLow,
+                    0.0f,
+                    0.0f,
+                    peakTransL,
+                    peakTransR,
+                    peakSharp);
+                wasActive = true;
+            } else if (wasActive) {
+                // Clean zero-stop once rumble finishes
+                MarathonIOS_OnAudioHapticsPulse(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.30f);
+                wasActive = false;
             }
-            peakLeftLow = peakRightLow = peakLeftHigh = peakRightHigh = 0.0f;
+            peakLeftLow = peakRightLow = 0.0f;
             peakTransL = peakTransR = 0.0f;
-            peakTransSharp = 0.5f;
+            peakSharp = 0.30f;
             samplesAccum = 0;
         }
     }
@@ -2176,13 +2263,20 @@ struct MarathonAudioHapticsAnalyzer {
 
 static MarathonAudioHapticsAnalyzer g_audioHapticsAnalyzer;
 
+void MarathonIOS_SetAudioHapticsMode(bool inGameplay, bool inCutscene) {
+    g_audioHapticsInGameplay.store(inGameplay, std::memory_order_release);
+    g_audioHapticsInCutscene.store(inCutscene, std::memory_order_release);
+}
+
 void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount) {
     if (!in6chPlanar || frameCount == 0) return;
-    if (g_appSuspended.load(std::memory_order_acquire)) {
+    const bool inGameplay = g_audioHapticsInGameplay.load(std::memory_order_acquire);
+    const bool inCutscene = g_audioHapticsInCutscene.load(std::memory_order_acquire);
+    if (g_appSuspended.load(std::memory_order_acquire) || (!inGameplay && !inCutscene)) {
         g_audioHapticsAnalyzer.Reset();
         return;
     }
-    g_audioHapticsAnalyzer.ProcessFrame(in6chPlanar, frameCount);
+    g_audioHapticsAnalyzer.ProcessFrame(in6chPlanar, frameCount, inGameplay, inCutscene);
 }
 
 void MarathonIOS_SetAppSuspended(bool suspended) {
@@ -2589,6 +2683,19 @@ typedef enum MarathonIOSCharacterTheme {
     MARATHON_THEME_SILVER = 2  // Psychokinetic Pure White & Bright Cyan
 } MarathonIOSCharacterTheme;
 
+typedef enum MarathonIOSHUDCharacter {
+    MARATHON_HUD_CHAR_NONE     = -1,
+    MARATHON_HUD_CHAR_SONIC    = 0,
+    MARATHON_HUD_CHAR_SHADOW   = 1,
+    MARATHON_HUD_CHAR_SILVER   = 2,
+    MARATHON_HUD_CHAR_TAILS    = 3,
+    MARATHON_HUD_CHAR_AMY      = 4,
+    MARATHON_HUD_CHAR_KNUCKLES = 5,
+    MARATHON_HUD_CHAR_OMEGA    = 6,
+    MARATHON_HUD_CHAR_ROUGE    = 7,
+    MARATHON_HUD_CHAR_BLAZE    = 8
+} MarathonIOSHUDCharacter;
+
 typedef struct MarathonTouchGamepadState {
     uint32_t buttons;     // XAMINPUT_GAMEPAD_* bitmask
     uint8_t leftTrigger;  // 0..255
@@ -2643,6 +2750,7 @@ typedef enum MarathonIOSControllerStyle {
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
+void MarathonIOS_SetHUDCharacter(int hudCharId);
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState);
 void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMotor);
 void MarathonIOS_ResetVirtualControllerInputs(void);
@@ -2684,6 +2792,7 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved);
 void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu);
+void MarathonIOS_SetAudioHapticsMode(bool inGameplay, bool inCutscene);
 void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount);
 void MarathonIOS_OnAudioHapticsPulse(float leftLow, float rightLow,
                                      float leftHigh, float rightHigh,
@@ -7707,12 +7816,39 @@ static void AttachMouseHandlersIfNeeded(void) {
 // ============================================================================
 static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
 
+static std::atomic<int> g_activeHUDChar{MARATHON_HUD_CHAR_NONE};
 static std::atomic<bool> g_hapticsInGameplay{false};
 static std::atomic<bool> g_hapticsInCutscene{false};
 static std::atomic<bool> g_hapticsPausedOrMenu{true};
 static std::atomic<uint64_t> g_lastAudioHapticDispatchMs{0};
 static std::atomic<uint64_t> g_lastNativeRumbleActiveMs{0};
 static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
+
+static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *outR, float *outG, float *outB) {
+    // Hardware-calibrated vivid RGB values for DualSense / DualShock 4 lightbars:
+    // - Sonic: deep rich cobalt/royal blue (low green so it NEVER washes into light sky-blue)
+    // - Shadow: pure vivid crimson red (zero green/blue so it NEVER washes into pink/magenta)
+    // - Silver: crisp luminous cyan (approved exact color)
+    // - Buddies (when actively shown on the Life-Counter HUD): distinct vivid character colors
+    int effectiveChar = hudChar;
+    if (effectiveChar < MARATHON_HUD_CHAR_SONIC || effectiveChar > MARATHON_HUD_CHAR_BLAZE) {
+        if (fallbackTheme == MARATHON_THEME_SHADOW) effectiveChar = MARATHON_HUD_CHAR_SHADOW;
+        else if (fallbackTheme == MARATHON_THEME_SILVER) effectiveChar = MARATHON_HUD_CHAR_SILVER;
+        else effectiveChar = MARATHON_HUD_CHAR_SONIC;
+    }
+    switch (effectiveChar) {
+        case MARATHON_HUD_CHAR_SHADOW:   *outR = 1.00f; *outG = 0.00f; *outB = 0.00f; break; // Pure Vivid Red
+        case MARATHON_HUD_CHAR_SILVER:   *outR = 0.15f; *outG = 0.92f; *outB = 0.98f; break; // Silver Cyan
+        case MARATHON_HUD_CHAR_TAILS:    *outR = 1.00f; *outG = 0.65f; *outB = 0.00f; break; // Tails Golden Yellow
+        case MARATHON_HUD_CHAR_AMY:      *outR = 1.00f; *outG = 0.04f; *outB = 0.42f; break; // Amy Rose Pink
+        case MARATHON_HUD_CHAR_KNUCKLES: *outR = 1.00f; *outG = 0.14f; *outB = 0.00f; break; // Knuckles Scarlet
+        case MARATHON_HUD_CHAR_OMEGA:    *outR = 1.00f; *outG = 0.30f; *outB = 0.00f; break; // Omega Fiery Amber
+        case MARATHON_HUD_CHAR_ROUGE:    *outR = 0.72f; *outG = 0.00f; *outB = 0.95f; break; // Rouge Violet-Magenta
+        case MARATHON_HUD_CHAR_BLAZE:    *outR = 0.50f; *outG = 0.00f; *outB = 1.00f; break; // Blaze Royal Purple
+        case MARATHON_HUD_CHAR_SONIC:
+        default:                         *outR = 0.00f; *outG = 0.05f; *outB = 1.00f; break; // Deep Royal Blue
+    }
+}
 
 @interface MarathonDualSenseHapticsContext : NSObject {
     CHHapticEngine *_leftEngine;
@@ -7853,12 +7989,9 @@ static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
     _activeTheme = theme;
     if (!ctrl) return;
     if (ctrl.light) {
-        float r = 0.08f, g = 0.45f, b = 1.0f; // Sonic Cobalt Blue
-        if (theme == MARATHON_THEME_SHADOW) {
-            r = 0.95f; g = 0.08f; b = 0.12f;  // Shadow Crimson
-        } else if (theme == MARATHON_THEME_SILVER) {
-            r = 0.15f; g = 0.92f; b = 0.98f;  // Silver Cyan
-        }
+        float r = 0.00f, g = 0.05f, b = 1.00f;
+        const int hudChar = g_activeHUDChar.load(std::memory_order_acquire);
+        ResolveControllerLEDColor(hudChar, theme, &r, &g, &b);
         ctrl.light.color = [[GCColor alloc] initWithRed:r green:g blue:b];
     }
     if ([ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
@@ -8012,11 +8145,11 @@ static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
         }
     }
 
-    // DualSense Adaptive Trigger dynamic pulse coupled to attack/impact kick
+    // DualSense Adaptive Trigger dynamic pulse coupled to strong attacks/explosions (NOT light footsteps)
     if (_isDualSense && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
         GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
         const float peak = fmaxf(triggerKick, fmaxf(fmaxf(leftAmp, rightAmp), fmaxf(transL, transR)));
-        if (peak >= 0.22f && !_inMenuSoftTriggers) {
+        if (peak >= 0.36f && triggerKick >= 0.26f && !_inMenuSoftTriggers) {
             _triggersVibrating = YES;
             const float vibAmp = fminf(0.90f, peak * 0.88f);
             const float vibFreq = fminf(1.0f, 0.22f + sharpness * 0.72f);
@@ -8217,6 +8350,11 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
 
     const uint64_t nowMs = TouchMonotonicNowMs();
     const int theme = g_currentTheme.load(std::memory_order_acquire);
+    const int hudChar = g_activeHUDChar.load(std::memory_order_acquire);
+    const int activeChar = (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+        ? hudChar
+        : (theme == MARATHON_THEME_SHADOW ? MARATHON_HUD_CHAR_SHADOW
+           : (theme == MARATHON_THEME_SILVER ? MARATHON_HUD_CHAR_SILVER : MARATHON_HUD_CHAR_SONIC));
 
     // Subtle steering stereo bias based on Left Stick X
     const float pan = std::fmax(-1.0f, std::fmin(1.0f, static_cast<float>(st.thumbLX) / 32767.0f));
@@ -8236,7 +8374,7 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
                           sharp, dur, trig);
     };
 
-    // 1. A button: Jump (#1) -> Homing Attack / Chaos Snap / Psychokinetic Levitation (#2)
+    // 1. A button: delicate Jump (#1) -> Homing Attack / Chaos Snap / Silver Levitation / Tails Flight (#2)
     if (pressed & kBtnA) {
         const bool isMidAirAction = (ps.lastAPressMs != 0 && (nowMs - ps.lastAPressMs) <= 1150ULL);
         ps.lastAPressMs = nowMs;
@@ -8245,45 +8383,61 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
         ps.inAirChain = isMidAirAction;
 
         if (isMidAirAction) {
-            if (theme == MARATHON_THEME_SHADOW) {
+            if (activeChar == MARATHON_HUD_CHAR_SHADOW) {
                 // Shadow: heavy Chaos Snap / Homing strike
                 emitAction(0.72f, 0.58f, 0.52f, 0.64f, 0.88f, 0.78f, 0.62f, 0.095, 0.72f, 35);
-            } else if (theme == MARATHON_THEME_SILVER) {
-                // Silver: crystalline Levitation burst
+            } else if (activeChar == MARATHON_HUD_CHAR_SILVER) {
+                // Silver: crystalline Psychokinetic Levitation burst
                 emitAction(0.28f, 0.30f, 0.64f, 0.74f, 0.44f, 0.58f, 0.88f, 0.085, 0.38f, 35);
+            } else if (activeChar == MARATHON_HUD_CHAR_TAILS || activeChar == MARATHON_HUD_CHAR_OMEGA) {
+                // Tails rotor flight / Omega hover jet thrust
+                emitAction(0.30f, 0.28f, 0.42f, 0.48f, 0.38f, 0.44f, 0.68f, 0.075, 0.30f, 40);
+            } else if (activeChar == MARATHON_HUD_CHAR_BLAZE) {
+                // Blaze: fiery spinning boost jump
+                emitAction(0.46f, 0.42f, 0.68f, 0.76f, 0.70f, 0.80f, 0.86f, 0.085, 0.56f, 35);
             } else {
-                // Sonic: supersonic Homing Attack lock-on snap
+                // Sonic / Amigo: supersonic Homing Attack lock-on snap
                 emitAction(0.48f, 0.44f, 0.70f, 0.84f, 0.76f, 0.88f, 0.92f, 0.080, 0.60f, 35);
             }
         } else {
-            // Crisp Jump spring pop
-            emitAction(0.24f, 0.20f, 0.34f, 0.42f, 0.42f, 0.48f, 0.74f, 0.048, 0.24f, 35);
+            // Subtle, non-intrusive Jump spring tick (no trigger rattle on plain jumps)
+            emitAction(0.10f, 0.08f, 0.16f, 0.20f, 0.22f, 0.24f, 0.72f, 0.032, 0.0f, 45);
         }
-    } else if ((curB & kBtnA) && theme == MARATHON_THEME_SILVER && ps.inAirChain) {
-        // Silver continuous Psychokinetic Levitation shimmer while holding A in mid-air
-        if (nowMs - ps.lastAHoldTickMs >= 110ULL) {
+    } else if ((curB & kBtnA) && ps.inAirChain &&
+               (activeChar == MARATHON_HUD_CHAR_SILVER || activeChar == MARATHON_HUD_CHAR_TAILS || activeChar == MARATHON_HUD_CHAR_OMEGA)) {
+        // Continuous flight/levitation hum while holding A in mid-air (Silver / Tails / Omega)
+        if (nowMs - ps.lastAHoldTickMs >= 115ULL) {
             ps.lastAHoldTickMs = nowMs;
             ps.holdCycleParity ^= 1U;
-            const float shimmerL = ps.holdCycleParity ? 0.26f : 0.18f;
-            const float shimmerR = ps.holdCycleParity ? 0.20f : 0.30f;
-            emitAction(0.14f, 0.14f, shimmerL, shimmerR, 0.0f, 0.0f, 0.86f, 0.085, 0.24f, 80);
+            if (activeChar == MARATHON_HUD_CHAR_SILVER) {
+                const float shimmerL = ps.holdCycleParity ? 0.28f : 0.18f;
+                const float shimmerR = ps.holdCycleParity ? 0.20f : 0.32f;
+                emitAction(0.14f, 0.14f, shimmerL, shimmerR, 0.0f, 0.0f, 0.86f, 0.085, 0.0f, 85);
+            } else {
+                const float rotorL = ps.holdCycleParity ? 0.24f : 0.14f;
+                const float rotorR = ps.holdCycleParity ? 0.14f : 0.24f;
+                emitAction(rotorL, rotorR, 0.22f, 0.22f, 0.0f, 0.0f, 0.56f, 0.080, 0.0f, 85);
+            }
         }
     } else if (released & kBtnA) {
         ps.aHoldStartMs = 0;
     }
 
-    // 2. X button: Spin Dash / Chaos Attack / Psychokinesis Grab & Throw
+    // 2. X button: Spin Dash / Chaos Attack / Psychokinesis Grab & Throw / Buddy Attacks
     if (pressed & kBtnX) {
         ps.xHoldStartMs = nowMs;
         ps.lastXHoldTickMs = nowMs;
-        if (theme == MARATHON_THEME_SHADOW) {
-            // Shadow: heavy melee Chaos Attack punch
+        if (activeChar == MARATHON_HUD_CHAR_SHADOW || activeChar == MARATHON_HUD_CHAR_KNUCKLES || activeChar == MARATHON_HUD_CHAR_OMEGA) {
+            // Shadow / Knuckles / Omega: heavy melee Chaos Attack / punch / cannon recoil
             emitAction(0.74f, 0.58f, 0.48f, 0.60f, 0.86f, 0.74f, 0.56f, 0.090, 0.68f, 35);
-        } else if (theme == MARATHON_THEME_SILVER) {
+        } else if (activeChar == MARATHON_HUD_CHAR_SILVER) {
             // Silver: Telekinetic Grab pulse
             emitAction(0.36f, 0.38f, 0.60f, 0.68f, 0.52f, 0.62f, 0.86f, 0.075, 0.48f, 35);
+        } else if (activeChar == MARATHON_HUD_CHAR_AMY) {
+            // Amy: crisp Piko Piko Hammer impact
+            emitAction(0.62f, 0.54f, 0.50f, 0.58f, 0.76f, 0.68f, 0.62f, 0.085, 0.58f, 35);
         } else {
-            // Sonic: Spin Dash / Bounce kick
+            // Sonic / Tails / Blaze / Rouge: Spin Dash / Tail Swipe / Fire Claw / Bomb throw
             emitAction(0.46f, 0.40f, 0.52f, 0.60f, 0.58f, 0.64f, 0.76f, 0.070, 0.46f, 35);
         }
     } else if ((curB & kBtnX) && ps.xHoldStartMs != 0) {
@@ -8292,15 +8446,15 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
             ps.lastXHoldTickMs = nowMs;
             ps.holdCycleParity ^= 1U;
             const float ramp = std::fmin(1.0f, static_cast<float>(heldMs) / 700.0f);
-            if (theme == MARATHON_THEME_SILVER) {
+            if (activeChar == MARATHON_HUD_CHAR_SILVER) {
                 // Silver: smooth floating Psychokinesis energy field hum
                 const float hL = ps.holdCycleParity ? 0.36f : 0.26f;
                 const float hR = ps.holdCycleParity ? 0.28f : 0.42f;
                 emitAction(0.22f, 0.24f, hL, hR, 0.0f, 0.0f, 0.84f, 0.085, 0.32f, 75);
-            } else if (theme == MARATHON_THEME_SHADOW) {
+            } else if (activeChar == MARATHON_HUD_CHAR_SHADOW) {
                 // Shadow: charging Chaos energy rumble
                 emitAction(0.36f + 0.24f * ramp, 0.32f + 0.22f * ramp, 0.26f, 0.32f, 0.0f, 0.0f, 0.44f, 0.080, 0.36f + 0.20f * ramp, 75);
-            } else {
+            } else if (activeChar == MARATHON_HUD_CHAR_SONIC) {
                 // Sonic: accelerating Spin Dash turbine rev
                 const float revL = (0.28f + 0.38f * ramp) * (ps.holdCycleParity ? 1.0f : 0.72f);
                 const float revR = (0.28f + 0.42f * ramp) * (ps.holdCycleParity ? 0.72f : 1.0f);
@@ -8310,10 +8464,10 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
     } else if (released & kBtnX) {
         const uint64_t heldMs = (ps.xHoldStartMs != 0) ? (nowMs - ps.xHoldStartMs) : 0;
         ps.xHoldStartMs = 0;
-        if (theme == MARATHON_THEME_SILVER && heldMs >= 130ULL) {
+        if (activeChar == MARATHON_HUD_CHAR_SILVER && heldMs >= 130ULL) {
             // Silver: crisp Psychokinesis Throw kinetic release!
             emitAction(0.68f, 0.64f, 0.76f, 0.86f, 0.82f, 0.90f, 0.88f, 0.095, 0.76f, 35);
-        } else if (theme == MARATHON_THEME_SONIC && heldMs >= 160ULL) {
+        } else if (activeChar == MARATHON_HUD_CHAR_SONIC && heldMs >= 160ULL) {
             // Sonic: explosive Spin Dash launch burst!
             emitAction(0.76f, 0.66f, 0.66f, 0.74f, 0.86f, 0.82f, 0.82f, 0.095, 0.78f, 35);
         }
@@ -8321,26 +8475,21 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
 
     // 3. B button: Slide / Ground Sweep / Action Roll
     if (pressed & kBtnB) {
-        emitAction(0.44f, 0.38f, 0.32f, 0.38f, 0.48f, 0.42f, 0.46f, 0.075, 0.30f, 40);
+        emitAction(0.38f, 0.34f, 0.26f, 0.30f, 0.42f, 0.36f, 0.44f, 0.068, 0.0f, 45);
     }
 
     // 4. Y / RB / RT: Custom Gem / Chaos Boost / Chaos Blast / ESP Shockwave
     if ((pressed & (kBtnY | kBtnRB)) || rtRising) {
-        if (theme == MARATHON_THEME_SHADOW) {
+        if (activeChar == MARATHON_HUD_CHAR_SHADOW) {
             // Shadow: deep Chaos Boost / Chaos Blast shockwave
             emitAction(0.92f, 0.86f, 0.62f, 0.70f, 0.96f, 0.90f, 0.48f, 0.125, 0.88f, 45);
-        } else if (theme == MARATHON_THEME_SILVER) {
+        } else if (activeChar == MARATHON_HUD_CHAR_SILVER) {
             // Silver: resonant ESP Shockwave
             emitAction(0.62f, 0.66f, 0.84f, 0.90f, 0.76f, 0.88f, 0.86f, 0.110, 0.74f, 45);
         } else {
-            // Sonic: bright Gem / Action Gauge boost burst
+            // Sonic / Buddy: bright Gem / Action Gauge boost burst
             emitAction(0.48f, 0.52f, 0.78f, 0.86f, 0.68f, 0.84f, 0.92f, 0.090, 0.64f, 45);
         }
-    }
-
-    // 5. LT rising: Camera snap / Brake tactile detent
-    if (ltRising) {
-        emitAction(0.22f, 0.16f, 0.22f, 0.24f, 0.34f, 0.24f, 0.74f, 0.038, 0.22f, 45);
     }
 }
 
@@ -9082,6 +9231,7 @@ void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqM
 void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu) {
     g_hapticsInGameplay.store(inGameplay, std::memory_order_release);
     g_hapticsInCutscene.store(inCutscene, std::memory_order_release);
+    MarathonIOS_SetAudioHapticsMode(inGameplay && !pausedOrMenu, inCutscene && !pausedOrMenu);
     const bool prevPaused = g_hapticsPausedOrMenu.exchange(pausedOrMenu, std::memory_order_acq_rel);
     if (prevPaused != pausedOrMenu) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -9109,30 +9259,32 @@ void MarathonIOS_OnAudioHapticsPulse(float leftLow,
     const bool inCutscene = g_hapticsInCutscene.load(std::memory_order_acquire);
     if (!inGameplay && !inCutscene) return;
 
+    const float rawPeak = std::fmax(std::fmax(leftLow, rightLow),
+                          std::fmax(std::fmax(leftHigh, rightHigh), std::fmax(transientLeft, transientRight)));
+    if (rawPeak < 0.10f) return;
+
     const uint64_t nowMs = TouchMonotonicNowMs();
     uint64_t last = g_lastAudioHapticDispatchMs.load(std::memory_order_relaxed);
-    if (nowMs - last < 24ULL) return;
+    if (nowMs - last < 32ULL) return;
     if (!g_lastAudioHapticDispatchMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
 
-    // Cinematic 5.1 tactile response during cutscenes (0.78x), full dynamic range in gameplay (1.0x)
-    const float modeScale = inGameplay ? 1.0f : 0.78f;
-
-    // If native Xbox 360 rumble fired within the last 160ms, duck low-band slightly so
-    // native impacts stay clean without saturating the motors
+    // If native Xbox 360 rumble fired within the last 180ms, duck audio-low so native impacts stay crisp
     const uint64_t lastNative = g_lastNativeRumbleActiveMs.load(std::memory_order_relaxed);
-    const float lowDuck = (lastNative != 0 && (nowMs - lastNative) < 160ULL) ? 0.58f : 1.0f;
+    const float lowDuck = (lastNative != 0 && (nowMs - lastNative) < 180ULL) ? 0.50f : 1.0f;
 
-    const float lL = leftLow * modeScale * lowDuck;
-    const float rL = rightLow * modeScale * lowDuck;
-    const float lH = leftHigh * modeScale;
-    const float rH = rightHigh * modeScale;
-    const float tL = transientLeft * modeScale;
-    const float tR = transientRight * modeScale;
+    const float lL = leftLow * lowDuck;
+    const float rL = rightLow * lowDuck;
+    const float lH = leftHigh;
+    const float rH = rightHigh;
+    const float tL = transientLeft;
+    const float tR = transientRight;
 
-    const float triggerKick = std::fmin(1.0f,
-        (lL + rL) * 0.42f + std::fmax(tL, tR) * 0.48f);
+    // Only kick adaptive/impulse triggers on genuine heavy earthquakes/explosions/impacts (not subtle footsteps)
+    const float maxHit = std::fmax(std::fmax(lL, rL), std::fmax(tL, tR));
+    const float triggerKick = (maxHit >= 0.46f) ? std::fmin(1.0f, (maxHit - 0.25f) * 1.15f) : 0.0f;
+    const double dur = (lL > 0.20f || rL > 0.20f) ? 0.078 : 0.046;
 
-    DispatchHDTactile(0, true, lL, rL, lH, rH, tL, tR, transientSharpness, 0.068, triggerKick);
+    DispatchHDTactile(0, true, lL, rL, lH, rH, tL, tR, transientSharpness, dur, triggerKick);
 }
 
 void MarathonIOS_OpenGenericButtonMapper(void) {
@@ -9192,6 +9344,18 @@ void MarathonIOS_SetCharacterTheme(int theme) {
         if (g_overlayView) {
             [g_overlayView applyTheme:theme animated:YES];
         }
+        SyncDualSenseThemeOnAllControllers(theme);
+    });
+}
+
+void MarathonIOS_SetHUDCharacter(int hudCharId) {
+    if (hudCharId < MARATHON_HUD_CHAR_NONE || hudCharId > MARATHON_HUD_CHAR_BLAZE) {
+        hudCharId = MARATHON_HUD_CHAR_NONE;
+    }
+    int prev = g_activeHUDChar.exchange(hudCharId, std::memory_order_acq_rel);
+    if (prev == hudCharId) return;
+    const int theme = g_currentTheme.load(std::memory_order_acquire);
+    dispatch_async(dispatch_get_main_queue(), ^{
         SyncDualSenseThemeOnAllControllers(theme);
     });
 }

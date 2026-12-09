@@ -1624,7 +1624,66 @@ test('Universal HD Tactile & Vibration Engine: unlocked Xbox 360 rumble, playsHa
   }
 });
 
+test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-counter LED tracking (zero buddy hijack), and voice-immune zero-BGM-buzz haptics DSP', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
 
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
+  // 1. Authoritative Life-Counter HUD character enum & C ABI declarations
+  assert.match(vcHeader, /enum MarathonIOSHUDCharacter/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_NONE\s*=\s*-1/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_SONIC\s*=\s*0/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_SHADOW\s*=\s*1/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_SILVER\s*=\s*2/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_TAILS\s*=\s*3/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_AMY\s*=\s*4/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_KNUCKLES\s*=\s*5/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_OMEGA\s*=\s*6/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_ROUGE\s*=\s*7/);
+  assert.match(vcHeader, /MARATHON_HUD_CHAR_BLAZE\s*=\s*8/);
+  assert.match(vcHeader, /void MarathonIOS_SetHUDCharacter\(int hudCharId\);/);
+  assert.match(vcHeader, /void MarathonIOS_SetAudioHapticsMode\(bool inGameplay, bool inCutscene\);/);
 
+  // 2. Calibrated vivid hardware LED RGB (Sonic deep blue, Shadow pure vivid red, Silver cyan unchanged, + all 6 buddies)
+  assert.match(vcMm, /ResolveControllerLEDColor\(/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_SHADOW:\s*\*outR = 1\.00f; \*outG = 0\.00f; \*outB = 0\.00f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_SILVER:\s*\*outR = 0\.15f; \*outG = 0\.92f; \*outB = 0\.98f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_TAILS:\s*\*outR = 1\.00f; \*outG = 0\.65f; \*outB = 0\.00f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_AMY:\s*\*outR = 1\.00f; \*outG = 0\.04f; \*outB = 0\.42f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_KNUCKLES:\s*\*outR = 1\.00f; \*outG = 0\.14f; \*outB = 0\.00f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_OMEGA:\s*\*outR = 1\.00f; \*outG = 0\.30f; \*outB = 0\.00f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_ROUGE:\s*\*outR = 0\.72f; \*outG = 0\.00f; \*outB = 0\.95f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_BLAZE:\s*\*outR = 0\.50f; \*outG = 0\.00f; \*outB = 1\.00f;/);
+  assert.match(vcMm, /case MARATHON_HUD_CHAR_SONIC:\s*\n\s*default:\s*\*outR = 0\.00f; \*outG = 0\.05f; \*outB = 1\.00f;/);
+  assert.match(vcMm, /void MarathonIOS_SetHUDCharacter\(int hudCharId\)/);
 
+  // 3. Upstream SDL_SetGamepadLED disabled on iOS (MARATHON_IOS_NATIVE_LED) + HUDMainDisplay::Update (sub_824DCF40) life-counter hook + loading/menu reset
+  assert.match(patcher, /MARATHON_IOS_NATIVE_LED/);
+  assert.match(patcher, /gamepad_sdl_h = hid_c\.parent \/ "driver" \/ "sdl" \/ "peripheral" \/ "gamepad_sdl\.h"/);
+  assert.match(patcher, /pHUDMainDisplay->m_Character\.get\(\)/);
+  assert.match(patcher, /MarathonIOS_SetHUDCharacter\(hudChar\);/);
+  assert.match(patcher, /MarathonIOS_SetHUDCharacter\(MARATHON_HUD_CHAR_NONE\);/);
+
+  // 4. Voice-immune, zero-BGM-buzz 5.1 Audio-to-Haptics DSP with distance-graduated cutscene footsteps & earthquakes/machinery
+  assert.match(platformMm, /void MarathonIOS_SetAudioHapticsMode\(bool inGameplay, bool inCutscene\)/);
+  assert.match(platformMm, /rmsCtrVox/);
+  assert.match(platformMm, /voiceActive/);
+  assert.match(platformMm, /bottomHeavy/);
+  assert.match(platformMm, /transientCooldownSamples/);
+  assert.match(platformMm, /std::pow\(normMag, 1\.30f\)/);
+  assert.match(vcMm, /MarathonIOS_SetAudioHapticsMode\(inGameplay && !pausedOrMenu, inCutscene && !pausedOrMenu\);/);
+  assert.match(vcMm, /if \(peak >= 0\.36f && triggerKick >= 0\.26f && !_inMenuSoftTriggers\)/);
+
+  // 5. Strict Xcode 16 safety, zero trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

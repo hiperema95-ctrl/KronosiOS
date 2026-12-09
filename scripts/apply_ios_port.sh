@@ -895,18 +895,57 @@ if hid_c.exists():
         hid_c.write_text(hsrc, encoding="utf-8")
         print("Patched hid/hid.cpp: wired multi-device input router (Touch P1 + Phys P2 + Xbox/PS/Switch/Generic/KB+M) + rumble + capabilities.")
 
+# 5d-bis. hid/driver/sdl/peripheral/gamepad_sdl.h:
+# Prevent upstream SDL_SetGamepadLED (triggered by AI buddies/amigos walking past the camera)
+# from overwriting our calibrated iOS GameController LED driven by the Life-Counter HUD character.
+gamepad_sdl_h = hid_c.parent / "driver" / "sdl" / "peripheral" / "gamepad_sdl.h"
+if gamepad_sdl_h.exists():
+    gsrc = gamepad_sdl_h.read_text(encoding="utf-8")
+    if "MARATHON_IOS_NATIVE_LED" not in gsrc:
+        old_sdl_led = "SDL_SetGamepadLED(GetContext<SDL_Gamepad>(), r, g, b);"
+        new_sdl_led = (
+            "#if !defined(MARATHON_IOS_PORT)\n"
+            "        SDL_SetGamepadLED(GetContext<SDL_Gamepad>(), r, g, b);\n"
+            "#else\n"
+            "        // MARATHON_IOS_NATIVE_LED: iOS GameController (HUDMainDisplay::m_Character) owns LED color.\n"
+            "        (void)r; (void)g; (void)b;\n"
+            "#endif"
+        )
+        assert old_sdl_led in gsrc, "Failed to locate SDL_SetGamepadLED in hid/driver/sdl/peripheral/gamepad_sdl.h"
+        gsrc = gsrc.replace(old_sdl_led, new_sdl_led)
+        gamepad_sdl_h.write_text(gsrc, encoding="utf-8")
+        print("Patched hid/driver/sdl/peripheral/gamepad_sdl.h: disabled upstream SDL_SetGamepadLED on iOS (MARATHON_IOS_NATIVE_LED).")
+
 # 5e. kernel/memory.cpp: FIX CRASH IMMEDIATO SU FEATHER (mmap restituisce MAP_FAILED = (void*)-1, NON nullptr!)
 if mem_c.exists():
     ksrc = mem_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_MMAP_GUARD" not in ksrc:
-        old_mmap = '''    base = (uint8_t*)mmap((void*)0x100000000ull, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        old_mmap_new = '''    base = (uint8_t*)mmap((void*)DEFAULT_HOST_MEMORY_BEGIN, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+
+    if (base == (uint8_t*)MAP_FAILED)
+        base = (uint8_t*)mmap(nullptr, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+
+    if (base == nullptr)
+        return;'''
+        new_mmap_new = '''    // MARATHON_IOS_MMAP_GUARD: mmap() restituisce MAP_FAILED ((void*)-1), non nullptr!
+    // Senza questo controllo, su Feather senza EVA entitlement il costruttore statico scriveva a (void*)-1 crashando prima di main().
+    base = (uint8_t*)mmap((void*)DEFAULT_HOST_MEMORY_BEGIN, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (base == (uint8_t*)MAP_FAILED)
+        base = (uint8_t*)mmap(nullptr, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+
+    if (base == (uint8_t*)MAP_FAILED || base == nullptr)
+    {
+        base = nullptr;
+        return;
+    }'''
+        old_mmap_old = '''    base = (uint8_t*)mmap((void*)0x100000000ull, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
 
     if (base == (uint8_t*)MAP_FAILED)
         base = (uint8_t*)mmap(NULL, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
 
     if (base == nullptr)
         return;'''
-        new_mmap = '''    // MARATHON_IOS_MMAP_GUARD: mmap() restituisce MAP_FAILED ((void*)-1), non nullptr!
+        new_mmap_old = '''    // MARATHON_IOS_MMAP_GUARD: mmap() restituisce MAP_FAILED ((void*)-1), non nullptr!
     // Senza questo controllo, su Feather senza EVA entitlement il costruttore statico scriveva a (void*)-1 crashando prima di main().
     base = (uint8_t*)mmap((void*)0x100000000ull, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (base == (uint8_t*)MAP_FAILED)
@@ -917,8 +956,12 @@ if mem_c.exists():
         base = nullptr;
         return;
     }'''
-        assert old_mmap in ksrc, "Failed to locate mmap guard in kernel/memory.cpp"
-        ksrc = ksrc.replace(old_mmap, new_mmap, 1)
+        if old_mmap_new in ksrc:
+            ksrc = ksrc.replace(old_mmap_new, new_mmap_new, 1)
+        elif old_mmap_old in ksrc:
+            ksrc = ksrc.replace(old_mmap_old, new_mmap_old, 1)
+        else:
+            raise AssertionError("Failed to locate mmap guard in kernel/memory.cpp")
         mem_c.write_text(ksrc, encoding="utf-8")
         print("Patched kernel/memory.cpp: fixed MAP_FAILED pre-main crash on Feather.")
 
@@ -3698,6 +3741,8 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         const bool iosInGameplay = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage);
         const bool iosInCutscene = (pIOSGame != nullptr) && !iosPausedOrMenu && !iosInGameplay;
         MarathonIOS_SetGameplayHapticsContext(iosInGameplay, iosInCutscene, iosPausedOrMenu);
+        if (pIOSGame == nullptr || App::s_isLoading)
+            MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_NONE);
     }
 #endif
     if (const auto pGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode"))
@@ -4410,30 +4455,15 @@ XamListener::~XamListener()
         assert old_ctor_dtor in xsrc, "Failed to locate XamListener ctor/dtor in kernel/xam.cpp"
         xsrc = xsrc.replace(old_ctor_dtor, new_ctor_dtor, 1)
 
-        old_notify_block = '''uint32_t XamNotifyCreateListener(uint64_t qwAreas)
+        old_create_listener = '''uint32_t XamNotifyCreateListener(uint64_t qwAreas)
 {
     auto* listener = CreateKernelObject<XamListener>();
 
     listener->areas = qwAreas;
 
     return GetKernelHandle(listener);
-}
-
-void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
-{
-    for (const auto& listener : gListeners)
-    {
-        if (((1 << MSG_AREA(dwId)) & listener->areas) == 0)
-            continue;
-
-        listener->notifications.emplace_back(dwId, dwParam);
-    }
-}
-
-bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* pdwId, be<uint32_t>* pParam)
-{
-    auto& listener = *GetKernelObject<XamListener>(hNotification);'''
-        new_notify_block = '''uint32_t XamNotifyCreateListener(uint64_t qwAreas)
+}'''
+        new_create_listener = '''uint32_t XamNotifyCreateListener(uint64_t qwAreas)
 {
     auto* listener = CreateKernelObject<XamListener>();
     if (!listener)
@@ -4442,9 +4472,21 @@ bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* 
     listener->areas = qwAreas;
 
     return GetKernelHandle(listener);
-}
+}'''
+        assert old_create_listener in xsrc, "Failed to locate XamNotifyCreateListener in kernel/xam.cpp"
+        xsrc = xsrc.replace(old_create_listener, new_create_listener, 1)
 
-void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
+        old_enqueue_event = '''void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
+{
+    for (const auto& listener : gListeners)
+    {
+        if (((1 << MSG_AREA(dwId)) & listener->areas) == 0)
+            continue;
+
+        listener->notifications.emplace_back(dwId, dwParam);
+    }
+}'''
+        new_enqueue_event = '''void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
 {
     std::lock_guard lock(gListenersMutex);
     for (const auto& listener : gListeners)
@@ -4454,9 +4496,14 @@ void XamNotifyEnqueueEvent(uint32_t dwId, uint32_t dwParam)
 
         listener->notifications.emplace_back(dwId, dwParam);
     }
-}
+}'''
+        assert old_enqueue_event in xsrc, "Failed to locate XamNotifyEnqueueEvent in kernel/xam.cpp"
+        xsrc = xsrc.replace(old_enqueue_event, new_enqueue_event, 1)
 
-bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* pdwId, be<uint32_t>* pParam)
+        old_get_next = '''bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* pdwId, be<uint32_t>* pParam)
+{
+    auto& listener = *GetKernelObject<XamListener>(hNotification);'''
+        new_get_next = '''bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* pdwId, be<uint32_t>* pParam)
 {
     if (hNotification == 0 || hNotification == GUEST_INVALID_HANDLE_VALUE || hNotification >= PPC_MEMORY_SIZE)
         return false;
@@ -4467,8 +4514,8 @@ bool XNotifyGetNext(uint32_t hNotification, uint32_t dwMsgFilter, be<uint32_t>* 
         return false;
 
     auto& listener = *pListener;'''
-        assert old_notify_block in xsrc, "Failed to locate XamNotifyCreateListener/XNotifyGetNext in kernel/xam.cpp"
-        xsrc = xsrc.replace(old_notify_block, new_notify_block, 1)
+        assert old_get_next in xsrc, "Failed to locate XNotifyGetNext in kernel/xam.cpp"
+        xsrc = xsrc.replace(old_get_next, new_get_next, 1)
 
         xam_p.write_text(xsrc, encoding="utf-8")
         print("Patched kernel/xam.cpp: thread-safe gListenersMutex + null/stale handle guard in XNotifyGetNext.")
@@ -8233,7 +8280,7 @@ if aspect_cpp.exists():
         assert '#include <app.h>' in asrc, "Failed to locate #include <app.h> in patches/aspect_ratio_patches.cpp"
         asrc = asrc.replace(
             '#include <app.h>',
-            '#include <app.h>\n#if defined(MARATHON_IOS_PORT)\n#include <cfloat>\n#include <cmath>\n#include <ios_p2_server.h>\n#endif',
+            '#include <app.h>\n#if defined(MARATHON_IOS_PORT)\n#include <cfloat>\n#include <cmath>\n#include <cstdint>\n#include <ios_p2_server.h>\n#include <ios_virtual_controller.h>\n#endif',
             1
         )
 
@@ -8580,8 +8627,24 @@ PPC_FUNC(sub_8264AC48)
         assert old_movie_crop in asrc, "Failed to locate MOVIE_CROP_WIDE branch in MovieObjectWmv::Draw"
         asrc = asrc.replace(old_movie_crop, new_movie_crop, 1)
 
+        # Authoritative Life-Counter HUD character LED tracking (Sonicteam::HUDMainDisplay::Update):
+        # Tracks the exact playable character shown on the life-counter icon (Sonic, Shadow, Silver,
+        # Tails, Amy, Knuckles, Omega, Rouge, Blaze) and never hijacks LEDs when AI buddies pass by.
+        old_hud_update_call = "    __imp__sub_824DCF40(ctx, base);"
+        new_hud_update_call = '''    __imp__sub_824DCF40(ctx, base);
+#if defined(MARATHON_IOS_PORT)
+    if (pHUDMainDisplay != nullptr && reinterpret_cast<uintptr_t>(pHUDMainDisplay) != reinterpret_cast<uintptr_t>(base))
+    {
+        const int hudChar = static_cast<int>(pHUDMainDisplay->m_Character.get());
+        if (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+            MarathonIOS_SetHUDCharacter(hudChar);
+    }
+#endif'''
+        assert old_hud_update_call in asrc, "Failed to locate HUDMainDisplay::Update (__imp__sub_824DCF40) in patches/aspect_ratio_patches.cpp"
+        asrc = asrc.replace(old_hud_update_call, new_hud_update_call, 1)
+
         aspect_cpp.write_text(asrc, encoding="utf-8")
-        print("Patched patches/aspect_ratio_patches.cpp: ultrawide cutscenes/EventCamera Hor+, loading/interlude CSDs, and WMV/SFD aspect-fill.")
+        print("Patched patches/aspect_ratio_patches.cpp: ultrawide cutscenes/EventCamera Hor+, loading/interlude CSDs, WMV/SFD aspect-fill, and HUDMainDisplay life-counter LED tracking.")
 
 # 5. gpu/video.cpp: unclamp any hardcoded 1280x720 or centered 16:9 pillarbox viewport/scissor on ultrawide render targets
 if video_cpp.exists():

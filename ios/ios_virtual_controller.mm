@@ -5001,12 +5001,39 @@ static void AttachMouseHandlersIfNeeded(void) {
 // ============================================================================
 static const void *kDualSenseHapticsCtxAssocKey = &kDualSenseHapticsCtxAssocKey;
 
+static std::atomic<int> g_activeHUDChar{MARATHON_HUD_CHAR_NONE};
 static std::atomic<bool> g_hapticsInGameplay{false};
 static std::atomic<bool> g_hapticsInCutscene{false};
 static std::atomic<bool> g_hapticsPausedOrMenu{true};
 static std::atomic<uint64_t> g_lastAudioHapticDispatchMs{0};
 static std::atomic<uint64_t> g_lastNativeRumbleActiveMs{0};
 static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
+
+static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *outR, float *outG, float *outB) {
+    // Hardware-calibrated vivid RGB values for DualSense / DualShock 4 lightbars:
+    // - Sonic: deep rich cobalt/royal blue (low green so it NEVER washes into light sky-blue)
+    // - Shadow: pure vivid crimson red (zero green/blue so it NEVER washes into pink/magenta)
+    // - Silver: crisp luminous cyan (approved exact color)
+    // - Buddies (when actively shown on the Life-Counter HUD): distinct vivid character colors
+    int effectiveChar = hudChar;
+    if (effectiveChar < MARATHON_HUD_CHAR_SONIC || effectiveChar > MARATHON_HUD_CHAR_BLAZE) {
+        if (fallbackTheme == MARATHON_THEME_SHADOW) effectiveChar = MARATHON_HUD_CHAR_SHADOW;
+        else if (fallbackTheme == MARATHON_THEME_SILVER) effectiveChar = MARATHON_HUD_CHAR_SILVER;
+        else effectiveChar = MARATHON_HUD_CHAR_SONIC;
+    }
+    switch (effectiveChar) {
+        case MARATHON_HUD_CHAR_SHADOW:   *outR = 1.00f; *outG = 0.00f; *outB = 0.00f; break; // Pure Vivid Red
+        case MARATHON_HUD_CHAR_SILVER:   *outR = 0.15f; *outG = 0.92f; *outB = 0.98f; break; // Silver Cyan
+        case MARATHON_HUD_CHAR_TAILS:    *outR = 1.00f; *outG = 0.65f; *outB = 0.00f; break; // Tails Golden Yellow
+        case MARATHON_HUD_CHAR_AMY:      *outR = 1.00f; *outG = 0.04f; *outB = 0.42f; break; // Amy Rose Pink
+        case MARATHON_HUD_CHAR_KNUCKLES: *outR = 1.00f; *outG = 0.14f; *outB = 0.00f; break; // Knuckles Scarlet
+        case MARATHON_HUD_CHAR_OMEGA:    *outR = 1.00f; *outG = 0.30f; *outB = 0.00f; break; // Omega Fiery Amber
+        case MARATHON_HUD_CHAR_ROUGE:    *outR = 0.72f; *outG = 0.00f; *outB = 0.95f; break; // Rouge Violet-Magenta
+        case MARATHON_HUD_CHAR_BLAZE:    *outR = 0.50f; *outG = 0.00f; *outB = 1.00f; break; // Blaze Royal Purple
+        case MARATHON_HUD_CHAR_SONIC:
+        default:                         *outR = 0.00f; *outG = 0.05f; *outB = 1.00f; break; // Deep Royal Blue
+    }
+}
 
 @interface MarathonDualSenseHapticsContext : NSObject {
     CHHapticEngine *_leftEngine;
@@ -5147,12 +5174,9 @@ static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
     _activeTheme = theme;
     if (!ctrl) return;
     if (ctrl.light) {
-        float r = 0.08f, g = 0.45f, b = 1.0f; // Sonic Cobalt Blue
-        if (theme == MARATHON_THEME_SHADOW) {
-            r = 0.95f; g = 0.08f; b = 0.12f;  // Shadow Crimson
-        } else if (theme == MARATHON_THEME_SILVER) {
-            r = 0.15f; g = 0.92f; b = 0.98f;  // Silver Cyan
-        }
+        float r = 0.00f, g = 0.05f, b = 1.00f;
+        const int hudChar = g_activeHUDChar.load(std::memory_order_acquire);
+        ResolveControllerLEDColor(hudChar, theme, &r, &g, &b);
         ctrl.light.color = [[GCColor alloc] initWithRed:r green:g blue:b];
     }
     if ([ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
@@ -5306,11 +5330,11 @@ static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
         }
     }
 
-    // DualSense Adaptive Trigger dynamic pulse coupled to attack/impact kick
+    // DualSense Adaptive Trigger dynamic pulse coupled to strong attacks/explosions (NOT light footsteps)
     if (_isDualSense && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
         GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
         const float peak = fmaxf(triggerKick, fmaxf(fmaxf(leftAmp, rightAmp), fmaxf(transL, transR)));
-        if (peak >= 0.22f && !_inMenuSoftTriggers) {
+        if (peak >= 0.36f && triggerKick >= 0.26f && !_inMenuSoftTriggers) {
             _triggersVibrating = YES;
             const float vibAmp = fminf(0.90f, peak * 0.88f);
             const float vibFreq = fminf(1.0f, 0.22f + sharpness * 0.72f);
@@ -5511,6 +5535,11 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
 
     const uint64_t nowMs = TouchMonotonicNowMs();
     const int theme = g_currentTheme.load(std::memory_order_acquire);
+    const int hudChar = g_activeHUDChar.load(std::memory_order_acquire);
+    const int activeChar = (hudChar >= MARATHON_HUD_CHAR_SONIC && hudChar <= MARATHON_HUD_CHAR_BLAZE)
+        ? hudChar
+        : (theme == MARATHON_THEME_SHADOW ? MARATHON_HUD_CHAR_SHADOW
+           : (theme == MARATHON_THEME_SILVER ? MARATHON_HUD_CHAR_SILVER : MARATHON_HUD_CHAR_SONIC));
 
     // Subtle steering stereo bias based on Left Stick X
     const float pan = std::fmax(-1.0f, std::fmin(1.0f, static_cast<float>(st.thumbLX) / 32767.0f));
@@ -5530,7 +5559,7 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
                           sharp, dur, trig);
     };
 
-    // 1. A button: Jump (#1) -> Homing Attack / Chaos Snap / Psychokinetic Levitation (#2)
+    // 1. A button: delicate Jump (#1) -> Homing Attack / Chaos Snap / Silver Levitation / Tails Flight (#2)
     if (pressed & kBtnA) {
         const bool isMidAirAction = (ps.lastAPressMs != 0 && (nowMs - ps.lastAPressMs) <= 1150ULL);
         ps.lastAPressMs = nowMs;
@@ -5539,45 +5568,61 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
         ps.inAirChain = isMidAirAction;
 
         if (isMidAirAction) {
-            if (theme == MARATHON_THEME_SHADOW) {
+            if (activeChar == MARATHON_HUD_CHAR_SHADOW) {
                 // Shadow: heavy Chaos Snap / Homing strike
                 emitAction(0.72f, 0.58f, 0.52f, 0.64f, 0.88f, 0.78f, 0.62f, 0.095, 0.72f, 35);
-            } else if (theme == MARATHON_THEME_SILVER) {
-                // Silver: crystalline Levitation burst
+            } else if (activeChar == MARATHON_HUD_CHAR_SILVER) {
+                // Silver: crystalline Psychokinetic Levitation burst
                 emitAction(0.28f, 0.30f, 0.64f, 0.74f, 0.44f, 0.58f, 0.88f, 0.085, 0.38f, 35);
+            } else if (activeChar == MARATHON_HUD_CHAR_TAILS || activeChar == MARATHON_HUD_CHAR_OMEGA) {
+                // Tails rotor flight / Omega hover jet thrust
+                emitAction(0.30f, 0.28f, 0.42f, 0.48f, 0.38f, 0.44f, 0.68f, 0.075, 0.30f, 40);
+            } else if (activeChar == MARATHON_HUD_CHAR_BLAZE) {
+                // Blaze: fiery spinning boost jump
+                emitAction(0.46f, 0.42f, 0.68f, 0.76f, 0.70f, 0.80f, 0.86f, 0.085, 0.56f, 35);
             } else {
-                // Sonic: supersonic Homing Attack lock-on snap
+                // Sonic / Amigo: supersonic Homing Attack lock-on snap
                 emitAction(0.48f, 0.44f, 0.70f, 0.84f, 0.76f, 0.88f, 0.92f, 0.080, 0.60f, 35);
             }
         } else {
-            // Crisp Jump spring pop
-            emitAction(0.24f, 0.20f, 0.34f, 0.42f, 0.42f, 0.48f, 0.74f, 0.048, 0.24f, 35);
+            // Subtle, non-intrusive Jump spring tick (no trigger rattle on plain jumps)
+            emitAction(0.10f, 0.08f, 0.16f, 0.20f, 0.22f, 0.24f, 0.72f, 0.032, 0.0f, 45);
         }
-    } else if ((curB & kBtnA) && theme == MARATHON_THEME_SILVER && ps.inAirChain) {
-        // Silver continuous Psychokinetic Levitation shimmer while holding A in mid-air
-        if (nowMs - ps.lastAHoldTickMs >= 110ULL) {
+    } else if ((curB & kBtnA) && ps.inAirChain &&
+               (activeChar == MARATHON_HUD_CHAR_SILVER || activeChar == MARATHON_HUD_CHAR_TAILS || activeChar == MARATHON_HUD_CHAR_OMEGA)) {
+        // Continuous flight/levitation hum while holding A in mid-air (Silver / Tails / Omega)
+        if (nowMs - ps.lastAHoldTickMs >= 115ULL) {
             ps.lastAHoldTickMs = nowMs;
             ps.holdCycleParity ^= 1U;
-            const float shimmerL = ps.holdCycleParity ? 0.26f : 0.18f;
-            const float shimmerR = ps.holdCycleParity ? 0.20f : 0.30f;
-            emitAction(0.14f, 0.14f, shimmerL, shimmerR, 0.0f, 0.0f, 0.86f, 0.085, 0.24f, 80);
+            if (activeChar == MARATHON_HUD_CHAR_SILVER) {
+                const float shimmerL = ps.holdCycleParity ? 0.28f : 0.18f;
+                const float shimmerR = ps.holdCycleParity ? 0.20f : 0.32f;
+                emitAction(0.14f, 0.14f, shimmerL, shimmerR, 0.0f, 0.0f, 0.86f, 0.085, 0.0f, 85);
+            } else {
+                const float rotorL = ps.holdCycleParity ? 0.24f : 0.14f;
+                const float rotorR = ps.holdCycleParity ? 0.14f : 0.24f;
+                emitAction(rotorL, rotorR, 0.22f, 0.22f, 0.0f, 0.0f, 0.56f, 0.080, 0.0f, 85);
+            }
         }
     } else if (released & kBtnA) {
         ps.aHoldStartMs = 0;
     }
 
-    // 2. X button: Spin Dash / Chaos Attack / Psychokinesis Grab & Throw
+    // 2. X button: Spin Dash / Chaos Attack / Psychokinesis Grab & Throw / Buddy Attacks
     if (pressed & kBtnX) {
         ps.xHoldStartMs = nowMs;
         ps.lastXHoldTickMs = nowMs;
-        if (theme == MARATHON_THEME_SHADOW) {
-            // Shadow: heavy melee Chaos Attack punch
+        if (activeChar == MARATHON_HUD_CHAR_SHADOW || activeChar == MARATHON_HUD_CHAR_KNUCKLES || activeChar == MARATHON_HUD_CHAR_OMEGA) {
+            // Shadow / Knuckles / Omega: heavy melee Chaos Attack / punch / cannon recoil
             emitAction(0.74f, 0.58f, 0.48f, 0.60f, 0.86f, 0.74f, 0.56f, 0.090, 0.68f, 35);
-        } else if (theme == MARATHON_THEME_SILVER) {
+        } else if (activeChar == MARATHON_HUD_CHAR_SILVER) {
             // Silver: Telekinetic Grab pulse
             emitAction(0.36f, 0.38f, 0.60f, 0.68f, 0.52f, 0.62f, 0.86f, 0.075, 0.48f, 35);
+        } else if (activeChar == MARATHON_HUD_CHAR_AMY) {
+            // Amy: crisp Piko Piko Hammer impact
+            emitAction(0.62f, 0.54f, 0.50f, 0.58f, 0.76f, 0.68f, 0.62f, 0.085, 0.58f, 35);
         } else {
-            // Sonic: Spin Dash / Bounce kick
+            // Sonic / Tails / Blaze / Rouge: Spin Dash / Tail Swipe / Fire Claw / Bomb throw
             emitAction(0.46f, 0.40f, 0.52f, 0.60f, 0.58f, 0.64f, 0.76f, 0.070, 0.46f, 35);
         }
     } else if ((curB & kBtnX) && ps.xHoldStartMs != 0) {
@@ -5586,15 +5631,15 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
             ps.lastXHoldTickMs = nowMs;
             ps.holdCycleParity ^= 1U;
             const float ramp = std::fmin(1.0f, static_cast<float>(heldMs) / 700.0f);
-            if (theme == MARATHON_THEME_SILVER) {
+            if (activeChar == MARATHON_HUD_CHAR_SILVER) {
                 // Silver: smooth floating Psychokinesis energy field hum
                 const float hL = ps.holdCycleParity ? 0.36f : 0.26f;
                 const float hR = ps.holdCycleParity ? 0.28f : 0.42f;
                 emitAction(0.22f, 0.24f, hL, hR, 0.0f, 0.0f, 0.84f, 0.085, 0.32f, 75);
-            } else if (theme == MARATHON_THEME_SHADOW) {
+            } else if (activeChar == MARATHON_HUD_CHAR_SHADOW) {
                 // Shadow: charging Chaos energy rumble
                 emitAction(0.36f + 0.24f * ramp, 0.32f + 0.22f * ramp, 0.26f, 0.32f, 0.0f, 0.0f, 0.44f, 0.080, 0.36f + 0.20f * ramp, 75);
-            } else {
+            } else if (activeChar == MARATHON_HUD_CHAR_SONIC) {
                 // Sonic: accelerating Spin Dash turbine rev
                 const float revL = (0.28f + 0.38f * ramp) * (ps.holdCycleParity ? 1.0f : 0.72f);
                 const float revR = (0.28f + 0.42f * ramp) * (ps.holdCycleParity ? 0.72f : 1.0f);
@@ -5604,10 +5649,10 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
     } else if (released & kBtnX) {
         const uint64_t heldMs = (ps.xHoldStartMs != 0) ? (nowMs - ps.xHoldStartMs) : 0;
         ps.xHoldStartMs = 0;
-        if (theme == MARATHON_THEME_SILVER && heldMs >= 130ULL) {
+        if (activeChar == MARATHON_HUD_CHAR_SILVER && heldMs >= 130ULL) {
             // Silver: crisp Psychokinesis Throw kinetic release!
             emitAction(0.68f, 0.64f, 0.76f, 0.86f, 0.82f, 0.90f, 0.88f, 0.095, 0.76f, 35);
-        } else if (theme == MARATHON_THEME_SONIC && heldMs >= 160ULL) {
+        } else if (activeChar == MARATHON_HUD_CHAR_SONIC && heldMs >= 160ULL) {
             // Sonic: explosive Spin Dash launch burst!
             emitAction(0.76f, 0.66f, 0.66f, 0.74f, 0.86f, 0.82f, 0.82f, 0.095, 0.78f, 35);
         }
@@ -5615,26 +5660,21 @@ static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTou
 
     // 3. B button: Slide / Ground Sweep / Action Roll
     if (pressed & kBtnB) {
-        emitAction(0.44f, 0.38f, 0.32f, 0.38f, 0.48f, 0.42f, 0.46f, 0.075, 0.30f, 40);
+        emitAction(0.38f, 0.34f, 0.26f, 0.30f, 0.42f, 0.36f, 0.44f, 0.068, 0.0f, 45);
     }
 
     // 4. Y / RB / RT: Custom Gem / Chaos Boost / Chaos Blast / ESP Shockwave
     if ((pressed & (kBtnY | kBtnRB)) || rtRising) {
-        if (theme == MARATHON_THEME_SHADOW) {
+        if (activeChar == MARATHON_HUD_CHAR_SHADOW) {
             // Shadow: deep Chaos Boost / Chaos Blast shockwave
             emitAction(0.92f, 0.86f, 0.62f, 0.70f, 0.96f, 0.90f, 0.48f, 0.125, 0.88f, 45);
-        } else if (theme == MARATHON_THEME_SILVER) {
+        } else if (activeChar == MARATHON_HUD_CHAR_SILVER) {
             // Silver: resonant ESP Shockwave
             emitAction(0.62f, 0.66f, 0.84f, 0.90f, 0.76f, 0.88f, 0.86f, 0.110, 0.74f, 45);
         } else {
-            // Sonic: bright Gem / Action Gauge boost burst
+            // Sonic / Buddy: bright Gem / Action Gauge boost burst
             emitAction(0.48f, 0.52f, 0.78f, 0.86f, 0.68f, 0.84f, 0.92f, 0.090, 0.64f, 45);
         }
-    }
-
-    // 5. LT rising: Camera snap / Brake tactile detent
-    if (ltRising) {
-        emitAction(0.22f, 0.16f, 0.22f, 0.24f, 0.34f, 0.24f, 0.74f, 0.038, 0.22f, 45);
     }
 }
 
@@ -6376,6 +6416,7 @@ void MarathonIOS_SetPhysicalPlayerRumble(uint32_t playerIndex, uint16_t lowFreqM
 void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu) {
     g_hapticsInGameplay.store(inGameplay, std::memory_order_release);
     g_hapticsInCutscene.store(inCutscene, std::memory_order_release);
+    MarathonIOS_SetAudioHapticsMode(inGameplay && !pausedOrMenu, inCutscene && !pausedOrMenu);
     const bool prevPaused = g_hapticsPausedOrMenu.exchange(pausedOrMenu, std::memory_order_acq_rel);
     if (prevPaused != pausedOrMenu) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -6403,30 +6444,32 @@ void MarathonIOS_OnAudioHapticsPulse(float leftLow,
     const bool inCutscene = g_hapticsInCutscene.load(std::memory_order_acquire);
     if (!inGameplay && !inCutscene) return;
 
+    const float rawPeak = std::fmax(std::fmax(leftLow, rightLow),
+                          std::fmax(std::fmax(leftHigh, rightHigh), std::fmax(transientLeft, transientRight)));
+    if (rawPeak < 0.10f) return;
+
     const uint64_t nowMs = TouchMonotonicNowMs();
     uint64_t last = g_lastAudioHapticDispatchMs.load(std::memory_order_relaxed);
-    if (nowMs - last < 24ULL) return;
+    if (nowMs - last < 32ULL) return;
     if (!g_lastAudioHapticDispatchMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) return;
 
-    // Cinematic 5.1 tactile response during cutscenes (0.78x), full dynamic range in gameplay (1.0x)
-    const float modeScale = inGameplay ? 1.0f : 0.78f;
-
-    // If native Xbox 360 rumble fired within the last 160ms, duck low-band slightly so
-    // native impacts stay clean without saturating the motors
+    // If native Xbox 360 rumble fired within the last 180ms, duck audio-low so native impacts stay crisp
     const uint64_t lastNative = g_lastNativeRumbleActiveMs.load(std::memory_order_relaxed);
-    const float lowDuck = (lastNative != 0 && (nowMs - lastNative) < 160ULL) ? 0.58f : 1.0f;
+    const float lowDuck = (lastNative != 0 && (nowMs - lastNative) < 180ULL) ? 0.50f : 1.0f;
 
-    const float lL = leftLow * modeScale * lowDuck;
-    const float rL = rightLow * modeScale * lowDuck;
-    const float lH = leftHigh * modeScale;
-    const float rH = rightHigh * modeScale;
-    const float tL = transientLeft * modeScale;
-    const float tR = transientRight * modeScale;
+    const float lL = leftLow * lowDuck;
+    const float rL = rightLow * lowDuck;
+    const float lH = leftHigh;
+    const float rH = rightHigh;
+    const float tL = transientLeft;
+    const float tR = transientRight;
 
-    const float triggerKick = std::fmin(1.0f,
-        (lL + rL) * 0.42f + std::fmax(tL, tR) * 0.48f);
+    // Only kick adaptive/impulse triggers on genuine heavy earthquakes/explosions/impacts (not subtle footsteps)
+    const float maxHit = std::fmax(std::fmax(lL, rL), std::fmax(tL, tR));
+    const float triggerKick = (maxHit >= 0.46f) ? std::fmin(1.0f, (maxHit - 0.25f) * 1.15f) : 0.0f;
+    const double dur = (lL > 0.20f || rL > 0.20f) ? 0.078 : 0.046;
 
-    DispatchHDTactile(0, true, lL, rL, lH, rH, tL, tR, transientSharpness, 0.068, triggerKick);
+    DispatchHDTactile(0, true, lL, rL, lH, rH, tL, tR, transientSharpness, dur, triggerKick);
 }
 
 void MarathonIOS_OpenGenericButtonMapper(void) {
@@ -6486,6 +6529,18 @@ void MarathonIOS_SetCharacterTheme(int theme) {
         if (g_overlayView) {
             [g_overlayView applyTheme:theme animated:YES];
         }
+        SyncDualSenseThemeOnAllControllers(theme);
+    });
+}
+
+void MarathonIOS_SetHUDCharacter(int hudCharId) {
+    if (hudCharId < MARATHON_HUD_CHAR_NONE || hudCharId > MARATHON_HUD_CHAR_BLAZE) {
+        hudCharId = MARATHON_HUD_CHAR_NONE;
+    }
+    int prev = g_activeHUDChar.exchange(hudCharId, std::memory_order_acq_rel);
+    if (prev == hudCharId) return;
+    const int theme = g_currentTheme.load(std::memory_order_acquire);
+    dispatch_async(dispatch_get_main_queue(), ^{
         SyncDualSenseThemeOnAllControllers(theme);
     });
 }

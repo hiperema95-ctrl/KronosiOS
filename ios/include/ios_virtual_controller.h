@@ -13,6 +13,19 @@ typedef enum MarathonIOSCharacterTheme {
     MARATHON_THEME_SILVER = 2  // Psychokinetic Pure White & Bright Cyan
 } MarathonIOSCharacterTheme;
 
+typedef enum MarathonIOSHUDCharacter {
+    MARATHON_HUD_CHAR_NONE     = -1,
+    MARATHON_HUD_CHAR_SONIC    = 0,
+    MARATHON_HUD_CHAR_SHADOW   = 1,
+    MARATHON_HUD_CHAR_SILVER   = 2,
+    MARATHON_HUD_CHAR_TAILS    = 3,
+    MARATHON_HUD_CHAR_AMY      = 4,
+    MARATHON_HUD_CHAR_KNUCKLES = 5,
+    MARATHON_HUD_CHAR_OMEGA    = 6,
+    MARATHON_HUD_CHAR_ROUGE    = 7,
+    MARATHON_HUD_CHAR_BLAZE    = 8
+} MarathonIOSHUDCharacter;
+
 typedef struct MarathonTouchGamepadState {
     uint32_t buttons;     // XAMINPUT_GAMEPAD_* bitmask
     uint8_t leftTrigger;  // 0..255
@@ -67,6 +80,7 @@ typedef enum MarathonIOSControllerStyle {
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
+void MarathonIOS_SetHUDCharacter(int hudCharId);
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState);
 void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMotor);
 void MarathonIOS_ResetVirtualControllerInputs(void);
@@ -108,6 +122,7 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved);
 void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu);
+void MarathonIOS_SetAudioHapticsMode(bool inGameplay, bool inCutscene);
 void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount);
 void MarathonIOS_OnAudioHapticsPulse(float leftLow, float rightLow,
                                      float leftHigh, float rightHigh,
