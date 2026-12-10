@@ -18,8 +18,12 @@
 #include <ios_virtual_controller.h>
 #include <ios_p2_server.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <mutex>
 #include <utility>
 #include <time.h>
 
@@ -81,6 +85,7 @@ static constexpr NSInteger kQuickPillAutoFade   = 3;
 static constexpr NSInteger kQuickPillTVMode     = 4;
 static constexpr NSInteger kQuickPillTVInput    = 5;
 static constexpr NSInteger kQuickPillTwoPlayers = 6;
+static constexpr NSInteger kQuickPillDiagLog    = 7;
 
 static constexpr NSTimeInterval kP2ConnectedPillAutoHideSeconds = 4.5;
 static constexpr NSTimeInterval kTVOledBlackoutDelaySeconds     = 4.0;
@@ -96,6 +101,7 @@ static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode);
 static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput(BOOL tvMode);
 static void MarathonIOS_RefreshConnectedInputHardware(void);
 static void MarathonIOS_LoadSavedGenericButtonMap(void);
+static UIWindow *FindActiveAppWindow(void);
 
 static constexpr int kMaxTrackedTouches = 10;
 
@@ -176,7 +182,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"TV Mode • Controller active (OLED black in 4s)",
                 @"tv_toast_virt_mode": @"TV Mode • Virtual controller active",
                 @"tv_toast_ctrl_lost": @"Controller disconnected — switched to Virtual",
-                @"tv_toast_no_ctrl": @"Connect a controller to use this mode"
+                @"tv_toast_no_ctrl": @"Connect a controller to use this mode",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"REC %lds",
+                @"diag_toast_started": @"Diagnostic log recording (10s) — tap LOG again to export early",
+                @"diag_toast_exported": @"Diagnostic log ready — save to Files or Share",
+                @"diag_toast_failed": @"Could not export diagnostic log"
             },
             @"it": @{
                 @"opacity_fmt": @"Opacità %d%%",
@@ -214,7 +225,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"Modalità TV • Controller attivo (schermo OLED nero tra 4s)",
                 @"tv_toast_virt_mode": @"Modalità TV • Controller virtuale attivo",
                 @"tv_toast_ctrl_lost": @"Controller disconnesso — passato a Virtuale",
-                @"tv_toast_no_ctrl": @"Collega un controller per usare questa modalità"
+                @"tv_toast_no_ctrl": @"Collega un controller per usare questa modalità",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"REG %lds",
+                @"diag_toast_started": @"Registrazione log diagnostico (10s) — tocca LOG per salvare subito",
+                @"diag_toast_exported": @"Log diagnostico pronto — salva su File o Condividi",
+                @"diag_toast_failed": @"Impossibile creare il log diagnostico"
             },
             @"ja": @{
                 @"opacity_fmt": @"透過度 %d%%",
@@ -252,7 +268,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"TVモード • コントローラー有効（4秒後に画面消灯）",
                 @"tv_toast_virt_mode": @"TVモード • 仮想コントローラー有効",
                 @"tv_toast_ctrl_lost": @"コントローラー切断 — 仮想パッドに切替",
-                @"tv_toast_no_ctrl": @"このモードにはコントローラーを接続してください"
+                @"tv_toast_no_ctrl": @"このモードにはコントローラーを接続してください",
+                @"diag_log_idle": @"ログ",
+                @"diag_log_rec_fmt": @"記録 %ld秒",
+                @"diag_toast_started": @"診断ログを記録中（10秒）— もう一度タップで即時保存",
+                @"diag_toast_exported": @"診断ログが完成しました — ファイルに保存または共有",
+                @"diag_toast_failed": @"診断ログを作成できませんでした"
             },
             @"de": @{
                 @"opacity_fmt": @"Deckkraft %d%%",
@@ -290,7 +311,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"TV-Modus • Controller aktiv (OLED-Aus in 4s)",
                 @"tv_toast_virt_mode": @"TV-Modus • Virtueller Controller aktiv",
                 @"tv_toast_ctrl_lost": @"Controller getrennt — auf Virtuell gewechselt",
-                @"tv_toast_no_ctrl": @"Verbinde einen Controller für diesen Modus"
+                @"tv_toast_no_ctrl": @"Verbinde einen Controller für diesen Modus",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"AUFN %lds",
+                @"diag_toast_started": @"Diagnose-Log läuft (10s) — erneut tippen zum sofortigen Export",
+                @"diag_toast_exported": @"Diagnose-Log bereit — in Dateien sichern oder teilen",
+                @"diag_toast_failed": @"Diagnose-Log konnte nicht erstellt werden"
             },
             @"fr": @{
                 @"opacity_fmt": @"Opacité %d%%",
@@ -328,7 +354,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"Mode TV • Manette active (écran OLED noir dans 4s)",
                 @"tv_toast_virt_mode": @"Mode TV • Manette virtuelle active",
                 @"tv_toast_ctrl_lost": @"Manette déconnectée — passage en Virtuel",
-                @"tv_toast_no_ctrl": @"Connectez une manette pour utiliser ce mode"
+                @"tv_toast_no_ctrl": @"Connectez une manette pour utiliser ce mode",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"ENR %lds",
+                @"diag_toast_started": @"Journal diagnostic en cours (10s) — touchez LOG pour exporter tôt",
+                @"diag_toast_exported": @"Journal diagnostic prêt — enregistrez dans Fichiers ou partagez",
+                @"diag_toast_failed": @"Impossible de créer le journal diagnostic"
             },
             @"es": @{
                 @"opacity_fmt": @"Opacidad %d%%",
@@ -366,7 +397,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"Modo TV • Mando activo (pantalla OLED negra en 4s)",
                 @"tv_toast_virt_mode": @"Modo TV • Mando virtual activo",
                 @"tv_toast_ctrl_lost": @"Mando desconectado — cambiado a Virtual",
-                @"tv_toast_no_ctrl": @"Conecta un mando para usar este modo"
+                @"tv_toast_no_ctrl": @"Conecta un mando para usar este modo",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"GRAB %lds",
+                @"diag_toast_started": @"Grabando registro diagnóstico (10s) — toca LOG para exportar antes",
+                @"diag_toast_exported": @"Registro diagnóstico listo — guarda en Archivos o comparte",
+                @"diag_toast_failed": @"No se pudo generar el registro diagnóstico"
             },
             @"pt": @{
                 @"opacity_fmt": @"Opacidade %d%%",
@@ -404,7 +440,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"Modo TV • Controle ativo (tela OLED preta em 4s)",
                 @"tv_toast_virt_mode": @"Modo TV • Controle virtual ativo",
                 @"tv_toast_ctrl_lost": @"Controle desconectado — alternado para Virtual",
-                @"tv_toast_no_ctrl": @"Conecte um controle para usar este modo"
+                @"tv_toast_no_ctrl": @"Conecte um controle para usar este modo",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"GRAV %lds",
+                @"diag_toast_started": @"Gravando log de diagnóstico (10s) — toque em LOG para exportar antes",
+                @"diag_toast_exported": @"Log de diagnóstico pronto — salve em Arquivos ou compartilhe",
+                @"diag_toast_failed": @"Não foi possível gerar o log de diagnóstico"
             },
             @"zh-Hans": @{
                 @"opacity_fmt": @"透明度 %d%%",
@@ -442,7 +483,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"电视模式 • 实体手柄已启用（4秒后息屏省电）",
                 @"tv_toast_virt_mode": @"电视模式 • 虚拟手柄已启用",
                 @"tv_toast_ctrl_lost": @"手柄已断开 — 已自动切换为虚拟手柄",
-                @"tv_toast_no_ctrl": @"请先连接手柄以使用此模式"
+                @"tv_toast_no_ctrl": @"请先连接手柄以使用此模式",
+                @"diag_log_idle": @"日志",
+                @"diag_log_rec_fmt": @"录制 %ld秒",
+                @"diag_toast_started": @"正在记录诊断日志（10秒）— 再次点击可提前导出",
+                @"diag_toast_exported": @"诊断日志已就绪 — 保存到“文件”或分享",
+                @"diag_toast_failed": @"无法生成诊断日志"
             },
             @"zh-Hant": @{
                 @"opacity_fmt": @"透明度 %d%%",
@@ -480,7 +526,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"電視模式 • 實體手把已啟用（4秒後全黑省電）",
                 @"tv_toast_virt_mode": @"電視模式 • 虛擬手把已啟用",
                 @"tv_toast_ctrl_lost": @"控制器已斷線 — 已自動切換為虛擬手把",
-                @"tv_toast_no_ctrl": @"請先連接控制器以使用此模式"
+                @"tv_toast_no_ctrl": @"請先連接控制器以使用此模式",
+                @"diag_log_idle": @"日誌",
+                @"diag_log_rec_fmt": @"錄製 %ld秒",
+                @"diag_toast_started": @"正在記錄診斷日誌（10秒）— 再次點擊可提前匯出",
+                @"diag_toast_exported": @"診斷日誌已就緒 — 儲存至「檔案」或分享",
+                @"diag_toast_failed": @"無法產生診斷日誌"
             },
             @"ko": @{
                 @"opacity_fmt": @"투명도 %d%%",
@@ -518,7 +569,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"TV 모드 • 컨트롤러 활성 (4초 후 OLED 절전)",
                 @"tv_toast_virt_mode": @"TV 모드 • 가상 컨트롤러 활성",
                 @"tv_toast_ctrl_lost": @"컨트롤러 연결 해제 — 가상 패드로 전환됨",
-                @"tv_toast_no_ctrl": @"이 모드를 사용하려면 컨트롤러를 연결하세요"
+                @"tv_toast_no_ctrl": @"이 모드를 사용하려면 컨트롤러를 연결하세요",
+                @"diag_log_idle": @"로그",
+                @"diag_log_rec_fmt": @"기록 %ld초",
+                @"diag_toast_started": @"진단 로그 기록 중(10초) — 다시 탭하면 바로 내보냅니다",
+                @"diag_toast_exported": @"진단 로그 준비 완료 — 파일에 저장하거나 공유하세요",
+                @"diag_toast_failed": @"진단 로그를 생성할 수 없습니다"
             },
             @"ru": @{
                 @"opacity_fmt": @"Прозр. %d%%",
@@ -556,7 +612,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"Режим ТВ • Геймпад активен (OLED-сон через 4с)",
                 @"tv_toast_virt_mode": @"Режим ТВ • Виртуальный геймпад активен",
                 @"tv_toast_ctrl_lost": @"Геймпад отключён — переключено на виртуальный",
-                @"tv_toast_no_ctrl": @"Подключите геймпад для этого режима"
+                @"tv_toast_no_ctrl": @"Подключите геймпад для этого режима",
+                @"diag_log_idle": @"ЛОГ",
+                @"diag_log_rec_fmt": @"ЗАП %ldс",
+                @"diag_toast_started": @"Запись диагностического лога (10с) — нажмите ещё раз для экспорта",
+                @"diag_toast_exported": @"Лог готов — сохраните в Файлы или поделитесь",
+                @"diag_toast_failed": @"Не удалось сохранить диагностический лог"
             },
             @"nl": @{
                 @"opacity_fmt": @"Dekking %d%%",
@@ -594,7 +655,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"TV-modus • Controller actief (OLED zwart over 4s)",
                 @"tv_toast_virt_mode": @"TV-modus • Virtuele controller actief",
                 @"tv_toast_ctrl_lost": @"Controller losgekoppeld — overgeschakeld op Virtueel",
-                @"tv_toast_no_ctrl": @"Sluit een controller aan voor deze modus"
+                @"tv_toast_no_ctrl": @"Sluit een controller aan voor deze modus",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"OPN %lds",
+                @"diag_toast_started": @"Diagnoselog actief (10s) — tik nogmaals om direct te exporteren",
+                @"diag_toast_exported": @"Diagnoselog gereed — bewaar in Bestanden of deel",
+                @"diag_toast_failed": @"Kan diagnoselog niet opslaan"
             },
             @"pl": @{
                 @"opacity_fmt": @"Krycie %d%%",
@@ -632,7 +698,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"Tryb TV • Kontroler aktywny (wygaszenie OLED za 4s)",
                 @"tv_toast_virt_mode": @"Tryb TV • Wirtualny kontroler aktywny",
                 @"tv_toast_ctrl_lost": @"Kontroler rozłączony — przełączono na Wirtualny",
-                @"tv_toast_no_ctrl": @"Podłącz kontroler, aby użyć tego trybu"
+                @"tv_toast_no_ctrl": @"Podłącz kontroler, aby użyć tego trybu",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"NAG %lds",
+                @"diag_toast_started": @"Nagrywanie logu diagnostycznego (10s) — dotknij ponownie, aby zapisać",
+                @"diag_toast_exported": @"Log diagnostyczny gotowy — zapisz w Plikach lub udostępnij",
+                @"diag_toast_failed": @"Nie udało się zapisać logu diagnostycznego"
             },
             @"tr": @{
                 @"opacity_fmt": @"Opaklık %%%d",
@@ -670,7 +741,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"TV Modu • Kontrolcü aktif (4 sn sonra OLED siyah)",
                 @"tv_toast_virt_mode": @"TV Modu • Sanal kontrolcü aktif",
                 @"tv_toast_ctrl_lost": @"Kontrolcü kesildi — Sanal moda geçildi",
-                @"tv_toast_no_ctrl": @"Bu mod için bir kontrolcü bağlayın"
+                @"tv_toast_no_ctrl": @"Bu mod için bir kontrolcü bağlayın",
+                @"diag_log_idle": @"LOG",
+                @"diag_log_rec_fmt": @"KAY %lds",
+                @"diag_toast_started": @"Tanı günlüğü kaydediliyor (10 sn) — erken dışa aktarmak için dokunun",
+                @"diag_toast_exported": @"Tanı günlüğü hazır — Dosyalar'a kaydedin veya paylaşın",
+                @"diag_toast_failed": @"Tanı günlüğü oluşturulamadı"
             },
             @"ar": @{
                 @"opacity_fmt": @"الشفافية %d%%",
@@ -708,7 +784,12 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_ctrl_mode": @"وضع التلفاز • يد التحكم مفعلة (شاشة سوداء خلال 4ث)",
                 @"tv_toast_virt_mode": @"وضع التلفاز • التحكم الافتراضي مفعل",
                 @"tv_toast_ctrl_lost": @"انقطعت يد التحكم — تم التبديل إلى الافتراضي",
-                @"tv_toast_no_ctrl": @"صل يد تحكم لاستخدام هذا الوضع"
+                @"tv_toast_no_ctrl": @"صل يد تحكم لاستخدام هذا الوضع",
+                @"diag_log_idle": @"سجل",
+                @"diag_log_rec_fmt": @"تسجيل %ldث",
+                @"diag_toast_started": @"جارٍ تسجيل سجل التشخيص (10ث) — اضغط مجدداً للحفظ فوراً",
+                @"diag_toast_exported": @"سجل التشخيص جاهز — احفظه في الملفات أو شاركه",
+                @"diag_toast_failed": @"تعذر إنشاء سجل التشخيص"
             }
         };
     });
@@ -1552,6 +1633,9 @@ static CGFloat MarathonOverlayRasterScale(void) {
 @interface Sonic06QuickBarPill : UIView
 @property (nonatomic, assign) NSInteger pillId;
 @property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UIView *statusDotView;
+@property (nonatomic, assign) BOOL showsStatusDot;
+@property (nonatomic, assign) BOOL recordingAccent;
 @property (nonatomic, assign) BOOL activeHighlight;
 @property (nonatomic, assign) BOOL pressedState;
 @property (nonatomic, strong) UIColor *primaryColor;
@@ -1576,6 +1660,12 @@ static CGFloat MarathonOverlayRasterScale(void) {
         _titleLabel.minimumScaleFactor = 0.72;
         _titleLabel.userInteractionEnabled = NO;
         [self addSubview:_titleLabel];
+
+        _statusDotView = [[UIView alloc] initWithFrame:CGRectZero];
+        _statusDotView.userInteractionEnabled = NO;
+        _statusDotView.hidden = YES;
+        _statusDotView.layer.cornerRadius = 3.0;
+        [self addSubview:_statusDotView];
     }
     return self;
 }
@@ -1584,6 +1674,9 @@ static CGFloat MarathonOverlayRasterScale(void) {
     [super layoutSubviews];
     self.layer.cornerRadius = self.bounds.size.height * 0.48;
     self.titleLabel.frame = CGRectInset(self.bounds, 6.0, 0.0);
+    CGFloat dotD = 6.0;
+    self.statusDotView.frame = CGRectMake(self.bounds.size.width - dotD - 7.0, 5.5, dotD, dotD);
+    self.statusDotView.layer.cornerRadius = dotD * 0.5;
 }
 
 - (void)applyThemePrimary:(UIColor *)primary secondary:(UIColor *)secondary {
@@ -1594,19 +1687,39 @@ static CGFloat MarathonOverlayRasterScale(void) {
 
 - (void)updateAppearance {
     UIColor *pri = self.primaryColor ?: [UIColor colorWithRed:0.16 green:0.56 blue:1.0 alpha:1.0];
-    if (self.pressedState) {
+    self.statusDotView.hidden = !self.showsStatusDot;
+    if (self.recordingAccent) {
+        UIColor *recRed = [UIColor colorWithRed:0.98 green:0.22 blue:0.24 alpha:1.0];
+        self.backgroundColor = [recRed colorWithAlphaComponent:self.pressedState ? 0.52 : 0.30];
+        self.layer.borderColor = [recRed colorWithAlphaComponent:0.95].CGColor;
+        self.titleLabel.textColor = [UIColor whiteColor];
+        self.statusDotView.backgroundColor = recRed;
+    } else if (self.pressedState) {
         self.backgroundColor = [pri colorWithAlphaComponent:0.46];
         self.layer.borderColor = [pri colorWithAlphaComponent:0.95].CGColor;
         self.titleLabel.textColor = [UIColor whiteColor];
+        self.statusDotView.backgroundColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.24 alpha:1.0];
     } else if (self.activeHighlight) {
         self.backgroundColor = [pri colorWithAlphaComponent:0.24];
         self.layer.borderColor = [pri colorWithAlphaComponent:0.78].CGColor;
         self.titleLabel.textColor = [UIColor colorWithWhite:0.98 alpha:1.0];
+        self.statusDotView.backgroundColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.24 alpha:1.0];
     } else {
         self.backgroundColor = [UIColor colorWithRed:0.12 green:0.14 blue:0.19 alpha:0.64];
         self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
         self.titleLabel.textColor = [UIColor colorWithWhite:0.86 alpha:0.94];
+        self.statusDotView.backgroundColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.24 alpha:0.95];
     }
+}
+
+- (void)setShowsStatusDot:(BOOL)showsStatusDot {
+    _showsStatusDot = showsStatusDot;
+    [self updateAppearance];
+}
+
+- (void)setRecordingAccent:(BOOL)recordingAccent {
+    _recordingAccent = recordingAccent;
+    [self updateAppearance];
 }
 
 - (void)setActiveHighlight:(BOOL)activeHighlight {
@@ -2253,7 +2366,11 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) Sonic06QuickBarPill *pillTVInput;
 @property (nonatomic, strong) Sonic06TVModeButton *tvModeButton;
 @property (nonatomic, strong) Sonic06TwoPlayersButton *twoPlayersButton;
+@property (nonatomic, strong) Sonic06QuickBarPill *pillDiagLog;
 @property (nonatomic, strong) NSArray<Sonic06QuickBarPill *> *quickPills;
+@property (nonatomic, assign) BOOL diagLogRecording;
+@property (nonatomic, assign) NSInteger diagLogSecondsLeft;
+@property (nonatomic, strong) NSTimer *diagLogTimer;
 
 // Local 2-Player Multiplayer ("Abbina" / "Connesso" pill + QR Pairing Modal)
 @property (nonatomic, strong) UIView *p2StatusPillView;
@@ -2343,6 +2460,9 @@ struct TrackedTouchSlot {
 - (void)enableTVMode;
 - (void)disableTVModeWithNotify:(BOOL)notify;
 - (void)toggleTVMode;
+- (void)toggleDiagLogRecording;
+- (void)finishDiagLogAndPresentShareSheet;
+- (void)presentDiagLogShareSheetForPath:(NSString *)filePath;
 - (void)cancelTVOledBlackoutTimer;
 - (void)scheduleTVOledBlackoutTimer;
 - (void)wakeTVOledScreenAnimated:(BOOL)animated;
@@ -2427,6 +2547,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     _p2ConnectedAutoHideTimer = nil;
     [_tvOledBlackoutTimer invalidate];
     _tvOledBlackoutTimer = nil;
+    [_diagLogTimer invalidate];
+    _diagLogTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -2646,6 +2768,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.twoPlayersButton = [[Sonic06TwoPlayersButton alloc] initWithFrame:CGRectZero];
     [self.quickBarView addSubview:self.twoPlayersButton];
 
+    self.pillDiagLog = [self makeQuickPillWithId:kQuickPillDiagLog];
+    self.pillDiagLog.showsStatusDot = YES;
+    self.pillDiagLog.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+
     // Floating 2P Pairing / Connected Pill ("Abbina" / "Connesso") below Quick-HUD
     self.p2StatusPillView = [[UIView alloc] initWithFrame:CGRectZero];
     self.p2StatusPillView.userInteractionEnabled = NO;
@@ -2804,6 +2930,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         for (Sonic06QuickBarPill *pill in self.quickPills) {
             [pill applyThemePrimary:primary secondary:secondary];
         }
+        [self.pillDiagLog applyThemePrimary:primary secondary:secondary];
         [self.tvModeButton applyThemePrimary:primary secondary:secondary];
         [self.twoPlayersButton applyThemePrimary:primary secondary:secondary];
         self.p2PairingCardView.backgroundColor = [barBg colorWithAlphaComponent:0.97];
@@ -2855,6 +2982,17 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     self.twoPlayersButton.active = self.twoPlayerEnabled;
     self.twoPlayersButton.connected = self.p2ClientConnected;
+
+    if (self.diagLogRecording) {
+        NSInteger secs = MAX(1, self.diagLogSecondsLeft);
+        self.pillDiagLog.titleLabel.text = [NSString stringWithFormat:MarathonIOSLocalizedString(@"diag_log_rec_fmt"), (long)secs];
+        self.pillDiagLog.recordingAccent = YES;
+        self.pillDiagLog.activeHighlight = YES;
+    } else {
+        self.pillDiagLog.titleLabel.text = MarathonIOSLocalizedString(@"diag_log_idle");
+        self.pillDiagLog.recordingAccent = NO;
+        self.pillDiagLog.activeHighlight = NO;
+    }
 }
 
 - (void)updateToastFrame {
@@ -3266,8 +3404,108 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else if (pillId == kQuickPillTwoPlayers) {
         [self triggerFastTapHaptic:YES];
         [self toggleTwoPlayerMode];
+    } else if (pillId == kQuickPillDiagLog) {
+        [self triggerFastTapHaptic:YES];
+        [self toggleDiagLogRecording];
     }
     [self refreshQuickBarLabels];
+}
+
+// ============================================================================
+// 10-Second Compact Anomaly Diagnostic Log Recorder + Native iOS Share Sheet
+// ============================================================================
+- (void)toggleDiagLogRecording {
+    if (self.diagLogRecording) {
+        [self finishDiagLogAndPresentShareSheet];
+        return;
+    }
+
+    self.diagLogRecording = YES;
+    self.diagLogSecondsLeft = 10;
+    MarathonIOS_DiagSessionStart();
+    [self refreshQuickBarLabels];
+    [self showToast:MarathonIOSLocalizedString(@"diag_toast_started") duration:2.8];
+
+    [self.diagLogTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.diagLogTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (!strongSelf.diagLogRecording) {
+            [strongSelf.diagLogTimer invalidate];
+            strongSelf.diagLogTimer = nil;
+            return;
+        }
+        strongSelf.diagLogSecondsLeft -= 1;
+        if (strongSelf.diagLogSecondsLeft <= 0) {
+            [strongSelf finishDiagLogAndPresentShareSheet];
+        } else {
+            [strongSelf refreshQuickBarLabels];
+            // Subtle recording dot pulse
+            strongSelf.pillDiagLog.statusDotView.alpha = (strongSelf.diagLogSecondsLeft % 2 == 0) ? 1.0 : 0.35;
+        }
+    }];
+}
+
+- (void)finishDiagLogAndPresentShareSheet {
+    [self.diagLogTimer invalidate];
+    self.diagLogTimer = nil;
+    self.diagLogRecording = NO;
+    self.diagLogSecondsLeft = 0;
+    self.pillDiagLog.statusDotView.alpha = 1.0;
+    [self refreshQuickBarLabels];
+
+    char pathBuf[1024] = {};
+    const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
+    if (!ok || pathBuf[0] == '\0') {
+        [self showToast:MarathonIOSLocalizedString(@"diag_toast_failed") duration:3.0];
+        return;
+    }
+
+    NSString *filePath = [NSString stringWithUTF8String:pathBuf];
+    [self showToast:MarathonIOSLocalizedString(@"diag_toast_exported") duration:2.6];
+    [self presentDiagLogShareSheetForPath:filePath];
+}
+
+- (void)presentDiagLogShareSheetForPath:(NSString *)filePath {
+    if (filePath.length == 0) return;
+    NSURL *fileURL = [NSURL fileURLWithPath:filePath];
+    if (!fileURL) return;
+
+    // Wake iPhone screen cleanly if OLED blackout was active in TV Mode
+    if (self.tvOledBlackoutActive) {
+        [self wakeTVOledScreenAnimated:YES];
+    }
+
+    UIWindow *hostWin = self.tvPhoneWindow ?: self.window ?: FindActiveAppWindow();
+    UIViewController *topVC = hostWin ? hostWin.rootViewController : nil;
+    while (topVC.presentedViewController && !topVC.presentedViewController.isBeingDismissed) {
+        topVC = topVC.presentedViewController;
+    }
+    if (!topVC) return;
+
+    UIActivityViewController *shareVC = [[UIActivityViewController alloc] initWithActivityItems:@[ fileURL ]
+                                                                          applicationActivities:nil];
+    if (shareVC.popoverPresentationController) {
+        shareVC.popoverPresentationController.sourceView = self;
+        shareVC.popoverPresentationController.sourceRect = (self.quickBarOpen && !self.quickBarView.hidden)
+            ? self.quickBarView.frame
+            : self.gearButton.frame;
+        shareVC.popoverPresentationController.permittedArrowDirections = UIPopoverArrowDirectionUp | UIPopoverArrowDirectionAny;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    shareVC.completionWithItemsHandler = ^(__unused UIActivityType activityType, __unused BOOL completed, __unused NSArray *returnedItems, __unused NSError *activityError) {
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf scheduleIdleFadeTimer];
+        if (strongSelf.tvGamepadMode && strongSelf.tvPhysicalControllerMode) {
+            [strongSelf scheduleTVOledBlackoutTimer];
+        }
+    };
+
+    [topVC presentViewController:shareVC animated:YES completion:nil];
 }
 
 // ============================================================================
@@ -4216,13 +4454,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
 
     // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button
-    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ] [ 2P ]
-    // TV Mode:  [ Aptica ] [ TV ] [ 2P ]
+    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ TV ] [ 2P ] [ LOG • ]
+    // TV Mode:  [ Aptica ] [ Virtuale/Controller ] [ TV ] [ 2P ] [ LOG • ]
     CGFloat qbH    = isCompact ? 40.0 : 44.0;
     CGFloat qbPad  = 5.0;
     CGFloat itemH  = qbH - qbPad * 2.0;
-    CGFloat tvBtnW = isCompact ? 44.0 : 50.0;
-    CGFloat p2BtnW = isCompact ? 44.0 : 50.0;
+    CGFloat tvBtnW = isCompact ? 42.0 : 48.0;
+    CGFloat p2BtnW = isCompact ? 42.0 : 48.0;
+    CGFloat logW   = isCompact ? 62.0 : 72.0;
     NSMutableArray<Sonic06QuickBarPill *> *visiblePills = [NSMutableArray arrayWithCapacity:self.quickPills.count];
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         if (!pill.hidden) {
@@ -4231,9 +4470,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     NSUInteger pillCount = visiblePills.count;
     CGFloat desiredW = tvMode
-        ? (isCompact ? 324.0 : 368.0)
-        : (isCompact ? 406.0 : 472.0);
-    CGFloat qbW    = MIN(w - 24.0, desiredW);
+        ? (isCompact ? 388.0 : 444.0)
+        : (isCompact ? 468.0 : 546.0);
+    CGFloat qbW    = MIN(w - 20.0, desiredW);
     CGFloat qbX    = centerX - qbW * 0.5;
     CGFloat qbY    = CGRectGetMaxY(self.gearButton.frame) + 8.0;
 
@@ -4243,10 +4482,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.quickBarView.layer.cornerRadius = qbH * 0.5;
     self.quickBarView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.quickBarView.bounds cornerRadius:qbH * 0.5].CGPath;
 
-    NSUInteger iconCount = 2;
-    CGFloat totalIconW = tvBtnW + p2BtnW;
-    CGFloat totalPillSpace = qbW - qbPad * (pillCount + iconCount + 1) - totalIconW;
-    CGFloat itemW = (pillCount > 0) ? MAX(48.0, totalPillSpace / static_cast<CGFloat>(pillCount)) : 0.0;
+    NSUInteger fixedTrailingCount = 3; // TV + 2P + LOG
+    CGFloat totalFixedW = tvBtnW + p2BtnW + logW;
+    CGFloat totalPillSpace = qbW - qbPad * (pillCount + fixedTrailingCount + 1) - totalFixedW;
+    CGFloat itemW = (pillCount > 0) ? MAX(46.0, totalPillSpace / static_cast<CGFloat>(pillCount)) : 0.0;
     CGFloat cursorX = qbPad;
     for (Sonic06QuickBarPill *pill in visiblePills) {
         pill.frame = CGRectMake(cursorX, qbPad, itemW, itemH);
@@ -4255,6 +4494,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvModeButton.frame = CGRectMake(cursorX, qbPad, tvBtnW, itemH);
     cursorX += tvBtnW + qbPad;
     self.twoPlayersButton.frame = CGRectMake(cursorX, qbPad, p2BtnW, itemH);
+    cursorX += p2BtnW + qbPad;
+    self.pillDiagLog.frame = CGRectMake(cursorX, qbPad, logW, itemH);
     self.quickBarView.transform = prevQbT;
 
     // 6b. Local 2P floating "Abbina"/"Connesso" pill + QR Pairing Modal
@@ -4307,6 +4548,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (NSInteger)hitQuickBarItemIdAtPoint:(CGPoint)pt {
     if (!self.quickBarOpen || self.quickBarView.hidden) return 0;
     CGPoint localPt = [self convertPoint:pt toView:self.quickBarView];
+    if (CGRectContainsPoint(CGRectInset(self.pillDiagLog.frame, -4.0, -5.0), localPt)) {
+        return kQuickPillDiagLog;
+    }
     if (CGRectContainsPoint(CGRectInset(self.twoPlayersButton.frame, -4.0, -5.0), localPt)) {
         return kQuickPillTwoPlayers;
     }
@@ -4706,6 +4950,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                     self.tvModeButton.pressedState = YES;
                 } else if (itemId == kQuickPillTwoPlayers) {
                     self.twoPlayersButton.pressedState = YES;
+                } else if (itemId == kQuickPillDiagLog) {
+                    self.pillDiagLog.pressedState = YES;
                 } else {
                     for (Sonic06QuickBarPill *pill in self.quickPills) {
                         if (pill.pillId == itemId) {
@@ -4938,6 +5184,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 }
                 if (pillId == kQuickPillTwoPlayers || self.twoPlayersButton.pressedState) {
                     self.twoPlayersButton.pressedState = NO;
+                }
+                if (pillId == kQuickPillDiagLog || self.pillDiagLog.pressedState) {
+                    self.pillDiagLog.pressedState = NO;
                 }
                 break;
 
@@ -6705,8 +6954,14 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
 static void MarathonIOS_RefreshConnectedInputHardware(void) {
     NSArray<GCController *> *pads = GetExtendedGamepads();
     const int count = static_cast<int>(pads.count);
-    g_physicalControllerCount.store(count, std::memory_order_release);
+    const int prevCount = g_physicalControllerCount.exchange(count, std::memory_order_acq_rel);
     g_hasPhysicalController.store(count > 0, std::memory_order_release);
+    if (prevCount != count) {
+        char ctrlMsg[160];
+        std::snprintf(ctrlMsg, sizeof(ctrlMsg), "Physical controllers changed: %d -> %d (inputDev=%d)",
+                      prevCount, count, g_selectedInputDevice.load(std::memory_order_acquire));
+        MarathonIOS_LogLine("CTRL", ctrlMsg);
+    }
 
     const bool hasKbm = ([GCKeyboard coalescedKeyboard] != nil) ||
                         ([GCMouse current] != nil) ||
@@ -7514,14 +7769,100 @@ bool MarathonIOS_GetControllerVibrationEnabled(void) {
     return g_controllerVibrationEnabled.load(std::memory_order_acquire);
 }
 
+static std::mutex g_diagSnapMutex;
+static MarathonIOSPlayerHapticsSnapshot g_lastDiagHapticsSnap[2]{};
+
 void MarathonIOS_UpdatePlayerHapticsSnapshot(uint32_t playerIndex,
                                              const MarathonIOSPlayerHapticsSnapshot* snapshot) {
     if (playerIndex > 1) return;
+    {
+        std::lock_guard<std::mutex> lock(g_diagSnapMutex);
+        if (snapshot) {
+            g_lastDiagHapticsSnap[playerIndex] = *snapshot;
+        } else {
+            g_lastDiagHapticsSnap[playerIndex] = MarathonIOSPlayerHapticsSnapshot{};
+            g_lastDiagHapticsSnap[playerIndex].stateId = -1;
+        }
+    }
     if (!snapshot) {
         ResetPlayerHapticsTracker(playerIndex);
         return;
     }
     ProcessEngineStateHaptics(playerIndex, *snapshot);
+}
+
+static void AppendCtrlDiagFmt(char* outBuf, size_t outBufSize, size_t& pos, const char* fmt, ...) {
+    if (!outBuf || pos + 1 >= outBufSize) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(outBuf + pos, outBufSize - pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        pos += std::min<size_t>(static_cast<size_t>(n), outBufSize - pos - 1);
+    }
+}
+
+void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
+    if (!outBuf || outBufSize == 0) return;
+    size_t pos = 0;
+
+    static const char* kDevNames[5] = { "Touch", "KB+M", "Xbox", "PS", "Generic" };
+    static const char* kStyleNames[4] = { "Xbox", "PS", "KB+M", "Generic" };
+    const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
+    const bool vib = g_controllerVibrationEnabled.load(std::memory_order_acquire);
+    const int physCnt = g_physicalControllerCount.load(std::memory_order_acquire);
+    const bool hasKbm = g_hasKeyboardOrMouse.load(std::memory_order_acquire);
+    const int p1Theme = g_currentTheme.load(std::memory_order_acquire);
+    const int p1Hud = g_activeHUDChar.load(std::memory_order_acquire);
+    const int p2Hud = g_p2HUDChar.load(std::memory_order_acquire);
+    const bool p2Web = MarathonIOS_P2IsConnected();
+
+    AppendCtrlDiagFmt(outBuf, outBufSize, pos,
+        "InputDev=%s(%d) Vib=%s PhysPads=%d KBM=%d Theme=%d P1HUD=%d P2HUD=%d P2Web=%d\n",
+        kDevNames[(dev >= 0 && dev < 5) ? dev : 0], dev,
+        vib ? "ON" : "OFF", physCnt, hasKbm ? 1 : 0,
+        p1Theme, p1Hud, p2Hud, p2Web ? 1 : 0);
+
+    @autoreleasepool {
+        NSArray<GCController *> *pads = GetExtendedGamepads();
+        if (pads.count == 0) {
+            AppendCtrlDiagFmt(outBuf, outBufSize, pos, "Controllers: none\n");
+        } else {
+            NSUInteger idx = 0;
+            for (GCController *c in pads) {
+                const int st = DetectGCControllerStyle(c);
+                const BOOL hasHap = (c.haptics != nil);
+                const BOOL isDS = [c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]];
+                const BOOL hasLed = (c.light != nil);
+                NSString *vName = c.vendorName ?: @"Unknown";
+                NSString *cat = c.productCategory ?: @"?";
+                AppendCtrlDiagFmt(outBuf, outBufSize, pos,
+                    "  Pad#%lu: \"%s\" cat=\"%s\" style=%s pIdx=%ld hap=%d dsTrig=%d led=%d\n",
+                    static_cast<unsigned long>(idx++),
+                    vName.UTF8String, cat.UTF8String,
+                    kStyleNames[(st >= 0 && st < 4) ? st : 0],
+                    static_cast<long>(c.playerIndex),
+                    hasHap ? 1 : 0, isDS ? 1 : 0, hasLed ? 1 : 0);
+            }
+        }
+    }
+
+    MarathonIOSPlayerHapticsSnapshot snapCopy[2]{};
+    {
+        std::lock_guard<std::mutex> lock(g_diagSnapMutex);
+        snapCopy[0] = g_lastDiagHapticsSnap[0];
+        snapCopy[1] = g_lastDiagHapticsSnap[1];
+    }
+    for (int i = 0; i < 2; ++i) {
+        const auto& s = snapCopy[i];
+        if (i == 1 && !s.isInGameplay && s.stateId < 0) continue;
+        AppendCtrlDiagFmt(outBuf, outBufSize, pos,
+            "  HapticsP%d: inGame=%u talk=%u state=%d anim=%u posture=0x%x v=(%.1f,%.1f) gauge=%.2f mat=%.2f rings=%u\n",
+            i + 1, static_cast<unsigned>(s.isInGameplay), static_cast<unsigned>(s.isTalkingOrLocked),
+            static_cast<int>(s.stateId), static_cast<unsigned>(s.animId),
+            static_cast<unsigned>(s.postureFlags), s.forwardSpeed, s.verticalSpeed,
+            s.gaugeFraction, s.maturityFraction, static_cast<unsigned>(s.ringCount));
+    }
 }
 
 void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu) {

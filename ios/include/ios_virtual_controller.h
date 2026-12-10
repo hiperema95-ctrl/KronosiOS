@@ -1,6 +1,7 @@
 // Clean-room Sonic '06 Action-Gauge Virtual Controller, Lifecycle, Hardware Auto-Config & Diagnostics bridge for iOS
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #ifdef __cplusplus
@@ -155,6 +156,13 @@ int MarathonIOS_GetThermalState(void);
 bool MarathonIOS_IsLowPowerModeEnabled(void);
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps);
 void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile);
+
+// 10-second compact anomaly diagnostic log recorder & AI-safe snapshot exporter (<= 12 KB)
+void MarathonIOS_DiagSessionStart(void);
+bool MarathonIOS_DiagSessionIsActive(void);
+int MarathonIOS_DiagSessionRemainingSeconds(void);
+bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathSize);
+void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize);
 
 #ifdef __cplusplus
 }

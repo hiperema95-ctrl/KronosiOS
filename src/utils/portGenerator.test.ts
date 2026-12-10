@@ -2008,4 +2008,78 @@ test('Input Options Vibration On/Off toggle, engine-state driven haptics (zero b
   }
 });
 
+test('10-second compact diagnostic LOG button + native iOS Share Sheet, 15-language Gear localization, showcase README.md, and comprehensive LEGAL.md', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
 
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const readme = files.find((f) => f.path === 'README.md')!.content;
+  const legal = files.find((f) => f.path === 'LEGAL.md')!.content;
+
+  // 1. C API declarations & compact <= 12 KB 10-second diagnostic recorder in ios_platform.mm
+  assert.match(vcHeader, /void MarathonIOS_DiagSessionStart\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_DiagSessionIsActive\(void\);/);
+  assert.match(vcHeader, /int MarathonIOS_DiagSessionRemainingSeconds\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_DiagSessionStopAndExport\(char\* outFilePath, size_t outFilePathSize\);/);
+  assert.match(vcHeader, /void MarathonIOS_AppendControllerDiagSummary\(char\* outBuf, size_t outBufSize\);/);
+
+  assert.match(platformMm, /static constexpr size_t\s+kDiagMaxReportBytes\s*=\s*12000;/);
+  assert.match(platformMm, /=== KRONOSIOS COMPACT DIAGNOSTIC LOG/);
+  assert.match(platformMm, /kronos_diag_/);
+  assert.match(platformMm, /MarathonIOS_AppendControllerDiagSummary\(ctrlDiagBuf, sizeof\(ctrlDiagBuf\)\);/);
+  assert.match(platformMm, /AVAudioSessionInterruptionNotification/);
+  assert.match(platformMm, /AVAudioSessionRouteChangeNotification/);
+
+  // 2. Quick-HUD LOG pill, 10s countdown timer, native UIActivityViewController Share Sheet, and Xcode 16 safety
+  assert.match(vcMm, /static constexpr NSInteger kQuickPillDiagLog\s*=\s*7;/);
+  assert.match(vcMm, /static UIWindow \*FindActiveAppWindow\(void\);/);
+  assert.match(vcMm, /static void AppendCtrlDiagFmt\(/);
+  assert.match(vcMm, /@property \(nonatomic, strong\) Sonic06QuickBarPill \*pillDiagLog;/);
+  assert.match(vcMm, /- \(void\)toggleDiagLogRecording/);
+  assert.match(vcMm, /- \(void\)finishDiagLogAndPresentShareSheet/);
+  assert.match(vcMm, /- \(void\)presentDiagLogShareSheetForPath:\(NSString \*\)filePath/);
+  assert.match(vcMm, /UIActivityViewController \*shareVC = \[\[UIActivityViewController alloc\] initWithActivityItems:@\[ fileURL \]/);
+  assert.match(vcMm, /shareVC\.popoverPresentationController/);
+  assert.match(vcMm, /@"diag_log_idle":\s*@"LOG"/);
+  assert.match(vcMm, /@"diag_log_rec_fmt":\s*@"REC %lds"/);
+  assert.match(vcMm, /@"diag_toast_started"/);
+  assert.match(vcMm, /@"diag_toast_exported"/);
+  assert.match(vcMm, /@"diag_toast_failed"/);
+  // Confirm all 15 system languages exist in MarathonIOSLocalizedString
+  for (const lang of ['en', 'it', 'ja', 'de', 'fr', 'es', 'pt', 'zh-Hans', 'zh-Hant', 'ko', 'ru', 'nl', 'pl', 'tr', 'ar']) {
+    assert.match(vcMm, new RegExp(`@"${lang}":\\s*@\\{`), `Missing Gear UI language ${lang} in MarathonIOSLocalizedString`);
+  }
+
+  // 3. Showcase README.md: features, full device compatibility matrix, upstream repos, Apple frameworks, unofficial fan-project SEGA disclaimer
+  assert.match(readme, /Unofficial Fan Project Notice/i);
+  assert.match(readme, /not affiliated with, endorsed by, sponsored by, or authorized by SEGA Corporation/i);
+  assert.match(readme, /A18 \/ A18 Pro/);
+  assert.match(readme, /A13 Bionic/);
+  assert.match(readme, /Apple M1 \/ M2 \/ M3 \/ M4/);
+  assert.match(readme, /10-Second Compact Diagnostic `LOG`/);
+  assert.match(readme, /sonicnext-dev\/MarathonRecomp/);
+  assert.match(readme, /hiperema95-ctrl\/edgyios/);
+  assert.match(readme, /Native Apple iOS Frameworks Used/);
+  assert.match(readme, /zero third-party cloud APIs, analytics SDKs/i);
+  assert.match(readme, /KronosiOS-v1\.0\.0-iOS-arm64\.ipa/);
+
+  // 4. Comprehensive LEGAL.md: SEGA trademark notice, Zero Copyrighted Assets, Clean-Room basis, GPL-3.0 & third-party licenses, Zero-Telemetry privacy, DMCA notice
+  assert.match(legal, /Unofficial Non-Commercial Fan Project & Trademark Disclaimer/);
+  assert.match(legal, /All rights reserved to SEGA Corporation/);
+  assert.match(legal, /Zero Copyrighted Assets Policy/);
+  assert.match(legal, /GNU General Public License v3\.0 \(GPL-3\.0\)/);
+  assert.match(legal, /Zero Telemetry & Zero Analytics/);
+  assert.match(legal, /DMCA Compliance/);
+
+  // 5. Xcode 16 safety, zero forbidden trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  assert.doesNotMatch(platformMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

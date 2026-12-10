@@ -32,14 +32,18 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <ios_virtual_controller.h>
 #include <ios_lossless_scaler.h>
@@ -167,11 +171,163 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "METAL_WARN") == 0 ||
            std::strcmp(tag, "METAL_INFO") == 0 ||
            std::strcmp(tag, "THERMAL") == 0 ||
+           std::strcmp(tag, "POWER") == 0 ||
            std::strcmp(tag, "AUTOCFG") == 0 ||
            std::strcmp(tag, "TERMINATE") == 0 ||
            std::strcmp(tag, "NS_EXC") == 0 ||
            std::strcmp(tag, "AUDIO3D") == 0 ||
+           std::strcmp(tag, "CTRL") == 0 ||
+           std::strcmp(tag, "DIAG") == 0 ||
            std::strcmp(tag, "TVMODE") == 0;
+}
+
+// ============================================================================
+// Compact 10-Second Diagnostic Log Recorder (AI-Context-Safe, <= 12 KB cap)
+// ============================================================================
+struct DiagCollapsedEntry {
+    double elapsedSec = 0.0;
+    std::string tag;
+    std::string text;
+    uint32_t count = 1;
+};
+
+static constexpr uint64_t kDiagSessionDurationMs  = 10000ULL;
+static constexpr size_t   kDiagMaxPreWindowLines  = 20;
+static constexpr size_t   kDiagMaxLiveLogEntries  = 56;
+static constexpr size_t   kDiagMaxPerfRows        = 12;
+static constexpr size_t   kDiagMaxPerfEvents      = 28;
+static constexpr size_t   kDiagMaxLineChars       = 190;
+static constexpr size_t   kDiagMaxReportBytes     = 12000;
+
+static std::mutex g_diagMutex;
+static std::atomic<bool> g_diagSessionActive{false};
+static std::atomic<uint64_t> g_diagStartMs{0};
+static std::atomic<uint32_t> g_diagWatchdogStalls{0};
+static std::atomic<uint32_t> g_diagAudioRouteChanges{0};
+static std::atomic<uint32_t> g_diagAudioInterruptions{0};
+static std::atomic<uint32_t> g_diagThermalChanges{0};
+static std::atomic<uint32_t> g_diagSwapchainResyncs{0};
+
+static std::deque<DiagCollapsedEntry>  g_diagPreWindowRing;
+static std::vector<DiagCollapsedEntry> g_diagLiveLogs;
+static uint32_t                        g_diagLiveLogsDropped = 0;
+static std::vector<std::string>        g_diagPerfRows;
+static std::vector<DiagCollapsedEntry> g_diagPerfEvents;
+static uint32_t                        g_diagPerfEventsDropped = 0;
+
+static std::string DiagSanitizeLine(const char* src, size_t maxChars) {
+    if (!src) return {};
+    std::string out;
+    out.reserve(std::min<size_t>(maxChars, std::strlen(src)));
+    for (size_t i = 0; src[i] != '\0' && out.size() < maxChars; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '\r' || c == '\n' || c == '\t') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        } else if (c >= 0x20 && c < 0x7F) {
+            out.push_back(static_cast<char>(c));
+        } else if (c >= 0x80) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+static bool DiagIsAnomalyTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "ERR") == 0 ||
+           std::strcmp(tag, "WARN") == 0 ||
+           std::strcmp(tag, "WATCHDOG") == 0 ||
+           std::strcmp(tag, "METAL_ERR") == 0 ||
+           std::strcmp(tag, "METAL_WARN") == 0 ||
+           std::strcmp(tag, "THERMAL") == 0 ||
+           std::strcmp(tag, "POWER") == 0 ||
+           std::strcmp(tag, "AUDIO3D") == 0 ||
+           std::strcmp(tag, "TVMODE") == 0 ||
+           std::strcmp(tag, "CTRL") == 0 ||
+           std::strcmp(tag, "LIFECYCLE") == 0 ||
+           std::strcmp(tag, "TERMINATE") == 0 ||
+           std::strcmp(tag, "NS_EXC") == 0;
+}
+
+static void DiagRecordLogLine(double elapsedSec, const char* tag, const char* msg) {
+    const char* safeTag = tag ? tag : "INFO";
+    const bool anomaly = DiagIsAnomalyTag(safeTag);
+    const bool active = g_diagSessionActive.load(std::memory_order_acquire);
+    if (!anomaly && !active) return;
+
+    std::string clean = DiagSanitizeLine(msg, kDiagMaxLineChars);
+    if (clean.empty()) return;
+
+    std::lock_guard<std::mutex> lock(g_diagMutex);
+    if (anomaly) {
+        if (!g_diagPreWindowRing.empty() &&
+            g_diagPreWindowRing.back().tag == safeTag &&
+            g_diagPreWindowRing.back().text == clean) {
+            g_diagPreWindowRing.back().count++;
+            g_diagPreWindowRing.back().elapsedSec = elapsedSec;
+        } else {
+            if (g_diagPreWindowRing.size() >= kDiagMaxPreWindowLines) {
+                g_diagPreWindowRing.pop_front();
+            }
+            g_diagPreWindowRing.push_back({ elapsedSec, safeTag, clean, 1 });
+        }
+    }
+    if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+        if (!g_diagLiveLogs.empty() &&
+            g_diagLiveLogs.back().tag == safeTag &&
+            g_diagLiveLogs.back().text == clean) {
+            g_diagLiveLogs.back().count++;
+            g_diagLiveLogs.back().elapsedSec = elapsedSec;
+        } else if (g_diagLiveLogs.size() < kDiagMaxLiveLogEntries) {
+            g_diagLiveLogs.push_back({ elapsedSec, safeTag, clean, 1 });
+        } else {
+            g_diagLiveLogsDropped++;
+        }
+    }
+}
+
+static void DiagRecordPerfLine(double elapsedSec, const char* line) {
+    if (!g_diagSessionActive.load(std::memory_order_acquire) || !line) return;
+    std::string clean = DiagSanitizeLine(line, kDiagMaxLineChars);
+    if (clean.empty()) return;
+
+    const bool isEvent = (std::strncmp(clean.c_str(), "EVENT", 5) == 0 ||
+                          clean.find("PACER_DROP") != std::string::npos ||
+                          clean.find("PACER_ERR") != std::string::npos ||
+                          clean.find("LATE_DRW") != std::string::npos ||
+                          clean.find("THERMAL") != std::string::npos ||
+                          clean.find("POWER") != std::string::npos ||
+                          clean.find("AUTOFG") != std::string::npos ||
+                          clean.find("METALFX") != std::string::npos ||
+                          clean.find("CONFIG") != std::string::npos);
+
+    std::lock_guard<std::mutex> lock(g_diagMutex);
+    if (!g_diagSessionActive.load(std::memory_order_relaxed)) return;
+
+    if (isEvent) {
+        if (!g_diagPerfEvents.empty() && g_diagPerfEvents.back().text == clean) {
+            g_diagPerfEvents.back().count++;
+            g_diagPerfEvents.back().elapsedSec = elapsedSec;
+        } else if (g_diagPerfEvents.size() < kDiagMaxPerfEvents) {
+            g_diagPerfEvents.push_back({ elapsedSec, "PERF", clean, 1 });
+        } else {
+            g_diagPerfEventsDropped++;
+        }
+    } else if (g_diagPerfRows.size() < kDiagMaxPerfRows) {
+        char rowBuf[240];
+        std::snprintf(rowBuf, sizeof(rowBuf), "[+%6.1fs] %s", elapsedSec, clean.c_str());
+        g_diagPerfRows.emplace_back(rowBuf);
+    }
+}
+
+static uint64_t QueryProcessFootprintMiB() {
+    task_vm_info_data_t vmInfo{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vmInfo), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(vmInfo.phys_footprint / (1024ULL * 1024ULL));
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -546,10 +702,11 @@ static void RefreshSpatialAudioRouteProfile(bool logChange) {
 }
 
 static void WriteRawLogLocked(const char* tag, const char* msg) {
-    if (!g_logFile) return;
     uint64_t now = MonotonicNowMs();
     uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
     double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
+    DiagRecordLogLine(elapsedSec, tag, msg);
+    if (!g_logFile) return;
     std::fprintf(g_logFile, "[+%8.3fs][T:%06llx][%s] %s\n",
                  elapsedSec,
                  static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
@@ -593,6 +750,9 @@ static void RefreshThermalAndProMotion(bool logChange) {
     MarathonIOS_ApplyProMotionRefreshRate(eff);
 
     if (logChange && (prevThermal != thermal || prevEff != eff)) {
+        if (prevThermal != thermal && g_diagSessionActive.load(std::memory_order_relaxed)) {
+            g_diagThermalChanges.fetch_add(1, std::memory_order_relaxed);
+        }
         static const char* kThermalNames[4] = { "Nominal", "Fair", "Serious", "Critical" };
         char buf[160];
         std::snprintf(buf, sizeof(buf),
@@ -781,6 +941,9 @@ static void RegisterIOSLifecycleObservers() {
                         object:[AVAudioSession sharedInstance]
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
+            if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+                g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
+            }
             NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
             if (typeNum && typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
                 RefreshSpatialAudioRouteProfile(true);
@@ -790,6 +953,9 @@ static void RegisterIOSLifecycleObservers() {
                         object:[AVAudioSession sharedInstance]
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+            if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+                g_diagAudioRouteChanges.fetch_add(1, std::memory_order_relaxed);
+            }
             RefreshSpatialAudioRouteProfile(true);
         }];
         RefreshSpatialAudioRouteProfile(false);
@@ -835,6 +1001,9 @@ static void StartFreezeWatchdogThread() {
             int stage = g_stallDumpStage.load(std::memory_order_relaxed);
             if (stage < 3 && stallMs >= kThresholdsMs[stage]) {
                 g_stallDumpStage.store(stage + 1, std::memory_order_relaxed);
+                if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+                    g_diagWatchdogStalls.fetch_add(1, std::memory_order_relaxed);
+                }
                 DumpAllThreadsToLog(stallMs);
             }
         }
@@ -982,6 +1151,7 @@ void MarathonIOS_PerfLogWriteRaw(const char* line) {
     uint64_t now = MonotonicNowMs();
     uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
     double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
+    DiagRecordPerfLine(elapsedSec, line);
     std::lock_guard<std::mutex> plock(g_perfLogMutex);
     if (!g_perfLogFile) return;
     std::fprintf(g_perfLogFile, "[+%7.2fs] %s\n", elapsedSec, line);
@@ -1091,6 +1261,9 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
 }
 
 void MarathonIOS_RequestSwapChainResync(void) {
+    if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+        g_diagSwapchainResyncs.fetch_add(1, std::memory_order_relaxed);
+    }
     g_swapChainForceResync.store(true, std::memory_order_release);
     if (MarathonIOS_ResetMetalLayerCache != nullptr) {
         MarathonIOS_ResetMetalLayerCache();
@@ -1681,6 +1854,294 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
                   p.recommendedFps, p.recommendedResScale, p.recommendedAA,
                   p.recommendedShadowRes, p.recommendedReflection, p.recommendedRadialBlur, p.recommendedAF);
     MarathonIOS_LogLine("AUTOCFG", buf);
+}
+
+void MarathonIOS_DiagSessionStart(void) {
+    EnsureDiagnosticsInitialized();
+    {
+        std::lock_guard<std::mutex> lock(g_diagMutex);
+        g_diagLiveLogs.clear();
+        g_diagLiveLogsDropped = 0;
+        g_diagPerfRows.clear();
+        g_diagPerfEvents.clear();
+        g_diagPerfEventsDropped = 0;
+        g_diagWatchdogStalls.store(0, std::memory_order_relaxed);
+        g_diagAudioRouteChanges.store(0, std::memory_order_relaxed);
+        g_diagAudioInterruptions.store(0, std::memory_order_relaxed);
+        g_diagThermalChanges.store(0, std::memory_order_relaxed);
+        g_diagSwapchainResyncs.store(0, std::memory_order_relaxed);
+        g_diagStartMs.store(MonotonicNowMs(), std::memory_order_release);
+        g_diagSessionActive.store(true, std::memory_order_release);
+    }
+    MarathonIOS_LogLine("DIAG", "10s diagnostic recording started");
+}
+
+bool MarathonIOS_DiagSessionIsActive(void) {
+    return g_diagSessionActive.load(std::memory_order_acquire);
+}
+
+int MarathonIOS_DiagSessionRemainingSeconds(void) {
+    if (!g_diagSessionActive.load(std::memory_order_acquire)) return 0;
+    const uint64_t now = MonotonicNowMs();
+    const uint64_t start = g_diagStartMs.load(std::memory_order_acquire);
+    const uint64_t elapsed = (now >= start) ? (now - start) : 0ULL;
+    if (elapsed >= kDiagSessionDurationMs) return 0;
+    return static_cast<int>((kDiagSessionDurationMs - elapsed + 999ULL) / 1000ULL);
+}
+
+static void DiagAppendStr(std::string& report, const std::string& s) {
+    if (report.size() >= kDiagMaxReportBytes - 160) return;
+    const size_t avail = (kDiagMaxReportBytes - 160) - report.size();
+    if (s.size() <= avail) {
+        report.append(s);
+    } else {
+        report.append(s.data(), avail);
+    }
+}
+
+static void DiagAppendFmt(std::string& report, const char* fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    DiagAppendStr(report, tmp);
+}
+
+bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathSize) {
+    EnsureDiagnosticsInitialized();
+
+    const uint64_t nowMs = MonotonicNowMs();
+    const uint64_t bootMs = g_bootMonotonicMs.load(std::memory_order_relaxed);
+    const uint64_t startMs = g_diagStartMs.load(std::memory_order_acquire);
+    const double uptimeSec = (nowMs >= bootMs) ? (static_cast<double>(nowMs - bootMs) / 1000.0) : 0.0;
+    const double windowSec = (startMs > 0 && nowMs >= startMs)
+        ? std::min(15.0, static_cast<double>(nowMs - startMs) / 1000.0)
+        : 0.0;
+
+    std::vector<DiagCollapsedEntry> preWindowCopy;
+    std::vector<DiagCollapsedEntry> liveLogsCopy;
+    std::vector<std::string> perfRowsCopy;
+    std::vector<DiagCollapsedEntry> perfEventsCopy;
+    uint32_t liveDropped = 0;
+    uint32_t perfDropped = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_diagMutex);
+        g_diagSessionActive.store(false, std::memory_order_release);
+        preWindowCopy.assign(g_diagPreWindowRing.begin(), g_diagPreWindowRing.end());
+        liveLogsCopy.swap(g_diagLiveLogs);
+        perfRowsCopy.swap(g_diagPerfRows);
+        perfEventsCopy.swap(g_diagPerfEvents);
+        liveDropped = g_diagLiveLogsDropped;
+        perfDropped = g_diagPerfEventsDropped;
+        g_diagLiveLogsDropped = 0;
+        g_diagPerfEventsDropped = 0;
+    }
+
+    const uint32_t stalls = g_diagWatchdogStalls.load(std::memory_order_relaxed);
+    const uint32_t routeChanges = g_diagAudioRouteChanges.load(std::memory_order_relaxed);
+    const uint32_t audioInts = g_diagAudioInterruptions.load(std::memory_order_relaxed);
+    const uint32_t thermalChanges = g_diagThermalChanges.load(std::memory_order_relaxed);
+    const uint32_t swapResyncs = g_diagSwapchainResyncs.load(std::memory_order_relaxed);
+
+    // Collect compact hardware, MetalFX, audio, and controller telemetry
+    char hwModel[64] = "unknown";
+    size_t hwLen = sizeof(hwModel) - 1;
+    sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0);
+    NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
+    NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
+    NSString *sysLang = ([NSLocale preferredLanguages].count > 0) ? [NSLocale preferredLanguages].firstObject : @"en";
+
+    MarathonIOSHardwareProfile hp{};
+    MarathonIOS_GetHardwareProfile(&hp);
+
+    MarathonIOSMetalFXConfig mfxCfg{};
+    MarathonIOS_MetalFXGetConfig(&mfxCfg);
+    const int perfMode = MarathonIOS_GetPerformanceMode();
+    const double measuredOutFps = MarathonIOS_GetMeasuredOutputFPS();
+    const char* backendTag = MarathonIOS_GetActiveBackendTag() ?: "Metal3";
+    const uint64_t footprintMiB = QueryProcessFootprintMiB();
+    const int thermalState = g_thermalState.load(std::memory_order_acquire);
+    const bool lpm = g_lowPowerMode.load(std::memory_order_acquire);
+    const bool tvActive = g_tvModeActive.load(std::memory_order_acquire);
+    const int tvOverride = MarathonIOS_GetTVControllerOverride();
+
+    static const char* kThermalNames[4] = { "Nominal", "Fair", "Serious", "Critical" };
+    static const char* kPerfModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
+    static const char* kUpNames[3] = { "Off", "Temporal", "Spatial" };
+    static const char* kAudioNames[5] = { "Off", "Auto", "PhoneSpeakers", "TVSpeakers", "Headphones" };
+
+    // Live AVAudioSession snapshot
+    std::string audioRouteSummary = "unknown";
+    double audioSR = 0.0;
+    double audioBufMs = 0.0;
+    int audioCh = 0;
+    @autoreleasepool {
+        AVAudioSession *sess = [AVAudioSession sharedInstance];
+        audioSR = sess.sampleRate;
+        audioBufMs = sess.IOBufferDuration * 1000.0;
+        audioCh = static_cast<int>(sess.outputNumberOfChannels);
+        NSMutableString *ports = [NSMutableString string];
+        for (AVAudioSessionPortDescription *outPort in sess.currentRoute.outputs) {
+            if (ports.length > 0) [ports appendString:@","];
+            [ports appendFormat:@"%@", outPort.portType ?: @"?"];
+        }
+        if (ports.length > 0) {
+            audioRouteSummary = DiagSanitizeLine(ports.UTF8String, 64);
+        }
+    }
+
+    char ctrlDiagBuf[2048] = {};
+    MarathonIOS_AppendControllerDiagSummary(ctrlDiagBuf, sizeof(ctrlDiagBuf));
+
+    // Build structured, strictly bounded <= 12 KB diagnostic report
+    std::string report;
+    report.reserve(kDiagMaxReportBytes + 256);
+
+    DiagAppendFmt(report, "=== KRONOSIOS COMPACT DIAGNOSTIC LOG (%.1fs WINDOW) ===\n", windowSec);
+    DiagAppendFmt(report, "App=v%s(%s) | Device=%s | iOS=%ld.%ld.%ld | Lang=%s\n",
+                  appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                  static_cast<long>(osVer.majorVersion),
+                  static_cast<long>(osVer.minorVersion),
+                  static_cast<long>(osVer.patchVersion),
+                  sysLang.UTF8String);
+    DiagAppendFmt(report, "HW: Tier=%d GPU=Apple%d RAM=%uMiB MaxHz=%d 120HzOK=%d HW_BC=%d Pad=%d Scale=%.1fx\n",
+                  hp.tier, hp.gpuFamily, hp.ramMiB, hp.maxRefreshHz,
+                  hp.supports120Hz ? 1 : 0, hp.supportsBC ? 1 : 0,
+                  hp.isPad ? 1 : 0, hp.screenScale);
+    DiagAppendFmt(report, "Runtime: Uptime=%.1fs Mem=%lluMiB Thermal=%s(%d) LPM=%d TVMode=%d TVOverride=%d\n",
+                  uptimeSec, static_cast<unsigned long long>(footprintMiB),
+                  kThermalNames[thermalState & 3], thermalState, lpm ? 1 : 0,
+                  tvActive ? 1 : 0, tvOverride);
+    DiagAppendFmt(report, "Watchdog: MainPhase=%s RenderPhase=%s Frames=%llu Stalls10s=%u SwapResyncs10s=%u ThermalChg10s=%u\n\n",
+                  g_lastMainPhase.load(std::memory_order_relaxed),
+                  g_lastRenderPhase.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_hbFrameCount.load(std::memory_order_relaxed)),
+                  stalls, swapResyncs, thermalChanges);
+
+    DiagAppendStr(report, "[VIDEO & PERFORMANCE]\n");
+    DiagAppendFmt(report, "PerfMode=%s Up=%s FG=%d(rt=%d) RenderScale=%.2f OutScale=%.2f BaseCap=%d EffTarget=%d MeasuredOutFPS=%.1f ThermalScale=%d Backend=%s\n",
+                  kPerfModeNames[(perfMode >= 0 && perfMode < 5) ? perfMode : 0],
+                  kUpNames[(mfxCfg.upscaleMode >= 0 && mfxCfg.upscaleMode < 3) ? mfxCfg.upscaleMode : 0],
+                  mfxCfg.frameGenEnabled ? 1 : 0,
+                  MarathonIOS_IsFrameGenRuntimeActive() ? 1 : 0,
+                  mfxCfg.renderScale, mfxCfg.outputResolutionScale,
+                  mfxCfg.baseFpsLimit, g_effectiveTargetFps.load(std::memory_order_acquire),
+                  measuredOutFps, MarathonIOS_GetThermalScalingEnabled() ? 1 : 0, backendTag);
+    if (!perfRowsCopy.empty()) {
+        DiagAppendStr(report, "Perf1Hz:\n");
+        for (const auto& row : perfRowsCopy) {
+            DiagAppendFmt(report, "  %s\n", row.c_str());
+        }
+    } else {
+        DiagAppendStr(report, "Perf1Hz: (no 1Hz samples during window)\n");
+    }
+    if (!perfEventsCopy.empty()) {
+        DiagAppendStr(report, "PerfAnomalies:\n");
+        for (const auto& ev : perfEventsCopy) {
+            if (ev.count > 1) {
+                DiagAppendFmt(report, "  [+%6.1fs] %s (x%u)\n", ev.elapsedSec, ev.text.c_str(), ev.count);
+            } else {
+                DiagAppendFmt(report, "  [+%6.1fs] %s\n", ev.elapsedSec, ev.text.c_str());
+            }
+        }
+        if (perfDropped > 0) DiagAppendFmt(report, "  (... %u additional perf events omitted)\n", perfDropped);
+    }
+
+    DiagAppendStr(report, "\n[AUDIO & 3D DSP]\n");
+    const int audioMode = g_spatialAudioMode.load(std::memory_order_acquire);
+    const int audioProf = MarathonIOS_GetActiveSpatialAudioProfile();
+    DiagAppendFmt(report, "3DMode=%s(%d) ActiveProfile=%s(%d) Ports=[%s] SR=%.0fHz Ch=%d IOBuf=%.1fms RouteChg10s=%u Int10s=%u\n",
+                  kAudioNames[(audioMode >= 0 && audioMode < 5) ? audioMode : 0], audioMode,
+                  kAudioNames[(audioProf >= 0 && audioProf < 5) ? audioProf : 0], audioProf,
+                  audioRouteSummary.c_str(), audioSR, audioCh, audioBufMs, routeChanges, audioInts);
+
+    DiagAppendStr(report, "\n[CONTROLLERS, INPUT & HAPTICS]\n");
+    if (ctrlDiagBuf[0] != '\0') {
+        DiagAppendStr(report, ctrlDiagBuf);
+    } else {
+        DiagAppendStr(report, "(controller summary unavailable)\n");
+    }
+
+    DiagAppendStr(report, "\n[ANOMALIES & LIVE EVENTS (DEDUPLICATED)]\n");
+    if (!liveLogsCopy.empty()) {
+        DiagAppendStr(report, "-- Live Window --\n");
+        for (const auto& e : liveLogsCopy) {
+            if (e.count > 1) {
+                DiagAppendFmt(report, "  [+%6.1fs][%s] %s (x%u)\n", e.elapsedSec, e.tag.c_str(), e.text.c_str(), e.count);
+            } else {
+                DiagAppendFmt(report, "  [+%6.1fs][%s] %s\n", e.elapsedSec, e.tag.c_str(), e.text.c_str());
+            }
+        }
+        if (liveDropped > 0) DiagAppendFmt(report, "  (... %u additional events collapsed)\n", liveDropped);
+    } else {
+        DiagAppendStr(report, "-- Live Window: 0 anomalies recorded --\n");
+    }
+    if (!preWindowCopy.empty()) {
+        DiagAppendStr(report, "-- Recent Pre-Window Alerts --\n");
+        const size_t startIdx = (preWindowCopy.size() > 14) ? (preWindowCopy.size() - 14) : 0;
+        for (size_t i = startIdx; i < preWindowCopy.size(); ++i) {
+            const auto& e = preWindowCopy[i];
+            if (e.count > 1) {
+                DiagAppendFmt(report, "  [+%6.1fs][%s] %s (x%u)\n", e.elapsedSec, e.tag.c_str(), e.text.c_str(), e.count);
+            } else {
+                DiagAppendFmt(report, "  [+%6.1fs][%s] %s\n", e.elapsedSec, e.tag.c_str(), e.text.c_str());
+            }
+        }
+    }
+
+    char footer[96];
+    std::snprintf(footer, sizeof(footer), "=== END KRONOSIOS LOG (%zu bytes) ===\n", report.size());
+    report.append(footer);
+
+    // Save compact log into Documents/MarathonRecomp/Logs/kronos_diag_YYYYMMDD_HHMMSS.log (keep latest 5)
+    std::filesystem::path logsDir = os::process::GetExecutableRoot() / "Logs";
+    std::error_code ec;
+    std::filesystem::create_directories(logsDir, ec);
+
+    std::time_t wallNow = std::time(nullptr);
+    std::tm tmNow{};
+    localtime_r(&wallNow, &tmNow);
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "kronos_diag_%04d%02d%02d_%02d%02d%02d.log",
+                  tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
+                  tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
+    std::filesystem::path outPath = logsDir / fname;
+
+    FILE* fp = std::fopen(outPath.c_str(), "wb");
+    if (!fp) {
+        if (outFilePath && outFilePathSize > 0) outFilePath[0] = '\0';
+        return false;
+    }
+    std::fwrite(report.data(), 1, report.size(), fp);
+    std::fflush(fp);
+    std::fclose(fp);
+
+    // Auto-prune old diagnostic logs beyond the 5 most recent
+    std::vector<std::filesystem::path> oldLogs;
+    for (const auto& entry : std::filesystem::directory_iterator(logsDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string n = entry.path().filename().string();
+        if (n.rfind("kronos_diag_", 0) == 0 && n.size() > 4 && n.substr(n.size() - 4) == ".log") {
+            oldLogs.push_back(entry.path());
+        }
+    }
+    if (oldLogs.size() > 5) {
+        std::sort(oldLogs.begin(), oldLogs.end());
+        for (size_t i = 0; i + 5 < oldLogs.size(); ++i) {
+            std::filesystem::remove(oldLogs[i], ec);
+        }
+    }
+
+    if (outFilePath && outFilePathSize > 0) {
+        std::snprintf(outFilePath, outFilePathSize, "%s", outPath.c_str());
+    }
+    char doneMsg[160];
+    std::snprintf(doneMsg, sizeof(doneMsg), "Exported compact diagnostic snapshot (%zu bytes): %s", report.size(), fname);
+    MarathonIOS_LogLine("DIAG", doneMsg);
+    return true;
 }
 
 } // extern "C"
