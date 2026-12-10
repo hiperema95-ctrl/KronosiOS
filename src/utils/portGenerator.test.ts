@@ -1675,8 +1675,8 @@ test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-cou
   assert.match(platformMm, /bottomHeavy/);
   assert.match(platformMm, /transientCooldownSamples/);
   assert.match(platformMm, /std::pow\(normMag, 1\.30f\)/);
-  assert.match(vcMm, /MarathonIOS_SetAudioHapticsMode\(inGameplay && !pausedOrMenu, inCutscene && !pausedOrMenu\);/);
-  assert.match(vcMm, /if \(peak >= 0\.36f && triggerKick >= 0\.26f && !_inMenuSoftTriggers\)/);
+  assert.match(vcMm, /MarathonIOS_SetAudioHapticsMode\(vibOn && inGameplay && !pausedOrMenu, vibOn && inCutscene && !pausedOrMenu\);/);
+  assert.match(vcMm, /if \(peak >= 0\.44f && triggerKick >= 0\.34f && !_inMenuSoftTriggers\)/);
 
   // 5. Strict Xcode 16 safety, zero trademarks, and 100% byte-for-byte parity across all 23 generated files
   assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
@@ -1952,4 +1952,60 @@ test('Handheld Physical Controller mode hides virtual joystick while keeping Clo
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Input Options Vibration On/Off toggle, engine-state driven haptics (zero blind button/jump/NPC-talk rumble), gradual Spin Dash, and Silver R2 kinetic power simulation', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. In-game Input Options Vibration toggle (config_def, options_menu, 6-language locale, config.cpp, hid.cpp)
+  assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("Input", bool, Vibration, true, false\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::Vibration, true\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(Vibration\)/);
+  assert.match(patcher, /\{ ELanguage::Italian,\s+\{ "Vibrazione",/);
+  assert.match(patcher, /\{ ELanguage::Japanese,\s+\{ "振動",/);
+  assert.match(patcher, /MarathonIOS_SetControllerVibrationEnabled\(Config::Vibration\.Value\);/);
+  assert.match(patcher, /Config::Vibration\.Callback =/);
+  assert.match(patcher, /if \(!MarathonIOS_GetControllerVibrationEnabled\(\)\)\s+return true;/);
+
+  // 2. Native C API bridge for Vibration On/Off & 60 Hz player engine-state telemetry
+  assert.match(vcHeader, /typedef struct MarathonIOSPlayerHapticsSnapshot/);
+  assert.match(vcHeader, /void MarathonIOS_SetControllerVibrationEnabled\(bool enabled\);/);
+  assert.match(vcHeader, /bool MarathonIOS_GetControllerVibrationEnabled\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_UpdatePlayerHapticsSnapshot\(uint32_t playerIndex,\s+const MarathonIOSPlayerHapticsSnapshot\* snapshot\);/);
+  assert.match(vcMm, /static std::atomic<bool> g_controllerVibrationEnabled\{true\};/);
+  assert.match(vcMm, /static std::atomic<bool> g_hapticsPlayerTalking\{false\};/);
+  assert.match(vcMm, /- \(void\)stopAllHapticsAndTriggers:\(GCController \*\)ctrl/);
+
+  // 3. app.cpp extracts real Sonic '06 Machine2::m_StateID, ICommonContext, Action Gauge & Talk lock safely (with FastContext/SnowBoardContext vftable guard)
+  assert.match(patcher, /GameState_Message/);
+  assert.match(patcher, /State_CommonTalk/);
+  assert.match(patcher, /CommonContextIFFlags_OutOfControl/);
+  assert.match(patcher, /ctxVft != 0x8200A728u && ctxVft != 0x8200ADD8u/);
+  assert.match(patcher, /MarathonIOS_UpdatePlayerHapticsSnapshot\(playerIdx, &snap\);/);
+
+  // 4. Engine-state driven haptics: gradual Sonic Spin Dash, progressive Silver R2 slope feedback (grab load + gauge depletion), neutral idle triggers, zero NPC talk / unused button rumble
+  assert.match(vcMm, /static void ProcessEngineStateHaptics\(uint32_t playerIndex, const MarathonIOSPlayerHapticsSnapshot& snap\)/);
+  assert.match(vcMm, /\[ds\.leftTrigger setModeSlopeFeedbackWithStartPosition:0\.12f/);
+  assert.match(vcMm, /\[ds\.rightTrigger setModeSlopeFeedbackWithStartPosition:0\.08f/);
+  assert.match(vcMm, /SonicSpinDash\s*=\s*70;/);
+  assert.match(vcMm, /VeniceUseCatchOne\s*=\s*58;/);
+  assert.match(vcMm, /VeniceUseCatchAll\s*=\s*60;/);
+  assert.match(vcMm, /CommonTalk\s*=\s*37;/);
+  assert.match(vcMm, /psiGrabLoad/);
+  assert.match(vcMm, /spinDashPeakCharge/);
+
+  // 5. Xcode 16 safety, zero forbidden trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 

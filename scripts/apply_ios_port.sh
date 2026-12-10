@@ -835,6 +835,8 @@ if hid_c.exists():
 
         return false;'''
         new_set_state = '''#if defined(MARATHON_IOS_PORT)
+        if (!MarathonIOS_GetControllerVibrationEnabled())
+            return true;
         if (in_userIndex == 0)
         {
             if (MarathonIOS_HasPhysicalController())
@@ -1434,6 +1436,7 @@ if opt_c.exists():
                                            (MarathonIOS_GetPhysicalControllerCount() > 0);
                 DrawOption(rowCount++, &Config::GenericButtonMap, canMapGeneric, &Localise("Options_Desc_NotAvailableHardware"));
             }
+            DrawOption(rowCount++, &Config::Vibration, true);
 #endif
             DrawOption(rowCount++, &Config::HorizontalCamera, true);
             DrawOption(rowCount++, &Config::VerticalCamera, true);
@@ -1910,6 +1913,7 @@ if cfg_def_h.exists():
     new_inp_start = (
         'CONFIG_DEFINE_ENUM_LOCALISED("Input", EInputDevice, InputDevice, EInputDevice::Touch, false);\n'
         'CONFIG_DEFINE_LOCALISED("Input", bool, GenericButtonMap, false, false);\n'
+        'CONFIG_DEFINE_LOCALISED("Input", bool, Vibration, true, false);\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Input", ECameraRotationMode, HorizontalCamera, ECameraRotationMode::Reverse, false);'
     )
     if "InputDevice" not in dsrc:
@@ -2472,6 +2476,16 @@ CONFIG_DEFINE_LOCALE(GenericButtonMap)
     { ELanguage::Italian,  { "Mappatura Bottoni Generico", "Apri il configuratore per mappare i pulsanti del tuo controller generico (default: mappatura Xbox classica)." } }
 };
 
+CONFIG_DEFINE_LOCALE(Vibration)
+{
+    { ELanguage::English,  { "Vibration", "Enable or disable controller vibration, adaptive trigger resistance, and tactile feedback." } },
+    { ELanguage::Japanese, { "振動", "コントローラーの振動、アダプティブトリガー抵抗、触覚フィードバックを有効または無効にします。" } },
+    { ELanguage::German,   { "Vibration", "Aktiviert oder deaktiviert Controller-Vibration, adaptiven Trigger-Widerstand und haptisches Feedback." } },
+    { ELanguage::French,   { "Vibrations", "Active ou désactive les vibrations de la manette, la résistance des gâchettes adaptatives et le retour haptique." } },
+    { ELanguage::Spanish,  { "Vibración", "Activa o desactiva la vibración del mando, la resistencia de los gatillos adaptativos y la respuesta háptica." } },
+    { ELanguage::Italian,  { "Vibrazione", "Attiva o disattiva la vibrazione del controller, la resistenza dei grilletti adattivi e il feedback tattile." } }
+};
+
 CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
@@ -2699,6 +2713,7 @@ if cfg_p.exists():
             '    MarathonIOS_P2SetVideoQuality(static_cast<int>(Config::MultiplayerVideoQuality.Value));\n'
             '    MarathonIOS_SetSpatialAudioMode(static_cast<int>(Config::Audio3DMode.Value));\n'
             '    MarathonIOS_SetInputDevice(static_cast<int>(Config::InputDevice.Value));\n'
+            '    MarathonIOS_SetControllerVibrationEnabled(Config::Vibration.Value);\n'
             '    MarathonIOS_SetMouseSensitivity(Config::MouseSensitivity.Value);\n'
             '    MarathonIOS_NotifyFrameGenChanged();\n'
             '}\n'
@@ -3069,6 +3084,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
         MarathonIOS_SetInputDevice(static_cast<int>(def->Value));
         // Automatically sync button icons to match the newly chosen Input Device
         Config::ControllerIcons.Value = EControllerIcons::Auto;
+    };
+    Config::Vibration.Callback = [](ConfigDef<bool>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetControllerVibrationEnabled(def->Value);
     };
     Config::MouseSensitivity.Callback = [](ConfigDef<float>* def)
     {
@@ -4113,9 +4133,20 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         const auto pIOSGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode");
         const auto pIOSGame = pIOSGameMode ? pIOSGameMode->GetGame() : nullptr;
         const bool iosPausedOrMenu = App::s_isLoading || App::s_isPaused || OptionsMenu::s_isVisible || (pIOSGame == nullptr);
+        const bool iosInMessage = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Message);
         const bool iosInGameplay = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage);
-        const bool iosInCutscene = (pIOSGame != nullptr) && !iosPausedOrMenu && !iosInGameplay;
+        const bool iosInCutscene = (pIOSGame != nullptr) && !iosPausedOrMenu && !iosInGameplay && !iosInMessage;
         MarathonIOS_SetGameplayHapticsContext(iosInGameplay, iosInCutscene, iosPausedOrMenu);
+        if (!iosInGameplay)
+        {
+            MarathonIOSPlayerHapticsSnapshot idleSnap{};
+            idleSnap.stateId = -1;
+            idleSnap.gaugeFraction = 1.0f;
+            idleSnap.isTalkingOrLocked = iosInMessage || iosPausedOrMenu;
+            idleSnap.isInGameplay = false;
+            MarathonIOS_UpdatePlayerHapticsSnapshot(0, &idleSnap);
+            MarathonIOS_UpdatePlayerHapticsSnapshot(1, &idleSnap);
+        }
         if (pIOSGame == nullptr && !App::s_isLoading)
         {
             MarathonIOS_SetHUDCharacter(MARATHON_HUD_CHAR_NONE);
@@ -4224,6 +4255,90 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             {
                 s_lastIOSP2Theme = p2Theme;
                 MarathonIOS_P2SetCharacterTheme(p2Theme);
+            }
+
+            // Engine-state driven controller haptics & DualSense adaptive trigger telemetry (60 Hz)
+            // Reads real Sonic '06 player StateMachine2::m_StateID, ICommonContext, Action Gauge & Talk lock
+            // so vibrations fire ONLY on actual character animations (never blindly on unused buttons or NPC chat).
+            const bool activeStageGameplay = !App::s_isLoading && !App::s_isPaused && !OptionsMenu::s_isVisible &&
+                                             (pGame->m_State == Sonicteam::GameImp::GameState_Stage);
+            if (activeStageGameplay)
+            {
+                static float s_iosGaugeMaxSeen[2] = { 1.0f, 1.0f };
+                const uint32_t activePlayers = is2PMode ? 2u : 1u;
+                for (uint32_t playerIdx = 0; playerIdx < activePlayers; ++playerIdx)
+                {
+                    MarathonIOSPlayerHapticsSnapshot snap{};
+                    snap.stateId = -1;
+                    snap.animId = 0;
+                    snap.postureFlags = 0;
+                    snap.forwardSpeed = 0.0f;
+                    snap.verticalSpeed = 0.0f;
+                    snap.gaugeFraction = 1.0f;
+                    snap.maturityFraction = 0.0f;
+                    snap.ringCount = pGame->m_PlayerData[playerIdx].RingCount.get();
+                    snap.isTalkingOrLocked = false;
+                    snap.isInGameplay = true;
+
+                    const float rawGauge = pGame->m_PlayerData[playerIdx].GaugeValue.get();
+                    if (std::isfinite(rawGauge) && rawGauge >= 0.0f)
+                    {
+                        if (rawGauge > s_iosGaugeMaxSeen[playerIdx])
+                            s_iosGaugeMaxSeen[playerIdx] = (rawGauge > 1.5f) ? std::max(100.0f, rawGauge) : 1.0f;
+                        snap.gaugeFraction = std::clamp(rawGauge / s_iosGaugeMaxSeen[playerIdx], 0.0f, 1.0f);
+                    }
+                    const float rawMaturity = pGame->m_PlayerData[playerIdx].MaturityValue.get();
+                    if (std::isfinite(rawMaturity) && rawMaturity >= 0.0f)
+                    {
+                        snap.maturityFraction = std::clamp((rawMaturity > 1.05f) ? (rawMaturity / 100.0f) : rawMaturity, 0.0f, 1.0f);
+                    }
+
+                    if (pGame->m_spActorManager.get() != nullptr && pGame->m_PlayerData[playerIdx].ActorID != 0)
+                    {
+                        if (const auto pPlayer = pGame->GetPlayer(playerIdx))
+                        {
+                            if (const auto pGravity = pPlayer->m_spGravity.get())
+                                snap.postureFlags |= pGravity->m_Flags.get();
+
+                            if (const auto pStateMachine = pPlayer->GetStateMachine<Sonicteam::Player::State::Machine2>())
+                            {
+                                snap.stateId = static_cast<int32_t>(pStateMachine->m_StateID.get());
+                                if (snap.stateId == static_cast<int32_t>(Sonicteam::Player::State::State_CommonTalk))
+                                    snap.isTalkingOrLocked = true;
+
+                                if (const auto pCommonCtx = pStateMachine->GetContext<Sonicteam::Player::State::CommonContext>())
+                                {
+                                    snap.animId = pCommonCtx->m_AnimationID.get();
+                                    const float fwd = pCommonCtx->m_LastVelocityForward.get();
+                                    const float vert = pCommonCtx->m_LastVelocityVertical.get();
+                                    if (std::isfinite(fwd)) snap.forwardSpeed = fwd;
+                                    if (std::isfinite(vert)) snap.verticalSpeed = vert;
+
+                                    // Guard against FastContext (0x8200A728) & SnowBoardContext (0x8200ADD8) which only inherit ICommonContext
+                                    const uint32_t ctxVft = pCommonCtx->Sonicteam::Player::IPlugIn::m_pVftable.ptr;
+                                    if (ctxVft != 0x8200A728u && ctxVft != 0x8200ADD8u)
+                                    {
+                                        snap.postureFlags |= static_cast<uint32_t>(pCommonCtx->m_PostureFlags.get());
+                                        const uint32_t cf = pCommonCtx->m_CommonContextIFFlags1.get() |
+                                                            pCommonCtx->m_CommonContextIFFlags3.get();
+                                        if ((cf & Sonicteam::Player::CommonContextIFFlags_OutOfControl) != 0)
+                                            snap.isTalkingOrLocked = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    MarathonIOS_UpdatePlayerHapticsSnapshot(playerIdx, &snap);
+                }
+                if (!is2PMode)
+                {
+                    MarathonIOSPlayerHapticsSnapshot emptyP2{};
+                    emptyP2.stateId = -1;
+                    emptyP2.gaugeFraction = 1.0f;
+                    emptyP2.isInGameplay = false;
+                    MarathonIOS_UpdatePlayerHapticsSnapshot(1, &emptyP2);
+                }
             }
         }
 #endif

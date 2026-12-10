@@ -124,7 +124,24 @@ int MarathonIOS_GetActiveSpatialAudioProfile(void);
 bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved);
+typedef struct MarathonIOSPlayerHapticsSnapshot {
+    int32_t stateId;           // Sonicteam::Player::State::State_* (-1 when unavailable)
+    uint32_t animId;           // ICommonContext::m_AnimationID
+    uint32_t postureFlags;     // Gravity::m_Flags (PostureControlFlags_*)
+    float forwardSpeed;        // ICommonContext::m_LastVelocityForward
+    float verticalSpeed;       // ICommonContext::m_LastVelocityVertical
+    float gaugeFraction;       // 0.0..1.0 remaining Action Gauge (Silver Psychokinesis / Gems / Chaos / Flight)
+    float maturityFraction;    // 0.0..1.0 Shadow Chaos Boost maturity gauge
+    uint32_t ringCount;        // GameImp::PlayerData::RingCount
+    uint8_t isTalkingOrLocked; // 1 during State_CommonTalk, GameState_Message, or OutOfControl
+    uint8_t isInGameplay;      // 1 during active unpaused GameState_Stage
+} MarathonIOSPlayerHapticsSnapshot;
+
+void MarathonIOS_SetControllerVibrationEnabled(bool enabled);
+bool MarathonIOS_GetControllerVibrationEnabled(void);
 void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, bool pausedOrMenu);
+void MarathonIOS_UpdatePlayerHapticsSnapshot(uint32_t playerIndex,
+                                             const MarathonIOSPlayerHapticsSnapshot* snapshot);
 void MarathonIOS_SetAudioHapticsMode(bool inGameplay, bool inCutscene);
 void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount);
 void MarathonIOS_OnAudioHapticsPulse(float leftLow, float rightLow,
