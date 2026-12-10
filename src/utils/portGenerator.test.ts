@@ -2083,3 +2083,32 @@ test('10-second compact diagnostic LOG button + native iOS Share Sheet, 15-langu
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Fix fresh-install Frame-0 SIGSEGV in Heap::AllocPhysical during InstallerWizard on Feather & LiveContainer (048de7b)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. kernel/heap.cpp: idempotent thread-safe Heap::Init, lazy init + null-safe Alloc/AllocPhysical/Free
+  assert.match(patcher, /MARATHON_IOS_HEAP_SAFE_INIT/);
+  assert.match(patcher, /if \(physicalHeap == nullptr\)\s*\{\s*if \(g_memory\.base == nullptr\)\s*return nullptr;/);
+  assert.match(patcher, /void\* ptr = o1heapAllocate\(physicalHeap, size \+ alignment\);\s*if \(ptr == nullptr\)\s*return nullptr;/);
+  assert.match(patcher, /if \(ptr == nullptr\)\s*return;/);
+
+  // 2. gpu/video.cpp: guard g_renderThread GuestThreadContext creation until guest memory & physicalHeap exist
+  assert.match(patcher, /MARATHON_IOS_RENDER_CTX_GUARD/);
+  assert.match(patcher, /if \(ctx == nullptr && g_memory\.base != nullptr && g_userHeap\.physicalHeap != nullptr\)/);
+
+  // 3. main.cpp: initialize g_userHeap before InstallerWizard runs and log boot memory state
+  assert.match(patcher, /MARATHON_IOS_EARLY_HEAP_INIT/);
+  assert.match(patcher, /if \(g_memory\.base != nullptr\)\\n"\s+"            g_userHeap\.Init\(\);/);
+
+  // 4. Zero forbidden trademarks & 100% byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+

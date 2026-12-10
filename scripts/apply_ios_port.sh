@@ -4877,7 +4877,36 @@ if heap_p.exists():
             '#endif',
             1
         )
-        old_heap_free = '''void Heap::Free(void* ptr)
+        old_heap_methods = '''void Heap::Init()
+{
+    heap = o1heapInit(g_memory.Translate(0x20000), RESERVED_BEGIN - 0x20000);
+    physicalHeap = o1heapInit(g_memory.Translate(RESERVED_END), 0x100000000 - RESERVED_END);
+}
+
+void* Heap::Alloc(size_t size)
+{
+    std::lock_guard lock(mutex);
+
+    return o1heapAllocate(heap, std::max<size_t>(1, size));
+}
+
+void* Heap::AllocPhysical(size_t size, size_t alignment)
+{
+    size = std::max<size_t>(1, size);
+    alignment = alignment == 0 ? 0x1000 : std::max<size_t>(16, alignment);
+
+    std::lock_guard lock(physicalMutex);
+
+    void* ptr = o1heapAllocate(physicalHeap, size + alignment);
+    size_t aligned = ((size_t)ptr + alignment) & ~(alignment - 1);
+
+    *((void**)aligned - 1) = ptr;
+    *((size_t*)aligned - 2) = size + O1HEAP_ALIGNMENT;
+
+    return (void*)aligned;
+}
+
+void Heap::Free(void* ptr)
 {
     if (ptr >= physicalHeap)
     {
@@ -4890,9 +4919,68 @@ if heap_p.exists():
         o1heapFree(heap, ptr);
     }
 }'''
-        new_heap_free = '''void Heap::Free(void* ptr)
+        new_heap_methods = '''void Heap::Init()
 {
-    if (ptr >= physicalHeap)
+    // MARATHON_IOS_HEAP_SAFE_INIT: idempotent & thread-safe so InstallerWizard / g_renderThread
+    // cannot crash with SIGSEGV in Heap::AllocPhysical before KiSystemStartup() runs on fresh installs.
+    if (g_memory.base == nullptr)
+        return;
+
+    {
+        std::lock_guard lock(mutex);
+        if (heap == nullptr)
+            heap = o1heapInit(g_memory.Translate(0x20000), RESERVED_BEGIN - 0x20000);
+    }
+    {
+        std::lock_guard lock(physicalMutex);
+        if (physicalHeap == nullptr)
+            physicalHeap = o1heapInit(g_memory.Translate(RESERVED_END), 0x100000000 - RESERVED_END);
+    }
+}
+
+void* Heap::Alloc(size_t size)
+{
+    std::lock_guard lock(mutex);
+    if (heap == nullptr)
+    {
+        if (g_memory.base == nullptr)
+            return nullptr;
+        heap = o1heapInit(g_memory.Translate(0x20000), RESERVED_BEGIN - 0x20000);
+        if (heap == nullptr)
+            return nullptr;
+    }
+    return o1heapAllocate(heap, std::max<size_t>(1, size));
+}
+
+void* Heap::AllocPhysical(size_t size, size_t alignment)
+{
+    size = std::max<size_t>(1, size);
+    alignment = alignment == 0 ? 0x1000 : std::max<size_t>(16, alignment);
+
+    std::lock_guard lock(physicalMutex);
+    if (physicalHeap == nullptr)
+    {
+        if (g_memory.base == nullptr)
+            return nullptr;
+        physicalHeap = o1heapInit(g_memory.Translate(RESERVED_END), 0x100000000 - RESERVED_END);
+        if (physicalHeap == nullptr)
+            return nullptr;
+    }
+    void* ptr = o1heapAllocate(physicalHeap, size + alignment);
+    if (ptr == nullptr)
+        return nullptr;
+    size_t aligned = ((size_t)ptr + alignment) & ~(alignment - 1);
+    *((void**)aligned - 1) = ptr;
+    *((size_t*)aligned - 2) = size + O1HEAP_ALIGNMENT;
+    return (void*)aligned;
+}
+
+void Heap::Free(void* ptr)
+{
+    if (ptr == nullptr)
+        return;
+
+    if (physicalHeap != nullptr && ptr >= physicalHeap)
     {
         std::lock_guard lock(physicalMutex);
         void* rawPtr = *((void**)ptr - 1);
@@ -4904,11 +4992,11 @@ if heap_p.exists():
         MarathonIOSDiscardFreedPages(rawPtr, rawSize);
 #endif
     }
-    else
+    else if (heap != nullptr)
     {
         std::lock_guard lock(mutex);
 #if defined(MARATHON_IOS_PORT)
-        const size_t rawSize = ptr ? (*((size_t*)ptr - 2) - O1HEAP_ALIGNMENT) : 0;
+        const size_t rawSize = (*((size_t*)ptr - 2) - O1HEAP_ALIGNMENT);
 #endif
         o1heapFree(heap, ptr);
 #if defined(MARATHON_IOS_PORT)
@@ -4916,10 +5004,10 @@ if heap_p.exists():
 #endif
     }
 }'''
-        assert old_heap_free in hsrc, "Failed to locate Heap::Free in kernel/heap.cpp"
-        hsrc = hsrc.replace(old_heap_free, new_heap_free, 1)
+        assert old_heap_methods in hsrc, "Failed to locate Heap::Init/Alloc/AllocPhysical/Free in kernel/heap.cpp"
+        hsrc = hsrc.replace(old_heap_methods, new_heap_methods, 1)
         heap_p.write_text(hsrc, encoding="utf-8")
-        print("Patched kernel/heap.cpp: added safe 16KB interior MADV_FREE Jetsam page reclamation.")
+        print("Patched kernel/heap.cpp: idempotent lazy Heap::Init + null-safe AllocPhysical + 16KB interior MADV_FREE Jetsam reclamation.")
 
 # 10. cpu/guest_thread.cpp: pin PowerPC guest threads to A18 Pro P-cores (QOS_CLASS_USER_INTERACTIVE) + ObjC autorelease pool guard
 gt_p = pathlib.Path(sys.argv[10])
@@ -8034,6 +8122,23 @@ static void BeginCommandList()
             prio_line + "\n#if defined(MARATHON_IOS_PORT)\n        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n#endif",
             1
         )
+        ctx_init_block = (
+            "            if (ctx == nullptr)\n"
+            "                ctx = std::make_unique<GuestThreadContext>(0);"
+        )
+        assert ctx_init_block in rt_block, "Failed to locate GuestThreadContext init in g_renderThread"
+        rt_block = rt_block.replace(
+            ctx_init_block,
+            "#if defined(MARATHON_IOS_PORT)\n"
+            "            // MARATHON_IOS_RENDER_CTX_GUARD: on fresh installs InstallerWizard runs before KiSystemStartup();\n"
+            "            // only construct GuestThreadContext once guest memory & physicalHeap are initialized.\n"
+            "            if (ctx == nullptr && g_memory.base != nullptr && g_userHeap.physicalHeap != nullptr)\n"
+            "                ctx = std::make_unique<GuestThreadContext>(0);\n"
+            "#else\n"
+            + ctx_init_block + "\n"
+            "#endif",
+            1
+        )
         visit_block = (
             "            for (size_t i = 0; i < count; i++)\n"
             "                std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, commands[i]);"
@@ -8628,6 +8733,22 @@ if main_cpp.exists():
             "    // TODO: Remove this when FPS change is supported.\n"
             "    Config::FPS = 60;\n"
             "#endif",
+            1
+        )
+        msrc = msrc.replace(
+            "    if (runInstallerWizard)",
+            "#if defined(MARATHON_IOS_PORT)\n"
+            "    {\n"
+            "        char bootInfo[160];\n"
+            "        snprintf(bootInfo, sizeof(bootInfo), \"memBase=%p installed=%d runInstaller=%d\", (void*)g_memory.base, isGameInstalled ? 1 : 0, runInstallerWizard ? 1 : 0);\n"
+            "        MarathonIOS_LogLine(\"BOOT\", bootInfo);\n"
+            "        // MARATHON_IOS_EARLY_HEAP_INIT: initialize g_userHeap before InstallerWizard starts g_renderThread\n"
+            "        // (prevents Frame-0 SIGSEGV in Heap::AllocPhysical on fresh Feather/LiveContainer installs).\n"
+            "        if (g_memory.base != nullptr)\n"
+            "            g_userHeap.Init();\n"
+            "    }\n"
+            "#endif\n"
+            "    if (runInstallerWizard)",
             1
         )
         msrc = msrc.replace(
