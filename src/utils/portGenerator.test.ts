@@ -1911,3 +1911,45 @@ test('TV Mode Virtual/Physical Controller switch with 4s OLED blackout, tap-to-w
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Handheld Physical Controller mode hides virtual joystick while keeping Clockwork Gear accessible with auto-fade and tap-to-wake', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Separate full overlay hide (setup/installer) from virtual-pad-only hide (physical controller / KB+M)
+  assert.match(vcMm, /static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput\(BOOL tvMode\);/);
+  assert.match(vcMm, /@property \(nonatomic, assign\) BOOL gearOnlyControllerMode;/);
+  assert.match(vcMm, /static BOOL MarathonIOS_ShouldHideTouchOverlay\(BOOL tvMode\) \{[\s\S]{0,400}return !g_lastVirtualVisibleRequested\.load\(std::memory_order_acquire\);/);
+  assert.match(vcMm, /static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput\(BOOL tvMode\) \{[\s\S]{0,600}case MARATHON_INPUT_GENERIC:\s*return \(g_physicalControllerCount\.load\(std::memory_order_acquire\) > 0\) \? YES : NO;/);
+
+  // 2. applyInputDeviceVisibility hides controlsContainer while keeping self & gearButton alive with auto-fade/tap-to-wake
+  assert.match(vcMm, /const BOOL overlayHidden = MarathonIOS_ShouldHideTouchOverlay\(self\.tvGamepadMode\);/);
+  assert.match(vcMm, /const BOOL gearOnly = !overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput\(self\.tvGamepadMode\);/);
+  assert.match(vcMm, /self\.gearOnlyControllerMode = gearOnly;/);
+
+  // 3. Auto-fade & tap-to-wake operate on gearButton without ever revealing controlsContainer in gearOnlyControllerMode
+  assert.match(vcMm, /const BOOL gearOnly = self\.gearOnlyControllerMode && !self\.tvGamepadMode;/);
+  assert.match(vcMm, /\(\(gearOnly && self\.gearButton\.alpha < 0\.01\) \|\| \(!gearOnly && self\.controlsContainer\.alpha < 0\.01\)\)/);
+  assert.match(vcMm, /\(self\.gearButton\.hidden \|\| self\.gearButton\.alpha < activeAlpha - 0\.03\)/);
+
+  // 4. hitTest passes non-gear taps through after waking gearButton, and touchesBegan/touchesMoved ignore virtual pad zones
+  assert.match(vcMm, /if \(self\.gearOnlyControllerMode && !self\.tvGamepadMode\) \{\s*if \(self\.quickBarOpen\) \{\s*\[self toggleQuickBarOpen:NO animated:YES\];\s*\}\s*return nil;\s*\}/);
+  assert.match(vcMm, /if \(\(self\.tvGamepadMode && self\.tvPhysicalControllerMode\) \|\| \(self\.gearOnlyControllerMode && !self\.tvGamepadMode\)\) \{\s*continue;\s*\}/);
+  assert.match(vcMm, /!\(self\.gearOnlyControllerMode && !self\.tvGamepadMode\) &&/);
+
+  // 5. FPS anchor sits at top-left and iPhone Taptic Engine stays silent while playing on physical controller
+  assert.match(vcMm, /BOOL touchVisible = !self\.hidden && !self\.gearOnlyControllerMode && !\(self\.tvGamepadMode && self\.tvPhysicalControllerMode\);/);
+  assert.match(vcMm, /!g_overlayView\.gearOnlyControllerMode &&\s*!\(g_overlayView\.tvGamepadMode && g_overlayView\.tvPhysicalControllerMode\)/);
+
+  // 6. Xcode 16 safety, zero forbidden trademarks, and 100% byte-for-byte parity across all 23 generated files
+  assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+

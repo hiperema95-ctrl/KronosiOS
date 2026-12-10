@@ -2911,6 +2911,7 @@ static NSString *const kPrefGenericButtonNames = @"MarathonIOS_GenericButtonName
 static NSString *const kMarathonExternalDisplayChangedNotification = @"MarathonIOSExternalDisplayChanged";
 
 static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode);
+static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput(BOOL tvMode);
 static void MarathonIOS_RefreshConnectedInputHardware(void);
 static void MarathonIOS_LoadSavedGenericButtonMap(void);
 
@@ -5123,6 +5124,7 @@ struct TrackedTouchSlot {
 @property (nonatomic, assign) CGFloat tvOriginalMetalScale;
 
 @property (nonatomic, assign) BOOL quickBarOpen;
+@property (nonatomic, assign) BOOL gearOnlyControllerMode;
 @property (nonatomic, assign) CGFloat preferredOpacity;
 @property (nonatomic, assign) BOOL hapticsEnabled;
 @property (nonatomic, assign) NSInteger autoFadeSeconds; // 0 = Off, 4 = 4s, 8 = 8s
@@ -5728,8 +5730,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     CGFloat activeAlpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
     CGFloat targetAlpha = (self.isIdleFaded && !self.tvGamepadMode) ? 0.0 : activeAlpha;
+    const BOOL gearOnly = self.gearOnlyControllerMode && !self.tvGamepadMode;
+    if (gearOnly) {
+        self.controlsContainer.hidden = YES;
+        self.controlsContainer.alpha = 0.0;
+    }
     if (targetAlpha >= 0.01) {
-        self.controlsContainer.hidden = NO;
+        if (!gearOnly) {
+            self.controlsContainer.hidden = NO;
+        }
         self.gearButton.hidden = NO;
     }
     NSTimeInterval dur = animated ? (targetAlpha < 0.01 ? 0.60 : 0.20) : 0.0;
@@ -5737,11 +5746,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                           delay:0.0
                         options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
                      animations:^{
-        self.controlsContainer.alpha = targetAlpha;
+        if (!gearOnly) {
+            self.controlsContainer.alpha = targetAlpha;
+        }
         self.gearButton.alpha = targetAlpha;
     } completion:^(BOOL finished) {
-        if (finished && self.isIdleFaded && !self.tvGamepadMode && self.controlsContainer.alpha < 0.01) {
-            // Hiding the faded container lets backboardd bypass UIKit compositing & enter Direct-to-Display scanout!
+        if (finished && self.isIdleFaded && !self.tvGamepadMode &&
+            ((gearOnly && self.gearButton.alpha < 0.01) || (!gearOnly && self.controlsContainer.alpha < 0.01))) {
+            // Hiding the faded container/gear lets backboardd bypass UIKit compositing & enter Direct-to-Display scanout!
             self.controlsContainer.hidden = YES;
             self.gearButton.hidden = YES;
         }
@@ -5787,7 +5799,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.idleFadeTimer = nil;
 
     CGFloat activeAlpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
-    BOOL wasFaded = self.isIdleFaded || (self.controlsContainer.alpha < activeAlpha - 0.03);
+    const BOOL gearOnly = self.gearOnlyControllerMode && !self.tvGamepadMode;
+    BOOL wasFaded = self.isIdleFaded ||
+        (gearOnly
+            ? (self.gearButton.hidden || self.gearButton.alpha < activeAlpha - 0.03)
+            : (self.controlsContainer.hidden || self.controlsContainer.alpha < activeAlpha - 0.03));
     self.isIdleFaded = NO;
     if (wasFaded) {
         [self applyControlsOpacityAnimated:animated];
@@ -6639,6 +6655,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     self.tvGamepadMode = YES;
+    self.gearOnlyControllerMode = NO;
     MarathonIOS_P2SetTVModeActive(true);
     self.tvModeSuspendedForBackground = NO;
     self.tvResumeGeneration += 1;
@@ -6753,12 +6770,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvBackdropView.alpha = 0.0;
     self.tvBackdropView.hidden = YES;
 
-    MarathonIOS_RefreshConnectedInputHardware();
-    self.hidden = MarathonIOS_ShouldHideTouchOverlay(NO);
-    self.controlsContainer.alpha = self.preferredOpacity;
-    self.controlsContainer.hidden = NO;
-    self.gearButton.alpha = self.preferredOpacity;
-    self.gearButton.hidden = NO;
+    [self applyInputDeviceVisibility];
 
     [self refreshQuickBarLabels];
     [self setNeedsLayout];
@@ -7082,7 +7094,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat leftPad = MAX(safe.left, 18.0) + 6.0;
     CGFloat topPad  = MAX(safe.top, 12.0) + 6.0;
-    BOOL touchVisible = !self.hidden;
+    BOOL touchVisible = !self.hidden && !self.gearOnlyControllerMode && !(self.tvGamepadMode && self.tvPhysicalControllerMode);
     CGFloat anchorY = topPad;
     if (touchVisible && self.btnLB && CGRectGetHeight(self.btnLB.frame) > 1.0) {
         anchorY = CGRectGetMaxY(self.btnLB.frame) + 8.0;
@@ -7187,6 +7199,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     if (CGRectContainsPoint(self.gearHitZone, point)) {
         return self;
+    }
+    // When physical controller / KB+M hides the virtual joystick, only the Gear/Quick-HUD/2P controls capture touches;
+    // any tap elsewhere wakes the auto-faded Gear button cleanly and passes through to the game / ImGui!
+    if (self.gearOnlyControllerMode && !self.tvGamepadMode) {
+        if (self.quickBarOpen) {
+            [self toggleQuickBarOpen:NO animated:YES];
+        }
+        return nil;
     }
     if ([self hitOtherButtonAtPoint:point] != nil ||
         [self hitABXYButtonAtPoint:point allowDiamondFallback:YES] != nil ||
@@ -7527,8 +7547,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             continue;
         }
 
-        // In TV Physical Controller mode, virtual gamepad controls are hidden & disabled
-        if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
+        // In TV Physical Controller mode or Handheld Controller-Only mode, virtual gamepad controls are hidden & disabled
+        if ((self.tvGamepadMode && self.tvPhysicalControllerMode) || (self.gearOnlyControllerMode && !self.tvGamepadMode)) {
             continue;
         }
 
@@ -7620,6 +7640,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             // or recovered from a screen-edge gesture, adopt the drag immediately instead of dropping it!
             if (!self.p2PairingModalOpen &&
                 !(self.tvGamepadMode && self.tvPhysicalControllerMode) &&
+                !(self.gearOnlyControllerMode && !self.tvGamepadMode) &&
                 ![self hasActiveRole:kRoleLeftStick] &&
                 ([self isPointNearLeftStickRing:pt] || CGRectContainsPoint(self.leftStickZone, pt)) &&
                 !CGRectContainsPoint(self.gearHitZone, pt) &&
@@ -7802,14 +7823,36 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.tvConnectedControllerCount = currentPhysCount;
         }
     }
-    BOOL shouldHide = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
-    if (shouldHide && !self.hidden) {
+    const BOOL overlayHidden = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
+    const BOOL gearOnly = !overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput(self.tvGamepadMode);
+    if (overlayHidden && !self.hidden) {
         [self toggleQuickBarOpen:NO animated:NO];
         [self resetAllInputs];
+    } else if (gearOnly && !self.gearOnlyControllerMode) {
+        [self resetAllInputs];
     }
-    self.hidden = shouldHide;
+    self.hidden = overlayHidden;
+    self.gearOnlyControllerMode = gearOnly;
+    if (!overlayHidden && !(self.tvGamepadMode && self.tvPhysicalControllerMode)) {
+        if (gearOnly) {
+            self.controlsContainer.hidden = YES;
+            self.controlsContainer.alpha = 0.0;
+        } else {
+            self.controlsContainer.hidden = NO;
+            self.controlsContainer.alpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
+        }
+        [self bringSubviewToFront:self.gearButton];
+        [self bringSubviewToFront:self.quickBarView];
+        if (self.twoPlayerEnabled) {
+            [self bringSubviewToFront:self.p2StatusPillView];
+        }
+        if (self.p2PairingModalOpen) {
+            [self bringSubviewToFront:self.p2PairingBackdropView];
+        }
+        [self bringSubviewToFront:self.toastLabel];
+    }
     [self updateFPSOverlayAnchor];
-    if (!shouldHide) {
+    if (!overlayHidden) {
         [self wakeControlsAnimated:YES];
     }
 }
@@ -8639,8 +8682,11 @@ static void DispatchHDTactile(uint32_t playerIndex,
             }
         }
 
-        // Also enrich iPhone Taptic Engine when playing with Touch controls
-        if (playerIndex == 0 && g_overlayView && !g_overlayView.hidden && g_overlayView.hapticsEnabled && peak >= 0.24f) {
+        // Also enrich iPhone Taptic Engine when playing with Touch controls (skip when virtual pad is hidden for physical controller)
+        if (playerIndex == 0 && g_overlayView && !g_overlayView.hidden &&
+            !g_overlayView.gearOnlyControllerMode &&
+            !(g_overlayView.tvGamepadMode && g_overlayView.tvPhysicalControllerMode) &&
+            g_overlayView.hapticsEnabled && peak >= 0.24f) {
             uint64_t nowMs = TouchMonotonicNowMs();
             uint64_t last = g_lastRumbleMs.load(std::memory_order_relaxed);
             if (nowMs - last >= 55 && g_lastRumbleMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) {
@@ -8879,7 +8925,14 @@ static void MarathonIOS_RefreshConnectedInputHardware(void) {
 
 static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode) {
     if (tvMode) return NO;
-    if (!g_lastVirtualVisibleRequested.load(std::memory_order_acquire)) return YES;
+    // Hide the ENTIRE overlay (including Gear button) only when the app explicitly hides it (e.g., setup/installer wizard).
+    // When a physical controller or KB+M is active during gameplay, the virtual joystick hides via
+    // MarathonIOS_ShouldHideVirtualPadForExternalInput() while the Clockwork Gear stays accessible with auto-fade + tap-to-wake!
+    return !g_lastVirtualVisibleRequested.load(std::memory_order_acquire);
+}
+
+static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput(BOOL tvMode) {
+    if (tvMode) return NO;
     const int dev = g_selectedInputDevice.load(std::memory_order_acquire);
     switch (dev) {
         case MARATHON_INPUT_TOUCH:
@@ -9407,9 +9460,9 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        g_overlayView.hidden = MarathonIOS_ShouldHideTouchOverlay(NO);
         [hostView addSubview:g_overlayView];
         [hostView bringSubviewToFront:g_overlayView];
+        [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
     });
@@ -9424,7 +9477,6 @@ void MarathonIOS_AttachVirtualController(void*) {
 void MarathonIOS_SetVirtualControllerVisible(bool visible) {
     g_lastVirtualVisibleRequested.store(visible, std::memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
-        MarathonIOS_RefreshConnectedInputHardware();
         if (g_overlayView) {
             if (!visible) {
                 if (g_overlayView.tvGamepadMode) {
@@ -9433,12 +9485,9 @@ void MarathonIOS_SetVirtualControllerVisible(bool visible) {
                 [g_overlayView toggleQuickBarOpen:NO animated:NO];
                 [g_overlayView resetAllInputs];
             }
-            const BOOL shouldHide = MarathonIOS_ShouldHideTouchOverlay(g_overlayView.tvGamepadMode);
-            g_overlayView.hidden = shouldHide;
-            [g_overlayView updateFPSOverlayAnchor];
-            if (!shouldHide) {
-                [g_overlayView wakeControlsAnimated:YES];
-            }
+            [g_overlayView applyInputDeviceVisibility];
+        } else {
+            MarathonIOS_RefreshConnectedInputHardware();
         }
     });
 }
@@ -9828,7 +9877,9 @@ void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMot
 
     float sharpness = (highFreqMotor > lowFreqMotor) ? 0.78f : 0.35f;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_overlayView && !g_overlayView.hidden) {
+        if (g_overlayView && !g_overlayView.hidden &&
+            !g_overlayView.gearOnlyControllerMode &&
+            !(g_overlayView.tvGamepadMode && g_overlayView.tvPhysicalControllerMode)) {
             [g_overlayView playRumbleHaptic:intensity sharpness:sharpness];
         }
     });
