@@ -10903,9 +10903,13 @@ export function generateReadmeMd(p: WorkflowTemplateParams): string {
 
   return `<div align="center">
 
+<img src="ios/AppIcon.jpg" alt="${p.appName} App Icon" width="128" height="128" />
+
 # ${p.appName}
 
 ### Native Clean-Room iOS & iPadOS Port of *MarathonRecomp* v${p.appVersion} (*Sonic the Hedgehog 2006*)
+
+**Native \`arm64\` · ${rendererLabel} · MetalFX Spatial Upscaling · ${refreshLabel} · DualSense Adaptive Haptics · Local 2P & TV Mode**
 
 [![Platform](https://img.shields.io/badge/Platform-iOS%20%26%20iPadOS%20${p.deploymentTarget}%2B-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![Architecture](https://img.shields.io/badge/Arch-arm64%20Native-111827?style=for-the-badge)](#device-compatibility)
@@ -10913,7 +10917,14 @@ export function generateReadmeMd(p: WorkflowTemplateParams): string {
 [![Upstream](https://img.shields.io/badge/Upstream-MarathonRecomp%20v${p.appVersion}-DC2626?style=for-the-badge&logo=github)](${p.upstreamRepoUrl})
 [![License](https://img.shields.io/badge/License-GPL--3.0%20%7C%20Legal-16A34A?style=for-the-badge)](LEGAL.md)
 
-**Native \`arm64\` · ${rendererLabel} · MetalFX Spatial Upscaling · ${refreshLabel} · DualSense Adaptive Haptics · Local 2P & TV Mode**
+<p>
+  <a href="#key-ios-features">iOS Features</a> •
+  <a href="#device-compatibility">Compatible iPhone &amp; iPad</a> •
+  <a href="#repositories-open-source-libraries--apple-frameworks">GitHub Resources &amp; Credits</a> •
+  <a href="#building-the-ipa-on-github-actions-no-mac-required">No-Mac Cloud Build</a> •
+  <a href="#installing-game-data-on-iphone--ipad">Installation</a> •
+  <a href="LEGAL.md">Legal &amp; Licensing</a>
+</p>
 
 </div>
 

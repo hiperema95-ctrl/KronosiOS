@@ -2052,7 +2052,10 @@ test('10-second compact diagnostic LOG button + native iOS Share Sheet, 15-langu
     assert.match(vcMm, new RegExp(`@"${lang}":\\s*@\\{`), `Missing Gear UI language ${lang} in MarathonIOSLocalizedString`);
   }
 
-  // 3. Showcase README.md: features, full device compatibility matrix, upstream repos, Apple frameworks, unofficial fan-project SEGA disclaimer
+  // 3. Showcase README.md: app icon header, features, full device compatibility matrix, upstream repos, Apple frameworks, unofficial fan-project SEGA disclaimer
+  assert.match(readme, /<img src="ios\/AppIcon\.jpg" alt="KronosiOS App Icon" width="128" height="128" \/>/);
+  assert.ok(fs.existsSync('ios/AppIcon.jpg'), 'ios/AppIcon.jpg must exist for README.md header icon');
+  assert.match(readme, /<a href="#key-ios-features">iOS Features<\/a>/);
   assert.match(readme, /Unofficial Fan Project Notice/i);
   assert.match(readme, /not affiliated with, endorsed by, sponsored by, or authorized by SEGA Corporation/i);
   assert.match(readme, /A18 \/ A18 Pro/);
