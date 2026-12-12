@@ -9140,7 +9140,7 @@ namespace
                 if (def->GetName() == code)
                 {
                     LOGFN_UTILITY("Loading mod code: \\"{}\\"", code);
-                    *static_cast<bool*>(def->GetValue()) = true;
+                    *static_cast<bool*>(const_cast<void*>(def->GetValue())) = true;
                     break;
                 }
             }

@@ -2149,6 +2149,8 @@ test('Headless ChaosLoaderiOS mods/ folder integration (zero in-app UIKit Mod Ma
   assert.match(patcher, /FindChildCaseInsensitive/);
   assert.match(patcher, /AddIncludeDirAndNestedRoots/);
   assert.match(patcher, /AutoScan/);
+  assert.match(patcher, /\*static_cast<bool\*>\(const_cast<void\*>\(def->GetValue\(\)\)\) = true;/);
+  assert.doesNotMatch(patcher, /\*static_cast<bool\*>\(def->GetValue\(\)\)/);
 
   // 4. README documents ChaosLoaderiOS external mod workflow
   assert.match(readme, /https:\/\/github\.com\/hiperema95-ctrl\/ChaosLoaderiOS/);

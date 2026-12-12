@@ -1,0 +1,1208 @@
+Run CONFIG="Release"
+==> Host tools pronti (cache-hit=false):
+    XenonRecomp:      /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/XenonRecomp
+    XenosRecomp:      /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/XenosRecomp
+    u8extract:        /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/u8extract
+    file_to_c:        /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/file_to_c
+    xexshaderextract: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/xexshaderextract
+Statistics zeroed
+-- The C compiler identification is AppleClang 16.0.0.16000026
+-- The CXX compiler identification is AppleClang 16.0.0.16000026
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- The OBJC compiler identification is AppleClang 16.0.0.16000026
+-- The OBJCXX compiler identification is AppleClang 16.0.0.16000026
+-- Detecting OBJC compiler ABI info
+-- Detecting OBJC compiler ABI info - done
+-- Check for working OBJC compiler: /usr/bin/cc - skipped
+-- Detecting OBJCXX compiler ABI info
+-- Detecting OBJCXX compiler ABI info - done
+-- Check for working OBJCXX compiler: /usr/bin/c++ - skipped
+-- Detected architecture: arm64
+-- Configuring MarathonRecomp v1.0.0 for iOS arm64 (Deployment Target: 17.0)
+-- Using static iOS FreeType: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/freetype-install/lib/libfreetype.a
+-- Using static iOS FFmpeg (XMA decoder): /Users/runner/work/KronosiOS/KronosiOS/ios-deps/ffmpeg-install
+-- Found Freetype: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/freetype-install/lib/libfreetype.a (found version "2.13.3")
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found PkgConfig: /opt/homebrew/bin/pkg-config (found version "3.0.11")
+-- Performing Test HAVE_GCC_WALL
+-- Performing Test HAVE_GCC_WALL - Success
+-- Performing Test HAVE_GCC_WUNDEF
+-- Performing Test HAVE_GCC_WUNDEF - Success
+-- Performing Test HAVE_GCC_WFLOAT_CONVERSION
+-- Performing Test HAVE_GCC_WFLOAT_CONVERSION - Success
+-- Performing Test HAVE_GCC_NO_STRICT_ALIASING
+-- Performing Test HAVE_GCC_NO_STRICT_ALIASING - Success
+-- Performing Test HAVE_GCC_WDOCUMENTATION
+-- Performing Test HAVE_GCC_WDOCUMENTATION - Success
+-- Performing Test HAVE_GCC_WDOCUMENTATION_UNKNOWN_COMMAND
+-- Performing Test HAVE_GCC_WDOCUMENTATION_UNKNOWN_COMMAND - Success
+-- Performing Test HAVE_GCC_COMMENT_BLOCK_COMMANDS
+-- Performing Test HAVE_GCC_COMMENT_BLOCK_COMMANDS - Success
+-- Performing Test HAVE_GCC_WSHADOW
+-- Performing Test HAVE_GCC_WSHADOW - Success
+-- Performing Test HAVE_GCC_WUNUSED_LOCAL_TYPEDEFS
+-- Performing Test HAVE_GCC_WUNUSED_LOCAL_TYPEDEFS - Success
+-- Performing Test HAVE_GCC_WIMPLICIT_FALLTHROUGH
+-- Performing Test HAVE_GCC_WIMPLICIT_FALLTHROUGH - Success
+-- Performing Test COMPILER_SUPPORTS_FCOLOR_DIAGNOSTICS
+-- Performing Test COMPILER_SUPPORTS_FCOLOR_DIAGNOSTICS - Success
+-- Looking for __GLIBC__
+-- Looking for __GLIBC__ - not found
+-- Performing Test HAVE_WL_VERSION_SCRIPT
+-- Performing Test HAVE_WL_VERSION_SCRIPT - Failed
+-- Performing Test COMPILER_SUPPORTS_GCC_ATOMICS
+-- Performing Test COMPILER_SUPPORTS_GCC_ATOMICS - Success
+-- Performing Test HAVE_GCC_FVISIBILITY
+-- Performing Test HAVE_GCC_FVISIBILITY - Success
+-- Performing Test COMPILER_SUPPORTS_WNO_ERROR_DEPRECATED_DECLARATIONS
+-- Performing Test COMPILER_SUPPORTS_WNO_ERROR_DEPRECATED_DECLARATIONS - Success
+-- Performing Test COMPILER_SUPPORTS_WNO_DEPRECATED_DECLARATIONS
+-- Performing Test COMPILER_SUPPORTS_WNO_DEPRECATED_DECLARATIONS - Success
+-- Performing Test LINKER_SUPPORTS_WL_NO_UNDEFINED
+-- Performing Test LINKER_SUPPORTS_WL_NO_UNDEFINED - Failed
+-- Performing Test COMPILER_SUPPORTS_ARMNEON
+-- Performing Test COMPILER_SUPPORTS_ARMNEON - Success
+-- Looking for alloca.h
+-- Looking for alloca.h - found
+-- Looking for float.h
+-- Looking for float.h - found
+-- Looking for iconv.h
+-- Looking for iconv.h - found
+-- Looking for inttypes.h
+-- Looking for inttypes.h - found
+-- Looking for limits.h
+-- Looking for limits.h - found
+-- Looking for malloc.h
+-- Looking for malloc.h - not found
+-- Looking for math.h
+-- Looking for math.h - found
+-- Looking for memory.h
+-- Looking for memory.h - found
+-- Looking for signal.h
+-- Looking for signal.h - found
+-- Looking for stdarg.h
+-- Looking for stdarg.h - found
+-- Looking for stdbool.h
+-- Looking for stdbool.h - found
+-- Looking for stddef.h
+-- Looking for stddef.h - found
+-- Looking for stdint.h
+-- Looking for stdint.h - found
+-- Looking for stdio.h
+-- Looking for stdio.h - found
+-- Looking for stdlib.h
+-- Looking for stdlib.h - found
+-- Looking for string.h
+-- Looking for string.h - found
+-- Looking for strings.h
+-- Looking for strings.h - found
+-- Looking for sys/types.h
+-- Looking for sys/types.h - found
+-- Looking for time.h
+-- Looking for time.h - found
+-- Looking for wchar.h
+-- Looking for wchar.h - found
+-- Looking for pow in m
+-- Looking for pow in m - found
+-- Looking for abs
+-- Looking for abs - found
+-- Looking for acos
+-- Looking for acos - found
+-- Looking for acosf
+-- Looking for acosf - found
+-- Looking for asin
+-- Looking for asin - found
+-- Looking for asinf
+-- Looking for asinf - found
+-- Looking for atan
+-- Looking for atan - found
+-- Looking for atan2
+-- Looking for atan2 - found
+-- Looking for atan2f
+-- Looking for atan2f - found
+-- Looking for atanf
+-- Looking for atanf - found
+-- Looking for atof
+-- Looking for atof - found
+-- Looking for atoi
+-- Looking for atoi - found
+-- Looking for bcopy
+-- Looking for bcopy - found
+-- Looking for ceil
+-- Looking for ceil - found
+-- Looking for ceilf
+-- Looking for ceilf - found
+-- Looking for copysign
+-- Looking for copysign - found
+-- Looking for copysignf
+-- Looking for copysignf - found
+-- Looking for cos
+-- Looking for cos - found
+-- Looking for cosf
+-- Looking for cosf - found
+-- Looking for _Exit
+-- Looking for _Exit - found
+-- Looking for exp
+-- Looking for exp - found
+-- Looking for expf
+-- Looking for expf - found
+-- Looking for fabs
+-- Looking for fabs - found
+-- Looking for fabsf
+-- Looking for fabsf - found
+-- Looking for floor
+-- Looking for floor - found
+-- Looking for floorf
+-- Looking for floorf - found
+-- Looking for fmod
+-- Looking for fmod - found
+-- Looking for fmodf
+-- Looking for fmodf - found
+-- Looking for fopen64
+-- Looking for fopen64 - not found
+-- Looking for fseeko
+-- Looking for fseeko - found
+-- Looking for fseeko64
+-- Looking for fseeko64 - not found
+-- Looking for getenv
+-- Looking for getenv - found
+-- Looking for _i64toa
+-- Looking for _i64toa - not found
+-- Looking for index
+-- Looking for index - found
+-- Looking for itoa
+-- Looking for itoa - not found
+-- Looking for log
+-- Looking for log - found
+-- Looking for log10
+-- Looking for log10 - found
+-- Looking for log10f
+-- Looking for log10f - found
+-- Looking for logf
+-- Looking for logf - found
+-- Looking for lround
+-- Looking for lround - found
+-- Looking for lroundf
+-- Looking for lroundf - found
+-- Looking for _ltoa
+-- Looking for _ltoa - not found
+-- Looking for malloc
+-- Looking for malloc - found
+-- Looking for memcmp
+-- Looking for memcmp - found
+-- Looking for memcpy
+-- Looking for memcpy - found
+-- Looking for memmove
+-- Looking for memmove - found
+-- Looking for memset
+-- Looking for memset - found
+-- Looking for modf
+-- Looking for modf - found
+-- Looking for modff
+-- Looking for modff - found
+-- Looking for pow
+-- Looking for pow - found
+-- Looking for powf
+-- Looking for powf - found
+-- Looking for putenv
+-- Looking for putenv - found
+-- Looking for rindex
+-- Looking for rindex - found
+-- Looking for round
+-- Looking for round - found
+-- Looking for roundf
+-- Looking for roundf - found
+-- Looking for scalbn
+-- Looking for scalbn - found
+-- Looking for scalbnf
+-- Looking for scalbnf - found
+-- Looking for setenv
+-- Looking for setenv - found
+-- Looking for sin
+-- Looking for sin - found
+-- Looking for sinf
+-- Looking for sinf - found
+-- Looking for sqr
+-- Looking for sqr - not found
+-- Looking for sqrt
+-- Looking for sqrt - found
+-- Looking for sqrtf
+-- Looking for sqrtf - found
+-- Looking for sscanf
+-- Looking for sscanf - found
+-- Looking for strchr
+-- Looking for strchr - found
+-- Looking for strcmp
+-- Looking for strcmp - found
+-- Looking for strlcat
+-- Looking for strlcat - found
+-- Looking for strlcpy
+-- Looking for strlcpy - found
+-- Looking for strlen
+-- Looking for strlen - found
+-- Looking for strncmp
+-- Looking for strncmp - found
+-- Looking for strnlen
+-- Looking for strnlen - found
+-- Looking for strpbrk
+-- Looking for strpbrk - found
+-- Looking for strrchr
+-- Looking for strrchr - found
+-- Looking for strstr
+-- Looking for strstr - found
+-- Looking for strnstr
+-- Looking for strnstr - found
+-- Looking for strtod
+-- Looking for strtod - found
+-- Looking for strtok_r
+-- Looking for strtok_r - found
+-- Looking for strtol
+-- Looking for strtol - found
+-- Looking for strtoll
+-- Looking for strtoll - found
+-- Looking for strtoul
+-- Looking for strtoul - found
+-- Looking for strtoull
+-- Looking for strtoull - found
+-- Looking for tan
+-- Looking for tan - found
+-- Looking for tanf
+-- Looking for tanf - found
+-- Looking for trunc
+-- Looking for trunc - found
+-- Looking for truncf
+-- Looking for truncf - found
+-- Looking for unsetenv
+-- Looking for unsetenv - found
+-- Looking for vsnprintf
+-- Looking for vsnprintf - found
+-- Looking for vsscanf
+-- Looking for vsscanf - found
+-- Looking for wcsnlen
+-- Looking for wcsnlen - found
+-- Looking for wcscmp
+-- Looking for wcscmp - found
+-- Looking for wcsdup
+-- Looking for wcsdup - found
+-- Looking for wcslcat
+-- Looking for wcslcat - found
+-- Looking for wcslcpy
+-- Looking for wcslcpy - found
+-- Looking for wcslen
+-- Looking for wcslen - found
+-- Looking for wcsncmp
+-- Looking for wcsncmp - found
+-- Looking for wcsstr
+-- Looking for wcsstr - found
+-- Looking for wcstol
+-- Looking for wcstol - found
+-- Looking for strcasestr
+-- Looking for strcasestr - found
+-- Performing Test LIBC_HAS_ISINF
+-- Performing Test LIBC_HAS_ISINF - Success
+-- Performing Test LIBC_ISINF_HANDLES_FLOAT
+-- Performing Test LIBC_ISINF_HANDLES_FLOAT - Success
+-- Performing Test LIBC_HAS_ISINFF
+-- Performing Test LIBC_HAS_ISINFF - Failed
+-- Performing Test LIBC_HAS_ISNAN
+-- Performing Test LIBC_HAS_ISNAN - Success
+-- Performing Test LIBC_ISNAN_HANDLES_FLOAT
+-- Performing Test LIBC_ISNAN_HANDLES_FLOAT - Success
+-- Performing Test LIBC_HAS_ISNANF
+-- Performing Test LIBC_HAS_ISNANF - Failed
+-- Looking for fdatasync
+-- Looking for fdatasync - not found
+-- Looking for gethostname
+-- Looking for gethostname - found
+-- Looking for getpagesize
+-- Looking for getpagesize - found
+-- Looking for getresgid
+-- Looking for getresgid - not found
+-- Looking for getresuid
+-- Looking for getresuid - not found
+-- Looking for sigaction
+-- Looking for sigaction - found
+-- Looking for sigtimedwait
+-- Looking for sigtimedwait - not found
+-- Looking for setjmp
+-- Looking for setjmp - found
+-- Looking for nanosleep
+-- Looking for nanosleep - found
+-- Looking for gmtime_r
+-- Looking for gmtime_r - found
+-- Looking for localtime_r
+-- Looking for localtime_r - found
+-- Looking for nl_langinfo
+-- Looking for nl_langinfo - found
+-- Looking for sysconf
+-- Looking for sysconf - found
+-- Looking for sysctlbyname
+-- Looking for sysctlbyname - found
+-- Looking for getauxval
+-- Looking for getauxval - not found
+-- Looking for elf_aux_info
+-- Looking for elf_aux_info - not found
+-- Looking for ppoll
+-- Looking for ppoll - not found
+-- Looking for memfd_create
+-- Looking for memfd_create - not found
+-- Looking for posix_fallocate
+-- Looking for posix_fallocate - not found
+-- Looking for posix_spawn_file_actions_addchdir
+-- Looking for posix_spawn_file_actions_addchdir - not found
+-- Looking for posix_spawn_file_actions_addchdir_np
+-- Looking for posix_spawn_file_actions_addchdir_np - not found
+-- Looking for dlopen
+-- Looking for dlopen - found
+-- Performing Test HAVE_O_CLOEXEC
+-- Performing Test HAVE_O_CLOEXEC - Success
+-- Performing Test HAVE_FRAMEWORK_METAL
+-- Performing Test HAVE_FRAMEWORK_METAL - Success
+-- Performing Test HAVE_PTHREADS
+-- Performing Test HAVE_PTHREADS - Success
+-- Performing Test HAVE_RECURSIVE_MUTEXES
+-- Performing Test HAVE_RECURSIVE_MUTEXES - Success
+-- Performing Test HAVE_PTHREADS_SEM
+-- Performing Test HAVE_PTHREADS_SEM - Success
+-- Performing Test COMPILER_HAS_SEM_TIMEDWAIT
+-- Performing Test COMPILER_HAS_SEM_TIMEDWAIT - Failed
+-- Looking for pthread.h
+-- Looking for pthread.h - found
+-- Looking for pthread_np.h
+-- Looking for pthread_np.h - not found
+-- Performing Test HAVE_PTHREAD_SETNAME_NP
+-- Performing Test HAVE_PTHREAD_SETNAME_NP - Success
+-- Performing Test HAVE_POSIX_SPAWN
+-- Performing Test HAVE_POSIX_SPAWN - Success
+-- Performing Test COMPILER_SUPPORTS_FOBJC_ARC
+-- Performing Test COMPILER_SUPPORTS_FOBJC_ARC - Success
+-- 
+-- SDL3 was configured with the following options:
+-- 
+-- Platform: iOS
+-- 64-bit:   TRUE
+-- Compiler: /usr/bin/cc
+-- Revision: SDL-3.4.16-fa2c02b
+-- Vendor:   
+-- 
+-- Subsystems:
+--   Audio:    ON
+--   Video:    ON
+--   GPU:      ON
+--   Render:   ON
+--   Camera:   ON
+--   Joystick: ON
+--   Haptic:   ON
+--   Hidapi:   ON
+--   Power:    ON
+--   Sensor:   ON
+--   Dialog:   ON
+--   Tray:     ON
+-- 
+-- Options:
+--   SDL_ALSA                    (Wanted: OFF): OFF
+--   SDL_ALSA_SHARED             (Wanted: OFF): OFF
+--   SDL_ALTIVEC                 (Wanted: OFF): OFF
+--   SDL_ARMNEON                 (Wanted: ON): ON
+--   SDL_ASAN                    (Wanted: OFF): OFF
+--   SDL_ASSEMBLY                (Wanted: ON): ON
+--   SDL_ASSERTIONS              (Wanted: auto): auto
+--   SDL_AVX                     (Wanted: OFF): OFF
+--   SDL_AVX2                    (Wanted: OFF): OFF
+--   SDL_AVX512F                 (Wanted: OFF): OFF
+--   SDL_BACKGROUNDING_SIGNAL    (Wanted: OFF): OFF
+--   SDL_CCACHE                  (Wanted: OFF): OFF
+--   SDL_CLANG_TIDY              (Wanted: OFF): OFF
+--   SDL_CLOCK_GETTIME           (Wanted: OFF): OFF
+--   SDL_COCOA                   (Wanted: ON): OFF
+--   SDL_DBUS                    (Wanted: OFF): OFF
+--   SDL_DEPS_SHARED             (Wanted: ON): OFF
+--   SDL_DIRECTX                 (Wanted: OFF): OFF
+--   SDL_DISKAUDIO               (Wanted: ON): ON
+--   SDL_DLOPEN_NOTES            (Wanted: OFF): OFF
+--   SDL_DUMMYAUDIO              (Wanted: ON): ON
+--   SDL_DUMMYCAMERA             (Wanted: ON): ON
+--   SDL_DUMMYVIDEO              (Wanted: ON): ON
+--   SDL_EXAMPLES                (Wanted: OFF): OFF
+--   SDL_EXAMPLES_LINK_SHARED    (Wanted: OFF): OFF
+--   SDL_FOREGROUNDING_SIGNAL    (Wanted: OFF): OFF
+--   SDL_FRIBIDI                 (Wanted: OFF): OFF
+--   SDL_FRIBIDI_SHARED          (Wanted: OFF): OFF
+--   SDL_GCC_ATOMICS             (Wanted: ON): ON
+--   SDL_HIDAPI                  (Wanted: ON): ON
+--   SDL_HIDAPI_JOYSTICK         (Wanted: OFF): OFF
+--   SDL_HIDAPI_LIBUSB           (Wanted: OFF): OFF
+--   SDL_HIDAPI_LIBUSB_SHARED    (Wanted: OFF): OFF
+--   SDL_IBUS                    (Wanted: OFF): OFF
+--   SDL_INSTALL                 (Wanted: OFF): OFF
+--   SDL_INSTALL_TESTS           (Wanted: OFF): OFF
+--   SDL_JACK                    (Wanted: OFF): OFF
+--   SDL_JACK_SHARED             (Wanted: OFF): OFF
+--   SDL_KMSDRM                  (Wanted: OFF): OFF
+--   SDL_KMSDRM_SHARED           (Wanted: OFF): OFF
+--   SDL_LASX                    (Wanted: OFF): OFF
+--   SDL_LIBC                    (Wanted: ON): ON
+--   SDL_LIBICONV                (Wanted: OFF): OFF
+--   SDL_LIBTHAI                 (Wanted: OFF): OFF
+--   SDL_LIBTHAI_SHARED          (Wanted: OFF): OFF
+--   SDL_LIBUDEV                 (Wanted: ON): OFF
+--   SDL_LIBURING                (Wanted: OFF): OFF
+--   SDL_LSX                     (Wanted: OFF): OFF
+--   SDL_METAL                   (Wanted: ON): ON
+--   SDL_MMX                     (Wanted: OFF): OFF
+--   SDL_OFFSCREEN               (Wanted: ON): ON
+--   SDL_OPENGL                  (Wanted: OFF): OFF
+--   SDL_OPENGLES                (Wanted: ON): ON
+--   SDL_OPENVR                  (Wanted: OFF): OFF
+--   SDL_OSS                     (Wanted: OFF): OFF
+--   SDL_PIPEWIRE                (Wanted: OFF): OFF
+--   SDL_PIPEWIRE_SHARED         (Wanted: OFF): OFF
+--   SDL_PTHREADS                (Wanted: ON): ON
+--   SDL_PTHREADS_SEM            (Wanted: ON): ON
+--   SDL_PULSEAUDIO              (Wanted: OFF): OFF
+--   SDL_PULSEAUDIO_SHARED       (Wanted: OFF): OFF
+--   SDL_RENDER_D3D              (Wanted: OFF): OFF
+--   SDL_RENDER_D3D11            (Wanted: OFF): OFF
+--   SDL_RENDER_D3D12            (Wanted: OFF): OFF
+--   SDL_RENDER_GPU              (Wanted: ON): ON
+--   SDL_RENDER_METAL            (Wanted: ON): ON
+--   SDL_RENDER_VULKAN           (Wanted: OFF): OFF
+--   SDL_ROCKCHIP                (Wanted: OFF): OFF
+--   SDL_RPATH                   (Wanted: ON): OFF
+--   SDL_RPI                     (Wanted: OFF): OFF
+--   SDL_SNDIO                   (Wanted: OFF): OFF
+--   SDL_SNDIO_SHARED            (Wanted: OFF): OFF
+--   SDL_SSE                     (Wanted: OFF): OFF
+--   SDL_SSE2                    (Wanted: OFF): OFF
+--   SDL_SSE3                    (Wanted: OFF): OFF
+--   SDL_SSE4_1                  (Wanted: OFF): OFF
+--   SDL_SSE4_2                  (Wanted: OFF): OFF
+--   SDL_SYSTEM_ICONV            (Wanted: OFF): OFF
+--   SDL_TESTS                   (Wanted: OFF): OFF
+--   SDL_TESTS_LINK_SHARED       (Wanted: OFF): OFF
+--   SDL_UNINSTALL               (Wanted: OFF): OFF
+--   SDL_VIRTUAL_JOYSTICK        (Wanted: ON): ON
+--   SDL_VIVANTE                 (Wanted: OFF): OFF
+--   SDL_VULKAN                  (Wanted: OFF): OFF
+--   SDL_WASAPI                  (Wanted: OFF): OFF
+--   SDL_WAYLAND                 (Wanted: OFF): OFF
+--   SDL_WAYLAND_LIBDECOR        (Wanted: OFF): OFF
+--   SDL_WAYLAND_LIBDECOR_SHARED (Wanted: OFF): OFF
+--   SDL_WAYLAND_SHARED          (Wanted: OFF): OFF
+--   SDL_X11                     (Wanted: OFF): OFF
+--   SDL_X11_SHARED              (Wanted: OFF): OFF
+--   SDL_X11_XCURSOR             (Wanted: OFF): OFF
+--   SDL_X11_XDBE                (Wanted: OFF): OFF
+--   SDL_X11_XFIXES              (Wanted: OFF): OFF
+--   SDL_X11_XINPUT              (Wanted: OFF): OFF
+--   SDL_X11_XRANDR              (Wanted: OFF): OFF
+--   SDL_X11_XSCRNSAVER          (Wanted: OFF): OFF
+--   SDL_X11_XSHAPE              (Wanted: OFF): OFF
+--   SDL_X11_XSYNC               (Wanted: OFF): OFF
+--   SDL_X11_XTEST               (Wanted: OFF): OFF
+--   SDL_XINPUT                  (Wanted: OFF): OFF
+-- 
+--  Build Shared Library: OFF
+--  Build Static Library: ON
+--  Build libraries as Apple Framework: OFF
+-- 
+-- Enabled backends:
+--   Video drivers: dummy offscreen uikit
+--   Render drivers: gpu metal ogl_es2
+--   GPU drivers: metal
+--   Audio drivers: coreaudio disk dummy
+--   Joystick drivers: mfi virtual
+--   Camera drivers: coremedia dummy
+-- 
+-- If something was not detected, although the libraries
+-- were installed, then make sure you have set the
+-- CMAKE_C_FLAGS and CMAKE_PREFIX_PATH CMake variables correctly.
+-- 
+-- Configuring SDL3_mixer 3.2.4
+-- Performing Test LINKER_SUPPORTS_VERSION_SCRIPT
+-- Performing Test LINKER_SUPPORTS_VERSION_SCRIPT - Failed
+-- Using vendored libogg
+-- Configuring libogg 1.3.5
+-- Looking for include file inttypes.h
+-- Looking for include file inttypes.h - found
+-- Looking for include file stdint.h
+-- Looking for include file stdint.h - found
+-- Looking for include file sys/types.h
+-- Looking for include file sys/types.h - found
+-- Looking for sys/types.h
+-- Looking for sys/types.h - found
+-- Looking for stdint.h
+-- Looking for stdint.h - found
+-- Looking for stddef.h
+-- Looking for stddef.h - found
+-- Check size of int16_t
+-- Check size of int16_t - done
+-- Check size of uint16_t
+-- Check size of uint16_t - done
+-- Check size of u_int16_t
+-- Check size of u_int16_t - done
+-- Check size of int32_t
+-- Check size of int32_t - done
+-- Check size of uint32_t
+-- Check size of uint32_t - done
+-- Check size of u_int32_t
+-- Check size of u_int32_t - done
+-- Check size of int64_t
+-- Check size of int64_t - done
+-- Check size of short
+-- Check size of short - done
+-- Check size of int
+-- Check size of int - done
+-- Check size of long
+-- Check size of long - done
+-- Check size of long long
+-- Check size of long long - done
+-- Using vendored vorbis + vorbisfile
+-- Configuring vorbis 1.3.7
+-- Using vendored libgme
+-- VGM/GYM: Nuked OPN2 emulator will be used
+-- Zlib-Compressed formats excluded
+-- Performing Test LIBM_NOT_NEEDED
+-- Performing Test LIBM_NOT_NEEDED - Success
+-- SDL3_mixer backends:
+-- - enabled:  vorbis_vorbisfile gme wave aiff voc au
+-- - disabled: opus vorbis_stb vorbis_tremor flac_libflac flac_drflac mod_xmp mp3_drmp3 mp3_mpg123 midi_fluidsynth midi_timidity wavpack
+-- Plume - Building with backends: Vulkan=1 Metal=1 D3D12=
+-- Plume - SDL2 Vulkan integration: OFF
+-- Plume - SDL3 Vulkan integration: OFF
+-- Plume - D3D12 Agility SDK: OFF
+-- Plume - Building examples: OFF
+-- {fmt} version: 11.0.2
+-- Build type: Release
+-- Performing Test HAS_NULLPTR_WARNING
+-- Performing Test HAS_NULLPTR_WARNING - Success
+CMake Warning (deprecated) at tools/XenonRecomp/thirdparty/xxHash/cmake_unofficial/CMakeLists.txt:8 (cmake_minimum_required):
+  Compatibility with CMake < 3.10 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+  to tell CMake that the project requires at least <min> but has been updated
+  to work with policies introduced by <max> or earlier.
+This warning is for project developers.  Use -Wno-author or -Wno-deprecated
+to suppress it.
+
+-- xxHash build type: Release
+-- Architecture: arm64
+-- The ASM compiler identification is AppleClang
+-- Found assembler: /usr/bin/cc
+-- ZSTD VERSION: 1.5.7
+-- Performing Test C_FLAG_WALL
+-- Performing Test C_FLAG_WALL - Success
+-- Performing Test CXX_FLAG_WALL
+-- Performing Test CXX_FLAG_WALL - Success
+-- Performing Test C_FLAG_WEXTRA
+-- Performing Test C_FLAG_WEXTRA - Success
+-- Performing Test CXX_FLAG_WEXTRA
+-- Performing Test CXX_FLAG_WEXTRA - Success
+-- Performing Test C_FLAG_WUNDEF
+-- Performing Test C_FLAG_WUNDEF - Success
+-- Performing Test CXX_FLAG_WUNDEF
+-- Performing Test CXX_FLAG_WUNDEF - Success
+-- Performing Test C_FLAG_WSHADOW
+-- Performing Test C_FLAG_WSHADOW - Success
+-- Performing Test CXX_FLAG_WSHADOW
+-- Performing Test CXX_FLAG_WSHADOW - Success
+-- Performing Test C_FLAG_WCAST_ALIGN
+-- Performing Test C_FLAG_WCAST_ALIGN - Success
+-- Performing Test CXX_FLAG_WCAST_ALIGN
+-- Performing Test CXX_FLAG_WCAST_ALIGN - Success
+-- Performing Test C_FLAG_WCAST_QUAL
+-- Performing Test C_FLAG_WCAST_QUAL - Success
+-- Performing Test CXX_FLAG_WCAST_QUAL
+-- Performing Test CXX_FLAG_WCAST_QUAL - Success
+-- Performing Test C_FLAG_WSTRICT_PROTOTYPES
+-- Performing Test C_FLAG_WSTRICT_PROTOTYPES - Success
+-- Performing Test LD_FLAG_Z_NOEXECSTACK
+-- Performing Test LD_FLAG_Z_NOEXECSTACK - Failed
+-- Performing Test C_FLAG_QUNUSED_ARGUMENTS
+-- Performing Test C_FLAG_QUNUSED_ARGUMENTS - Success
+-- Performing Test CXX_FLAG_QUNUSED_ARGUMENTS
+-- Performing Test CXX_FLAG_QUNUSED_ARGUMENTS - Success
+-- Performing Test C_FLAG_WA_NOEXECSTACK
+-- Performing Test C_FLAG_WA_NOEXECSTACK - Success
+-- Performing Test CXX_FLAG_WA_NOEXECSTACK
+-- Performing Test CXX_FLAG_WA_NOEXECSTACK - Success
+-- CMAKE_INSTALL_PREFIX: /usr/local
+-- CMAKE_INSTALL_LIBDIR: lib
+-- ZSTD_LEGACY_SUPPORT defined!
+-- ZSTD_MULTITHREAD_SUPPORT is enabled
+-- Generating version information...
+-- Build: v1.0.1
+-- Creating /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/version.h
+-- Creating /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/version.cpp
+-- Configuring done (35.4s)
+-- Generating done (0.2s)
+-- Build files have been written to: /Users/runner/work/KronosiOS/KronosiOS/build-ios
+[0/2] Re-checking globbed directories...
+[1/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/DistanceMapping.cpp.o
+[2/846] Building C object thirdparty/SDL_mixer/external/ogg-build/CMakeFiles/ogg.dir/src/bitwise.c.o
+[3/846] Building C object thirdparty/SDL_mixer/external/ogg-build/CMakeFiles/ogg.dir/src/framing.c.o
+[4/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/EdgeHolder.cpp.o
+[5/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Projection.cpp.o
+[6/846] Generating shader
+Extraction complete!
+Extraction complete!
+Extraction complete!
+[7/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Scanline.cpp.o
+[8/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Contour.cpp.o
+[9/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-segments.cpp.o
+[10/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Shape.cpp.o
+[11/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-selectors.cpp.o
+[12/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/equation-solver.cpp.o
+[13/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/MSDFErrorCorrection.cpp.o
+[14/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/contour-combiners.cpp.o
+[15/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/export-svg.cpp.o
+[16/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/render-sdf.cpp.o
+[17/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-bmp.cpp.o
+[18/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/msdf-error-correction.cpp.o
+[19/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-fl32.cpp.o
+[20/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-tiff.cpp.o
+[21/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-rgba.cpp.o
+[22/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/rasterization.cpp.o
+[23/846] Linking C static library thirdparty/SDL_mixer/external/ogg-build/libogg.a
+[24/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-coloring.cpp.o
+[25/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/mdct.c.o
+[26/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/msdfgen.cpp.o
+[27/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/block.c.o
+[28/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/envelope.c.o
+[29/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/window.c.o
+[30/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lsp.c.o
+[31/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lpc.c.o
+[32/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/analysis.c.o
+[33/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/synthesis.c.o
+[34/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/info.c.o
+[35/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/smallft.c.o
+[36/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/floor0.c.o
+[37/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/shape-description.cpp.o
+[38/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/floor1.c.o
+[39/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/mapping0.c.o
+[40/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/sdf-error-estimation.cpp.o
+[41/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/registry.c.o
+[42/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lookup.c.o
+[43/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/codebook.c.o
+[43/846] Generating generated/ppc/ppc_config.h, generated/ppc/ppc_context.h, generated/ppc/ppc_func_mapping.cpp, generated/ppc/ppc_recomp_shared.h, generated/ppc/ppc_recomp.0.cpp, generated/ppc/ppc_recomp.1.cpp, generated/ppc/ppc_recomp.2.cpp, generated/ppc/ppc_recomp.3.cpp, generated/ppc/ppc_recomp.4.cpp, generated/ppc/ppc_recomp.5.cpp, generated/ppc/ppc_recomp.6.cpp, generated/ppc/ppc_recomp.7.cpp, generated/ppc/ppc_recomp.8.cpp, generated/ppc/ppc_recomp.9.cpp, generated/ppc/ppc_recomp.10.cpp, generated/ppc/ppc_recomp.11.cpp, generated/ppc/ppc_recomp.12.cpp, generated/ppc/ppc_recomp.13.cpp, generated/ppc/ppc_recomp.14.cpp, generated/ppc/ppc_recomp.15.cpp, generated/ppc/ppc_recomp.16.cpp, generated/ppc/ppc_recomp.17.cpp, generated/ppc/ppc_recomp.18.cpp, generated/ppc/ppc_recomp.19.cpp, generated/ppc/ppc_recomp.20.cpp, generated/ppc/ppc_recomp.21.cpp, generated/ppc/ppc_recomp.22.cpp, generated/ppc/ppc_recomp.23.cpp, generated/ppc/ppc_recomp.24.cpp, generated/ppc/ppc_recomp.25.cpp, generated/ppc/ppc_recomp.26.cpp, generated/ppc/ppc_recomp.27.cpp, generated/ppc/ppc_recomp.28.cpp, generated/ppc/ppc_recomp.29.cpp, generated/ppc/ppc_recomp.30.cpp, generated/ppc/ppc_recomp.31.cpp, generated/ppc/ppc_recomp.32.cpp, generated/ppc/ppc_recomp.33.cpp, generated/ppc/ppc_recomp.34.cpp, generated/ppc/ppc_recomp.35.cpp, generated/ppc/ppc_recomp.36.cpp, generated/ppc/ppc_recomp.37.cpp, generated/ppc/ppc_recomp.38.cpp, generated/ppc/ppc_recomp.39.cpp, generated/ppc/ppc_recomp.40.cpp, generated/ppc/ppc_recomp.41.cpp, generated/ppc/ppc_recomp.42.cpp, generated/ppc/ppc_recomp.43.cpp, generated/ppc/ppc_recomp.44.cpp, generated/ppc/ppc_recomp.45.cpp, generated/ppc/ppc_recomp.46.cpp, generated/ppc/ppc_recomp.47.cpp, generated/ppc/ppc_recomp.48.cpp, generated/ppc/ppc_recomp.49.cpp, generated/ppc/ppc_recomp.50.cpp, generated/ppc/ppc_recomp.51.cpp, generated/ppc/ppc_recomp.52.cpp, generated/ppc/ppc_recomp.53.cpp, generated/ppc/ppc_recomp.54.cpp, generated/ppc/ppc_recomp.55.cpp, generated/ppc/ppc_recomp.56.cpp, generated/ppc/ppc_recomp.57.cpp, generated/ppc/ppc_recomp.58.cpp, generated/ppc/ppc_recomp.59.cpp, generated/ppc/ppc_recomp.60.cpp, generated/ppc/ppc_recomp.61.cpp, generated/ppc/ppc_recomp.62.cpp, generated/ppc/ppc_recomp.63.cpp, generated/ppc/ppc_recomp.64.cpp, generated/ppc/ppc_recomp.65.cpp, generated/ppc/ppc_recomp.66.cpp, generated/ppc/ppc_recomp.67.cpp, generated/ppc/ppc_recomp.68.cpp, generated/ppc/ppc_recomp.69.cpp, generated/ppc/ppc_recomp.70.cpp, generated/ppc/ppc_recomp.71.cpp, generated/ppc/ppc_recomp.72.cpp, generated/ppc/ppc_recomp.73.cpp, generated/ppc/ppc_recomp.74.cpp, generated/ppc/ppc_recomp.75.cpp, generated/ppc/ppc_recomp.76.cpp, generated/ppc/ppc_recomp.77.cpp, generated/ppc/ppc_recomp.78.cpp, generated/ppc/ppc_recomp.79.cpp, generated/ppc/ppc_recomp.80.cpp, generated/ppc/ppc_recomp.81.cpp, generated/ppc/ppc_recomp.82.cpp, generated/ppc/ppc_recomp.83.cpp, generated/ppc/ppc_recomp.84.cpp, generated/ppc/ppc_recomp.85.cpp, generated/ppc/ppc_recomp.86.cpp, generated/ppc/ppc_recomp.87.cpp, generated/ppc/ppc_recomp.88.cpp, generated/ppc/ppc_recomp.89.cpp, generated/ppc/ppc_recomp.90.cpp, generated/ppc/ppc_recomp.91.cpp, generated/ppc/ppc_recomp.92.cpp, generated/ppc/ppc_recomp.93.cpp, generated/ppc/ppc_recomp.94.cpp, generated/ppc/ppc_recomp.95.cpp, generated/ppc/ppc_recomp.96.cpp, generated/ppc/ppc_recomp.97.cpp, generated/ppc/ppc_recomp.98.cpp, generated/ppc/ppc_recomp.99.cpp, generated/ppc/ppc_recomp.100.cpp, generated/ppc/ppc_recomp.101.cpp, generated/ppc/ppc_recomp.102.cpp, generated/ppc/ppc_recomp.103.cpp, generated/ppc/ppc_recomp.104.cpp, generated/ppc/ppc_recomp.105.cpp, generated/ppc/ppc_recomp.106.cpp, generated/ppc/ppc_recomp.107.cpp, generated/ppc/ppc_recomp.108.cpp, generated/ppc/ppc_recomp.109.cpp, generated/ppc/ppc_recomp.110.cpp, generated/ppc/ppc_recomp.111.cpp, generated/ppc/ppc_recomp.112.cpp, generated/ppc/ppc_recomp.113.cpp, generated/ppc/ppc_recomp.114.cpp, generated/ppc/ppc_recomp.115.cpp, generated/ppc/ppc_recomp.116.cpp, generated/ppc/ppc_recomp.117.cpp, generated/ppc/ppc_recomp.118.cpp, generated/ppc/ppc_recomp.119.cpp, generated/ppc/ppc_recomp.120.cpp, generated/ppc/ppc_recomp.121.cpp, generated/ppc/ppc_recomp.122.cpp, generated/ppc/ppc_recomp.123.cpp, generated/ppc/ppc_recomp.124.cpp, generated/ppc/ppc_recomp.125.cpp, generated/ppc/ppc_recomp.126.cpp, generated/ppc/ppc_recomp.127.cpp, generated/ppc/ppc_recomp.128.cpp, generated/ppc/ppc_recomp.129.cpp, generated/ppc/ppc_recomp.130.cpp, generated/ppc/ppc_recomp.131.cpp, generated/ppc/ppc_recomp.132.cpp, generated/ppc/ppc_recomp.133.cpp, generated/ppc/ppc_recomp.134.cpp, generated/ppc/ppc_recomp.135.cpp, generated/ppc/ppc_recomp.136.cpp, generated/ppc/ppc_recomp.137.cpp, generated/ppc/ppc_recomp.138.cpp, generated/ppc/ppc_recomp.139.cpp, generated/ppc/ppc_recomp.140.cpp, generated/ppc/ppc_recomp.141.cpp, generated/ppc/ppc_recomp.142.cpp, generated/ppc/ppc_recomp.143.cpp, generated/ppc/ppc_recomp.144.cpp, generated/ppc/ppc_recomp.145.cpp
+Recompiling functions... 0.0026865832%
+Recompiling functions... 5.504809%
+Recompiling functions... 11.006931%
+Recompiling functions... 16.509052%
+Recompiling functions... 22.011175%
+Recompiling functions... 27.513298%
+Recompiling functions... 33.015423%
+Recompiling functions... 38.517544%
+Recompiling functions... 44.019665%
+Recompiling functions... 49.52179%
+Recompiling functions... 55.02391%
+Recompiling functions... 60.52603%
+Recompiling functions... 66.02815%
+Recompiling functions... 71.53027%
+Recompiling functions... 77.0324%
+Recompiling functions... 82.53452%
+Recompiling functions... 88.036644%
+Recompiling functions... 93.538765%
+Recompiling functions... 99.04089%
+Recompiling functions... 100%
+[115/846] Building CXX object thirdparty/msdf-atlas-gen/CMakeFiles/msdf-atlas-gen.dir/msdf-atlas-gen/RectanglePacker.cpp.o
+[116/846] Generating generated/shader/shader_cache.cpp
+Recompiling shaders with 3 threads
+Recompiling shaders... 1.0905125%
+Recompiling shaders... 2.181025%
+Recompiling shaders... 3.2715375%
+Recompiling shaders... 4.36205%
+Recompiling shaders... 5.452563%
+Recompiling shaders... 6.543075%
+Recompiling shaders... 7.633588%
+Recompiling shaders... 8.7241%
+Recompiling shaders... 9.814612%
+Recompiling shaders... 10.905126%
+Recompiling shaders... 11.995638%
+Recompiling shaders... 13.08615%
+Recompiling shaders... 14.176663%
+Recompiling shaders... 15.267176%
+Recompiling shaders... 16.357689%
+Recompiling shaders... 17.4482%
+Recompiling shaders... 18.538713%
+Recompiling shaders... 19.629225%
+Recompiling shaders... 20.719738%
+Recompiling shaders... 21.810251%
+Recompiling shaders... 22.900763%
+Recompiling shaders... 23.991276%
+Recompiling shaders... 25.081789%
+Recompiling shaders... 26.1723%
+Recompiling shaders... 27.262814%
+Recompiling shaders... 28.353327%
+Recompiling shaders... 29.44384%
+Recompiling shaders... 30.534351%
+Recompiling shaders... 31.624863%
+Recompiling shaders... 32.715378%
+Recompiling shaders... 33.80589%
+Recompiling shaders... 34.8964%
+Recompiling shaders... 35.986916%
+Recompiling shaders... 37.077427%
+Recompiling shaders... 38.16794%
+Recompiling shaders... 39.25845%
+Recompiling shaders... 40.348965%
+Recompiling shaders... 41.439476%
+Recompiling shaders... 42.529987%
+Recompiling shaders... 43.620502%
+Recompiling shaders... 44.711014%
+Recompiling shaders... 45.801525%
+Recompiling shaders... 46.892036%
+Recompiling shaders... 47.98255%
+Recompiling shaders... 49.073063%
+Recompiling shaders... 50.163578%
+Recompiling shaders... 51.25409%
+Recompiling shaders... 52.3446%
+Recompiling shaders... 53.435116%
+Recompiling shaders... 54.525627%
+Recompiling shaders... 55.616142%
+Recompiling shaders... 56.706654%
+Recompiling shaders... 57.797165%
+Recompiling shaders... 58.88768%
+Recompiling shaders... 59.978188%
+Recompiling shaders... 61.068703%
+Recompiling shaders... 62.159218%
+Recompiling shaders... 63.249725%
+Recompiling shaders... 64.34024%
+Recompiling shaders... 65.430756%
+Recompiling shaders... 66.52126%
+Recompiling shaders... 67.61178%
+Recompiling shaders... 68.70229%
+Recompiling shaders... 69.7928%
+Recompiling shaders... 70.883316%
+Recompiling shaders... 71.97383%
+Recompiling shaders... 73.06434%
+Recompiling shaders... 74.154854%
+Recompiling shaders... 75.24536%
+Recompiling shaders... 76.33588%
+Recompiling shaders... 77.42639%
+Recompiling shaders... 78.5169%
+Recompiling shaders... 79.607414%
+Recompiling shaders... 80.69793%
+Recompiling shaders... 81.78844%
+Recompiling shaders... 82.87895%
+Recompiling shaders... 83.96947%
+Recompiling shaders... 85.059975%
+Recompiling shaders... 86.15049%
+Recompiling shaders... 87.241005%
+Recompiling shaders... 88.33151%
+Recompiling shaders... 89.42203%
+Recompiling shaders... 90.512535%
+Recompiling shaders... 91.60305%
+Recompiling shaders... 92.693565%
+Recompiling shaders... 93.78407%
+Recompiling shaders... 94.87459%
+Recompiling shaders... 95.9651%
+Recompiling shaders... 97.05561%
+Recompiling shaders... 98.146126%
+Recompiling shaders... 99.23664%
+Recompiling shaders... 99.890945%
+Creating shader cache...
+Compressing DXIL cache...
+Compressing AIR cache...
+Compressing SPIRV cache...
+[431/846] Linking C static library zstd/lib/libzstd.a
+[433/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/cmake_pch.hxx.pch
+[434/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_func_mapping.cpp.o
+[435/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.4.cpp.o
+[436/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.0.cpp.o
+[437/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.3.cpp.o
+[438/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.2.cpp.o
+[439/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.1.cpp.o
+[440/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.5.cpp.o
+[441/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.8.cpp.o
+[442/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.6.cpp.o
+[443/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.7.cpp.o
+[444/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.9.cpp.o
+[445/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.10.cpp.o
+[446/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.11.cpp.o
+[447/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.12.cpp.o
+[448/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.13.cpp.o
+[449/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.15.cpp.o
+[450/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.14.cpp.o
+[451/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.16.cpp.o
+[452/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.18.cpp.o
+[453/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.17.cpp.o
+[454/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.19.cpp.o
+[455/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.20.cpp.o
+[456/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.21.cpp.o
+[457/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.22.cpp.o
+[458/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.23.cpp.o
+[459/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.24.cpp.o
+[460/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.28.cpp.o
+[461/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.27.cpp.o
+[462/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.26.cpp.o
+[463/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.25.cpp.o
+[464/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.29.cpp.o
+[465/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.30.cpp.o
+[466/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.32.cpp.o
+[467/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.31.cpp.o
+[468/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.33.cpp.o
+[469/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.36.cpp.o
+[470/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.37.cpp.o
+[471/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.34.cpp.o
+[472/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.35.cpp.o
+[473/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.38.cpp.o
+[474/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.39.cpp.o
+[475/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.40.cpp.o
+[476/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.41.cpp.o
+[477/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.42.cpp.o
+[478/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.43.cpp.o
+[479/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.45.cpp.o
+[480/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.44.cpp.o
+[481/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.46.cpp.o
+[482/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.47.cpp.o
+[483/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.51.cpp.o
+[484/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.48.cpp.o
+[485/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.52.cpp.o
+[486/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.50.cpp.o
+[487/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.53.cpp.o
+[488/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.49.cpp.o
+[489/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.55.cpp.o
+[490/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.54.cpp.o
+[491/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.57.cpp.o
+[492/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.56.cpp.o
+[493/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.59.cpp.o
+[494/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.58.cpp.o
+[495/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.60.cpp.o
+[496/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.63.cpp.o
+[497/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.64.cpp.o
+[498/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.65.cpp.o
+[499/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.62.cpp.o
+[500/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.66.cpp.o
+[501/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.61.cpp.o
+[502/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.70.cpp.o
+[503/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.71.cpp.o
+[504/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.68.cpp.o
+[505/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.72.cpp.o
+[506/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.67.cpp.o
+[507/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.75.cpp.o
+[508/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.76.cpp.o
+[509/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.74.cpp.o
+[510/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.73.cpp.o
+[511/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.79.cpp.o
+[512/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.78.cpp.o
+[513/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.77.cpp.o
+[514/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.69.cpp.o
+[515/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.80.cpp.o
+[516/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.81.cpp.o
+[517/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.83.cpp.o
+[518/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.82.cpp.o
+[519/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.85.cpp.o
+[520/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.84.cpp.o
+[521/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.86.cpp.o
+[522/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.87.cpp.o
+[523/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.88.cpp.o
+[524/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.89.cpp.o
+[525/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.90.cpp.o
+[526/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.91.cpp.o
+[527/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.92.cpp.o
+[528/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.93.cpp.o
+[529/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.94.cpp.o
+[530/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.95.cpp.o
+[531/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.99.cpp.o
+[532/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.98.cpp.o
+[533/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.96.cpp.o
+[534/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.97.cpp.o
+[535/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.100.cpp.o
+[536/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.103.cpp.o
+[537/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.104.cpp.o
+[538/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.102.cpp.o
+[539/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.101.cpp.o
+[540/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.109.cpp.o
+[541/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.105.cpp.o
+[542/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.110.cpp.o
+[543/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.106.cpp.o
+[544/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.111.cpp.o
+[545/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.112.cpp.o
+[546/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.107.cpp.o
+[547/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.115.cpp.o
+[548/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.116.cpp.o
+[549/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.108.cpp.o
+[550/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.117.cpp.o
+[551/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.114.cpp.o
+[552/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.118.cpp.o
+[553/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.113.cpp.o
+[554/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.120.cpp.o
+[555/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.121.cpp.o
+[556/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.122.cpp.o
+[557/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.123.cpp.o
+[558/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.119.cpp.o
+[559/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.124.cpp.o
+[560/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.126.cpp.o
+[561/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.129.cpp.o
+[562/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.127.cpp.o
+[563/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.125.cpp.o
+[564/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.130.cpp.o
+[565/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.131.cpp.o
+[566/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.134.cpp.o
+[567/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.128.cpp.o
+[568/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.133.cpp.o
+[569/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.136.cpp.o
+[570/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.137.cpp.o
+[571/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.135.cpp.o
+[572/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.132.cpp.o
+[573/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.142.cpp.o
+[574/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.143.cpp.o
+[575/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.138.cpp.o
+[576/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.140.cpp.o
+[577/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.141.cpp.o
+[578/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.139.cpp.o
+[579/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.144.cpp.o
+[580/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/ppc/ppc_recomp.145.cpp.o
+[581/846] Building CXX object MarathonRecompLib/CMakeFiles/MarathonRecompLib.dir/generated/shader/shader_cache.cpp.o
+[582/846] Linking CXX static library MarathonRecompLib/libMarathonRecompLib.a
+[583/846] Generating generated/gpu/shader/msl/copy_vs.metal.ir
+[584/846] Generating generated/gpu/shader/msl/copy_color_ps.metal.ir
+[585/846] Generating generated/gpu/shader/msl/copy_depth_ps.metal.ir
+[586/846] Generating generated/gpu/shader/msl/conditional_survey_ps.metal.ir
+[587/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.ir
+[588/846] Generating generated/gpu/shader/msl/movie_ps.metal.ir
+[589/846] Generating generated/gpu/shader/msl/imgui_ps.metal.ir
+[590/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.ir
+[591/846] Generating generated/gpu/shader/msl/imgui_vs.metal.ir
+[592/846] Generating generated/gpu/shader/msl/resolve_msaa_color_2x.metal.ir
+[593/846] Generating generated/gpu/shader/msl/resolve_msaa_color_4x.metal.ir
+[594/846] Generating generated/gpu/shader/msl/resolve_msaa_color_8x.metal.ir
+[595/846] Generating generated/gpu/shader/msl/downsample_ps.metal.ir
+[596/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.ir
+[597/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.ir
+[598/846] Generating generated/gpu/shader/msl/conditional_survey_ps.metal.metallib
+[599/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.ir
+[600/846] Generating generated/gpu/shader/msl/copy_vs.metal.metallib
+[601/846] Generating generated/gpu/shader/msl/copy_color_ps.metal.metallib
+[602/846] Generating generated/gpu/shader/msl/copy_depth_ps.metal.metallib
+[603/846] Generating generated/gpu/shader/msl/downsample_ps.metal.metallib
+[604/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.metallib
+[605/846] Generating generated/gpu/shader/msl/movie_ps.metal.metallib
+[606/846] Generating generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.metallib
+[607/846] Generating generated/gpu/shader/msl/imgui_ps.metal.metallib
+[608/846] Generating generated/gpu/shader/msl/resolve_msaa_color_2x.metal.metallib
+[609/846] Generating generated/gpu/shader/msl/imgui_vs.metal.metallib
+[610/846] Generating generated/gpu/shader/msl/resolve_msaa_color_8x.metal.metallib
+[611/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.metallib
+[612/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.metallib
+[613/846] Generating generated/gpu/shader/msl/resolve_msaa_color_4x.metal.metallib
+[614/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/copy_vs.metal.metallib...
+[615/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/conditional_survey_ps.metal.metallib...
+[616/846] Generating generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.metallib
+[617/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/copy_color_ps.metal.metallib...
+[618/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/copy_depth_ps.metal.metallib...
+[619/846] Generating generated/gpu/shader/msl/gamma_correction_ps.metal.ir
+[620/846] Generating generated/gpu/shader/msl/gamma_correction_ps.metal.metallib
+[621/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/downsample_ps.metal.metallib...
+[622/846] Generating generated/gpu/shader/hlsl/conditional_survey_ps.hlsl.spirv.h
+[623/846] Generating generated/gpu/shader/hlsl/copy_vs.hlsl.spirv.h
+[624/846] Generating generated/gpu/shader/hlsl/copy_color_ps.hlsl.spirv.h
+[625/846] Generating generated/gpu/shader/hlsl/copy_depth_ps.hlsl.spirv.h
+[626/846] Generating generated/gpu/shader/hlsl/downsample_ps.hlsl.spirv.h
+[627/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/movie_ps.metal.metallib...
+[628/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/enhanced_burnout_blur_vs.metal.metallib...
+[629/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/enhanced_burnout_blur_ps.metal.metallib...
+[630/846] Generating generated/gpu/shader/hlsl/enhanced_burnout_blur_vs.hlsl.spirv.h
+[631/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/gamma_correction_ps.metal.metallib...
+[632/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/imgui_ps.metal.metallib...
+[633/846] Generating generated/gpu/shader/hlsl/movie_ps.hlsl.spirv.h
+[634/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/imgui_vs.metal.metallib...
+[635/846] Generating generated/gpu/shader/hlsl/gamma_correction_ps.hlsl.spirv.h
+[636/846] Generating generated/gpu/shader/hlsl/enhanced_burnout_blur_ps.hlsl.spirv.h
+[637/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_color_2x.metal.metallib...
+[638/846] Generating generated/gpu/shader/hlsl/imgui_ps.hlsl.spirv.h
+[639/846] Generating generated/gpu/shader/hlsl/imgui_vs.hlsl.spirv.h
+[640/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_color_4x.metal.metallib...
+[641/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_color_8x.metal.metallib...
+[642/846] Generating generated/gpu/shader/hlsl/resolve_msaa_color_4x.hlsl.spirv.h
+[643/846] Generating generated/gpu/shader/hlsl/resolve_msaa_color_2x.hlsl.spirv.h
+[644/846] Generating generated/gpu/shader/hlsl/resolve_msaa_color_8x.hlsl.spirv.h
+[645/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_depth_2x.metal.metallib...
+[646/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_depth_4x.metal.metallib...
+[647/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/gpu/shader/msl/resolve_msaa_depth_8x.metal.metallib...
+[648/846] Generating generated/gpu/shader/hlsl/resolve_msaa_depth_2x.hlsl.spirv.h
+[649/846] Generating generated/gpu/shader/hlsl/resolve_msaa_depth_4x.hlsl.spirv.h
+[650/846] Generating generated/gpu/shader/hlsl/resolve_msaa_depth_8x.hlsl.spirv.h
+[651/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/button_window.dds...
+[652/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/controller.dds...
+[653/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/kbm.dds...
+[654/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/bc_diff/button_bc_diff.bin...
+[655/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/font/im_font_atlas.bin...
+[656/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu1.dds...
+[657/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu8.dds...
+[658/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/arrow.dds...
+[659/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/window.dds...
+[660/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/select_arrow.dds...
+[661/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu9.dds...
+[662/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/res/csd_modifiers.json...
+[663/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_001.dds...
+[664/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_002.dds...
+[665/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/main_menu7.dds...
+[666/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_003.dds...
+[667/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_004.dds...
+[668/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_006.dds...
+[669/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_005.dds...
+[670/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/common/sonicnext-dev.dds...
+[671/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_007.dds...
+[672/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/window_open.ogg...
+[673/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/window_close.ogg...
+[674/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/game_icon_mac.png...
+[675/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/cursor.ogg...
+[676/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/deside.ogg...
+[677/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/move.ogg...
+[678/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/main_deside.ogg...
+[679/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/sounds/cannot_deside.ogg...
+[680/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/images/installer/install_008.dds...
+[681/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/music/installer.ogg...
+[682/846] Generating binary header for /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/../MarathonRecompResources/font/im_font_atlas.dds...
+[683/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/curl_ios_stub.mm.o
+[684/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_mod_manager.mm.o
+[685/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/nfd_ios.mm.o
+[686/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_lossless_scaler.mm.o
+[687/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/cmake_pch.hxx.pch
+[688/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/backends/imgui_impl_sdl3.cpp.o
+[689/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_platform.mm.o
+[690/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_virtual_controller.mm.o
+[691/846] Building OBJCXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/os/ios/ios_p2_server.mm.o
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/os/ios/ios_p2_server.mm:2419:90: warning: bitwise operation between different enumeration types ('(unnamed enum at /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/CoreGraphics.framework/Headers/CGImage.h:53:9)' and 'CGImageAlphaInfo') is deprecated [-Wdeprecated-anon-enum-enum-conversion]
+ 2419 |                                     static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst),
+      |                                                               ~~~~~~~~~~~~~~~~~~~~~~~~~~ ^ ~~~~~~~~~~~~~~~~~~~~~~~~~~
+1 warning generated.
+[692/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/preload_executable.cpp.o
+[693/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/sdl_listener.cpp.o
+[694/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/exports.cpp.o
+[695/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/generated/version.cpp.o
+[696/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/xdm.cpp.o
+[697/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/main.cpp.o
+[698/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/app.cpp.o
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/app.cpp:320:39: warning: result of comparison of constant 4294967296 with expression of type 'uint32_t' (aka 'unsigned int') is always false [-Wtautological-constant-out-of-range-compare]
+  320 |         ctx.r4.u32 == 0 || ctx.r4.u32 >= PPC_MEMORY_SIZE)
+      |                            ~~~~~~~~~~ ^  ~~~~~~~~~~~~~~~
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/app.cpp:319:39: warning: result of comparison of constant 4294967296 with expression of type 'uint32_t' (aka 'unsigned int') is always false [-Wtautological-constant-out-of-range-compare]
+  319 |         ctx.r3.u32 == 0 || ctx.r3.u32 >= PPC_MEMORY_SIZE ||
+      |                            ~~~~~~~~~~ ^  ~~~~~~~~~~~~~~~
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/app.cpp:372:56: warning: result of comparison of constant 4294967296 with expression of type 'uint32_t' (aka 'unsigned int') is always false [-Wtautological-constant-out-of-range-compare]
+  372 |     if (t_inCamUpdate || ctx.r4.u32 == 0 || ctx.r4.u32 >= PPC_MEMORY_SIZE)
+      |                                             ~~~~~~~~~~ ^  ~~~~~~~~~~~~~~~
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/app.cpp:576:41: warning: result of comparison of constant 4294967296 with expression of type 'const uint32_t' (aka 'const unsigned int') is always true [-Wtautological-constant-out-of-range-compare]
+  576 |     if (fpSetAspect != 0 && fpSetAspect < PPC_MEMORY_SIZE)
+      |                             ~~~~~~~~~~~ ^ ~~~~~~~~~~~~~~~
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/app.cpp:584:35: warning: result of comparison of constant 4294967296 with expression of type 'const uint32_t' (aka 'const unsigned int') is always true [-Wtautological-constant-out-of-range-compare]
+  584 |     if (fpUpdate != 0 && fpUpdate < PPC_MEMORY_SIZE)
+      |                          ~~~~~~~~ ^ ~~~~~~~~~~~~~~~
+5 warnings generated.
+[699/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/heap.cpp.o
+[700/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/memory.cpp.o
+[701/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/stdafx.cpp.o
+[702/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/misc.cpp.o
+[703/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/imports.cpp.o
+[704/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/xam.cpp.o
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/kernel/xam.cpp:171:92: warning: result of comparison of constant 4294967296 with expression of type 'uint32_t' (aka 'unsigned int') is always false [-Wtautological-constant-out-of-range-compare]
+  171 |     if (hNotification == 0 || hNotification == GUEST_INVALID_HANDLE_VALUE || hNotification >= PPC_MEMORY_SIZE)
+      |                                                                              ~~~~~~~~~~~~~ ^  ~~~~~~~~~~~~~~~
+1 warning generated.
+[705/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/kernel/io/file_system.cpp.o
+[706/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/locale/achievement_locale.cpp.o
+[707/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/cpu/guest_thread.cpp.o
+[708/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/render_resolution.cpp.o
+[709/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/guest_convert.cpp.o
+[710/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/resources.cpp.o
+[711/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/guest_shader.cpp.o
+[712/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/locale/locale.cpp.o
+[713/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/guest_device.cpp.o
+[714/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/vertex_declaration.cpp.o
+[715/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/surface_variant.cpp.o
+[716/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/pipeline.cpp.o
+[717/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/texture_loader.cpp.o
+[718/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/imgui/imgui_common.cpp.o
+[719/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/imgui/imgui_font_builder.cpp.o
+[720/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/pipeline_precompile.cpp.o
+[721/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/apu/audio.cpp.o
+[722/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/apu/embedded_player.cpp.o
+[723/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/video.cpp.o
+[724/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/apu/xma_decoder.cpp.o
+[725/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/gpu/imgui/imgui_snapshot.cpp.o
+[726/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/apu/driver/sdl3_driver.cpp.o
+[727/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/hid/hid.cpp.o
+[728/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/hid/peripheral/peripheral_observer.cpp.o
+[729/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/hid/peripheral/peripheral_manager.cpp.o
+[730/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/hid/peripheral/peripheral_user.cpp.o
+[731/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/hid/driver/sdl/peripheral/peripheral_manager_sdl.cpp.o
+[732/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/audio_patches.cpp.o
+[733/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/camera_patches.cpp.o
+[734/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/aspect_ratio_patches.cpp.o
+[735/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/locale/config_locale.cpp.o
+[736/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/input_patches.cpp.o
+[737/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/csd_modifier.cpp.o
+[738/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/debug_patches.cpp.o
+[739/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/loading_patches.cpp.o
+[740/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/lua_patches.cpp.o
+[741/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/MainMenuTask_patches.cpp.o
+[742/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/misc_patches.cpp.o
+[743/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/pause_listener.cpp.o
+[744/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/movie_patches.cpp.o
+[745/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/player_patches.cpp.o
+[746/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/SaveDataTask_patches.cpp.o
+[747/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/csd_modifier_manager.cpp.o
+[748/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/pause_patches.cpp.o
+[749/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/text_patches.cpp.o
+[750/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/ui_toggle_listener.cpp.o
+[751/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/TitleTask_patches.cpp.o
+[752/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/patches/video_patches.cpp.o
+[753/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/achievement_menu.cpp.o
+[754/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/black_bar.cpp.o
+[755/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/achievement_overlay.cpp.o
+[756/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/fader.cpp.o
+[757/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/button_window.cpp.o
+[758/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/common_menu.cpp.o
+[759/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/game_window.cpp.o
+[760/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/imgui_utils.cpp.o
+[761/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/message_window.cpp.o
+[762/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/installer_wizard.cpp.o
+[763/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/iso_file_system.cpp.o
+[764/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/installer.cpp.o
+[765/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/episode_sonic.cpp.o
+[766/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/game.cpp.o
+[767/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/xcontent_file_system.cpp.o
+[768/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/update_checker.cpp.o
+[769/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/ui/options_menu.cpp.o
+[770/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/episode_shadow.cpp.o
+[771/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/episode_silver.cpp.o
+[772/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/episode_amigo.cpp.o
+[773/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/mission_sonic.cpp.o
+[774/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/mission_shadow.cpp.o
+[775/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/install/hashes/mission_silver.cpp.o
+[776/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/user/achievement_data.cpp.o
+[777/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/user/achievement_manager.cpp.o
+[778/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/user/registry.cpp.o
+[779/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/utils/bit_stream.cpp.o
+[780/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/user/paths.cpp.o
+[781/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/utils/host_thread.cpp.o
+[782/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/utils/message_box.cpp.o
+[783/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/utils/ring_buffer.cpp.o
+[784/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/utils/string_utils.cpp.o
+[785/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/mod/mod_loader.cpp.o
+FAILED: [code=1] MarathonRecomp/CMakeFiles/MarathonRecomp.dir/mod/mod_loader.cpp.o 
+ccache /usr/bin/c++ -DMARATHON_IOS_METALFX=1 -DMARATHON_IOS_NATIVE_METAL=1 -DMARATHON_IOS_PORT=1 -DMARATHON_IOS_PROMOTION_120HZ=1 -DMARATHON_IOS_STREAMING_XISO=1 -DMARATHON_RECOMP_METAL -DMARATHON_RECOMP_METAL=1 -DMSDFGEN_COPYRIGHT_YEAR=2026 -DMSDFGEN_DISABLE_PNG -DMSDFGEN_DISABLE_SVG -DMSDFGEN_EXTENSIONS -DMSDFGEN_EXT_PUBLIC="" -DMSDFGEN_PUBLIC="" -DMSDFGEN_USE_CPP11 -DMSDFGEN_VERSION=1.12.0 -DMSDFGEN_VERSION_MAJOR=1 -DMSDFGEN_VERSION_MINOR=12 -DMSDFGEN_VERSION_REVISION=0 -DMSDF_ATLAS_COPYRIGHT_YEAR=2026 -DMSDF_ATLAS_NO_ARTERY_FONT -DMSDF_ATLAS_PUBLIC="" -DMSDF_ATLAS_VERSION=1.3.0 -DMSDF_ATLAS_VERSION_MAJOR=1 -DMSDF_ATLAS_VERSION_MINOR=3 -DMSDF_ATLAS_VERSION_REVISION=0 -D_CRT_SECURE_NO_WARNINGS -D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/api -I/Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/concurrentqueue -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/ddspp -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/imgui -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/implot -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/json/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/magic_enum/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/stb -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/unordered_dense/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/bc_diff -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenosRecomp/thirdparty/smol-v/source -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/ios_compat/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/fmt/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenosRecomp/thirdparty/zstd/build/cmake/../../lib -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/msdf-atlas-gen -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/msdf-atlas-gen/msdfgen -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/o1heap/. -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/XenonUtils/. -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/simde -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/disasm/. -I/Users/runner/work/KronosiOS/KronosiOS/build-ios/thirdparty/SDL/include-revision -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/SDL/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/SDL_mixer/include -I/Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecompLib/generated -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/xxHash/cmake_unofficial/.. -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume/contrib/volk -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume/contrib/Vulkan-Headers/include -I/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/thirdparty/plume/contrib/VulkanMemoryAllocator/include -I/Users/runner/work/KronosiOS/KronosiOS/ios-deps/ffmpeg-install/include -isystem /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/tomlplusplus/include -O3 -DNDEBUG -std=gnu++20 -arch arm64 -isysroot /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk -miphoneos-version-min=17.0 -fPIE -g -mcpu=apple-a13 -fno-math-errno -fPIC -fno-strict-aliasing -Wno-switch -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-void-pointer-to-int-cast -Wno-int-to-void-pointer-cast -Wno-invalid-offsetof -Wno-null-arithmetic -Wno-null-conversion -Wno-tautological-undefined-compare -ffp-model=precise -Winvalid-pch -Xclang -include-pch -Xclang /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/CMakeFiles/MarathonRecomp.dir/cmake_pch.hxx.pch -Xclang -include -Xclang /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/CMakeFiles/MarathonRecomp.dir/cmake_pch.hxx -MD -MT MarathonRecomp/CMakeFiles/MarathonRecomp.dir/mod/mod_loader.cpp.o -MF MarathonRecomp/CMakeFiles/MarathonRecomp.dir/mod/mod_loader.cpp.o.d -o MarathonRecomp/CMakeFiles/MarathonRecomp.dir/mod/mod_loader.cpp.o -c /Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/mod/mod_loader.cpp
+/Users/runner/work/KronosiOS/KronosiOS/MarathonRecomp-Upstream/MarathonRecomp/mod/mod_loader.cpp:362:22: error: static_cast from 'const void *' to 'bool *' casts away qualifiers
+  362 |                     *static_cast<bool*>(def->GetValue()) = true;
+      |                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1 error generated.
+[786/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui_demo.cpp.o
+[787/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui_draw.cpp.o
+[788/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/__/thirdparty/imgui/imgui.cpp.o
+[789/846] Building CXX object MarathonRecomp/CMakeFiles/MarathonRecomp.dir/user/config.cpp.o
+ninja: build stopped: subcommand failed.
+Error: Process completed with exit code 1.
