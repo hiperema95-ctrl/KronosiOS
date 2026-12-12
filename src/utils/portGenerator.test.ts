@@ -2162,4 +2162,39 @@ test('Headless ChaosLoaderiOS mods/ folder integration (zero in-app UIKit Mod Ma
   }
 });
 
+test('Zero-Brew GitHub Actions workflow eliminates 45-min Homebrew source-build hangs on macos-15/26 & Intel runners', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const wf = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+
+  // 1. ZERO brew install invocations anywhere in workflow (fixes 45+ min Intel/Sequoia/Tahoe source compile hang)
+  assert.doesNotMatch(wf, /\bbrew\s+install\b/);
+  assert.match(wf, /HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:\s*"1"/);
+
+  // 2. Default runner switched to Apple Silicon macos-15 while keeping all 5 runners fast
+  assert.match(wf, /default:\s*"macos-15"/);
+  assert.match(wf, /runs-on:\s*\$\{\{\s*inputs\.runner\s*\|\|\s*'macos-15'\s*\}\}/);
+
+  // 3. Direct official precompiled binaries for ninja, ccache, ldid (arm64 + x86_64), and CMake fallback
+  assert.match(wf, /ninja-build\/ninja\/releases\/download\/v1\.13\.2\/ninja-mac\.zip/);
+  assert.match(wf, /ccache\/ccache\/releases\/download\/v4\.14\.4\/ccache-4\.14\.4-darwin\.tar\.gz/);
+  assert.match(wf, /ProcursusTeam\/ldid\/releases\/download\/v2\.1\.5-procursus8/);
+  assert.match(wf, /ldid_macosx_arm64/);
+  assert.match(wf, /ldid_macosx_x86_64/);
+  assert.match(wf, /Kitware\/CMake\/releases\/download\/v3\.31\.6\/cmake-3\.31\.6-macos-universal\.tar\.gz/);
+
+  // 4. CMake 4.x compatibility flag for macos-26 runners + native codesign fallback in Step 10
+  assert.equal((wf.match(/-DCMAKE_POLICY_VERSION_MINIMUM=3\.5/g) || []).length, 3);
+  assert.match(wf, /codesign --force --sign - --entitlements/);
+
+  // 5. 100% byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 

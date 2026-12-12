@@ -16,14 +16,14 @@ on:
       runner:
         description: "macOS Runner GitHub (cambia pool se uno è in coda)"
         required: false
-        default: "macos-15-intel"
+        default: "macos-15"
         type: choice
         options:
-          - macos-15-intel
-          - macos-26-intel
           - macos-15
           - macos-26
           - macos-latest
+          - macos-15-intel
+          - macos-26-intel
       build_configuration:
         description: "CMake build configuration"
         required: false
@@ -57,6 +57,7 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
   HOMEBREW_NO_ENV_HINTS: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: "2G"
   CCACHE_COMPRESS: "1"
@@ -66,7 +67,7 @@ env:
 jobs:
   build-ios-ipa:
     name: Cross-Compile iOS arm64 (.ipa)
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
 
     steps:
@@ -185,7 +186,7 @@ jobs:
           fi
           ls -lh "${PRIVATE_DIR}/default.xex" "${PRIVATE_DIR}/shader.arc" "${PRIVATE_DIR}/shader_lt.arc"
 
-      - name: 5. Configura Xcode, Dipendenze macOS (Fast Brew) & ccache
+      - name: 5. Configura Xcode & Tool Precompilati (Zero Brew, ~5s)
         id: xcode
         run: |
           if [ -d "/Applications/Xcode_16.2.app/Contents/Developer" ]; then
@@ -195,21 +196,67 @@ jobs:
           XCODE_VER="$(xcodebuild -version | head -n 1 | tr ' ' '_')"
           echo "version=${XCODE_VER}" >> "${GITHUB_OUTPUT}"
 
-          # Installa solo i tool mancanti senza auto-update (risparmia 2-4 min ad ogni build)
-          BREW_PKGS=()
-          command -v cmake >/dev/null 2>&1 || BREW_PKGS+=(cmake)
-          command -v ninja >/dev/null 2>&1 || BREW_PKGS+=(ninja)
-          command -v ldid >/dev/null 2>&1 || BREW_PKGS+=(ldid)
-          command -v pkg-config >/dev/null 2>&1 || BREW_PKGS+=(pkg-config)
-          command -v zstd >/dev/null 2>&1 || BREW_PKGS+=(zstd)
-          command -v nasm >/dev/null 2>&1 || BREW_PKGS+=(nasm)
-          command -v ccache >/dev/null 2>&1 || BREW_PKGS+=(ccache)
-          if [ "${#BREW_PKGS[@]}" -gt 0 ]; then
-            echo "==> Installing missing brew packages: ${BREW_PKGS[*]}"
-            brew install "${BREW_PKGS[@]}"
-          else
-            echo "OK: Tutte le dipendenze build sono già installate."
+          # ZERO HOMEBREW! Homebrew ha rimosso le bottle x86_64 macOS 15/26 e compila
+          # ldid/ccache/openssl/ruby da sorgente per 45-60+ minuti. Scarichiamo binari
+          # ufficiali precompilati statici/universali direttamente (~5 secondi su ogni runner!).
+          TOOLS_BIN="${GITHUB_WORKSPACE}/ios-deps/tools-bin"
+          mkdir -p "${TOOLS_BIN}"
+          HOST_ARCH="$(uname -m)"
+          echo "==> Host arch: ${HOST_ARCH} | Installazione rapida tool precompilati (Zero Brew)..."
+
+          if ! command -v cmake >/dev/null 2>&1; then
+            echo "==> Download CMake 3.31.6 (universal macOS)..."
+            curl -fSL --retry 4 --retry-delay 2 --connect-timeout 15 --max-time 120 \
+              "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" \
+              -o /tmp/cmake.tar.gz
+            tar -xzf /tmp/cmake.tar.gz -C "${GITHUB_WORKSPACE}/ios-deps"
+            echo "${GITHUB_WORKSPACE}/ios-deps/cmake-3.31.6-macos-universal/CMake.app/Contents/bin" >> "${GITHUB_PATH}"
+            export PATH="${GITHUB_WORKSPACE}/ios-deps/cmake-3.31.6-macos-universal/CMake.app/Contents/bin:${PATH}"
+            rm -f /tmp/cmake.tar.gz
           fi
+
+          if ! command -v ninja >/dev/null 2>&1; then
+            echo "==> Download Ninja 1.13.2 (universal macOS)..."
+            curl -fSL --retry 4 --retry-delay 2 --connect-timeout 15 --max-time 120 \
+              "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip" \
+              -o /tmp/ninja.zip
+            unzip -qo /tmp/ninja.zip -d "${TOOLS_BIN}"
+            chmod +x "${TOOLS_BIN}/ninja"
+            rm -f /tmp/ninja.zip
+          fi
+
+          if ! command -v ccache >/dev/null 2>&1; then
+            echo "==> Download ccache 4.14.4 (universal macOS)..."
+            curl -fSL --retry 4 --retry-delay 2 --connect-timeout 15 --max-time 120 \
+              "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz" \
+              -o /tmp/ccache.tar.gz
+            tar -xzf /tmp/ccache.tar.gz -C /tmp
+            cp /tmp/ccache-4.14.4-darwin/ccache "${TOOLS_BIN}/ccache"
+            chmod +x "${TOOLS_BIN}/ccache"
+            rm -rf /tmp/ccache.tar.gz /tmp/ccache-4.14.4-darwin
+          fi
+
+          if ! command -v ldid >/dev/null 2>&1; then
+            LDID_ASSET="ldid_macosx_arm64"
+            if [ "${HOST_ARCH}" = "x86_64" ]; then
+              LDID_ASSET="ldid_macosx_x86_64"
+            fi
+            echo "==> Download Procursus ldid (${LDID_ASSET})..."
+            curl -fSL --retry 4 --retry-delay 2 --connect-timeout 15 --max-time 120 \
+              "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${LDID_ASSET}" \
+              -o "${TOOLS_BIN}/ldid"
+            chmod +x "${TOOLS_BIN}/ldid"
+          fi
+
+          xattr -dr com.apple.quarantine "${TOOLS_BIN}" 2>/dev/null || true
+          echo "${TOOLS_BIN}" >> "${GITHUB_PATH}"
+          export PATH="${TOOLS_BIN}:${PATH}"
+
+          echo "==> Verifica tool pronti (Zero Brew):"
+          cmake --version | head -n 1
+          ninja --version
+          ccache --version | head -n 1
+          ls -lh "${TOOLS_BIN}"
           # Native Metal 3 backend tramite Plume (nessun layer MoltenVK necessario)
 
       - name: 6. Applica Patch Clean-Room iOS su MarathonRecomp v1.0.0
@@ -246,6 +293,7 @@ jobs:
           VCPKG_ROOT: ${{ github.workspace }}/ios-deps/vcpkg-ios-stub
         run: |
           cmake -S . -B "${GITHUB_WORKSPACE}/build-host" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
             -DMARATHON_IOS_HOST_TOOLS_ONLY=ON \
             -DXENOS_RECOMP_METAL_IOS=ON
@@ -303,6 +351,7 @@ jobs:
           tar -xzf /tmp/freetype.tar.gz -C "${GITHUB_WORKSPACE}/ios-deps/freetype-src" --strip-components=1
 
           cmake -S "${GITHUB_WORKSPACE}/ios-deps/freetype-src" -B "${GITHUB_WORKSPACE}/ios-deps/freetype-build" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="${IOS_SDK}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -533,6 +582,7 @@ jobs:
           ccache --zero-stats || true
 
           cmake -S . -B "${GITHUB_WORKSPACE}/build-ios" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="${IOS_SDK}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -638,7 +688,11 @@ jobs:
           rm -rf "${APP_DIR}/_CodeSignature"
 
           # Firma ad-hoc con entitlements (Feather + LiveContainer)
-          ldid -S"${GITHUB_WORKSPACE}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S"${GITHUB_WORKSPACE}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
+          else
+            codesign --force --sign - --entitlements "${GITHUB_WORKSPACE}/ios-port/ios/Entitlements.plist" --timestamp=none "${APP_DIR}/MarathonRecomp"
+          fi
 
           cd "${OUT_DIR}"
           IPA_NAME="KronosiOS-v1.0.0-iOS-arm64.ipa"
