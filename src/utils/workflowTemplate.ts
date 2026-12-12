@@ -790,7 +790,7 @@ cat << 'EOF_VCPKG' > "\${DEPS_DIR}/vcpkg-ios-stub/scripts/buildsystems/vcpkg.cma
 message(STATUS "MarathonRecomp iOS: utilizzo librerie statiche iOS arm64 native al posto di vcpkg desktop.")
 EOF_VCPKG
 
-echo "==> [2/8] Copia layer nativo iOS (OS, NFD Files Picker XISO/DLC, CURL NSURLSession, Controller, Mod Manager, CMake)..."
+echo "==> [2/8] Copia layer nativo iOS (OS, NFD Files Picker XISO/DLC, CURL NSURLSession, Controller, ChaosLoaderiOS Mod Bridge, CMake)..."
 mkdir -p "\${UPSTREAM_DIR}/MarathonRecomp/os/ios"
 mkdir -p "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/curl"
 mkdir -p "\${UPSTREAM_DIR}/ios" "\${UPSTREAM_DIR}/cmake"
@@ -3426,6 +3426,7 @@ if p.exists():
             '        std::filesystem::path configPath = homePath / "Documents";\\n'
             '        std::error_code iosEc;\\n'
             '        std::filesystem::create_directories(configPath / USER_DIRECTORY, iosEc);\\n'
+            '        std::filesystem::create_directories(configPath / USER_DIRECTORY / "mods", iosEc);\\n'
             '#else\\n'
             '        std::filesystem::path configPath = homePath / "Library" / "Application Support";\\n'
             '#endif'
@@ -9289,7 +9290,8 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/CMakeLists.txt" \\
   "\${UPSTREAM_DIR}/MarathonRecompLib/CMakeLists.txt" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/install/update_checker.cpp" \\
-  "\${UPSTREAM_DIR}/MarathonRecomp/main.cpp" << 'PY_CMAKE'
+  "\${UPSTREAM_DIR}/MarathonRecomp/main.cpp" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/mod/mod_loader.cpp" << 'PY_CMAKE'
 import sys, pathlib
 
 root_cm = pathlib.Path(sys.argv[1])
@@ -9298,6 +9300,7 @@ app_cm = pathlib.Path(sys.argv[3])
 lib_cm = pathlib.Path(sys.argv[4])
 upd_cpp = pathlib.Path(sys.argv[5])
 main_cpp = pathlib.Path(sys.argv[6])
+mod_loader_cpp = pathlib.Path(sys.argv[7])
 
 # 1. Root CMakeLists.txt: include iOS config BEFORE thirdparty/tools, split host tools vs iOS cross-compile
 rsrc = root_cm.read_text(encoding="utf-8")
@@ -9523,6 +9526,16 @@ if main_cpp.exists():
             1
         )
         msrc = msrc.replace(
+            "    // ModLoader::Init();",
+            "#if defined(MARATHON_IOS_PORT)\\n"
+            "    // MARATHON_IOS_CHAOSLOADER_MODS: load mods from Documents/MarathonRecomp/mods (ChaosLoaderiOS compatible)\\n"
+            "    ModLoader::Init();\\n"
+            "#else\\n"
+            "    // ModLoader::Init();\\n"
+            "#endif",
+            1
+        )
+        msrc = msrc.replace(
             "    KiSystemStartup();",
             "#if defined(MARATHON_IOS_PORT)\\n"
             "    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\\n"
@@ -9541,7 +9554,569 @@ if main_cpp.exists():
             1
         )
         main_cpp.write_text(msrc, encoding="utf-8")
-        print("Patched main.cpp: SDL3/SDL_main.h, writable iOS cwd, skip desktop UpdateChecker on first launch, boot diagnostics, and virtual controller attach.")
+        print("Patched main.cpp: SDL3/SDL_main.h, writable iOS cwd, skip desktop UpdateChecker, ModLoader::Init(), boot diagnostics, and virtual controller attach.")
+
+# 7. mod/mod_loader.cpp: headless ChaosLoaderiOS + Documents/MarathonRecomp/mods loader with O(1) case-insensitive APFS lookup
+if mod_loader_cpp.exists():
+    mlsrc = mod_loader_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_CHAOSLOADER_BRIDGE" not in mlsrc:
+        assert '#include "mod_loader.h"' in mlsrc, "Failed to locate #include \\"mod_loader.h\\" in mod/mod_loader.cpp"
+        mlsrc = mlsrc.replace(
+            '#include "mod_loader.h"',
+            '#include "mod_loader.h"\\n'
+            '#if defined(MARATHON_IOS_PORT)\\n'
+            '// MARATHON_IOS_CHAOSLOADER_BRIDGE\\n'
+            '#include <algorithm>\\n'
+            '#include <cctype>\\n'
+            '#include <cstdio>\\n'
+            '#include <ios_mod_manager.h>\\n'
+            '#include <ios_virtual_controller.h>\\n'
+            '#endif',
+            1
+        )
+        old_mod_struct = '''struct Mod
+{
+    ModType type{};
+    std::vector<std::filesystem::path> includeDirs;
+    bool merge = false;
+    ankerl::unordered_dense::set<std::filesystem::path> readOnly;
+};'''
+        new_mod_struct = '''struct Mod
+{
+    ModType type{};
+    std::string name;
+    std::vector<std::filesystem::path> includeDirs;
+    bool merge = false;
+    ankerl::unordered_dense::set<std::filesystem::path> readOnly;
+#if defined(MARATHON_IOS_PORT)
+    ankerl::unordered_dense::map<std::string, std::filesystem::path> fileIndex;
+#endif
+};'''
+        assert old_mod_struct in mlsrc, "Failed to locate struct Mod in mod/mod_loader.cpp"
+        mlsrc = mlsrc.replace(old_mod_struct, new_mod_struct, 1)
+
+        old_save_resolve = '''    if (root == "save")
+    {
+        if (!ModLoader::s_saveFilePath.empty())
+        {
+            if (path == "SYS-DATA")
+                return ModLoader::s_saveFilePath;
+            else
+                return ModLoader::s_saveFilePath.parent_path() / path;
+        }
+
+        return {};
+    }'''
+        new_save_resolve = '''    if (root == "save")
+    {
+        if (!ModLoader::s_saveFilePath.empty())
+        {
+            if (path == "SYS-DATA" || path == "SonicNextSaveData.bin")
+                return ModLoader::s_saveFilePath;
+            else
+                return ModLoader::s_saveFilePath.parent_path() / path;
+        }
+
+        return {};
+    }'''
+        assert old_save_resolve in mlsrc, "Failed to locate save root resolve in mod/mod_loader.cpp"
+        mlsrc = mlsrc.replace(old_save_resolve, new_save_resolve, 1)
+
+        old_lookup_loop = '''    for (auto& mod : g_mods)
+    {
+        if (mod.type == ModType::UMM && mod.merge && canBeMerged && !mod.readOnly.contains(fsPath))
+            continue;
+
+        for (auto& includeDir : mod.includeDirs)
+        {
+            std::filesystem::path modPath = includeDir / fsPath;
+            if (std::filesystem::exists(modPath))
+                return s_cache.emplace(hash, modPath).first->second;
+        }
+    }'''
+        new_lookup_loop = '''#if defined(MARATHON_IOS_PORT)
+    std::string lowerRel = fsPath.generic_string();
+    while (!lowerRel.empty() && lowerRel.front() == '/')
+        lowerRel.erase(lowerRel.begin());
+    std::transform(lowerRel.begin(), lowerRel.end(), lowerRel.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+#endif
+    for (auto& mod : g_mods)
+    {
+        if (mod.type == ModType::UMM && mod.merge && canBeMerged && !mod.readOnly.contains(fsPath))
+            continue;
+
+#if defined(MARATHON_IOS_PORT)
+        auto idxIt = mod.fileIndex.find(lowerRel);
+        if (idxIt != mod.fileIndex.end())
+            return s_cache.emplace(hash, idxIt->second).first->second;
+#endif
+
+        for (auto& includeDir : mod.includeDirs)
+        {
+            std::filesystem::path modPath = includeDir / fsPath;
+            std::error_code ec;
+            if (std::filesystem::exists(modPath, ec))
+                return s_cache.emplace(hash, modPath).first->second;
+        }
+    }'''
+        assert old_lookup_loop in mlsrc, "Failed to locate mod lookup loop in mod/mod_loader.cpp"
+        mlsrc = mlsrc.replace(old_lookup_loop, new_lookup_loop, 1)
+
+        old_init_sig = 'void ModLoader::Init()\\n{'
+        assert old_init_sig in mlsrc, "Failed to locate ModLoader::Init() in mod/mod_loader.cpp"
+        ios_helpers_and_init = '''#if defined(MARATHON_IOS_PORT)
+namespace
+{
+    static std::string ToLowerAscii(std::string s)
+    {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+
+    static std::filesystem::path FindChildCaseInsensitive(const std::filesystem::path& dir,
+                                                          std::string_view targetName)
+    {
+        std::error_code ec;
+        std::filesystem::path direct = dir / std::u8string_view(reinterpret_cast<const char8_t*>(targetName.data()), targetName.size());
+        if (std::filesystem::exists(direct, ec))
+            return direct;
+        std::string want = ToLowerAscii(std::string(targetName));
+        for (const auto& entry : std::filesystem::directory_iterator(dir, std::filesystem::directory_options::skip_permission_denied, ec))
+        {
+            if (ToLowerAscii(entry.path().filename().string()) == want)
+                return entry.path();
+        }
+        return {};
+    }
+
+    static std::filesystem::path ResolveIncludeDirCaseInsensitive(const std::filesystem::path& modDir,
+                                                                  std::string rel)
+    {
+        std::replace(rel.begin(), rel.end(), '\\\\\\\\', '/');
+        while (!rel.empty() && (rel.front() == '/' || rel.front() == ' '))
+            rel.erase(rel.begin());
+        while (!rel.empty() && (rel.back() == '/' || rel.back() == ' '))
+            rel.pop_back();
+        if (rel.empty() || rel == ".")
+            return modDir;
+
+        std::filesystem::path cur = modDir;
+        size_t pos = 0;
+        while (pos < rel.size())
+        {
+            size_t slash = rel.find('/', pos);
+            std::string seg = (slash == std::string::npos) ? rel.substr(pos) : rel.substr(pos, slash - pos);
+            pos = (slash == std::string::npos) ? rel.size() : slash + 1;
+            if (seg.empty() || seg == ".")
+                continue;
+            if (seg == "..")
+            {
+                cur = cur.parent_path();
+                continue;
+            }
+            std::filesystem::path matched = FindChildCaseInsensitive(cur, seg);
+            if (matched.empty())
+                return {};
+            cur = std::move(matched);
+        }
+        return cur;
+    }
+
+    static bool IsMetadataOnlyModFile(const std::string& lowerRel)
+    {
+        if (lowerRel == "mod.ini" || lowerRel == "config.ini" || lowerRel == "configschema.json" ||
+            lowerRel == "mod.json" || lowerRel == "readme.txt" || lowerRel == "readme.md" ||
+            lowerRel == "changelog.txt" || lowerRel == "changelog.md" || lowerRel == "license.txt")
+            return true;
+        if (lowerRel.ends_with(".dll") || lowerRel.ends_with(".hmm") || lowerRel.ends_with(".ds_store"))
+            return true;
+        return false;
+    }
+
+    static void IndexModDirectoryFiles(Mod& mod, const std::filesystem::path& rootDir)
+    {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(rootDir, ec))
+            return;
+
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 rootDir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec))
+        {
+            const std::string fname = it->path().filename().string();
+            if (!fname.empty() && (fname[0] == '.' || fname == "__MACOSX"))
+            {
+                if (it->is_directory(ec))
+                    it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file(ec))
+                continue;
+
+            std::filesystem::path rel = it->path().lexically_relative(rootDir);
+            std::string lowerRel = ToLowerAscii(rel.generic_string());
+            if (lowerRel.empty() || IsMetadataOnlyModFile(lowerRel))
+                continue;
+
+            mod.fileIndex.try_emplace(lowerRel, it->path());
+        }
+    }
+
+    static void AddIncludeDirAndNestedRoots(Mod& mod, const std::filesystem::path& incDir)
+    {
+        std::error_code ec;
+        if (incDir.empty() || !std::filesystem::is_directory(incDir, ec))
+            return;
+
+        auto addUnique = [&](const std::filesystem::path& dir)
+        {
+            for (const auto& existing : mod.includeDirs)
+            {
+                if (existing == dir)
+                    return;
+            }
+            mod.includeDirs.emplace_back(dir);
+            IndexModDirectoryFiles(mod, dir);
+        };
+
+        addUnique(incDir);
+
+        // Many Sonic '06 mods pack files under game/xenon/... or disk/xenon/... without listing game/ as IncludeDir0
+        for (const char* nested : { "game", "disk" })
+        {
+            std::filesystem::path sub = FindChildCaseInsensitive(incDir, nested);
+            if (!sub.empty() && std::filesystem::is_directory(sub, ec))
+            {
+                if (!FindChildCaseInsensitive(sub, "xenon").empty() ||
+                    !FindChildCaseInsensitive(sub, "work").empty())
+                {
+                    addUnique(sub);
+                }
+            }
+        }
+    }
+
+    static void LoadSingleModFolder(const std::filesystem::path& modDirectoryPath,
+                                    const std::filesystem::path& explicitIniPath,
+                                    bool& foundModSaveFilePath)
+    {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(modDirectoryPath, ec))
+            return;
+
+        std::filesystem::path modIniFilePath = explicitIniPath;
+        if (modIniFilePath.empty())
+            modIniFilePath = FindChildCaseInsensitive(modDirectoryPath, "mod.ini");
+
+        Mod mod;
+        mod.name = modDirectoryPath.filename().string();
+        std::string modSaveFilePathU8;
+
+        IniFile modIni;
+        const bool hasIni = !modIniFilePath.empty() && modIni.read(modIniFilePath);
+        if (hasIni)
+        {
+            std::string title = modIni.getString("Desc", "Title", modIni.getString("Details", "Name", ""));
+            if (!title.empty())
+                mod.name = title;
+
+            const bool isUmm = modIni.contains("Details") || modIni.contains("Filesystem");
+            if (isUmm)
+            {
+                mod.type = ModType::UMM;
+                AddIncludeDirAndNestedRoots(mod, modDirectoryPath);
+                mod.merge = modIni.getBool("Details", "Merge", modIni.getBool("Filesystem", "Merge", false));
+
+                std::string readOnly = modIni.getString("Details", "Read-only", modIni.getString("Filesystem", "Read-only", std::string()));
+                std::replace(readOnly.begin(), readOnly.end(), '\\\\\\\\', '/');
+                std::string_view readOnlySplit = readOnly;
+                while (!readOnlySplit.empty())
+                {
+                    size_t index = readOnlySplit.find(',');
+                    if (index == std::string_view::npos)
+                    {
+                        mod.readOnly.emplace(readOnlySplit);
+                        break;
+                    }
+                    mod.readOnly.emplace(readOnlySplit.substr(0, index));
+                    readOnlySplit.remove_prefix(index + 1);
+                }
+
+                if (!foundModSaveFilePath)
+                    modSaveFilePathU8 = modIni.getString("Details", "Save", modIni.getString("Filesystem", "Save", std::string()));
+            }
+
+            // Always honor HMM [Main] IncludeDir* (also supports hybrid Sonic '06 mods with both [Details] and [Main])
+            const size_t includeDirCount = modIni.get<size_t>("Main", "IncludeDirCount", 0);
+            if (includeDirCount > 0)
+            {
+                if (!isUmm)
+                    mod.type = ModType::HMM;
+                for (size_t j = 0; j < includeDirCount; ++j)
+                {
+                    std::string includeDirU8 = modIni.getString("Main", fmt::format("IncludeDir{}", j), "");
+                    if (!includeDirU8.empty())
+                    {
+                        std::filesystem::path resolved = ResolveIncludeDirCaseInsensitive(modDirectoryPath, includeDirU8);
+                        if (!resolved.empty())
+                            AddIncludeDirAndNestedRoots(mod, resolved);
+                    }
+                }
+            }
+
+            if (!foundModSaveFilePath && modSaveFilePathU8.empty())
+                modSaveFilePathU8 = modIni.getString("Main", "SaveFile", std::string());
+
+            // Fallback when mod.ini has no IncludeDir* (e.g. ChaosLoaderiOS generated mod.ini or loose mod folder)
+            if (mod.includeDirs.empty())
+            {
+                mod.type = ModType::HMM;
+                AddIncludeDirAndNestedRoots(mod, modDirectoryPath);
+            }
+        }
+        else
+        {
+            // Loose mod folder with no mod.ini -> index the folder directly
+            mod.type = ModType::HMM;
+            AddIncludeDirAndNestedRoots(mod, modDirectoryPath);
+        }
+
+        if (!modSaveFilePathU8.empty())
+        {
+            std::replace(modSaveFilePathU8.begin(), modSaveFilePathU8.end(), '\\\\\\\\', '/');
+            std::filesystem::path saveTarget = modDirectoryPath / std::u8string_view(reinterpret_cast<const char8_t*>(modSaveFilePathU8.c_str()));
+            if (mod.type == ModType::HMM && saveTarget.extension().empty())
+                saveTarget /= "SonicNextSaveData.bin";
+            ModLoader::s_saveFilePath = std::move(saveTarget);
+            foundModSaveFilePath = true;
+        }
+
+        if (!mod.includeDirs.empty())
+            g_mods.emplace_back(std::move(mod));
+    }
+
+    static void ApplyModCodes(const std::vector<std::string>& codes)
+    {
+        if (codes.empty())
+            return;
+        for (auto& def : g_configDefinitions)
+        {
+            if (!def->IsHidden() || def->GetSection() != "Codes")
+                continue;
+            for (const auto& code : codes)
+            {
+                if (def->GetName() == code)
+                {
+                    LOGFN_UTILITY("Loading mod code: \\\\"{}\\\\"", code);
+                    *static_cast<bool*>(def->GetValue()) = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    struct ChaosProfileCollector
+    {
+        std::vector<std::string> enabledMods;
+        std::vector<std::string> enabledCodes;
+    };
+
+    static void OnChaosEnabledMod(const char* value, void* userData)
+    {
+        if (value && value[0] != '\\\\0' && userData)
+            static_cast<ChaosProfileCollector*>(userData)->enabledMods.emplace_back(value);
+    }
+
+    static void OnChaosEnabledCode(const char* value, void* userData)
+    {
+        if (value && value[0] != '\\\\0' && userData)
+            static_cast<ChaosProfileCollector*>(userData)->enabledCodes.emplace_back(value);
+    }
+}
+
+void ModLoader::Init()
+{
+    g_mods.clear();
+    MarathonIOS_EnsureModsDirectory();
+
+    const std::filesystem::path& userPath = GetUserPath();
+    const std::filesystem::path modsRoot = userPath / "mods";
+    std::error_code ec;
+    std::filesystem::create_directories(modsRoot, ec);
+
+    bool foundModSaveFilePath = false;
+    std::string activeSource = "None";
+    std::vector<std::string> enabledCodes;
+
+    // 1. Optional upstream cpkredir.ini + ModsDb.ini compatibility
+    IniFile configIni;
+    bool hasCpkRedir = configIni.read(userPath / "cpkredir.ini") || configIni.read(GetGamePath() / "cpkredir.ini");
+    if (hasCpkRedir && configIni.getBool("CPKREDIR", "Enabled", true))
+    {
+        if (configIni.getBool("CPKREDIR", "EnableSaveFileRedirection", false))
+        {
+            std::string saveFilePathU8 = configIni.getString("CPKREDIR", "SaveFileFallback", "");
+            if (!saveFilePathU8.empty())
+                ModLoader::s_saveFilePath = std::u8string_view(reinterpret_cast<const char8_t*>(saveFilePathU8.c_str()));
+            else
+                ModLoader::s_saveFilePath = userPath / "mlsave";
+            ModLoader::s_saveFilePath /= "SonicNextSaveData.bin";
+        }
+        if (configIni.getString("CPKREDIR", "LogType", std::string()) == "console")
+        {
+            os::process::ShowConsole();
+            s_isLogTypeConsole = true;
+        }
+        std::string modsDbIniPathU8 = configIni.getString("CPKREDIR", "ModsDbIni", "");
+        if (!modsDbIniPathU8.empty())
+        {
+            std::replace(modsDbIniPathU8.begin(), modsDbIniPathU8.end(), '\\\\\\\\', '/');
+            std::filesystem::path dbPath(std::u8string_view(reinterpret_cast<const char8_t*>(modsDbIniPathU8.c_str())));
+            if (dbPath.is_relative())
+                dbPath = userPath / dbPath;
+            IniFile modsDbIni;
+            if (modsDbIni.read(dbPath))
+            {
+                activeSource = "cpkredir.ini";
+                const size_t activeModCount = modsDbIni.get<size_t>("Main", "ActiveModCount", 0);
+                for (size_t i = 0; i < activeModCount; ++i)
+                {
+                    std::string modId = modsDbIni.getString("Main", fmt::format("ActiveMod{}", i), "");
+                    if (modId.empty()) continue;
+                    std::string modIniU8 = modsDbIni.getString("Mods", modId, "");
+                    if (modIniU8.empty()) continue;
+                    std::replace(modIniU8.begin(), modIniU8.end(), '\\\\\\\\', '/');
+                    std::filesystem::path iniPath(std::u8string_view(reinterpret_cast<const char8_t*>(modIniU8.c_str())));
+                    if (iniPath.is_relative())
+                        iniPath = dbPath.parent_path() / iniPath;
+                    LoadSingleModFolder(iniPath.parent_path(), iniPath, foundModSaveFilePath);
+                }
+                const size_t codeCount = modsDbIni.get<size_t>("Codes", "CodeCount", 0);
+                for (size_t i = 0; i < codeCount; ++i)
+                {
+                    std::string codeName = modsDbIni.getString("Codes", fmt::format("Code{}", i), "");
+                    if (!codeName.empty()) enabledCodes.emplace_back(std::move(codeName));
+                }
+            }
+        }
+    }
+
+    // 2. ChaosLoaderiOS profile (mods/.modloader/profiles/profiles.json + Default.json, or ModsConfig.toml)
+    if (activeSource == "None")
+    {
+        ChaosProfileCollector collector;
+        char sourceLabel[64] = {};
+        std::string userRootStr = userPath.string();
+        if (MarathonIOS_LoadChaosLoaderProfile(userRootStr.c_str(),
+                                               &OnChaosEnabledMod,
+                                               &OnChaosEnabledCode,
+                                               &collector,
+                                               sourceLabel,
+                                               sizeof(sourceLabel)))
+        {
+            activeSource = (sourceLabel[0] != '\\\\0') ? std::string(sourceLabel) : std::string("ChaosLoaderiOS");
+            for (const auto& folderName : collector.enabledMods)
+            {
+                std::filesystem::path modDir = FindChildCaseInsensitive(modsRoot, folderName);
+                if (!modDir.empty())
+                    LoadSingleModFolder(modDir, {}, foundModSaveFilePath);
+            }
+            enabledCodes = std::move(collector.enabledCodes);
+        }
+    }
+
+    // 3. Direct mods/ModsDb.ini (without cpkredir.ini)
+    if (activeSource == "None")
+    {
+        std::filesystem::path directDb = FindChildCaseInsensitive(modsRoot, "ModsDb.ini");
+        IniFile modsDbIni;
+        if (!directDb.empty() && modsDbIni.read(directDb))
+        {
+            activeSource = "ModsDb.ini";
+            const size_t activeModCount = modsDbIni.get<size_t>("Main", "ActiveModCount", 0);
+            for (size_t i = 0; i < activeModCount; ++i)
+            {
+                std::string modId = modsDbIni.getString("Main", fmt::format("ActiveMod{}", i), "");
+                if (modId.empty()) continue;
+                std::string modIniU8 = modsDbIni.getString("Mods", modId, "");
+                if (modIniU8.empty()) continue;
+                std::replace(modIniU8.begin(), modIniU8.end(), '\\\\\\\\', '/');
+                std::filesystem::path iniPath(std::u8string_view(reinterpret_cast<const char8_t*>(modIniU8.c_str())));
+                if (iniPath.is_relative())
+                    iniPath = modsRoot / iniPath;
+                if (!std::filesystem::exists(iniPath, ec))
+                {
+                    // Handle Windows absolute path in ModsDb.ini by matching the parent folder name inside mods/
+                    std::filesystem::path modDir = FindChildCaseInsensitive(modsRoot, iniPath.parent_path().filename().string());
+                    if (!modDir.empty())
+                        LoadSingleModFolder(modDir, {}, foundModSaveFilePath);
+                }
+                else
+                {
+                    LoadSingleModFolder(iniPath.parent_path(), iniPath, foundModSaveFilePath);
+                }
+            }
+            const size_t codeCount = modsDbIni.get<size_t>("Codes", "CodeCount", 0);
+            for (size_t i = 0; i < codeCount; ++i)
+            {
+                std::string codeName = modsDbIni.getString("Codes", fmt::format("Code{}", i), "");
+                if (!codeName.empty()) enabledCodes.emplace_back(std::move(codeName));
+            }
+        }
+    }
+
+    // 4. Zero-config auto-discovery: load all subfolders directly inside Documents/MarathonRecomp/mods/
+    if (activeSource == "None")
+    {
+        std::vector<std::filesystem::path> discoveredDirs;
+        for (const auto& entry : std::filesystem::directory_iterator(modsRoot, std::filesystem::directory_options::skip_permission_denied, ec))
+        {
+            if (!entry.is_directory(ec)) continue;
+            const std::string fname = entry.path().filename().string();
+            if (fname.empty() || fname[0] == '.' || fname == "__MACOSX") continue;
+            discoveredDirs.emplace_back(entry.path());
+        }
+        std::sort(discoveredDirs.begin(), discoveredDirs.end());
+        if (!discoveredDirs.empty())
+        {
+            activeSource = "AutoScan";
+            for (const auto& dir : discoveredDirs)
+                LoadSingleModFolder(dir, {}, foundModSaveFilePath);
+        }
+    }
+
+    ApplyModCodes(enabledCodes);
+
+    size_t totalIndexedFiles = 0;
+    std::string namesSummary;
+    for (size_t i = 0; i < g_mods.size(); ++i)
+    {
+        totalIndexedFiles += g_mods[i].fileIndex.size();
+        if (i < 6)
+        {
+            if (!namesSummary.empty()) namesSummary += ", ";
+            namesSummary += g_mods[i].name;
+        }
+    }
+    if (g_mods.size() > 6)
+        namesSummary += fmt::format(" (+{} more)", g_mods.size() - 6);
+
+    char modLog[320];
+    std::snprintf(modLog, sizeof(modLog), "source=%s active=%zu files=%zu%s%s",
+                  activeSource.c_str(), g_mods.size(), totalIndexedFiles,
+                  namesSummary.empty() ? "" : " -> ", namesSummary.c_str());
+    MarathonIOS_LogLine("MODS", modLog);
+}
+#else
+void ModLoader::Init()
+{'''
+        mlsrc = mlsrc.replace(old_init_sig, ios_helpers_and_init, 1)
+        mlsrc += '\\n#endif // MARATHON_IOS_PORT\\n'
+        mod_loader_cpp.write_text(mlsrc, encoding="utf-8")
+        print("Patched mod/mod_loader.cpp: headless ChaosLoaderiOS + mods/ auto-loader with O(1) case-insensitive APFS index.")
 PY_CMAKE
 
 echo "==> [8b/8] Ultrawide / Widescreen Fix (Cutscenes Hor+ / EventCamera, Loading & Interlude CSDs, Pre-rendered WMV/SFD Movies)..."
@@ -10389,7 +10964,7 @@ Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstr
 ### 3D Spatial Audio, Zero-Copy XISO, DLC, Mods & 10-Second Diagnostic \`LOG\`
 - **iOS 3D Spatial Audio & Cutscenes:** Native 3D Audio DSP, static FFmpeg XMA/audio decoding, hardware-assisted VideoToolbox cutscene playback, and seamless \`AVAudioSession\` call/Bluetooth route recovery.
 - **Direct Streaming \`.xiso\` / \`.iso\` Loader:** Select your 6+ GB Xbox 360 disc image directly inside the iOS Files launcher — the custom \`pread()\` streaming reader uses under 4 MB of RAM with zero PC extraction required.
-- **Separate Official DLC & Mod Manager:** Import all 7 official Xbox 360 DLC packages separately in the launcher and manage mods in \`On My iPhone -> ${p.appName} -> MarathonRecomp/mods/\`.
+- **Separate Official DLC & ChaosLoaderiOS Mod Support:** Import all 7 official Xbox 360 DLC packages separately in the launcher. Install and organize mods externally with [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) into \`On My iPhone -> ${p.appName} -> MarathonRecomp/mods/\` — ${p.appName} automatically reads ChaosLoaderiOS profiles (\`mods/.modloader/profiles/Default.json\`, \`ModsConfig.toml\`), \`mod.ini\`, and loose mod folders on boot with case-insensitive iOS APFS path resolution (no built-in mod manager UI required).
 - **10-Second Compact Diagnostic \`LOG\` + Native iOS Share Sheet:** Tap **\`LOG\`** in the Quick-HUD bar to monitor Video/Metal/FPS, Audio, Controllers/Haptics, and Thermal/RAM anomalies for 10 seconds (or tap again to stop early). ${p.appName} saves a deduplicated ultra-compact snapshot (\`<= 12 KB\`) and automatically opens the native iOS Share Sheet (\`Save to Files\`, \`AirDrop\`, \`Messages\`, etc.) for effortless bug reporting.
 
 ---
@@ -10458,7 +11033,7 @@ ${p.appName} is built strictly on open-source software and native Apple iOS syst
 1. Launch **${p.appName}** on your iPhone or iPad (iOS / iPadOS ${p.deploymentTarget}+).
 2. **Base Game (Direct \`.xiso\` / \`.iso\`):** In the initial launcher step, pick your **\`.xiso\` / \`.iso\`** image directly from the iOS Files app (or place it in \`On My iPhone -> ${p.appName} -> MarathonRecomp/\` for instant zero-copy detection).
 3. **DLC (Separate Import):** In the **Select DLC** launcher step, add your legally owned Xbox 360 STFS/XContent DLC packages or extracted DLC folders (*Very Hard* Sonic/Shadow/Silver, *Team Attack Amigo*, *Mission Packs*).
-4. **Mods:** Copy mod folders into \`Files -> On My iPhone -> ${p.appName} -> MarathonRecomp/mods/\` and toggle them in the in-game Mod Manager (\`06 -> Mods\`).
+4. **Mods (via ChaosLoaderiOS):** Install, toggle, and prioritize mods externally using [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) targeting \`Files -> On My iPhone -> ${p.appName} -> MarathonRecomp/mods/\` (or drop mod folders directly into \`mods/\`). ${p.appName} loads enabled mods automatically on launch.
 
 ---
 

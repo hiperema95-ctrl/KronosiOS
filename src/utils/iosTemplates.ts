@@ -11401,145 +11401,249 @@ void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMot
 }
 
 export function generateModManagerFiles(): { header: string; mm: string } {
-  const header = `// Clean-room iOS Mod Manager interface for Documents/MarathonRecomp/mods
+  const header = `// Headless ChaosLoaderiOS Mod Folder Bridge for Documents/MarathonRecomp/mods
+// (No in-app UI mod manager: external mod management is handled by ChaosLoaderiOS)
 #pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void MarathonIOS_PresentModManager(void);
+typedef void (*MarathonIOS_ModStringCallback)(const char* value, void* userData);
+
+// Ensures Documents/MarathonRecomp/mods exists so ChaosLoaderiOS and iOS Files always see it.
+void MarathonIOS_EnsureModsDirectory(void);
+
+// Reads active mod load order & enabled codes written by ChaosLoaderiOS:
+//   1. <userRoot>/mods/.modloader/profiles/profiles.json -> active profile JSON (Default.json)
+//   2. <userRoot>/mods/.modloader/profiles/Default.json
+//   3. <userRoot>/profiles/Default.json (legacy fallback)
+//   4. <userRoot>/ModsConfig.toml or <userRoot>/mods/ModsConfig.toml ([Mods] ActiveMods = [...])
+// Returns true if a ChaosLoaderiOS profile/config file exists on disk (even if EnabledMods is empty),
+// or false if no profile file exists yet (caller may auto-discover all folders in mods/).
+bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,
+                                        MarathonIOS_ModStringCallback onEnabledMod,
+                                        MarathonIOS_ModStringCallback onEnabledCode,
+                                        void* userData,
+                                        char* outSourceBuf,
+                                        size_t outSourceBufSize);
 
 #ifdef __cplusplus
 }
 #endif
 `;
 
-  const mm = `// Native UIKit Mod Manager sheet reading Documents/MarathonRecomp/mods and profiles.json
+  const mm = `// Headless ChaosLoaderiOS Mod Folder Bridge for Documents/MarathonRecomp/mods
+// Zero UIKit mod-manager UI: reads profiles written by ChaosLoaderiOS
+// (https://github.com/hiperema95-ctrl/ChaosLoaderiOS) directly from the mods folder.
+
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #include <ios_mod_manager.h>
+#include <cstdio>
 
-@interface MarathonModManagerVC : UITableViewController
-@property (nonatomic, strong) NSMutableArray<NSString *> *modFolders;
-@property (nonatomic, strong) NSMutableSet<NSString *> *enabledMods;
-@property (nonatomic, strong) NSURL *modsRoot;
-@property (nonatomic, strong) NSURL *defaultProfileURL;
-@end
-
-@implementation MarathonModManagerVC
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"MarathonRecomp Mods";
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                             target:self
-                             action:@selector(closeSheet)];
-    [self loadModsFromDocuments];
+static void SetSourceLabel(char* outSourceBuf, size_t outSourceBufSize, const char* label) {
+    if (outSourceBuf && outSourceBufSize > 0) {
+        std::snprintf(outSourceBuf, outSourceBufSize, "%s", label ? label : "");
+    }
 }
 
-- (void)loadModsFromDocuments {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
-    self.modsRoot = [docs URLByAppendingPathComponent:@"MarathonRecomp/mods" isDirectory:YES];
-    [fm createDirectoryAtURL:self.modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
+static BOOL ParseChaosProfileJsonAtURL(NSURL *profileURL,
+                                       MarathonIOS_ModStringCallback onEnabledMod,
+                                       MarathonIOS_ModStringCallback onEnabledCode,
+                                       void *userData) {
+    if (!profileURL) return NO;
+    NSData *data = [NSData dataWithContentsOfURL:profileURL];
+    if (!data || data.length == 0) return NO;
 
-    NSURL *profilesDir = [docs URLByAppendingPathComponent:@"MarathonRecomp/profiles" isDirectory:YES];
-    [fm createDirectoryAtURL:profilesDir withIntermediateDirectories:YES attributes:nil error:nil];
-    self.defaultProfileURL = [profilesDir URLByAppendingPathComponent:@"Default.json"];
-
-    self.modFolders = [NSMutableArray array];
-    self.enabledMods = [NSMutableSet set];
-
-    NSData *profileData = [NSData dataWithContentsOfURL:self.defaultProfileURL];
-    if (profileData) {
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:profileData options:0 error:nil];
-        NSArray *enabled = json[@"EnabledMods"];
-        if ([enabled isKindOfClass:[NSArray class]]) {
-            [self.enabledMods addObjectsFromArray:enabled];
-        }
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (err || ![obj isKindOfClass:[NSDictionary class]]) {
+        return NO;
     }
 
-    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:self.modsRoot
-                                  includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                                                     options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                       error:nil];
-    for (NSURL *entry in entries) {
-        NSNumber *isDir = nil;
-        [entry getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-        if (isDir.boolValue) {
-            [self.modFolders addObject:entry.lastPathComponent];
-        }
-    }
-    [self.modFolders sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-}
-
-- (void)persistEnabledMods {
-    NSDictionary *payload = @{ @"EnabledMods": [self.enabledMods allObjects] };
-    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
-    [data writeToURL:self.defaultProfileURL atomically:YES];
-}
-
-- (void)closeSheet {
-    [self persistEnabledMods];
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return MAX(1, (NSInteger)self.modFolders.count);
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ModCell"]
-        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"ModCell"];
-    if (self.modFolders.count == 0) {
-        cell.textLabel.text = @"Nessuna mod trovata";
-        cell.detailTextLabel.text = @"Copia le cartelle mod in App File -> MarathonRecomp/mods";
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        return cell;
-    }
-    NSString *folder = self.modFolders[indexPath.row];
-    cell.textLabel.text = folder;
-    cell.detailTextLabel.text = @"Documents/MarathonRecomp/mods";
-    cell.accessoryType = [self.enabledMods containsObject:folder]
-        ? UITableViewCellAccessoryCheckmark
-        : UITableViewCellAccessoryNone;
-    return cell;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.modFolders.count == 0) return;
-    NSString *folder = self.modFolders[indexPath.row];
-    if ([self.enabledMods containsObject:folder]) [self.enabledMods removeObject:folder];
-    else [self.enabledMods addObject:folder];
-    [self persistEnabledMods];
-    [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
-}
-
-@end
-
-extern "C" void MarathonIOS_PresentModManager(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *keyWin = nil;
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) {
-                for (UIWindow *w in ((UIWindowScene *)s).windows) {
-                    if (w.isKeyWindow) { keyWin = w; break; }
+    NSDictionary *dict = (NSDictionary *)obj;
+    id enabledModsObj = dict[@"EnabledMods"];
+    if ([enabledModsObj isKindOfClass:[NSArray class]] && onEnabledMod) {
+        for (id item in (NSArray *)enabledModsObj) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *s = [(NSString *)item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (s.length > 0) {
+                    onEnabledMod(s.UTF8String, userData);
                 }
             }
         }
-        UIViewController *top = keyWin.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
-        if (!top) return;
+    }
 
-        MarathonModManagerVC *vc = [[MarathonModManagerVC alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-        nav.modalPresentationStyle = UIModalPresentationPageSheet;
-        [top presentViewController:nav animated:YES completion:nil];
-    });
+    id enabledCodesObj = dict[@"EnabledCodes"];
+    if ([enabledCodesObj isKindOfClass:[NSArray class]] && onEnabledCode) {
+        for (id item in (NSArray *)enabledCodesObj) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *s = [(NSString *)item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (s.length > 0) {
+                    onEnabledCode(s.UTF8String, userData);
+                }
+            }
+        }
+    }
+
+    return YES;
 }
+
+static BOOL ParseModsConfigTomlAtURL(NSURL *tomlURL,
+                                     MarathonIOS_ModStringCallback onEnabledMod,
+                                     void *userData) {
+    if (!tomlURL) return NO;
+    NSString *text = [NSString stringWithContentsOfURL:tomlURL encoding:NSUTF8StringEncoding error:nil];
+    if (!text || text.length == 0) return NO;
+
+    NSRange activeRange = [text rangeOfString:@"ActiveMods"];
+    if (activeRange.location == NSNotFound) return NO;
+
+    NSUInteger searchStart = NSMaxRange(activeRange);
+    NSRange openBracket = [text rangeOfString:@"["
+                                      options:0
+                                        range:NSMakeRange(searchStart, text.length - searchStart)];
+    if (openBracket.location == NSNotFound) return NO;
+
+    NSUInteger innerStart = NSMaxRange(openBracket);
+    NSRange closeBracket = [text rangeOfString:@"]"
+                                       options:0
+                                         range:NSMakeRange(innerStart, text.length - innerStart)];
+    if (closeBracket.location == NSNotFound) return NO;
+
+    NSString *listBody = [text substringWithRange:NSMakeRange(innerStart, closeBracket.location - innerStart)];
+    if (onEnabledMod) {
+        NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"\\"([^\\"]+)\\""
+                                                                               options:0
+                                                                                 error:nil];
+        NSArray<NSTextCheckingResult *> *matches = [regex matchesInString:listBody
+                                                                  options:0
+                                                                    range:NSMakeRange(0, listBody.length)];
+        for (NSTextCheckingResult *m in matches) {
+            if (m.numberOfRanges >= 2) {
+                NSString *folder = [listBody substringWithRange:[m rangeAtIndex:1]];
+                folder = [folder stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (folder.length > 0) {
+                    onEnabledMod(folder.UTF8String, userData);
+                }
+            }
+        }
+    }
+
+    return YES;
+}
+
+extern "C" {
+
+void MarathonIOS_EnsureModsDirectory(void) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+        if (!docs) return;
+        NSURL *modsRoot = [docs URLByAppendingPathComponent:@"MarathonRecomp/mods" isDirectory:YES];
+        [fm createDirectoryAtURL:modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+}
+
+bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,
+                                        MarathonIOS_ModStringCallback onEnabledMod,
+                                        MarathonIOS_ModStringCallback onEnabledCode,
+                                        void* userData,
+                                        char* outSourceBuf,
+                                        size_t outSourceBufSize) {
+    SetSourceLabel(outSourceBuf, outSourceBufSize, "");
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *rootURL = nil;
+        if (userRootUtf8 && userRootUtf8[0] != '\\0') {
+            rootURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:userRootUtf8] isDirectory:YES];
+        } else {
+            NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+            if (docs) {
+                rootURL = [docs URLByAppendingPathComponent:@"MarathonRecomp" isDirectory:YES];
+            }
+        }
+        if (!rootURL) return false;
+
+        NSURL *modsRoot = [rootURL URLByAppendingPathComponent:@"mods" isDirectory:YES];
+        [fm createDirectoryAtURL:modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
+
+        // 1. ChaosLoaderiOS standard profile directory: mods/.modloader/profiles/profiles.json -> active profile JSON
+        NSURL *profilesDir = [modsRoot URLByAppendingPathComponent:@".modloader/profiles" isDirectory:YES];
+        NSURL *profilesIndexURL = [profilesDir URLByAppendingPathComponent:@"profiles.json"];
+        NSString *activeFilename = @"Default.json";
+
+        NSData *indexData = [NSData dataWithContentsOfURL:profilesIndexURL];
+        if (indexData && indexData.length > 0) {
+            id idxObj = [NSJSONSerialization JSONObjectWithData:indexData options:0 error:nil];
+            if ([idxObj isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *idxDict = (NSDictionary *)idxObj;
+                NSInteger profIdx = [idxDict[@"ProfileIndex"] respondsToSelector:@selector(integerValue)]
+                    ? [idxDict[@"ProfileIndex"] integerValue]
+                    : 0;
+                id listObj = idxDict[@"ProfilesList"];
+                if ([listObj isKindOfClass:[NSArray class]]) {
+                    NSArray *list = (NSArray *)listObj;
+                    if (profIdx >= 0 && profIdx < (NSInteger)list.count) {
+                        id entry = list[(NSUInteger)profIdx];
+                        if ([entry isKindOfClass:[NSDictionary class]]) {
+                            id fn = ((NSDictionary *)entry)[@"Filename"];
+                            if ([fn isKindOfClass:[NSString class]] && ((NSString *)fn).length > 0) {
+                                activeFilename = (NSString *)fn;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        NSURL *activeProfileURL = [profilesDir URLByAppendingPathComponent:activeFilename];
+        if ([fm fileExistsAtPath:activeProfileURL.path] &&
+            ParseChaosProfileJsonAtURL(activeProfileURL, onEnabledMod, onEnabledCode, userData)) {
+            SetSourceLabel(outSourceBuf, outSourceBufSize, "ChaosLoaderProfile");
+            return true;
+        }
+
+        // 2. Direct fallback to mods/.modloader/profiles/Default.json if activeFilename differed
+        if (![activeFilename isEqualToString:@"Default.json"]) {
+            NSURL *defaultURL = [profilesDir URLByAppendingPathComponent:@"Default.json"];
+            if ([fm fileExistsAtPath:defaultURL.path] &&
+                ParseChaosProfileJsonAtURL(defaultURL, onEnabledMod, onEnabledCode, userData)) {
+                SetSourceLabel(outSourceBuf, outSourceBufSize, "ChaosLoaderDefault");
+                return true;
+            }
+        }
+
+        // 3. Legacy fallback: <userRoot>/profiles/Default.json
+        NSURL *legacyDefaultURL = [rootURL URLByAppendingPathComponent:@"profiles/Default.json"];
+        if ([fm fileExistsAtPath:legacyDefaultURL.path] &&
+            ParseChaosProfileJsonAtURL(legacyDefaultURL, onEnabledMod, onEnabledCode, userData)) {
+            SetSourceLabel(outSourceBuf, outSourceBufSize, "LegacyProfile");
+            return true;
+        }
+
+        // 4. ChaosLoaderiOS ModsConfig.toml (<userRoot>/ModsConfig.toml or <userRoot>/mods/ModsConfig.toml)
+        NSURL *rootToml = [rootURL URLByAppendingPathComponent:@"ModsConfig.toml"];
+        if ([fm fileExistsAtPath:rootToml.path] &&
+            ParseModsConfigTomlAtURL(rootToml, onEnabledMod, userData)) {
+            SetSourceLabel(outSourceBuf, outSourceBufSize, "ModsConfigToml");
+            return true;
+        }
+        NSURL *modsToml = [modsRoot URLByAppendingPathComponent:@"ModsConfig.toml"];
+        if ([fm fileExistsAtPath:modsToml.path] &&
+            ParseModsConfigTomlAtURL(modsToml, onEnabledMod, userData)) {
+            SetSourceLabel(outSourceBuf, outSourceBufSize, "ModsConfigToml");
+            return true;
+        }
+
+        return false;
+    }
+}
+
+} // extern "C"
 `;
 
   return { header, mm };

@@ -2112,3 +2112,51 @@ test('Fix fresh-install Frame-0 SIGSEGV in Heap::AllocPhysical during InstallerW
   }
 });
 
+test('Headless ChaosLoaderiOS mods/ folder integration (zero in-app UIKit Mod Manager, ModLoader::Init enabled, O(1) case-insensitive APFS index)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const modH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
+  const modMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const readme = files.find((f) => f.path === 'README.md')!.content;
+
+  // 1. Zero in-app UIKit Mod Manager UI anywhere
+  assert.doesNotMatch(modH, /MarathonIOS_PresentModManager/);
+  assert.doesNotMatch(modMm, /MarathonModManagerVC|UITableViewController|MarathonIOS_PresentModManager/);
+  assert.doesNotMatch(readme, /06 -> Mods|in-game Mod Manager/i);
+
+  // 2. Headless ChaosLoaderiOS profile & ModsConfig.toml bridge
+  assert.match(modH, /void MarathonIOS_EnsureModsDirectory\(void\);/);
+  assert.match(modH, /bool MarathonIOS_LoadChaosLoaderProfile\(/);
+  assert.match(modMm, /@"\.modloader\/profiles"/);
+  assert.match(modMm, /@"profiles\.json"/);
+  assert.match(modMm, /@"Default\.json"/);
+  assert.match(modMm, /@"EnabledMods"/);
+  assert.match(modMm, /@"EnabledCodes"/);
+  assert.match(modMm, /@"ModsConfig\.toml"/);
+
+  // 3. ModLoader::Init() uncommented in main.cpp + mods/ created in paths.cpp + upgraded mod_loader.cpp
+  assert.match(patcher, /MARATHON_IOS_CHAOSLOADER_MODS/);
+  assert.match(patcher, /ModLoader::Init\(\);/);
+  assert.match(patcher, /create_directories\(configPath \/ USER_DIRECTORY \/ "mods"/);
+  assert.match(patcher, /MARATHON_IOS_CHAOSLOADER_BRIDGE/);
+  assert.match(patcher, /MarathonIOS_LoadChaosLoaderProfile\(/);
+  assert.match(patcher, /SonicNextSaveData\.bin/);
+  assert.match(patcher, /FindChildCaseInsensitive/);
+  assert.match(patcher, /AddIncludeDirAndNestedRoots/);
+  assert.match(patcher, /AutoScan/);
+
+  // 4. README documents ChaosLoaderiOS external mod workflow
+  assert.match(readme, /https:\/\/github\.com\/hiperema95-ctrl\/ChaosLoaderiOS/);
+  assert.match(readme, /mods\/\.modloader\/profiles\/Default\.json/);
+
+  // 5. Zero forbidden trademarks & 100% byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+

@@ -1,11 +1,32 @@
-// Clean-room iOS Mod Manager interface for Documents/MarathonRecomp/mods
+// Headless ChaosLoaderiOS Mod Folder Bridge for Documents/MarathonRecomp/mods
+// (No in-app UI mod manager: external mod management is handled by ChaosLoaderiOS)
 #pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void MarathonIOS_PresentModManager(void);
+typedef void (*MarathonIOS_ModStringCallback)(const char* value, void* userData);
+
+// Ensures Documents/MarathonRecomp/mods exists so ChaosLoaderiOS and iOS Files always see it.
+void MarathonIOS_EnsureModsDirectory(void);
+
+// Reads active mod load order & enabled codes written by ChaosLoaderiOS:
+//   1. <userRoot>/mods/.modloader/profiles/profiles.json -> active profile JSON (Default.json)
+//   2. <userRoot>/mods/.modloader/profiles/Default.json
+//   3. <userRoot>/profiles/Default.json (legacy fallback)
+//   4. <userRoot>/ModsConfig.toml or <userRoot>/mods/ModsConfig.toml ([Mods] ActiveMods = [...])
+// Returns true if a ChaosLoaderiOS profile/config file exists on disk (even if EnabledMods is empty),
+// or false if no profile file exists yet (caller may auto-discover all folders in mods/).
+bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,
+                                        MarathonIOS_ModStringCallback onEnabledMod,
+                                        MarathonIOS_ModStringCallback onEnabledCode,
+                                        void* userData,
+                                        char* outSourceBuf,
+                                        size_t outSourceBufSize);
 
 #ifdef __cplusplus
 }

@@ -499,18 +499,18 @@ export function generatePortRepository(config: PortBuildConfig): GeneratedReposi
     },
     {
       path: 'ios/ios_mod_manager.mm',
-      title: 'Mod Manager Nativo UIKit',
+      title: 'ChaosLoaderiOS Mod Folder Bridge',
       category: 'ios-native',
       language: 'objc',
-      description: 'Foglio nativo UIKit per attivare/disattivare mod in Documents/MarathonRecomp/mods.',
+      description: 'Bridge headless Foundation per leggere i profili ChaosLoaderiOS (Default.json / ModsConfig.toml) da Documents/MarathonRecomp/mods senza UI interna.',
       content: modMgrMm,
     },
     {
       path: 'ios/include/ios_mod_manager.h',
-      title: 'Header Mod Manager',
+      title: 'Header ChaosLoaderiOS Mod Bridge',
       category: 'ios-native',
       language: 'cpp',
-      description: 'Entry point C per aprire il Mod Manager iOS dal Quick-HUD.',
+      description: 'API C headless per creare la cartella mods e caricare i profili ChaosLoaderiOS in ModLoader::Init().',
       content: modMgrH,
     },
     {

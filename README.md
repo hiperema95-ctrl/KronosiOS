@@ -61,7 +61,7 @@ Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstr
 ### 3D Spatial Audio, Zero-Copy XISO, DLC, Mods & 10-Second Diagnostic `LOG`
 - **iOS 3D Spatial Audio & Cutscenes:** Native 3D Audio DSP, static FFmpeg XMA/audio decoding, hardware-assisted VideoToolbox cutscene playback, and seamless `AVAudioSession` call/Bluetooth route recovery.
 - **Direct Streaming `.xiso` / `.iso` Loader:** Select your 6+ GB Xbox 360 disc image directly inside the iOS Files launcher — the custom `pread()` streaming reader uses under 4 MB of RAM with zero PC extraction required.
-- **Separate Official DLC & Mod Manager:** Import all 7 official Xbox 360 DLC packages separately in the launcher and manage mods in `On My iPhone -> KronosiOS -> MarathonRecomp/mods/`.
+- **Separate Official DLC & ChaosLoaderiOS Mod Support:** Import all 7 official Xbox 360 DLC packages separately in the launcher. Install and organize mods externally with [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) into `On My iPhone -> KronosiOS -> MarathonRecomp/mods/` — KronosiOS automatically reads ChaosLoaderiOS profiles (`mods/.modloader/profiles/Default.json`, `ModsConfig.toml`), `mod.ini`, and loose mod folders on boot with case-insensitive iOS APFS path resolution (no built-in mod manager UI required).
 - **10-Second Compact Diagnostic `LOG` + Native iOS Share Sheet:** Tap **`LOG`** in the Quick-HUD bar to monitor Video/Metal/FPS, Audio, Controllers/Haptics, and Thermal/RAM anomalies for 10 seconds (or tap again to stop early). KronosiOS saves a deduplicated ultra-compact snapshot (`<= 12 KB`) and automatically opens the native iOS Share Sheet (`Save to Files`, `AirDrop`, `Messages`, etc.) for effortless bug reporting.
 
 ---
@@ -134,7 +134,7 @@ KronosiOS is built strictly on open-source software and native Apple iOS system 
 1. Launch **KronosiOS** on your iPhone or iPad (iOS / iPadOS 17.0+).
 2. **Base Game (Direct `.xiso` / `.iso`):** In the initial launcher step, pick your **`.xiso` / `.iso`** image directly from the iOS Files app (or place it in `On My iPhone -> KronosiOS -> MarathonRecomp/` for instant zero-copy detection).
 3. **DLC (Separate Import):** In the **Select DLC** launcher step, add your legally owned Xbox 360 STFS/XContent DLC packages or extracted DLC folders (*Very Hard* Sonic/Shadow/Silver, *Team Attack Amigo*, *Mission Packs*).
-4. **Mods:** Copy mod folders into `Files -> On My iPhone -> KronosiOS -> MarathonRecomp/mods/` and toggle them in the in-game Mod Manager (`06 -> Mods`).
+4. **Mods (via ChaosLoaderiOS):** Install, toggle, and prioritize mods externally using [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) targeting `Files -> On My iPhone -> KronosiOS -> MarathonRecomp/mods/` (or drop mod folders directly into `mods/`). KronosiOS loads enabled mods automatically on launch.
 
 ---
 
