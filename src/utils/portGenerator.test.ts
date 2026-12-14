@@ -2271,6 +2271,8 @@ test('Apple Silicon Metal GPU & render-thread optimizations for high-draw-call h
   assert.match(patcher, /MARATHON_IOS_APPLE_SILICON_AFBC_FASTPATH/);
   assert.match(patcher, /descriptor->setHazardTrackingMode\(MTL::HazardTrackingModeUntracked\);/);
   assert.match(patcher, /if \(needsIOSPixelFormatView\(desc\.format, isDepthPixelFormat\)\)/);
+  assert.doesNotMatch(patcher, /RenderFormat::R8G8B8A8_UNORM_SRGB/);
+  assert.match(patcher, /RenderSwizzle::IDENTITY \|\| m\.r == RenderSwizzle::R/);
   assert.match(patcher, /isIOSIdentitySwizzle\(desc\.componentMapping\)/);
   assert.match(patcher, /this->texture = texture->mtl->retain\(\);/);
 
