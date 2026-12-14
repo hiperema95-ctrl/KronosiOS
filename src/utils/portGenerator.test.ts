@@ -2225,6 +2225,36 @@ test('Remove unsupported Add Folder button from iOS InstallerWizard (both Select
   }
 });
 
+test('Native streaming Sonic 06 U8 .arc archive merger for ChaosLoaderiOS partial delta mods (Cyberspace 1-1 compatibility)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
 
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
+  // 1. U8 .arc merger marker, signature constant, and XamGetRootPath base lookup
+  assert.match(patcher, /MARATHON_IOS_U8_ARC_MERGER/);
+  assert.match(patcher, /kU8Signature = 0x55AA382Du/);
+  assert.match(patcher, /std::string_view XamGetRootPath\(const std::string_view& root\);/);
+  assert.match(patcher, /namespace marathon_ios_mods/);
+  assert.match(patcher, /OverlayU8Archive\(/);
+  assert.match(patcher, /SortU8Tree\(/);
+  assert.match(patcher, /WriteMergedU8Archive\(/);
+  assert.match(patcher, /ResolveBaseArchivePath\(/);
+  assert.match(patcher, /SyncMergedArcCache\(modsRoot\);/);
 
+  // 2. Streaming low-RAM copy buffer, atomic rename, mutex guard, Read-only bypass, win32 nested root, and AppleClang const_cast safety
+  assert.match(patcher, /copyBuf\(256u \* 1024u\)/);
+  assert.match(patcher, /std::filesystem::rename\(tmpPath, outputPath, ec\)/);
+  assert.match(patcher, /static std::mutex s_u8MergeMutex;/);
+  assert.match(patcher, /readOnlyLower\.contains\(lowerRel\)/);
+  assert.match(patcher, /FindChildCaseInsensitive\(sub, "win32"\)/);
+  assert.match(patcher, /const_cast<void\*>\(def->GetValue\(\)\)/);
+  assert.match(patcher, /\.merged_arc_cache/);
+
+  // 3. 100% byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

@@ -8823,7 +8823,7 @@ if main_cpp.exists():
         main_cpp.write_text(msrc, encoding="utf-8")
         print("Patched main.cpp: SDL3/SDL_main.h, writable iOS cwd, skip desktop UpdateChecker, ModLoader::Init(), boot diagnostics, and virtual controller attach.")
 
-# 7. mod/mod_loader.cpp: headless ChaosLoaderiOS + Documents/MarathonRecomp/mods loader with O(1) case-insensitive APFS lookup
+# 7. mod/mod_loader.cpp: headless ChaosLoaderiOS + Documents/MarathonRecomp/mods loader with O(1) case-insensitive APFS lookup + streaming Sonic '06 U8 .arc merger
 if mod_loader_cpp.exists():
     mlsrc = mod_loader_cpp.read_text(encoding="utf-8")
     if "MARATHON_IOS_CHAOSLOADER_BRIDGE" not in mlsrc:
@@ -8833,11 +8833,23 @@ if mod_loader_cpp.exists():
             '#include "mod_loader.h"\n'
             '#if defined(MARATHON_IOS_PORT)\n'
             '// MARATHON_IOS_CHAOSLOADER_BRIDGE\n'
+            '// MARATHON_IOS_U8_ARC_MERGER\n'
             '#include <algorithm>\n'
+            '#include <array>\n'
+            '#include <atomic>\n'
             '#include <cctype>\n'
+            '#include <cstdint>\n'
             '#include <cstdio>\n'
+            '#include <cstring>\n'
+            '#include <fstream>\n'
+            '#include <memory>\n'
+            '#include <mutex>\n'
+            '#include <string>\n'
+            '#include <string_view>\n'
+            '#include <vector>\n'
             '#include <ios_mod_manager.h>\n'
             '#include <ios_virtual_controller.h>\n'
+            'std::string_view XamGetRootPath(const std::string_view& root);\n'
             '#endif',
             1
         )
@@ -8857,10 +8869,23 @@ if mod_loader_cpp.exists():
     ankerl::unordered_dense::set<std::filesystem::path> readOnly;
 #if defined(MARATHON_IOS_PORT)
     ankerl::unordered_dense::map<std::string, std::filesystem::path> fileIndex;
+    ankerl::unordered_dense::set<std::string> readOnlyLower;
 #endif
 };'''
         assert old_mod_struct in mlsrc, "Failed to locate struct Mod in mod/mod_loader.cpp"
         mlsrc = mlsrc.replace(old_mod_struct, new_mod_struct, 1)
+
+        old_g_mods = 'static std::vector<Mod> g_mods;'
+        new_g_mods = '''static std::vector<Mod> g_mods;
+#if defined(MARATHON_IOS_PORT)
+namespace marathon_ios_mods
+{
+    inline std::atomic<uint64_t> g_modInitGeneration{ 0 };
+    std::filesystem::path ResolveModPath(std::string_view root, const std::filesystem::path& fsPath, bool canBeMergedAr);
+}
+#endif'''
+        assert old_g_mods in mlsrc, "Failed to locate static std::vector<Mod> g_mods; in mod/mod_loader.cpp"
+        mlsrc = mlsrc.replace(old_g_mods, new_g_mods, 1)
 
         old_save_resolve = '''    if (root == "save")
     {
@@ -8889,6 +8914,20 @@ if mod_loader_cpp.exists():
         assert old_save_resolve in mlsrc, "Failed to locate save root resolve in mod/mod_loader.cpp"
         mlsrc = mlsrc.replace(old_save_resolve, new_save_resolve, 1)
 
+        old_cache_decl = '    thread_local xxHashMap<std::filesystem::path> s_cache;'
+        new_cache_decl = '''    thread_local xxHashMap<std::filesystem::path> s_cache;
+#if defined(MARATHON_IOS_PORT)
+    thread_local uint64_t s_cacheGen = 0;
+    const uint64_t curGen = marathon_ios_mods::g_modInitGeneration.load(std::memory_order_relaxed);
+    if (s_cacheGen != curGen)
+    {
+        s_cache.clear();
+        s_cacheGen = curGen;
+    }
+#endif'''
+        assert old_cache_decl in mlsrc, "Failed to locate thread_local s_cache in mod/mod_loader.cpp"
+        mlsrc = mlsrc.replace(old_cache_decl, new_cache_decl, 1)
+
         old_lookup_loop = '''    for (auto& mod : g_mods)
     {
         if (mod.type == ModType::UMM && mod.merge && canBeMerged && !mod.readOnly.contains(fsPath))
@@ -8902,44 +8941,52 @@ if mod_loader_cpp.exists():
         }
     }'''
         new_lookup_loop = '''#if defined(MARATHON_IOS_PORT)
-    std::string lowerRel = fsPath.generic_string();
-    while (!lowerRel.empty() && lowerRel.front() == '/')
-        lowerRel.erase(lowerRel.begin());
-    std::transform(lowerRel.begin(), lowerRel.end(), lowerRel.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-#endif
+    std::filesystem::path resolved = marathon_ios_mods::ResolveModPath(root, fsPath, canBeMerged);
+    return s_cache.emplace(hash, std::move(resolved)).first->second;
+#else
     for (auto& mod : g_mods)
     {
         if (mod.type == ModType::UMM && mod.merge && canBeMerged && !mod.readOnly.contains(fsPath))
             continue;
 
-#if defined(MARATHON_IOS_PORT)
-        auto idxIt = mod.fileIndex.find(lowerRel);
-        if (idxIt != mod.fileIndex.end())
-            return s_cache.emplace(hash, idxIt->second).first->second;
-#endif
-
         for (auto& includeDir : mod.includeDirs)
         {
             std::filesystem::path modPath = includeDir / fsPath;
-            std::error_code ec;
-            if (std::filesystem::exists(modPath, ec))
+            if (std::filesystem::exists(modPath))
                 return s_cache.emplace(hash, modPath).first->second;
         }
-    }'''
+    }
+#endif'''
         assert old_lookup_loop in mlsrc, "Failed to locate mod lookup loop in mod/mod_loader.cpp"
         mlsrc = mlsrc.replace(old_lookup_loop, new_lookup_loop, 1)
 
         old_init_sig = 'void ModLoader::Init()\n{'
         assert old_init_sig in mlsrc, "Failed to locate ModLoader::Init() in mod/mod_loader.cpp"
         ios_helpers_and_init = '''#if defined(MARATHON_IOS_PORT)
-namespace
+namespace marathon_ios_mods
 {
+    static constexpr uint32_t kU8Signature = 0x55AA382Du;
+    static constexpr uint32_t kU8MaxNodes = 500000u;
+
     static std::string ToLowerAscii(std::string s)
     {
         std::transform(s.begin(), s.end(), s.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return s;
+    }
+
+    static std::string NormalizeRelPathLower(std::string rel)
+    {
+        std::replace(rel.begin(), rel.end(), '\\\\', '/');
+        while (!rel.empty() && (rel.front() == ' ' || rel.front() == '\\t' || rel.front() == '"' || rel.front() == '\\''))
+            rel.erase(rel.begin());
+        while (!rel.empty() && (rel.back() == ' ' || rel.back() == '\\t' || rel.back() == '"' || rel.back() == '\\'' || rel.back() == '\\r'))
+            rel.pop_back();
+        while (!rel.empty() && rel.front() == '/')
+            rel.erase(rel.begin());
+        while (!rel.empty() && rel.back() == '/')
+            rel.pop_back();
+        return ToLowerAscii(std::move(rel));
     }
 
     static std::filesystem::path FindChildCaseInsensitive(const std::filesystem::path& dir,
@@ -8958,8 +9005,8 @@ namespace
         return {};
     }
 
-    static std::filesystem::path ResolveIncludeDirCaseInsensitive(const std::filesystem::path& modDir,
-                                                                  std::string rel)
+    static std::filesystem::path ResolveRelativePathCaseInsensitive(const std::filesystem::path& baseDir,
+                                                                    std::string rel)
     {
         std::replace(rel.begin(), rel.end(), '\\\\', '/');
         while (!rel.empty() && (rel.front() == '/' || rel.front() == ' '))
@@ -8967,9 +9014,9 @@ namespace
         while (!rel.empty() && (rel.back() == '/' || rel.back() == ' '))
             rel.pop_back();
         if (rel.empty() || rel == ".")
-            return modDir;
+            return baseDir;
 
-        std::filesystem::path cur = modDir;
+        std::filesystem::path cur = baseDir;
         size_t pos = 0;
         while (pos < rel.size())
         {
@@ -8989,6 +9036,761 @@ namespace
             cur = std::move(matched);
         }
         return cur;
+    }
+
+    static inline uint32_t ReadBE32(const uint8_t* p)
+    {
+        return (static_cast<uint32_t>(p[0]) << 24) |
+               (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) |
+               static_cast<uint32_t>(p[3]);
+    }
+
+    static inline void WriteBE32(uint8_t* p, uint32_t v)
+    {
+        p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[3] = static_cast<uint8_t>(v & 0xFFu);
+    }
+
+    static inline uint64_t AlignUp32(uint64_t v)
+    {
+        return (v + 31ull) & ~31ull;
+    }
+
+    static inline void Fnv1a64Update(uint64_t& h, const void* data, size_t len)
+    {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i)
+        {
+            h ^= static_cast<uint64_t>(bytes[i]);
+            h *= 1099511628211ull;
+        }
+    }
+
+    static inline void Fnv1a64UpdateStr(uint64_t& h, std::string_view s)
+    {
+        Fnv1a64Update(h, s.data(), s.size());
+        const uint8_t sep = 0xFFu;
+        Fnv1a64Update(h, &sep, 1);
+    }
+
+    static inline void Fnv1a64UpdateU64(uint64_t& h, uint64_t v)
+    {
+        Fnv1a64Update(h, &v, sizeof(v));
+    }
+
+    static inline void HashFileMetadata(uint64_t& h, const std::filesystem::path& p)
+    {
+        Fnv1a64UpdateStr(h, p.generic_string());
+        std::error_code ec;
+        const uint64_t sz = std::filesystem::file_size(p, ec);
+        Fnv1a64UpdateU64(h, ec ? 0ull : sz);
+        ec.clear();
+        const auto mtime = std::filesystem::last_write_time(p, ec);
+        const uint64_t ticks = ec ? 0ull : static_cast<uint64_t>(mtime.time_since_epoch().count());
+        Fnv1a64UpdateU64(h, ticks);
+    }
+
+    struct U8Node
+    {
+        bool isDir = false;
+        std::string name;
+        std::string lowerName;
+        std::filesystem::path srcPath;
+        uint32_t srcOffset = 0;
+        uint32_t srcLength = 0;
+        uint32_t uncompressedSize = 0;
+        std::vector<std::unique_ptr<U8Node>> children;
+    };
+
+    static bool HasU8Signature(const std::filesystem::path& arcPath)
+    {
+        std::ifstream f(arcPath, std::ios::binary);
+        if (!f.is_open())
+            return false;
+        uint8_t sig[4] = {};
+        f.read(reinterpret_cast<char*>(sig), sizeof(sig));
+        return f.gcount() == 4 && ReadBE32(sig) == kU8Signature;
+    }
+
+    static bool OverlayU8Archive(const std::filesystem::path& arcPath,
+                                 U8Node& rootDir,
+                                 std::array<uint8_t, 16>& outHeaderExtra,
+                                 bool captureHeaderExtra)
+    {
+        std::error_code ec;
+        const uint64_t fileSize = std::filesystem::file_size(arcPath, ec);
+        if (ec || fileSize < 32ull || fileSize > 0xFFFFFFFFull)
+            return false;
+
+        std::ifstream f(arcPath, std::ios::binary);
+        if (!f.is_open())
+            return false;
+
+        uint8_t hdr[32] = {};
+        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (f.gcount() != 32)
+            return false;
+
+        if (ReadBE32(hdr) != kU8Signature)
+            return false;
+
+        const uint32_t entriesOffset = ReadBE32(hdr + 4);
+        const uint32_t entriesLength = ReadBE32(hdr + 8);
+        if (entriesOffset < 32u || entriesLength < 16u ||
+            static_cast<uint64_t>(entriesOffset) + static_cast<uint64_t>(entriesLength) > fileSize)
+            return false;
+
+        if (captureHeaderExtra)
+            std::memcpy(outHeaderExtra.data(), hdr + 16, 16);
+
+        std::vector<uint8_t> table(entriesLength);
+        f.seekg(static_cast<std::streamoff>(entriesOffset), std::ios::beg);
+        f.read(reinterpret_cast<char*>(table.data()), static_cast<std::streamsize>(entriesLength));
+        if (static_cast<uint64_t>(f.gcount()) != entriesLength)
+            return false;
+
+        const uint32_t rootFlags = ReadBE32(table.data());
+        const uint32_t rootType = (rootFlags >> 24) & 0xFFu;
+        const uint32_t totalNodes = ReadBE32(table.data() + 8);
+        if (rootType != 1u || totalNodes == 0u || totalNodes > kU8MaxNodes ||
+            static_cast<uint64_t>(totalNodes) * 16ull > entriesLength)
+            return false;
+
+        const uint32_t strTableOff = totalNodes * 16u;
+
+        auto readName = [&](uint32_t nameOff, std::string& outName) -> bool
+        {
+            const uint64_t start = static_cast<uint64_t>(strTableOff) + static_cast<uint64_t>(nameOff);
+            if (start >= table.size())
+                return false;
+            size_t end = static_cast<size_t>(start);
+            while (end < table.size() && table[end] != 0)
+                ++end;
+            outName.assign(reinterpret_cast<const char*>(table.data() + start), end - static_cast<size_t>(start));
+            return true;
+        };
+
+        auto parseEntry = [&](auto& self, uint32_t idx, U8Node& targetDir, bool isRoot) -> uint32_t
+        {
+            if (idx >= totalNodes)
+                return UINT32_MAX;
+
+            const uint8_t* rec = table.data() + static_cast<size_t>(idx) * 16u;
+            const uint32_t flags = ReadBE32(rec);
+            const uint32_t offset = ReadBE32(rec + 4);
+            const uint32_t length = ReadBE32(rec + 8);
+            const uint32_t uncompSize = ReadBE32(rec + 12);
+
+            const uint32_t type = (flags >> 24) & 0xFFu;
+            const uint32_t nameOff = flags & 0x00FFFFFFu;
+
+            std::string entryName;
+            if (!readName(nameOff, entryName))
+                return UINT32_MAX;
+
+            if (!isRoot && entryName.empty())
+            {
+                if (type == 1u)
+                    return (length > idx && length <= totalNodes) ? length : (idx + 1u);
+                return idx + 1u;
+            }
+
+            if (type == 1u)
+            {
+                if (length <= idx || length > totalNodes)
+                    return UINT32_MAX;
+
+                U8Node* dirPtr = &targetDir;
+                if (!isRoot)
+                {
+                    const std::string lowerName = ToLowerAscii(entryName);
+                    U8Node* existing = nullptr;
+                    size_t existingIdx = SIZE_MAX;
+                    for (size_t i = 0; i < targetDir.children.size(); ++i)
+                    {
+                        if (targetDir.children[i]->lowerName == lowerName)
+                        {
+                            existing = targetDir.children[i].get();
+                            existingIdx = i;
+                            break;
+                        }
+                    }
+
+                    if (existing && existing->isDir)
+                    {
+                        dirPtr = existing;
+                    }
+                    else
+                    {
+                        auto newDir = std::make_unique<U8Node>();
+                        newDir->isDir = true;
+                        newDir->name = std::move(entryName);
+                        newDir->lowerName = lowerName;
+                        dirPtr = newDir.get();
+                        if (existingIdx != SIZE_MAX)
+                            targetDir.children[existingIdx] = std::move(newDir);
+                        else
+                            targetDir.children.emplace_back(std::move(newDir));
+                    }
+                }
+
+                uint32_t childIdx = idx + 1u;
+                while (childIdx < length)
+                {
+                    const uint32_t nextIdx = self(self, childIdx, *dirPtr, false);
+                    if (nextIdx == UINT32_MAX || nextIdx <= childIdx)
+                        return UINT32_MAX;
+                    childIdx = nextIdx;
+                }
+                return length;
+            }
+            else if (type == 0u)
+            {
+                if (length > 0u &&
+                    static_cast<uint64_t>(offset) + static_cast<uint64_t>(length) > fileSize)
+                    return UINT32_MAX;
+
+                const std::string lowerName = ToLowerAscii(entryName);
+                for (size_t i = 0; i < targetDir.children.size(); ++i)
+                {
+                    if (targetDir.children[i]->lowerName == lowerName)
+                    {
+                        if (!targetDir.children[i]->isDir)
+                        {
+                            // Preserve existing base entry casing while overriding payload
+                            targetDir.children[i]->srcPath = arcPath;
+                            targetDir.children[i]->srcOffset = offset;
+                            targetDir.children[i]->srcLength = length;
+                            targetDir.children[i]->uncompressedSize = uncompSize;
+                        }
+                        else
+                        {
+                            auto replacement = std::make_unique<U8Node>();
+                            replacement->isDir = false;
+                            replacement->name = std::move(entryName);
+                            replacement->lowerName = lowerName;
+                            replacement->srcPath = arcPath;
+                            replacement->srcOffset = offset;
+                            replacement->srcLength = length;
+                            replacement->uncompressedSize = uncompSize;
+                            targetDir.children[i] = std::move(replacement);
+                        }
+                        return idx + 1u;
+                    }
+                }
+
+                auto fileNode = std::make_unique<U8Node>();
+                fileNode->isDir = false;
+                fileNode->name = std::move(entryName);
+                fileNode->lowerName = lowerName;
+                fileNode->srcPath = arcPath;
+                fileNode->srcOffset = offset;
+                fileNode->srcLength = length;
+                fileNode->uncompressedSize = uncompSize;
+                targetDir.children.emplace_back(std::move(fileNode));
+                return idx + 1u;
+            }
+
+            return UINT32_MAX;
+        };
+
+        const uint32_t endIdx = parseEntry(parseEntry, 0u, rootDir, true);
+        return endIdx == totalNodes;
+    }
+
+    static void SortU8Tree(U8Node& dir)
+    {
+        std::sort(dir.children.begin(), dir.children.end(),
+                  [](const std::unique_ptr<U8Node>& a, const std::unique_ptr<U8Node>& b)
+                  {
+                      if (a->lowerName != b->lowerName)
+                          return a->lowerName < b->lowerName;
+                      return a->name < b->name;
+                  });
+        for (auto& child : dir.children)
+        {
+            if (child->isDir)
+                SortU8Tree(*child);
+        }
+    }
+
+    static bool WriteMergedU8Archive(const U8Node& rootDir,
+                                     const std::array<uint8_t, 16>& baseHeaderExtra,
+                                     const std::filesystem::path& outputPath,
+                                     size_t& outFileCount,
+                                     uint64_t& outTotalBytes)
+    {
+        struct FlatEntry
+        {
+            const U8Node* node = nullptr;
+            uint32_t parentIndex = 0;
+            uint32_t nextIndex = 0;
+            uint32_t nameOffset = 0;
+            uint32_t dataOffset = 0;
+        };
+
+        std::vector<FlatEntry> flat;
+        std::string stringTable;
+        bool hasData = false;
+        bool anyCompressed = false;
+        size_t fileCount = 0;
+
+        auto flatten = [&](auto& self, const U8Node& node, uint32_t parentIndex, bool isRoot) -> void
+        {
+            const uint32_t myIndex = static_cast<uint32_t>(flat.size());
+            FlatEntry fe;
+            fe.node = &node;
+            fe.parentIndex = isRoot ? 0u : parentIndex;
+            fe.nameOffset = static_cast<uint32_t>(stringTable.size());
+            if (!isRoot && !node.name.empty())
+                stringTable.append(node.name);
+            stringTable.push_back('\\0');
+            flat.push_back(fe);
+
+            if (node.isDir)
+            {
+                for (const auto& child : node.children)
+                    self(self, *child, myIndex, false);
+                flat[myIndex].nextIndex = static_cast<uint32_t>(flat.size());
+            }
+            else
+            {
+                hasData = true;
+                ++fileCount;
+                if (node.uncompressedSize != 0u)
+                    anyCompressed = true;
+            }
+        };
+
+        flatten(flatten, rootDir, 0u, true);
+        if (flat.empty() || flat.size() > kU8MaxNodes || stringTable.size() > 0x00FFFFFFu)
+            return false;
+
+        const uint32_t entriesOffset = 0x20u;
+        const uint64_t entriesLength64 = static_cast<uint64_t>(flat.size()) * 16ull + static_cast<uint64_t>(stringTable.size());
+        if (entriesLength64 > 0xFFFFFFFFull)
+            return false;
+        const uint32_t entriesLength = static_cast<uint32_t>(entriesLength64);
+
+        const uint64_t dataStart = hasData
+            ? AlignUp32(static_cast<uint64_t>(entriesOffset) + entriesLength64)
+            : (static_cast<uint64_t>(entriesOffset) + entriesLength64);
+        if (dataStart > 0xFFFFFFFFull)
+            return false;
+
+        uint64_t curDataPos = dataStart;
+        for (auto& fe : flat)
+        {
+            if (fe.node->isDir)
+                continue;
+            curDataPos = AlignUp32(curDataPos);
+            if (curDataPos + static_cast<uint64_t>(fe.node->srcLength) > 0xFFFFFFFFull)
+                return false;
+            fe.dataOffset = static_cast<uint32_t>(curDataPos);
+            curDataPos += static_cast<uint64_t>(fe.node->srcLength);
+        }
+
+        uint8_t header[32] = {};
+        WriteBE32(header + 0, kU8Signature);
+        WriteBE32(header + 4, entriesOffset);
+        WriteBE32(header + 8, entriesLength);
+        WriteBE32(header + 12, static_cast<uint32_t>(dataStart));
+
+        bool extraAllZero = true;
+        for (uint8_t b : baseHeaderExtra)
+        {
+            if (b != 0)
+            {
+                extraAllZero = false;
+                break;
+            }
+        }
+        if (!extraAllZero)
+        {
+            std::memcpy(header + 16, baseHeaderExtra.data(), 16);
+        }
+        else if (anyCompressed)
+        {
+            WriteBE32(header + 16, 0xE4F91200u);
+            WriteBE32(header + 20, 0x00000402u);
+        }
+        else
+        {
+            WriteBE32(header + 24, 0xD03D6D01u);
+            WriteBE32(header + 28, 0x00006301u);
+        }
+
+        std::filesystem::path tmpPath = outputPath;
+        tmpPath += ".tmp";
+
+        std::error_code ec;
+        std::filesystem::create_directories(outputPath.parent_path(), ec);
+
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open())
+            return false;
+
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+
+        uint8_t rec[16] = {};
+        for (const auto& fe : flat)
+        {
+            if (fe.node->isDir)
+            {
+                WriteBE32(rec + 0, (1u << 24) | (fe.nameOffset & 0x00FFFFFFu));
+                WriteBE32(rec + 4, fe.parentIndex);
+                WriteBE32(rec + 8, fe.nextIndex);
+                WriteBE32(rec + 12, 0u);
+            }
+            else
+            {
+                WriteBE32(rec + 0, (0u << 24) | (fe.nameOffset & 0x00FFFFFFu));
+                WriteBE32(rec + 4, fe.dataOffset);
+                WriteBE32(rec + 8, fe.node->srcLength);
+                WriteBE32(rec + 12, fe.node->uncompressedSize);
+            }
+            out.write(reinterpret_cast<const char*>(rec), sizeof(rec));
+        }
+
+        out.write(stringTable.data(), static_cast<std::streamsize>(stringTable.size()));
+        if (!out.good())
+        {
+            out.close();
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+
+        uint64_t outPos = static_cast<uint64_t>(entriesOffset) + entriesLength64;
+        static constexpr char kZeroPad[32] = {};
+        std::vector<char> copyBuf(256u * 1024u);
+        std::ifstream srcStream;
+        std::filesystem::path openSrcPath;
+
+        for (const auto& fe : flat)
+        {
+            if (fe.node->isDir)
+                continue;
+
+            while (outPos < static_cast<uint64_t>(fe.dataOffset))
+            {
+                const size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(kZeroPad), static_cast<uint64_t>(fe.dataOffset) - outPos));
+                out.write(kZeroPad, static_cast<std::streamsize>(chunk));
+                outPos += chunk;
+            }
+
+            uint32_t remaining = fe.node->srcLength;
+            if (remaining == 0u)
+                continue;
+
+            if (openSrcPath != fe.node->srcPath)
+            {
+                srcStream.close();
+                srcStream.clear();
+                srcStream.open(fe.node->srcPath, std::ios::binary);
+                if (!srcStream.is_open())
+                {
+                    out.close();
+                    std::filesystem::remove(tmpPath, ec);
+                    return false;
+                }
+                openSrcPath = fe.node->srcPath;
+            }
+
+            srcStream.clear();
+            srcStream.seekg(static_cast<std::streamoff>(fe.node->srcOffset), std::ios::beg);
+            if (!srcStream.good())
+            {
+                out.close();
+                std::filesystem::remove(tmpPath, ec);
+                return false;
+            }
+
+            while (remaining > 0u)
+            {
+                const size_t toRead = static_cast<size_t>(std::min<uint32_t>(remaining, static_cast<uint32_t>(copyBuf.size())));
+                srcStream.read(copyBuf.data(), static_cast<std::streamsize>(toRead));
+                if (static_cast<size_t>(srcStream.gcount()) != toRead)
+                {
+                    out.close();
+                    std::filesystem::remove(tmpPath, ec);
+                    return false;
+                }
+                out.write(copyBuf.data(), static_cast<std::streamsize>(toRead));
+                if (!out.good())
+                {
+                    out.close();
+                    std::filesystem::remove(tmpPath, ec);
+                    return false;
+                }
+                remaining -= static_cast<uint32_t>(toRead);
+                outPos += toRead;
+            }
+        }
+
+        out.flush();
+        const bool ok = out.good();
+        out.close();
+        srcStream.close();
+        if (!ok)
+        {
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+
+        std::filesystem::rename(tmpPath, outputPath, ec);
+        if (ec)
+        {
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+
+        outFileCount = fileCount;
+        outTotalBytes = outPos;
+        return true;
+    }
+
+    static std::filesystem::path ResolveBaseArchivePath(std::string_view root, const std::string& lowerRel)
+    {
+        std::error_code ec;
+        if (!root.empty())
+        {
+            const std::string_view mounted = XamGetRootPath(root);
+            if (!mounted.empty())
+            {
+                std::filesystem::path mountedRoot(std::u8string_view(reinterpret_cast<const char8_t*>(mounted.data()), mounted.size()));
+                std::filesystem::path candidate = ResolveRelativePathCaseInsensitive(mountedRoot, lowerRel);
+                if (!candidate.empty() && std::filesystem::is_regular_file(candidate, ec))
+                    return candidate;
+            }
+        }
+
+        if (root.empty() || root == "game")
+        {
+            std::filesystem::path candidate = ResolveRelativePathCaseInsensitive(GetGamePath(), lowerRel);
+            if (!candidate.empty() && std::filesystem::is_regular_file(candidate, ec))
+                return candidate;
+        }
+
+        return {};
+    }
+
+    static std::string SanitizeCacheFilename(const std::string& lowerRel)
+    {
+        std::string name;
+        const size_t slash = lowerRel.find_last_of('/');
+        const std::string base = (slash == std::string::npos) ? lowerRel : lowerRel.substr(slash + 1);
+        name.reserve(base.size());
+        for (unsigned char c : base)
+        {
+            if (std::isalnum(c) || c == '_' || c == '-' || c == '.')
+                name.push_back(static_cast<char>(c));
+            else
+                name.push_back('_');
+        }
+        return name.empty() ? std::string("merged.arc") : name;
+    }
+
+    std::filesystem::path ResolveModPath(std::string_view root, const std::filesystem::path& fsPath, bool canBeMergedAr)
+    {
+        const std::string lowerRel = NormalizeRelPathLower(fsPath.generic_string());
+        if (lowerRel.empty())
+            return {};
+
+        const bool isU8Arc = lowerRel.ends_with(".arc");
+
+        struct ModHit
+        {
+            const Mod* mod;
+            std::filesystem::path path;
+        };
+        std::vector<ModHit> hits;
+
+        for (const auto& mod : g_mods)
+        {
+            if (mod.type == ModType::UMM && mod.merge && canBeMergedAr && !mod.readOnlyLower.contains(lowerRel))
+                continue;
+
+            auto idxIt = mod.fileIndex.find(lowerRel);
+            if (idxIt != mod.fileIndex.end())
+            {
+                if (!isU8Arc)
+                    return idxIt->second;
+                hits.push_back({ &mod, idxIt->second });
+                continue;
+            }
+
+            for (const auto& includeDir : mod.includeDirs)
+            {
+                std::filesystem::path modPath = includeDir / fsPath;
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(modPath, ec))
+                {
+                    if (!isU8Arc)
+                        return modPath;
+                    hits.push_back({ &mod, std::move(modPath) });
+                    break;
+                }
+            }
+        }
+
+        if (hits.empty())
+            return {};
+
+        // If highest-priority mod explicitly marks this .arc as Read-only, replace vanilla directly without merging
+        if (hits[0].mod->readOnlyLower.contains(lowerRel))
+            return hits[0].path;
+
+        // Build bottom-up merge stack: Vanilla Base .arc -> Lowest Priority Mod -> ... -> Highest Priority Mod
+        std::vector<std::filesystem::path> sources;
+        std::filesystem::path baseArc = ResolveBaseArchivePath(root, lowerRel);
+        if (!baseArc.empty())
+            sources.emplace_back(std::move(baseArc));
+        for (size_t i = hits.size(); i-- > 0;)
+            sources.emplace_back(hits[i].path);
+
+        // Brand-new .arc provided by a single mod with no vanilla counterpart -> use directly
+        if (sources.size() <= 1)
+            return hits[0].path;
+
+        for (const auto& src : sources)
+        {
+            if (!HasU8Signature(src))
+            {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "Non-U8 arc fallback: %s", lowerRel.c_str());
+                MarathonIOS_LogLine("MODS", msg);
+                return hits[0].path;
+            }
+        }
+
+        uint64_t keyHash = 14695981039346656037ull;
+        Fnv1a64UpdateStr(keyHash, "U8MERGE_V1");
+        Fnv1a64UpdateStr(keyHash, lowerRel);
+        for (const auto& src : sources)
+            HashFileMetadata(keyHash, src);
+
+        const std::filesystem::path cacheDir = GetUserPath() / "mods" / ".merged_arc_cache";
+        char hexKey[32];
+        std::snprintf(hexKey, sizeof(hexKey), "%016llx_", static_cast<unsigned long long>(keyHash));
+        const std::filesystem::path cachePath = cacheDir / (std::string(hexKey) + SanitizeCacheFilename(lowerRel));
+
+        static std::mutex s_u8MergeMutex;
+        std::lock_guard<std::mutex> lock(s_u8MergeMutex);
+
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(cachePath, ec) && std::filesystem::file_size(cachePath, ec) >= 32ull && !ec)
+        {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "Cached U8 arc: %s (sources=%zu)", lowerRel.c_str(), sources.size());
+            MarathonIOS_LogLine("MODS", msg);
+            return cachePath;
+        }
+
+        U8Node mergedRoot;
+        mergedRoot.isDir = true;
+        std::array<uint8_t, 16> baseExtra{};
+
+        for (size_t s = 0; s < sources.size(); ++s)
+        {
+            if (!OverlayU8Archive(sources[s], mergedRoot, baseExtra, s == 0))
+            {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "U8 parse failed, fallback: %s", lowerRel.c_str());
+                MarathonIOS_LogLine("MODS", msg);
+                return hits[0].path;
+            }
+        }
+
+        SortU8Tree(mergedRoot);
+
+        size_t mergedFiles = 0;
+        uint64_t mergedBytes = 0;
+        if (!WriteMergedU8Archive(mergedRoot, baseExtra, cachePath, mergedFiles, mergedBytes))
+        {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "U8 write failed, fallback: %s", lowerRel.c_str());
+            MarathonIOS_LogLine("MODS", msg);
+            return hits[0].path;
+        }
+
+        char msg[280];
+        std::snprintf(msg, sizeof(msg), "Merged U8 arc: %s (sources=%zu, files=%zu, %.1fMB)",
+                      lowerRel.c_str(), sources.size(), mergedFiles,
+                      static_cast<double>(mergedBytes) / (1024.0 * 1024.0));
+        MarathonIOS_LogLine("MODS", msg);
+        return cachePath;
+    }
+
+    static void SyncMergedArcCache(const std::filesystem::path& modsRoot)
+    {
+        const std::filesystem::path cacheDir = modsRoot / ".merged_arc_cache";
+        std::error_code ec;
+        if (g_mods.empty())
+        {
+            if (std::filesystem::exists(cacheDir, ec))
+                std::filesystem::remove_all(cacheDir, ec);
+            return;
+        }
+
+        uint64_t setHash = 14695981039346656037ull;
+        Fnv1a64UpdateStr(setHash, "U8SET_V1");
+        for (const auto& mod : g_mods)
+        {
+            Fnv1a64UpdateStr(setHash, mod.name);
+            std::vector<std::string> roSorted(mod.readOnlyLower.begin(), mod.readOnlyLower.end());
+            std::sort(roSorted.begin(), roSorted.end());
+            for (const auto& ro : roSorted)
+                Fnv1a64UpdateStr(setHash, ro);
+
+            std::vector<std::pair<std::string, std::filesystem::path>> arcEntries;
+            for (const auto& kv : mod.fileIndex)
+            {
+                if (kv.first.ends_with(".arc"))
+                    arcEntries.emplace_back(kv.first, kv.second);
+            }
+            std::sort(arcEntries.begin(), arcEntries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& kv : arcEntries)
+            {
+                Fnv1a64UpdateStr(setHash, kv.first);
+                HashFileMetadata(setHash, kv.second);
+            }
+        }
+
+        char newTag[24];
+        std::snprintf(newTag, sizeof(newTag), "%016llx", static_cast<unsigned long long>(setHash));
+
+        const std::filesystem::path stampPath = cacheDir / ".active_set_hash";
+        std::string existingTag;
+        {
+            std::ifstream in(stampPath);
+            if (in.is_open())
+                std::getline(in, existingTag);
+        }
+
+        if (existingTag == newTag)
+            return;
+
+        if (std::filesystem::is_directory(cacheDir, ec))
+        {
+            for (const auto& entry : std::filesystem::directory_iterator(cacheDir, std::filesystem::directory_options::skip_permission_denied, ec))
+            {
+                const std::string fn = entry.path().filename().string();
+                if (fn.ends_with(".arc") || fn.ends_with(".tmp"))
+                    std::filesystem::remove(entry.path(), ec);
+            }
+        }
+        else
+        {
+            std::filesystem::create_directories(cacheDir, ec);
+        }
+
+        std::ofstream out(stampPath, std::ios::trunc);
+        if (out.is_open())
+            out << newTag << '\\n';
     }
 
     static bool IsMetadataOnlyModFile(const std::string& lowerRel)
@@ -9051,18 +9853,40 @@ namespace
 
         addUnique(incDir);
 
-        // Many Sonic '06 mods pack files under game/xenon/... or disk/xenon/... without listing game/ as IncludeDir0
+        // Many Sonic '06 mods pack files under game/xenon/..., game/win32/..., or disk/xenon/... without listing game/ as IncludeDir0
         for (const char* nested : { "game", "disk" })
         {
             std::filesystem::path sub = FindChildCaseInsensitive(incDir, nested);
             if (!sub.empty() && std::filesystem::is_directory(sub, ec))
             {
                 if (!FindChildCaseInsensitive(sub, "xenon").empty() ||
+                    !FindChildCaseInsensitive(sub, "win32").empty() ||
                     !FindChildCaseInsensitive(sub, "work").empty())
                 {
                     addUnique(sub);
                 }
             }
+        }
+    }
+
+    static void ParseReadOnlyList(Mod& mod, const std::string& rawList)
+    {
+        if (rawList.empty())
+            return;
+        std::string_view split = rawList;
+        while (!split.empty())
+        {
+            size_t comma = split.find(',');
+            std::string_view item = (comma == std::string_view::npos) ? split : split.substr(0, comma);
+            std::string normalized = NormalizeRelPathLower(std::string(item));
+            if (!normalized.empty())
+            {
+                mod.readOnly.emplace(normalized);
+                mod.readOnlyLower.emplace(std::move(normalized));
+            }
+            if (comma == std::string_view::npos)
+                break;
+            split.remove_prefix(comma + 1);
         }
     }
 
@@ -9098,23 +9922,14 @@ namespace
                 mod.merge = modIni.getBool("Details", "Merge", modIni.getBool("Filesystem", "Merge", false));
 
                 std::string readOnly = modIni.getString("Details", "Read-only", modIni.getString("Filesystem", "Read-only", std::string()));
-                std::replace(readOnly.begin(), readOnly.end(), '\\\\', '/');
-                std::string_view readOnlySplit = readOnly;
-                while (!readOnlySplit.empty())
-                {
-                    size_t index = readOnlySplit.find(',');
-                    if (index == std::string_view::npos)
-                    {
-                        mod.readOnly.emplace(readOnlySplit);
-                        break;
-                    }
-                    mod.readOnly.emplace(readOnlySplit.substr(0, index));
-                    readOnlySplit.remove_prefix(index + 1);
-                }
+                ParseReadOnlyList(mod, readOnly);
 
                 if (!foundModSaveFilePath)
                     modSaveFilePathU8 = modIni.getString("Details", "Save", modIni.getString("Filesystem", "Save", std::string()));
             }
+
+            std::string mainReadOnly = modIni.getString("Main", "Read-only", std::string());
+            ParseReadOnlyList(mod, mainReadOnly);
 
             // Always honor HMM [Main] IncludeDir* (also supports hybrid Sonic '06 mods with both [Details] and [Main])
             const size_t includeDirCount = modIni.get<size_t>("Main", "IncludeDirCount", 0);
@@ -9127,7 +9942,7 @@ namespace
                     std::string includeDirU8 = modIni.getString("Main", fmt::format("IncludeDir{}", j), "");
                     if (!includeDirU8.empty())
                     {
-                        std::filesystem::path resolved = ResolveIncludeDirCaseInsensitive(modDirectoryPath, includeDirU8);
+                        std::filesystem::path resolved = ResolveRelativePathCaseInsensitive(modDirectoryPath, includeDirU8);
                         if (!resolved.empty())
                             AddIncludeDirAndNestedRoots(mod, resolved);
                     }
@@ -9206,7 +10021,9 @@ namespace
 
 void ModLoader::Init()
 {
+    using namespace marathon_ios_mods;
     g_mods.clear();
+    g_modInitGeneration.fetch_add(1, std::memory_order_relaxed);
     MarathonIOS_EnsureModsDirectory();
 
     const std::filesystem::path& userPath = GetUserPath();
@@ -9356,6 +10173,7 @@ void ModLoader::Init()
     }
 
     ApplyModCodes(enabledCodes);
+    SyncMergedArcCache(modsRoot);
 
     size_t totalIndexedFiles = 0;
     std::string namesSummary;
@@ -9383,7 +10201,7 @@ void ModLoader::Init()
         mlsrc = mlsrc.replace(old_init_sig, ios_helpers_and_init, 1)
         mlsrc += '\n#endif // MARATHON_IOS_PORT\n'
         mod_loader_cpp.write_text(mlsrc, encoding="utf-8")
-        print("Patched mod/mod_loader.cpp: headless ChaosLoaderiOS + mods/ auto-loader with O(1) case-insensitive APFS index.")
+        print("Patched mod/mod_loader.cpp: headless ChaosLoaderiOS + streaming Sonic '06 U8 .arc merger + O(1) case-insensitive APFS index.")
 PY_CMAKE
 
 echo "==> [8b/8] Ultrawide / Widescreen Fix (Cutscenes Hor+ / EventCamera, Loading & Interlude CSDs, Pre-rendered WMV/SFD Movies)..."
