@@ -543,8 +543,44 @@ if wiz_p.exists():
         assert old_open in src, "Failed to locate NFD_OpenDialogMultipleN in installer_wizard.cpp"
         src = src.replace(old_open, new_open, 1)
 
+        # Rimuovi il bottone "Aggiungi cartella" (non supportato su iOS) sia in SelectGame che in SelectDLC
+        # e sposta "Aggiungi file" allo slot 1 (subito sopra Continua/Salta, senza buchi vuoti).
+        old_picker_btns = '''    static auto s_isAddFilesHovered = false;
+    static auto s_isAddFolderHovered = false;
+
+    auto isAddFilesPressed = DrawButton(GetNavButtonPosition(originMin, originMax, 2), Localise("Installer_Button_AddFiles").c_str(), s_isAddFilesHovered, true);
+    auto isAddFolderPressed = DrawButton(GetNavButtonPosition(originMin, originMax, 1), Localise("Installer_Button_AddFolder").c_str(), s_isAddFolderHovered, true);
+
+    if (isAddFilesPressed)
+        PickerShow(false);
+
+    if (isAddFolderPressed)
+        PickerShow(true);'''
+        new_picker_btns = '''#if defined(MARATHON_IOS_PORT)
+    static auto s_isAddFilesHovered = false;
+
+    auto isAddFilesPressed = DrawButton(GetNavButtonPosition(originMin, originMax, 1), Localise("Installer_Button_AddFiles").c_str(), s_isAddFilesHovered, true);
+
+    if (isAddFilesPressed)
+        PickerShow(false);
+#else
+    static auto s_isAddFilesHovered = false;
+    static auto s_isAddFolderHovered = false;
+
+    auto isAddFilesPressed = DrawButton(GetNavButtonPosition(originMin, originMax, 2), Localise("Installer_Button_AddFiles").c_str(), s_isAddFilesHovered, true);
+    auto isAddFolderPressed = DrawButton(GetNavButtonPosition(originMin, originMax, 1), Localise("Installer_Button_AddFolder").c_str(), s_isAddFolderHovered, true);
+
+    if (isAddFilesPressed)
+        PickerShow(false);
+
+    if (isAddFolderPressed)
+        PickerShow(true);
+#endif'''
+        assert old_picker_btns in src, "Failed to locate DrawSourcePickerPage buttons in installer_wizard.cpp"
+        src = src.replace(old_picker_btns, new_picker_btns, 1)
+
         wiz_p.write_text(src, encoding="utf-8")
-        print("Patched installer_wizard.cpp: direct 1-tap touch options, tappable Back button, instant iOS XISO picker.")
+        print("Patched installer_wizard.cpp: direct 1-tap touch options, tappable Back button, instant iOS XISO picker, removed Add Folder button.")
 
 # 5c. ui/message_window.cpp: tap diretto 1-touch sui pulsanti OK / Sì / No dei dialoghi
 if mw_c.exists():

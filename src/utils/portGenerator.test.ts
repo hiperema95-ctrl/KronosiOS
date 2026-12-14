@@ -2198,5 +2198,27 @@ test('Zero-Brew GitHub Actions workflow eliminates 45-min Homebrew source-build 
   }
 });
 
+test('Remove unsupported Add Folder button from iOS InstallerWizard (both SelectGame ISO and SelectDLC)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // Verify DrawSourcePickerPage is patched so iOS omits Installer_Button_AddFolder and places AddFiles in slot 1
+  assert.match(patcher, /Failed to locate DrawSourcePickerPage buttons in installer_wizard\.cpp/);
+  assert.match(
+    patcher,
+    /#if defined\(MARATHON_IOS_PORT\)\n    static auto s_isAddFilesHovered = false;\n\n    auto isAddFilesPressed = DrawButton\(GetNavButtonPosition\(originMin, originMax, 1\), Localise\("Installer_Button_AddFiles"\)\.c_str\(\), s_isAddFilesHovered, true\);/
+  );
+
+  // 100% byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
 
