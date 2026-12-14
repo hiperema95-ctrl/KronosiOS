@@ -6421,6 +6421,7 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordPlumeGpuMs(double gpuMs);\\n'
             'extern "C" void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);\\n'
             'extern "C" void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);\\n'
+            'extern "C" void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers);\\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\\n'
             "#endif\\n"
@@ -6574,6 +6575,48 @@ if metal_cpp.exists():
             "            if (isIOSAttachmentMatching(attachment, texture)) return true;\\n"
             "        }\\n"
             "        return isIOSAttachmentMatching(framebuffer->depthAttachment, texture);\\n"
+            "    }\\n"
+            "    // MARATHON_IOS_APPLE_SILICON_AFBC_FASTPATH: On Apple Silicon GPUs (Apple7-Apple9 TBDR),\\n"
+            "    // MTLTextureUsagePixelFormatView disables hardware lossless texture & framebuffer compression (AFBC/DCC).\\n"
+            "    // Only enable PixelFormatView on the few formats that actually request swizzled/reinterpreted views\\n"
+            "    // (D3DFMT_L8/blank R8_UNORM, D3DFMT_X8R8G8B8 RGBA8, depth/stencil views, or A13-A16 software BC decode).\\n"
+            "    static inline bool needsIOSPixelFormatView(RenderFormat format, bool isDepthPixelFormat) {\\n"
+            "        if (isDepthPixelFormat || !g_iosSupportsBC.load(std::memory_order_relaxed)) return true;\\n"
+            "        switch (format) {\\n"
+            "            case RenderFormat::R8_UNORM:\\n"
+            "            case RenderFormat::R8G8B8A8_UNORM:\\n"
+            "            case RenderFormat::R8G8B8A8_UNORM_SRGB:\\n"
+            "            case RenderFormat::R8G8B8A8_TYPELESS:\\n"
+            "                return true;\\n"
+            "            default:\\n"
+            "                return false;\\n"
+            "        }\\n"
+            "    }\\n"
+            "    static inline bool isIOSIdentitySwizzle(const RenderComponentMapping &m) {\\n"
+            "        return m.r == RenderSwizzle::R && m.g == RenderSwizzle::G &&\\n"
+            "               m.b == RenderSwizzle::B && m.a == RenderSwizzle::A;\\n"
+            "    }\\n"
+            "    // Batched MTLResidencySet commits (coalesces per-allocation residencySet->commit() into 1 commit before submit)\\n"
+            "    static std::atomic<bool> g_iosResidencyDirty{false};\\n"
+            "    static inline void flushIOSResidencySet(MetalDevice *device) {\\n"
+            "        if (device == nullptr || device->residencySet == nullptr) return;\\n"
+            "        if (g_iosResidencyDirty.exchange(false, std::memory_order_acq_rel)) {\\n"
+            "            std::lock_guard lock(device->resourcesMutex);\\n"
+            "            device->residencySet->commit();\\n"
+            "        }\\n"
+            "    }\\n"
+            "    // Render-thread per-encoder fence deduplication & frame draw/pass/barrier telemetry\\n"
+            "    static MTL::RenderCommandEncoder *g_iosWaitedRenderEncoder = nullptr;\\n"
+            "    static int g_iosLastWaitedRenderFence[MetalBarrierStage::COUNT] = { -1, -1, -1 };\\n"
+            "    static uint32_t g_iosFrameDraws = 0;\\n"
+            "    static uint32_t g_iosFramePasses = 0;\\n"
+            "    static uint32_t g_iosFrameKeptBarriers = 0;\\n"
+            "    static uint32_t g_iosFrameSplitBarriers = 0;\\n"
+            "    static inline void resetIOSRenderEncoderFenceCache() {\\n"
+            "        g_iosWaitedRenderEncoder = nullptr;\\n"
+            "        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {\\n"
+            "            g_iosLastWaitedRenderFence[i] = -1;\\n"
+            "        }\\n"
             "    }\\n"
             "#endif",
             1
@@ -6751,6 +6794,10 @@ if metal_cpp.exists():
 #endif
         descriptor->setTextureType(textureType);
         descriptor->setStorageMode(MTL::StorageModePrivate);
+#if !PLUME_MACOS
+        // Plume performs explicit MTL::Fence synchronization; untracked textures avoid implicit Metal driver hazard stalls!
+        descriptor->setHazardTrackingMode(MTL::HazardTrackingModeUntracked);
+#endif
         descriptor->setPixelFormat(pixelFormat);
         descriptor->setWidth(desc.width);
         descriptor->setHeight(desc.height);
@@ -6764,16 +6811,21 @@ if metal_cpp.exists():
             (pixelFormat == MTL::PixelFormatDepth16Unorm) ||
             (pixelFormat == MTL::PixelFormatDepth32Float) ||
             (pixelFormat == MTL::PixelFormatDepth32Float_Stencil8);
-        // Add shader write usage ONLY for single-sample color render targets (depth/stencil formats forbid ShaderWrite on iOS Metal!)
+#if PLUME_MACOS
+        // Add shader write usage ONLY for single-sample color render targets on macOS compute resolve fallback
         if (desc.multisampling.sampleCount == 1 && (desc.flags & RenderTextureFlag::RENDER_TARGET) && !isDepthPixelFormat) {
             usage |= MTL::TextureUsageShaderWrite;
         }
+#endif
         if (isDepthPixelFormat) {
             usage &= ~MTL::TextureUsageShaderWrite;
         }
 #if !PLUME_MACOS
-        // Enable swizzled & pixel-format-reinterpreted views (D3DFMT_L8 YUV planes, sRGB views, depth/stencil views)
-        usage |= MTL::TextureUsagePixelFormatView;
+        // Preserve Apple Silicon hardware lossless texture & framebuffer compression (AFBC/DCC):
+        // ONLY set PixelFormatView on formats that actually create swizzled/reinterpreted views!
+        if (needsIOSPixelFormatView(desc.format, isDepthPixelFormat)) {
+            usage |= MTL::TextureUsagePixelFormatView;
+        }
 #endif
         descriptor->setUsage(usage);
 
@@ -6826,9 +6878,25 @@ if metal_cpp.exists():
     }'''
         new_tex_view = '''#if !PLUME_MACOS
         const MTL::PixelFormat viewPixelFormat = mapIOSPixelFormat(desc.format);
+        const MTL::TextureType viewType = mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize);
+        if (texture->mtl != nullptr &&
+            viewPixelFormat == texture->mtl->pixelFormat() &&
+            viewType == texture->mtl->textureType() &&
+            desc.mipSlice == 0 && mipLevels == texture->mtl->mipmapLevelCount() &&
+            desc.arrayIndex == 0 && arraySize == texture->mtl->arrayLength() &&
+            isIOSIdentitySwizzle(desc.componentMapping)) {
+            this->texture = texture->mtl->retain();
+        } else {
+            this->texture = (texture->mtl != nullptr) ? texture->mtl->newTextureView(
+                viewPixelFormat,
+                viewType,
+                { desc.mipSlice, mipLevels },
+                { desc.arrayIndex, arraySize },
+                mapTextureSwizzleChannels(desc.componentMapping)
+            ) : nullptr;
+        }
 #else
         const MTL::PixelFormat viewPixelFormat = mapPixelFormat(desc.format);
-#endif
         this->texture = (texture->mtl != nullptr) ? texture->mtl->newTextureView(
             viewPixelFormat,
             mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize),
@@ -6836,6 +6904,7 @@ if metal_cpp.exists():
             { desc.arrayIndex, arraySize },
             mapTextureSwizzleChannels(desc.componentMapping)
         ) : nullptr;
+#endif
 #if !PLUME_MACOS
         if (this->texture == nullptr) {
             char errBuf[256];
@@ -7404,11 +7473,16 @@ if metal_cpp.exists():
         assert old_acq_full in msrc, "Failed to locate acquireTexture body in plume_metal.cpp"
         msrc = msrc.replace(old_acq_full, new_acq_full, 1)
 
-        # 2f. MetalCommandList::begin & MetalCommandQueue::executeCommandLists: RETAINED commandBuffer() on iOS!
+        # 2f. MetalCommandList::begin/end, barrierWait deduplication, & MetalCommandQueue::executeCommandLists: RETAINED commandBuffer() + batched residencySet commit on iOS!
         old_cl_begin = '''        startedEncoding = false;
         mtl = queue->mtl->commandBufferWithUnretainedReferences();'''
         new_cl_begin = '''        startedEncoding = false;
 #if !PLUME_MACOS
+        resetIOSRenderEncoderFenceCache();
+        g_iosFrameDraws = 0;
+        g_iosFramePasses = 0;
+        g_iosFrameKeptBarriers = 0;
+        g_iosFrameSplitBarriers = 0;
         mtl = queue->mtl->commandBuffer();
 #else
         mtl = queue->mtl->commandBufferWithUnretainedReferences();
@@ -7416,12 +7490,69 @@ if metal_cpp.exists():
         assert old_cl_begin in msrc, "Failed to locate MetalCommandList::begin commandBuffer in plume_metal.cpp"
         msrc = msrc.replace(old_cl_begin, new_cl_begin, 1)
 
+        old_cl_end = '''        for (uint32_t i = 0; i < MAX_VERTEX_BUFFER_BINDINGS; i++) {
+            vertexBuffers[i] = nullptr;
+            vertexBufferOffsets[i] = 0;
+        }
+    }'''
+        new_cl_end = '''        for (uint32_t i = 0; i < MAX_VERTEX_BUFFER_BINDINGS; i++) {
+            vertexBuffers[i] = nullptr;
+            vertexBufferOffsets[i] = 0;
+        }
+#if !PLUME_MACOS
+        if (g_iosFrameDraws > 0 || g_iosFramePasses > 0) {
+            MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, g_iosFrameKeptBarriers, g_iosFrameSplitBarriers);
+        }
+        resetIOSRenderEncoderFenceCache();
+#endif
+    }'''
+        assert old_cl_end in msrc, "Failed to locate MetalCommandList::end tail in plume_metal.cpp"
+        msrc = msrc.replace(old_cl_end, new_cl_end, 1)
+
+        old_bwait_render = '''    void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
+        constexpr uint32_t beforeStages = MTL::RenderStageVertex | MTL::RenderStageFragment;
+        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
+            int &fenceIndex = fenceSlots.wait[stage][i];
+            if (fenceIndex != -1) {
+                const MTL::Fence* fence = fences[i][fenceIndex];
+                encoder->waitForFence(fence, beforeStages);
+            }
+        }
+    }'''
+        new_bwait_render = '''    void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
+        constexpr uint32_t beforeStages = MTL::RenderStageVertex | MTL::RenderStageFragment;
+#if !PLUME_MACOS
+        if (encoder != g_iosWaitedRenderEncoder) {
+            g_iosWaitedRenderEncoder = encoder;
+            for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
+                g_iosLastWaitedRenderFence[i] = -1;
+            }
+        }
+#endif
+        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
+            int &fenceIndex = fenceSlots.wait[stage][i];
+            if (fenceIndex != -1) {
+#if !PLUME_MACOS
+                if (fenceIndex <= g_iosLastWaitedRenderFence[i]) {
+                    continue;
+                }
+                g_iosLastWaitedRenderFence[i] = fenceIndex;
+#endif
+                const MTL::Fence* fence = fences[i][fenceIndex];
+                encoder->waitForFence(fence, beforeStages);
+            }
+        }
+    }'''
+        assert old_bwait_render in msrc, "Failed to locate MetalCommandList::barrierWait(RenderCommandEncoder) in plume_metal.cpp"
+        msrc = msrc.replace(old_bwait_render, new_bwait_render, 1)
+
         old_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();'''
         new_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
 #if !PLUME_MACOS
+        flushIOSResidencySet(device);
         MTL::CommandBuffer* cmdBuffer = mtl->commandBuffer();
 #else
         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
@@ -7429,9 +7560,8 @@ if metal_cpp.exists():
         assert old_wait_cb in msrc, "Failed to locate MetalCommandQueue::executeCommandLists wait cmdBuffer in plume_metal.cpp"
         msrc = msrc.replace(old_wait_cb, new_wait_cb, 1)
 
-        # 2f2. HUGE HUB WORLD TBDR OPTIMIZATION: Keep active Metal render pass alive across texture barriers
-        #      that do NOT reference the current framebuffer's color/depth attachments (prevents dozens of
-        #      Apple TBDR tile-memory DRAM flush/reload cycles per frame in open-zone Soleanna Hub World!).
+        # 2f2. HUGE HUB WORLD & HEAVY-MOD TBDR OPTIMIZATION: Keep active Metal render pass alive across texture barriers
+        #      that do NOT reference the current framebuffer's color/depth attachments + deduplicate mid-pass waitForFence!
         old_barriers_end = '''        // End passes on all barriers to finish work and update the appropriate barrier fences.
         endOtherEncoders(EncoderType::None);
         handlePendingClears();
@@ -7440,7 +7570,7 @@ if metal_cpp.exists():
         new_barriers_end = '''#if !PLUME_MACOS
         // MARATHON_IOS_TBDR_BARRIER_KEEP_PASS: On Apple TBDR GPUs, splitting a render pass forces tile memory
         // store+reload to DRAM. If no transitioned texture is an attachment of targetFramebuffer, keep the active
-        // render pass alive and wait on earlier completed passes' fences in-place!
+        // render pass alive and ONLY wait on newly-updated earlier fences once (zero redundant mid-pass stalls!).
         if (activeType == EncoderType::Render && activeRenderEncoder != nullptr && targetFramebuffer != nullptr &&
             bufferBarriersCount == 0 && !pendingClears.active) {
             bool usesAttachment = false;
@@ -7448,10 +7578,30 @@ if metal_cpp.exists():
                 usesAttachment = isIOSFramebufferAttachment(targetFramebuffer, textureBarriers[i].texture);
             }
             if (!usesAttachment) {
-                setBarrier(srcStageMask, destStageMask);
-                barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+                if (srcStageMask != 0) {
+                    for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
+                        if ((srcStageMask & (1ULL << i)) == 0) continue;
+                        const int upd = fenceSlots.update[i];
+                        if (upd < 0) continue;
+                        for (int j = 0; j < MetalBarrierStage::COUNT; ++j) {
+                            if ((destStageMask & (1ULL << j)) != 0 && upd > fenceSlots.wait[j][i]) {
+                                fenceSlots.wait[j][i] = upd;
+                            }
+                        }
+                        if (upd > fenceSlots.wait[i][i]) {
+                            fenceSlots.wait[i][i] = upd;
+                        }
+                    }
+                    // Preserve WAR safety if this is the very first render pass before any GRAPHICS fence exists
+                    if (fenceSlots.update[MetalBarrierStage::GRAPHICS] < 0) {
+                        fenceSlots.updateDirtyBits |= (1u << MetalBarrierStage::GRAPHICS);
+                    }
+                    barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+                }
+                ++g_iosFrameKeptBarriers;
                 return;
             }
+            ++g_iosFrameSplitBarriers;
         }
 #endif
         // End passes on all barriers to finish work and update the appropriate barrier fences.
@@ -7461,6 +7611,85 @@ if metal_cpp.exists():
         setBarrier(srcStageMask, destStageMask);'''
         assert old_barriers_end in msrc, "Failed to locate MetalCommandList::barriers endOtherEncoders in plume_metal.cpp"
         msrc = msrc.replace(old_barriers_end, new_barriers_end, 1)
+
+        # 2f3. Zero-AutoreleasePool-churn per-draw hot path + render pass counter on iOS
+        old_draw_pair = '''        MetalAutoreleasePool releasePool;
+        checkActiveRenderEncoder();
+        checkForUpdatesInGraphicsState();
+
+        activeRenderEncoder->drawPrimitives(activeRenderState->primitiveType, startVertexLocation, vertexCountPerInstance, instanceCount, startInstanceLocation);
+    }
+
+    void MetalCommandList::drawIndexedInstanced(const uint32_t indexCountPerInstance, const uint32_t instanceCount, const uint32_t startIndexLocation, const int32_t baseVertexLocation, const uint32_t startInstanceLocation) {
+        assert(activeGraphicsPipelineLayout != nullptr);
+
+        MetalAutoreleasePool releasePool;
+        checkActiveRenderEncoder();
+        checkForUpdatesInGraphicsState();
+
+        activeRenderEncoder->drawIndexedPrimitives(currentPrimitiveType, indexCountPerInstance, currentIndexType, indexBuffer, indexBufferOffset + (startIndexLocation * indexTypeSize), instanceCount, baseVertexLocation, startInstanceLocation);'''
+        new_draw_pair = '''#if PLUME_MACOS
+        MetalAutoreleasePool releasePool;
+#else
+        ++g_iosFrameDraws;
+#endif
+        checkActiveRenderEncoder();
+        checkForUpdatesInGraphicsState();
+
+        activeRenderEncoder->drawPrimitives(activeRenderState->primitiveType, startVertexLocation, vertexCountPerInstance, instanceCount, startInstanceLocation);
+    }
+
+    void MetalCommandList::drawIndexedInstanced(const uint32_t indexCountPerInstance, const uint32_t instanceCount, const uint32_t startIndexLocation, const int32_t baseVertexLocation, const uint32_t startInstanceLocation) {
+        assert(activeGraphicsPipelineLayout != nullptr);
+
+#if PLUME_MACOS
+        MetalAutoreleasePool releasePool;
+#else
+        ++g_iosFrameDraws;
+#endif
+        checkActiveRenderEncoder();
+        checkForUpdatesInGraphicsState();
+
+        activeRenderEncoder->drawIndexedPrimitives(currentPrimitiveType, indexCountPerInstance, currentIndexType, indexBuffer, indexBufferOffset + (startIndexLocation * indexTypeSize), instanceCount, baseVertexLocation, startInstanceLocation);'''
+        assert old_draw_pair in msrc, "Failed to locate drawInstanced/drawIndexedInstanced in plume_metal.cpp"
+        msrc = msrc.replace(old_draw_pair, new_draw_pair, 1)
+
+        old_check_re = '''        if (activeRenderEncoder == nullptr) {
+            // target frame buffer & sample positions affect the descriptor
+            MTL::RenderPassDescriptor *renderDescriptor = MTL::RenderPassDescriptor::renderPassDescriptor();'''
+        new_check_re = '''        if (activeRenderEncoder == nullptr) {
+#if !PLUME_MACOS
+            MetalAutoreleasePool passPool;
+            resetIOSRenderEncoderFenceCache();
+            ++g_iosFramePasses;
+#endif
+            // target frame buffer & sample positions affect the descriptor
+            MTL::RenderPassDescriptor *renderDescriptor = MTL::RenderPassDescriptor::renderPassDescriptor();'''
+        assert old_check_re in msrc, "Failed to locate checkActiveRenderEncoder pass creation in plume_metal.cpp"
+        msrc = msrc.replace(old_check_re, new_check_re, 1)
+
+        # 2f4. Eliminate 40-100+ pointless timestampQueryFence hardware GPU fence signals per frame on iOS
+        #      (GPU timing on iOS already comes directly from cmdBuffer->GPUEndTime() - GPUStartTime()!)
+        msrc = msrc.replace(
+            "            activeRenderEncoder->updateFence(timestampQueryFence, MTL::RenderStageVertex | MTL::RenderStageFragment);",
+            "#if PLUME_MACOS\\n            activeRenderEncoder->updateFence(timestampQueryFence, MTL::RenderStageVertex | MTL::RenderStageFragment);\\n#endif",
+            1
+        )
+        msrc = msrc.replace(
+            "            activeComputeEncoder->updateFence(timestampQueryFence);",
+            "#if PLUME_MACOS\\n            activeComputeEncoder->updateFence(timestampQueryFence);\\n#endif",
+            1
+        )
+        msrc = msrc.replace(
+            "            activeBlitEncoder->updateFence(timestampQueryFence);",
+            "#if PLUME_MACOS\\n            activeBlitEncoder->updateFence(timestampQueryFence);\\n#endif",
+            1
+        )
+        msrc = msrc.replace(
+            "            activeResolveComputeEncoder->updateFence(timestampQueryFence);",
+            "#if PLUME_MACOS\\n            activeResolveComputeEncoder->updateFence(timestampQueryFence);\\n#endif",
+            1
+        )
 
         # 2g. CRITICAL FIX: Declare useResource() BEFORE draw/dispatch calls (NOT after draws inside endActive*Encoder!)
         #     + Fix deprecated 2-arg renderEncoder->useResource() to 3-arg with RenderStageVertex | RenderStageFragment
@@ -7567,6 +7796,7 @@ if metal_cpp.exists():
             bindEncoderResources(activeRenderEncoder, false);
 #else
             g_iosLastRenderEncoder = nullptr;
+            resetIOSRenderEncoderFenceCache();
 #endif'''
         assert old_end_render in msrc, "Failed to locate endActiveRenderEncoder in plume_metal.cpp"
         msrc = msrc.replace(old_end_render, new_end_render, 1)
@@ -7743,6 +7973,7 @@ if metal_cpp.exists():
                 if (nullBuffer != nullptr) {
                     addResource(static_cast<MetalBuffer*>(nullBuffer.get())->mtl, false);
                 }
+                flushIOSResidencySet(this);
                 residencySet->requestResidency();
             }
 #endif
@@ -7825,7 +8056,14 @@ if metal_cpp.exists():
         old_wt = '''        const MetalQueryPool *interfaceQueryPool = static_cast<const MetalQueryPool *>(queryPool);
 
         MTL::ComputeCommandEncoder *computeEncoder = activeComputeEncoder != nullptr ? activeComputeEncoder : activeResolveComputeEncoder;'''
-        new_wt = '''        const MetalQueryPool *interfaceQueryPool = static_cast<const MetalQueryPool *>(queryPool);
+        new_wt = '''#if !PLUME_MACOS
+        // GPU frame time on iOS is read directly from cmdBuffer->GPUEndTime() - GPUStartTime();
+        // skipping dummy timestamp Blit encoders + 40-100+ timestampQueryFence signals saves major GPU overhead!
+        (void)queryPool;
+        (void)queryIndex;
+        return;
+#endif
+        const MetalQueryPool *interfaceQueryPool = static_cast<const MetalQueryPool *>(queryPool);
         if (interfaceQueryPool->sampleBuffer == nullptr) {
             return;
         }
@@ -7857,7 +8095,11 @@ if metal_cpp.exists():
             std::lock_guard lock(resourcesMutex);
             if (residencySet != nullptr) {
                 residencySet->addAllocation(resource);
+#if PLUME_MACOS
                 residencySet->commit();
+#else
+                g_iosResidencyDirty.store(true, std::memory_order_release);
+#endif
             }
             if (addressable) {
                 gpuAddressableResources.push_back(resource);
@@ -7870,11 +8112,27 @@ if metal_cpp.exists():
         assert old_add_res in msrc, "Failed to locate MetalDevice::addResource in plume_metal.cpp"
         msrc = msrc.replace(old_add_res, new_add_res, 1)
 
-        msrc = msrc.replace(
-            "    void MetalDevice::removeResource(MTL::Resource *resource, bool addressable) {\\n        if (residencySet != nullptr || addressable) {",
-            "    void MetalDevice::removeResource(MTL::Resource *resource, bool addressable) {\\n        if (resource == nullptr) return;\\n        if (residencySet != nullptr || addressable) {",
-            1
-        )
+        old_rem_res = '''    void MetalDevice::removeResource(MTL::Resource *resource, bool addressable) {
+        if (residencySet != nullptr || addressable) {
+            std::lock_guard lock(resourcesMutex);
+            if (residencySet != nullptr) {
+                residencySet->removeAllocation(resource);
+                residencySet->commit();
+            }'''
+        new_rem_res = '''    void MetalDevice::removeResource(MTL::Resource *resource, bool addressable) {
+        if (resource == nullptr) return;
+        if (residencySet != nullptr || addressable) {
+            std::lock_guard lock(resourcesMutex);
+            if (residencySet != nullptr) {
+                residencySet->removeAllocation(resource);
+#if PLUME_MACOS
+                residencySet->commit();
+#else
+                g_iosResidencyDirty.store(true, std::memory_order_release);
+#endif
+            }'''
+        assert old_rem_res in msrc, "Failed to locate MetalDevice::removeResource in plume_metal.cpp"
+        msrc = msrc.replace(old_rem_res, new_rem_res, 1)
 
         old_dev_sel = '''        // Device Selection
         NS::Array* devices = MTL::CopyAllDevices();
@@ -8105,6 +8363,10 @@ if vid_cpp.exists():
             "#include <atomic>\\n"
             "#include <chrono>\\n"
             "#include <cmath>\\n"
+            "#include <cstring>\\n"
+            "#if defined(__aarch64__)\\n"
+            "#include <arm_neon.h>\\n"
+            "#endif\\n"
             "#include <pthread/qos.h>\\n"
             "#include <ios_virtual_controller.h>\\n"
             "#include <ios_lossless_scaler.h>\\n"
@@ -9031,6 +9293,101 @@ static void BeginCommandList()
             "static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)\\n{\\n#if defined(MARATHON_IOS_PORT)\\n    struct MarathonIOSRenderScope {\\n        MarathonIOSRenderScope() { MarathonIOS_RenderThreadEnter(); }\\n        ~MarathonIOSRenderScope() { MarathonIOS_RenderThreadLeave(); }\\n    } iosRenderScope;\\n    MarathonIOS_RenderHeartbeat(\\"Render:ExecuteCommandList\\");\\n#endif",
             1
         )
+
+        # MARATHON_IOS_NEON_CONST_UPLOAD: Vectorized ARM64 NEON 64-byte unrolled ByteSwap in UploadAllocator::allocate<true>
+        # + no-op deduplication in SetVertexShaderConstants/SetPixelShaderConstants (cuts constant buffer L2/SLC thrashing on heavy mods!)
+        old_upload_bs = '''        if constexpr (TByteSwap)
+        {
+            auto destination = reinterpret_cast<T*>(result.memory);
+
+            for (size_t i = 0; i < size; i += sizeof(T))
+            {
+                *destination = ByteSwap(*memory);
+                ++destination;
+                ++memory;
+            }
+        }'''
+        new_upload_bs = '''        if constexpr (TByteSwap)
+        {
+#if defined(MARATHON_IOS_PORT) && defined(__aarch64__)
+            if constexpr (sizeof(T) == 4)
+            {
+                const uint8_t* src8 = reinterpret_cast<const uint8_t*>(memory);
+                uint8_t* dst8 = result.memory;
+                size_t i = 0;
+                for (; i + 64 <= size; i += 64)
+                {
+                    vst1q_u8(dst8 + i +  0, vrev32q_u8(vld1q_u8(src8 + i +  0)));
+                    vst1q_u8(dst8 + i + 16, vrev32q_u8(vld1q_u8(src8 + i + 16)));
+                    vst1q_u8(dst8 + i + 32, vrev32q_u8(vld1q_u8(src8 + i + 32)));
+                    vst1q_u8(dst8 + i + 48, vrev32q_u8(vld1q_u8(src8 + i + 48)));
+                }
+                for (; i + 16 <= size; i += 16)
+                {
+                    vst1q_u8(dst8 + i, vrev32q_u8(vld1q_u8(src8 + i)));
+                }
+                for (; i + 4 <= size; i += 4)
+                {
+                    uint32_t v;
+                    std::memcpy(&v, src8 + i, 4);
+                    v = __builtin_bswap32(v);
+                    std::memcpy(dst8 + i, &v, 4);
+                }
+            }
+            else
+#endif
+            {
+                auto destination = reinterpret_cast<T*>(result.memory);
+
+                for (size_t i = 0; i < size; i += sizeof(T))
+                {
+                    *destination = ByteSwap(*memory);
+                    ++destination;
+                    ++memory;
+                }
+            }
+        }'''
+        assert old_upload_bs in vsrc, "Failed to locate UploadAllocator::allocate ByteSwap loop in gpu/video.cpp"
+        vsrc = vsrc.replace(old_upload_bs, new_upload_bs, 1)
+
+        old_set_consts = '''static void ProcRenderCommand(const RenderCommands::SetVertexShaderConstants& args)
+{
+    assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_vertexShaderConstants));
+
+    memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
+    g_dirtyStates.vertexShaderConstants = true;
+}
+
+static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& args)
+{
+    assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_pixelShaderConstants));
+
+    memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
+    g_dirtyStates.pixelShaderConstants = true;
+}'''
+        new_set_consts = '''static void ProcRenderCommand(const RenderCommands::SetVertexShaderConstants& args)
+{
+    assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_vertexShaderConstants));
+#if defined(MARATHON_IOS_PORT)
+    if (std::memcmp(&g_vertexShaderConstants[args.index], args.memory, args.size) == 0)
+        return;
+#endif
+    memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
+    g_dirtyStates.vertexShaderConstants = true;
+}
+
+static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& args)
+{
+    assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_pixelShaderConstants));
+#if defined(MARATHON_IOS_PORT)
+    if (std::memcmp(&g_pixelShaderConstants[args.index], args.memory, args.size) == 0)
+        return;
+#endif
+    memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
+    g_dirtyStates.pixelShaderConstants = true;
+}'''
+        assert old_set_consts in vsrc, "Failed to locate SetVertexShaderConstants/SetPixelShaderConstants in gpu/video.cpp"
+        vsrc = vsrc.replace(old_set_consts, new_set_consts, 1)
 
         # Export exact 0-frame-lag touch coordinate mapper for InstallerWizard & MessageWindow
         vsrc += '''

@@ -2258,3 +2258,46 @@ test('Native streaming Sonic 06 U8 .arc archive merger for ChaosLoaderiOS partia
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Apple Silicon Metal GPU & render-thread optimizations for high-draw-call heavy mods (AFBC/DCC, untracked textures, fence dedup, batched residencySet, NEON ByteSwap)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+
+  // 1. Apple Silicon AFBC/DCC lossless compression + untracked textures + identity texture view fast-path
+  assert.match(patcher, /MARATHON_IOS_APPLE_SILICON_AFBC_FASTPATH/);
+  assert.match(patcher, /descriptor->setHazardTrackingMode\(MTL::HazardTrackingModeUntracked\);/);
+  assert.match(patcher, /if \(needsIOSPixelFormatView\(desc\.format, isDepthPixelFormat\)\)/);
+  assert.match(patcher, /isIOSIdentitySwizzle\(desc\.componentMapping\)/);
+  assert.match(patcher, /this->texture = texture->mtl->retain\(\);/);
+
+  // 2. Deduplicated render-encoder waitForFence, zero timestampQueryFence overhead, and batched MTLResidencySet commits
+  assert.match(patcher, /if \(fenceIndex <= g_iosLastWaitedRenderFence\[i\]\)/);
+  assert.match(patcher, /resetIOSRenderEncoderFenceCache\(\);/);
+  assert.match(patcher, /flushIOSResidencySet\(device\);/);
+  assert.match(patcher, /g_iosResidencyDirty\.store\(true, std::memory_order_release\);/);
+  assert.match(patcher, /#if PLUME_MACOS\\n\s+activeRenderEncoder->updateFence\(timestampQueryFence/);
+
+  // 3. ARM64 NEON vectorized ByteSwap + shader constant no-op deduplication in gpu/video.cpp
+  assert.match(patcher, /MARATHON_IOS_NEON_CONST_UPLOAD/);
+  assert.match(patcher, /#include <arm_neon\.h>/);
+  assert.match(patcher, /vrev32q_u8\(vld1q_u8\(src8 \+ i \+ 48\)\)/);
+  assert.match(patcher, /if \(std::memcmp\(&g_vertexShaderConstants\[args\.index\], args\.memory, args\.size\) == 0\)/);
+  assert.match(patcher, /if \(std::memcmp\(&g_pixelShaderConstants\[args\.index\], args\.memory, args\.size\) == 0\)/);
+
+  // 4. Compact 10s diagnostic Perf1Hz includes GPU ms + Metal draw/pass/barrier stats near the front
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordMetalStats\(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers\);/);
+  assert.match(lsMm, /void MarathonIOS_PerfRecordMetalStats\(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers\)/);
+  assert.match(lsMm, /baseFPS=%5\.1f outFPS=%5\.1f\(%u\/%u\) gpu=%\.1fms wf=%\.1f drw=%u pass=%u\(%u\/%u\)/);
+
+  // 5. Zero forbidden trademarks and 100% byte-for-byte parity across all 23 generated files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
