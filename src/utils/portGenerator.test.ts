@@ -2211,6 +2211,12 @@ test('Remove unsupported Add Folder button from iOS InstallerWizard (both Select
     /#if defined\(MARATHON_IOS_PORT\)\n    static auto s_isAddFilesHovered = false;\n\n    auto isAddFilesPressed = DrawButton\(GetNavButtonPosition\(originMin, originMax, 1\), Localise\("Installer_Button_AddFiles"\)\.c_str\(\), s_isAddFilesHovered, true\);/
   );
 
+  // Verify unsupported Music Attenuation option is hidden on iOS in Audio settings
+  assert.match(
+    patcher,
+    /#if !defined\(MARATHON_IOS_PORT\)\n            DrawOption\(rowCount\+\+, &Config::MusicAttenuation, AudioPatches::CanAttenuate\(\), &Localise\("Options_Desc_OSNotSupported"\)\);\n#endif/
+  );
+
   // 100% byte-for-byte parity across all 23 generated files
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);

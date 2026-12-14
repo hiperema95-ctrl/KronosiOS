@@ -2329,7 +2329,9 @@ if opt_c.exists():
             DrawOption(rowCount++, &Config::Audio3DMode, true);
 #endif
             DrawOption(rowCount++, &Config::MuteOnFocusLost, true);
+#if !defined(MARATHON_IOS_PORT)
             DrawOption(rowCount++, &Config::MusicAttenuation, AudioPatches::CanAttenuate(), &Localise("Options_Desc_OSNotSupported"));
+#endif
             break;'''
         assert old_aud_case in osrc, "Failed to locate Audio case DrawOption block in ui/options_menu.cpp"
         osrc = osrc.replace(old_aud_case, new_aud_case, 1)
