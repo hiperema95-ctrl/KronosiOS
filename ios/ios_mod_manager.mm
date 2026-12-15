@@ -10,6 +10,7 @@
 static std::atomic<bool> g_modRuntimeActive{false};
 static std::atomic<uint32_t> g_activeModCount{0};
 static std::atomic<uint32_t> g_modIndexedFileCount{0};
+static std::atomic<bool> g_modActiveGameplay{false};
 
 static void SetSourceLabel(char* outSourceBuf, size_t outSourceBufSize, const char* label) {
     if (outSourceBuf && outSourceBufSize > 0) {
@@ -131,6 +132,14 @@ uint32_t MarathonIOS_GetActiveModCount(void) {
 
 uint32_t MarathonIOS_GetModIndexedFileCount(void) {
     return g_modIndexedFileCount.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetModActiveGameplay(bool inGameplay) {
+    g_modActiveGameplay.store(inGameplay, std::memory_order_release);
+}
+
+bool MarathonIOS_IsModActiveGameplay(void) {
+    return g_modActiveGameplay.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,

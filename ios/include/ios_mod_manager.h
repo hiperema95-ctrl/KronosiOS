@@ -20,6 +20,8 @@ void MarathonIOS_SetModRuntimeState(bool active, uint32_t activeModCount, uint32
 bool MarathonIOS_IsModRuntimeActive(void);
 uint32_t MarathonIOS_GetActiveModCount(void);
 uint32_t MarathonIOS_GetModIndexedFileCount(void);
+void MarathonIOS_SetModActiveGameplay(bool inGameplay);
+bool MarathonIOS_IsModActiveGameplay(void);
 
 // Reads active mod load order & enabled codes written by ChaosLoaderiOS:
 //   1. <userRoot>/mods/.modloader/profiles/profiles.json -> active profile JSON (Default.json)

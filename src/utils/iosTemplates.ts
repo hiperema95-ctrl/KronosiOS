@@ -11432,6 +11432,8 @@ void MarathonIOS_SetModRuntimeState(bool active, uint32_t activeModCount, uint32
 bool MarathonIOS_IsModRuntimeActive(void);
 uint32_t MarathonIOS_GetActiveModCount(void);
 uint32_t MarathonIOS_GetModIndexedFileCount(void);
+void MarathonIOS_SetModActiveGameplay(bool inGameplay);
+bool MarathonIOS_IsModActiveGameplay(void);
 
 // Reads active mod load order & enabled codes written by ChaosLoaderiOS:
 //   1. <userRoot>/mods/.modloader/profiles/profiles.json -> active profile JSON (Default.json)
@@ -11464,6 +11466,7 @@ bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,
 static std::atomic<bool> g_modRuntimeActive{false};
 static std::atomic<uint32_t> g_activeModCount{0};
 static std::atomic<uint32_t> g_modIndexedFileCount{0};
+static std::atomic<bool> g_modActiveGameplay{false};
 
 static void SetSourceLabel(char* outSourceBuf, size_t outSourceBufSize, const char* label) {
     if (outSourceBuf && outSourceBufSize > 0) {
@@ -11585,6 +11588,14 @@ uint32_t MarathonIOS_GetActiveModCount(void) {
 
 uint32_t MarathonIOS_GetModIndexedFileCount(void) {
     return g_modIndexedFileCount.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetModActiveGameplay(bool inGameplay) {
+    g_modActiveGameplay.store(inGameplay, std::memory_order_release);
+}
+
+bool MarathonIOS_IsModActiveGameplay(void) {
+    return g_modActiveGameplay.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,
@@ -12292,6 +12303,7 @@ void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t 
 void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost,
                                         uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);
 void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws);
+void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB);
 void MarathonIOS_PerfLogTick1Hz(void);
 
@@ -12951,10 +12963,12 @@ static std::atomic<int> g_modHeadroomSec{0};
 static std::atomic<int> g_modFgOverloadSec{0};
 static std::atomic<int> g_modFgHeadroomSec{0};
 static std::atomic<double> g_modLastTierChangeSec{0.0};
-// Phase 3 Mod-only Emergency 60Hz-sim/30Hz-render skip (strictly dormant unless Tier 3 dips <55 baseFPS sustained)
+// Phase 3/3.5 Mod-only Emergency 60Hz-sim/30Hz-render skip (strictly dormant unless Tier 3 dips <55 baseFPS sustained)
 static std::atomic<bool> g_modEmergencySkipActive{false};
 static std::atomic<int> g_modEmergencySkipLowSec{0};
 static std::atomic<int> g_modEmergencySkipHighSec{0};
+static std::atomic<int> g_modEmergencySkipBadSec{0};
+static std::atomic<double> g_modEmergencySkipCooldownUntilSec{0.0};
 
 // Capabilities & active status
 // Tier 2 native Metal 3 bidirectional interpolator is always supported on every Metal iPhone,
@@ -13019,6 +13033,8 @@ struct PerfTelemetryCounters {
     std::atomic<uint32_t> modPassStatsCount{0};
     std::atomic<uint64_t> modShdwSkipSum{0};
     std::atomic<uint32_t> modShdwSkipCount{0};
+    std::atomic<uint64_t> modShdwCullSum{0};
+    std::atomic<uint32_t> modShdwCullCount{0};
     std::atomic<uint64_t> constCacheHitsSum{0};
     std::atomic<uint64_t> constCacheMissesSum{0};
     std::atomic<uint64_t> constUploadKBSum{0};
@@ -14386,18 +14402,22 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
         }
     }
 
-    // 1b. Phase 3 Emergency Render-Skip (60Hz simulation / 30Hz render to eliminate slow-motion on extreme mods):
+    // 1b. Phase 3/3.5 Emergency Render-Skip (60Hz simulation / 30Hz render to eliminate slow-motion on extreme mods):
     // Strictly DORMANT by default; engages ONLY at Tier 3 when sustained baseFPS < 55.0 for 3 consecutive seconds!
+    // Self-protection guard: if rSkip is active for >= 3s and baseFPS < 48 or gpu_ms > 28ms, disengage for 60s cooldown!
     {
         const double lastChangeSec = g_modLastTierChangeSec.load(std::memory_order_relaxed);
         const bool inSettleGrace = (lastChangeSec > 0.0) && ((nowSec - lastChangeSec) < 2.0);
+        const double cooldownUntilSec = g_modEmergencySkipCooldownUntilSec.load(std::memory_order_relaxed);
+        const bool inSkipCooldown = (cooldownUntilSec > 0.0) && (nowSec < cooldownUntilSec);
         const bool skipActive = g_modEmergencySkipActive.load(std::memory_order_acquire);
         if (!skipActive) {
-            if (!inSettleGrace && validSample && curTier >= 3 && (baseFps < 55.0)) {
+            if (!inSkipCooldown && !inSettleGrace && validSample && curTier >= 3 && (baseFps < 55.0)) {
                 const int lowSec = g_modEmergencySkipLowSec.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (lowSec >= 3) {
                     g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
                     g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+                    g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
                     g_modEmergencySkipActive.store(true, std::memory_order_release);
                     char msg[208];
                     std::snprintf(msg, sizeof(msg),
@@ -14410,26 +14430,48 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                 g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
             }
         } else {
+            const bool skipHurting = validSample && ((baseFps < 48.0) || (avgPlumeGpuMs > 28.0));
             const bool genuineHeadroom = validSample && (avgPlumeGpuMs < 11.5) && (avgDraws < 5000u) && (baseFps >= 58.0);
             if (curTier < 3) {
                 g_modEmergencySkipActive.store(false, std::memory_order_release);
                 g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
                 g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
-            } else if (genuineHeadroom) {
-                const int highSec = g_modEmergencySkipHighSec.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (highSec >= 15) {
+                g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
+            } else if (skipHurting) {
+                g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+                const int badSec = g_modEmergencySkipBadSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (badSec >= 3) {
                     g_modEmergencySkipActive.store(false, std::memory_order_release);
                     g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
                     g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+                    g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
+                    g_modEmergencySkipCooldownUntilSec.store(nowSec + 60.0, std::memory_order_relaxed);
                     char msg[208];
                     std::snprintf(msg, sizeof(msg),
-                                  "ModPerf: 15s rendered headroom (gpu=%.1fms drw=%u) -> disabling emergency render-skip (60Hz render)",
-                                  avgPlumeGpuMs, avgDraws);
+                                  "ModPerf: rSkip self-protect triggered (baseFPS=%.1f gpu=%.1fms) -> disabling rSkip for 60s",
+                                  baseFps, avgPlumeGpuMs);
                     MarathonIOS_LogLine("THERMAL", msg);
                     MarathonIOS_PerfLogEvent("MODPERF", msg);
                 }
             } else {
-                g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+                g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
+                if (genuineHeadroom) {
+                    const int highSec = g_modEmergencySkipHighSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (highSec >= 15) {
+                        g_modEmergencySkipActive.store(false, std::memory_order_release);
+                        g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
+                        g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+                        g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
+                        char msg[208];
+                        std::snprintf(msg, sizeof(msg),
+                                      "ModPerf: 15s rendered headroom (gpu=%.1fms drw=%u) -> disabling emergency render-skip (60Hz render)",
+                                      avgPlumeGpuMs, avgDraws);
+                        MarathonIOS_LogLine("THERMAL", msg);
+                        MarathonIOS_PerfLogEvent("MODPERF", msg);
+                    }
+                } else {
+                    g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -14530,6 +14572,8 @@ void MarathonIOS_NotifyModStageTransition(void) {
     g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
     g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
     g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+    g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
+    g_modEmergencySkipCooldownUntilSec.store(0.0, std::memory_order_relaxed);
     g_modLastTierChangeSec.store(0.0, std::memory_order_relaxed);
     if (prevTier > 0 || prevSkip) {
         char msg[192];
@@ -14596,6 +14640,8 @@ void MarathonIOS_SetPerformanceMode(int mode) {
     g_modEmergencySkipActive.store(false, std::memory_order_release);
     g_modEmergencySkipLowSec.store(0, std::memory_order_relaxed);
     g_modEmergencySkipHighSec.store(0, std::memory_order_relaxed);
+    g_modEmergencySkipBadSec.store(0, std::memory_order_relaxed);
+    g_modEmergencySkipCooldownUntilSec.store(0.0, std::memory_order_relaxed);
     if (prev != mode) {
         static const char* kModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
         char buf[128];
@@ -14882,6 +14928,11 @@ void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws) {
     g_perf.modShdwSkipCount.fetch_add(1, std::memory_order_relaxed);
 }
 
+void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws) {
+    g_perf.modShdwCullSum.fetch_add(culledDraws, std::memory_order_relaxed);
+    g_perf.modShdwCullCount.fetch_add(1, std::memory_order_relaxed);
+}
+
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB) {
     g_perf.constCacheHitsSum.fetch_add(hits, std::memory_order_relaxed);
     g_perf.constCacheMissesSum.fetch_add(misses, std::memory_order_relaxed);
@@ -15099,6 +15150,8 @@ void MarathonIOS_PerfLogTick1Hz(void) {
         const uint32_t mpCnt = g_perf.modPassStatsCount.exchange(0, std::memory_order_relaxed);
         const uint64_t sSkipSum = g_perf.modShdwSkipSum.exchange(0, std::memory_order_relaxed);
         const uint32_t sSkipCnt = g_perf.modShdwSkipCount.exchange(0, std::memory_order_relaxed);
+        const uint64_t sCullSum = g_perf.modShdwCullSum.exchange(0, std::memory_order_relaxed);
+        const uint32_t sCullCnt = g_perf.modShdwCullCount.exchange(0, std::memory_order_relaxed);
 
         const uint32_t avgDMain = (mpCnt > 0) ? static_cast<uint32_t>(dMain / mpCnt) : 0u;
         const uint32_t avgDZPre = (mpCnt > 0) ? static_cast<uint32_t>(dZPre / mpCnt) : 0u;
@@ -15111,14 +15164,15 @@ void MarathonIOS_PerfLogTick1Hz(void) {
         const uint32_t avgPRefl = (mpCnt > 0) ? static_cast<uint32_t>(pRefl / mpCnt) : 0u;
         const uint32_t avgPPost = (mpCnt > 0) ? static_cast<uint32_t>(pPost / mpCnt) : 0u;
         const uint32_t avgShdwSkip = (sSkipCnt > 0) ? static_cast<uint32_t>(sSkipSum / sSkipCnt) : 0u;
+        const uint32_t avgShdwCull = (sCullCnt > 0) ? static_cast<uint32_t>(sCullSum / sCullCnt) : 0u;
 
         const double estCpuMs = (avgWfMs > 0.5 && avgPlumeGpuMs > avgWfMs)
             ? std::max(0.0, avgPlumeGpuMs - avgWfMs)
             : std::max(0.0, avgFrameMs - avgWfMs - avgPaceMs);
 
-        char modLine[192];
+        char modLine[224];
         std::snprintf(modLine, sizeof(modLine),
-                      "MOD1Hz: mods=%u tier=%d modOut=%.2f modRes=%.2f fgPause=%d cpu=%.1f(e=%.1f p=%.1f) estCpu=%.1f | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u] skipS=%u rSkip=%d",
+                      "MOD1Hz: mods=%u tier=%d modOut=%.2f modRes=%.2f fgPause=%d cpu=%.1f(e=%.1f p=%.1f) estCpu=%.1f | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u] skipS=%u cullS=%u rSkip=%d",
                       MarathonIOS_GetActiveModCount(),
                       MarathonIOS_GetModPerfTier(),
                       MarathonIOS_GetModOutScaleCap(),
@@ -15128,6 +15182,7 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                       avgDMain, avgDZPre, avgDShdw, avgDRefl, avgDPost,
                       avgPMain, avgPZPre, avgPShdw, avgPRefl, avgPPost,
                       avgShdwSkip,
+                      avgShdwCull,
                       g_modEmergencySkipActive.load(std::memory_order_acquire) ? 1 : 0);
         MarathonIOS_PerfLogWriteRaw(modLine);
     }

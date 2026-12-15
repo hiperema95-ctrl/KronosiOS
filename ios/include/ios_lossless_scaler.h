@@ -155,6 +155,7 @@ void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t 
 void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost,
                                         uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);
 void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws);
+void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB);
 void MarathonIOS_PerfLogTick1Hz(void);
 
