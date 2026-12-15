@@ -682,6 +682,10 @@ struct PerfTelemetryCounters {
     std::atomic<uint64_t> metalKeptBarriersSum{0};
     std::atomic<uint64_t> metalSplitBarriersSum{0};
     std::atomic<uint32_t> metalStatsCount{0};
+    std::atomic<uint64_t> constCacheHitsSum{0};
+    std::atomic<uint64_t> constCacheMissesSum{0};
+    std::atomic<uint64_t> constUploadKBSum{0};
+    std::atomic<uint32_t> constStatsCount{0};
     std::atomic<uint32_t> swapW{0};
     std::atomic<uint32_t> swapH{0};
     std::atomic<uint32_t> vpW{0};
@@ -1865,10 +1869,10 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
             break;
         case MARATHON_IOS_PERF_ULTRA:
             // Ultra (120 FPS HD = 60Hz sim + 2x MetalFX FrameGen @ 85% Retina / 100% internal):
-            // True 1.0x game & cutscene speed; steps down gently (0.85 -> 0.75 -> 0.65 -> 0.55) ONLY on sustained GPU overload!
+            // True 1.0x game & cutscene speed; steps down gently (0.85 -> 0.75 -> 0.65 -> 0.55 -> 0.48) ONLY on sustained GPU overload!
             highGpuLoad = validSample && (avgPlumeGpuMs > 16.2 && baseFps < 57.0);
             neededSec = 6;
-            floorCap = 0.55f;
+            floorCap = 0.48f;
             stepDown = (effectiveNow > 0.88f) ? 0.15f : 0.10f;
             coolRestoreGpuMs = 9.0;
             coolRestoreMinFps = 58.0;
@@ -2245,6 +2249,13 @@ void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t 
     g_perf.metalStatsCount.fetch_add(1, std::memory_order_relaxed);
 }
 
+void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB) {
+    g_perf.constCacheHitsSum.fetch_add(hits, std::memory_order_relaxed);
+    g_perf.constCacheMissesSum.fetch_add(misses, std::memory_order_relaxed);
+    g_perf.constUploadKBSum.fetch_add(uploadKB, std::memory_order_relaxed);
+    g_perf.constStatsCount.fetch_add(1, std::memory_order_relaxed);
+}
+
 void MarathonIOS_PerfLogTick1Hz(void) {
     const double now = MonotonicNowSec();
     const double prev = g_perf.lastTickSec.exchange(now, std::memory_order_relaxed);
@@ -2286,6 +2297,10 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     const uint64_t mKeepSum = g_perf.metalKeptBarriersSum.exchange(0, std::memory_order_relaxed);
     const uint64_t mSplitSum = g_perf.metalSplitBarriersSum.exchange(0, std::memory_order_relaxed);
     const uint32_t mStatCnt = g_perf.metalStatsCount.exchange(0, std::memory_order_relaxed);
+    const uint64_t ccHits = g_perf.constCacheHitsSum.exchange(0, std::memory_order_relaxed);
+    const uint64_t ccMisses = g_perf.constCacheMissesSum.exchange(0, std::memory_order_relaxed);
+    const uint64_t ccUpKB = g_perf.constUploadKBSum.exchange(0, std::memory_order_relaxed);
+    const uint32_t ccCnt = g_perf.constStatsCount.exchange(0, std::memory_order_relaxed);
 
     const double baseFps = static_cast<double>(baseF) / dt;
     const double outFps = static_cast<double>(plumeP + pacerP) / dt;
@@ -2310,8 +2325,11 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     const double maxNextDrwMs = static_cast<double>(drwMaxUs) / 1000.0;
     const uint32_t avgDraws = (mStatCnt > 0) ? static_cast<uint32_t>(mDrwSum / mStatCnt) : 0u;
     const uint32_t avgPasses = (mStatCnt > 0) ? static_cast<uint32_t>(mPassSum / mStatCnt) : 0u;
-    const uint32_t avgKeptB = (mStatCnt > 0) ? static_cast<uint32_t>(mKeepSum / mStatCnt) : 0u;
-    const uint32_t avgSplitB = (mStatCnt > 0) ? static_cast<uint32_t>(mSplitSum / mStatCnt) : 0u;
+    (void)mKeepSum;
+    (void)mSplitSum;
+    const uint64_t ccTotal = ccHits + ccMisses;
+    const uint32_t ccHitPct = (ccTotal > 0) ? static_cast<uint32_t>((ccHits * 100ULL) / ccTotal) : 0u;
+    const double avgUploadMB = (ccCnt > 0) ? (static_cast<double>(ccUpKB) / (ccCnt * 1024.0)) : 0.0;
 
     const int curThermal = MarathonIOS_GetThermalState();
     UpdateThermalResolutionGuardian(curThermal, now, avgPlumeGpuMs, baseFps);
@@ -2404,9 +2422,9 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     static const char* kPerfTags[5] = { "Norm", "Eco", "Boost", "Ultra", "Adv" };
     char line[600];
     std::snprintf(line, sizeof(line),
-                  "baseFPS=%5.1f outFPS=%5.1f(%u/%u) gpu=%.1fms wf=%.1f drw=%u pass=%u(%u/%u) | perf=%s mode=%s fg=%d th=%d | int=%ux%u swap=%ux%u out=%.2f | vsyncHz=%5.1f lpm=%d unres=%d cfgFPS=%d tgtBase=%d vsync=%d up=%d vp=%ux%u sc=%ux%u drw=%ux%u sc=%.2f res=%.2f cpu=%.1fms(pace=%.1f acq=%.1f enc=%.1f) pacerGpu=%.1fms pacer:sub=%u ok=%u ovw=%u early=%u nilL=%u nilD=%u szM=%u nilCb=%u errCb=%u nextDrw=%.1f/%.1fms",
+                  "baseFPS=%5.1f outFPS=%5.1f(%u/%u) gpu=%.1fms wf=%.1f drw=%u pass=%u cc=%u%%(%.1fMB) | perf=%s mode=%s fg=%d th=%d | int=%ux%u swap=%ux%u out=%.2f | vsyncHz=%5.1f lpm=%d unres=%d cfgFPS=%d tgtBase=%d vsync=%d up=%d vp=%ux%u sc=%ux%u drw=%ux%u sc=%.2f res=%.2f cpu=%.1fms(pace=%.1f acq=%.1f enc=%.1f) pacerGpu=%.1fms pacer:sub=%u ok=%u ovw=%u early=%u nilL=%u nilD=%u szM=%u nilCb=%u errCb=%u nextDrw=%.1f/%.1fms",
                   baseFps, outFps, plumeP, pacerP,
-                  avgPlumeGpuMs, avgWfMs, avgDraws, avgPasses, avgKeptB, avgSplitB,
+                  avgPlumeGpuMs, avgWfMs, avgDraws, avgPasses, ccHitPct, avgUploadMB,
                   kPerfTags[(perfModeNow >= 0 && perfModeNow <= 4) ? perfModeNow : 0],
                   MarathonIOS_GetActiveBackendTag(),
                   g_frameGenMode.load(std::memory_order_relaxed),

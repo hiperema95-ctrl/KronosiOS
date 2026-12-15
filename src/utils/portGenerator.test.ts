@@ -263,9 +263,9 @@ test('ARM64 freeze fixes, ios_debug.log watchdog, and Sonic 06 themed virtual co
   assert.match(patcher, /if \(owningThread\.compare_exchange_strong\(previousOwner, thisThread\) \|\| previousOwner == thisThread\)/);
   assert.match(patcher, /if \(previousOwner != 0\)\s+owningThread\.wait\(previousOwner\);/);
 
-  // Metal iOS stability, Hub World TBDR barrier pass merging, and hardware MTLResidencySet on iOS 18+
-  assert.match(patcher, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/);
-  assert.match(patcher, /isIOSFramebufferAttachment/);
+  // Metal iOS stability, clean barrier synchronization (no unsafe mid-pass waitForFence), and hardware MTLResidencySet on iOS 18+
+  assert.doesNotMatch(patcher, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/);
+  assert.doesNotMatch(patcher, /isIOSFramebufferAttachment/);
   assert.match(patcher, /residencySet->requestResidency\(\);/);
   assert.match(patcher, /resSet=%d/);
   assert.doesNotMatch(patcher, /const bool supportsResidencySets = false;/);
@@ -2259,7 +2259,7 @@ test('Native streaming Sonic 06 U8 .arc archive merger for ChaosLoaderiOS partia
   }
 });
 
-test('Apple Silicon Metal GPU & render-thread optimizations for high-draw-call heavy mods (AFBC/DCC, untracked textures, fence dedup, batched residencySet, NEON ByteSwap)', () => {
+test('Bit-exact Metal & shader constant cache optimizations for high-draw-call mods (reverts unsafe texture/barrier hacks)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
 
@@ -2267,33 +2267,41 @@ test('Apple Silicon Metal GPU & render-thread optimizations for high-draw-call h
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
 
-  // 1. Apple Silicon AFBC/DCC lossless compression + untracked textures + identity texture view fast-path
-  assert.match(patcher, /MARATHON_IOS_APPLE_SILICON_AFBC_FASTPATH/);
-  assert.match(patcher, /descriptor->setHazardTrackingMode\(MTL::HazardTrackingModeUntracked\);/);
-  assert.match(patcher, /if \(needsIOSPixelFormatView\(desc\.format, isDepthPixelFormat\)\)/);
+  // 1. Verify ALL 5 unsafe Metal hacks that caused loading/start screen visual corruption & TBDR stalls are ABSENT
+  assert.doesNotMatch(patcher, /descriptor->setHazardTrackingMode\(MTL::HazardTrackingModeUntracked\);/);
+  assert.doesNotMatch(patcher, /needsIOSPixelFormatView/);
+  assert.doesNotMatch(patcher, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/);
+  assert.doesNotMatch(patcher, /g_iosLastWaitedRenderFence/);
+  assert.doesNotMatch(patcher, /g_iosResidencyDirty/);
   assert.doesNotMatch(patcher, /RenderFormat::R8G8B8A8_UNORM_SRGB/);
+
+  // 2. Verify safe Metal texture flags, identity view fast-path, flat push-constant cache, and setVertexBufferOffset fast-path
+  assert.match(patcher, /usage \|= MTL::TextureUsagePixelFormatView;/);
+  assert.match(patcher, /usage \|= MTL::TextureUsageShaderWrite;/);
   assert.match(patcher, /RenderSwizzle::IDENTITY \|\| m\.r == RenderSwizzle::R/);
   assert.match(patcher, /isIOSIdentitySwizzle\(desc\.componentMapping\)/);
   assert.match(patcher, /this->texture = texture->mtl->retain\(\);/);
-
-  // 2. Deduplicated render-encoder waitForFence, zero timestampQueryFence overhead, and batched MTLResidencySet commits
-  assert.match(patcher, /if \(fenceIndex <= g_iosLastWaitedRenderFence\[i\]\)/);
-  assert.match(patcher, /resetIOSRenderEncoderFenceCache\(\);/);
-  assert.match(patcher, /flushIOSResidencySet\(device\);/);
-  assert.match(patcher, /g_iosResidencyDirty\.store\(true, std::memory_order_release\);/);
   assert.match(patcher, /#if PLUME_MACOS\\n\s+activeRenderEncoder->updateFence\(timestampQueryFence/);
+  assert.match(patcher, /MARATHON_IOS_FLAT_PUSH_CONSTANTS/);
+  assert.match(patcher, /g_iosLastPushBytes/);
+  assert.match(patcher, /MARATHON_IOS_VB_OFFSET_FASTPATH/);
+  assert.match(patcher, /setVertexBufferOffset/);
 
-  // 3. ARM64 NEON vectorized ByteSwap + shader constant no-op deduplication in gpu/video.cpp
-  assert.match(patcher, /MARATHON_IOS_NEON_CONST_UPLOAD/);
+  // 3. Bit-exact per-frame 2-way constant buffer deduplication cache + incremental NEON pre-swap + persistent zero survey buffer
+  assert.match(patcher, /MARATHON_IOS_CONST_CACHE/);
   assert.match(patcher, /#include <arm_neon\.h>/);
   assert.match(patcher, /vrev32q_u8\(vld1q_u8\(src8 \+ i \+ 48\)\)/);
-  assert.match(patcher, /if \(std::memcmp\(&g_vertexShaderConstants\[args\.index\], args\.memory, args\.size\) == 0\)/);
-  assert.match(patcher, /if \(std::memcmp\(&g_pixelShaderConstants\[args\.index\], args\.memory, args\.size\) == 0\)/);
+  assert.match(patcher, /MarathonIOS_ByteSwapCopy32/);
+  assert.match(patcher, /MarathonIOS_UploadCachedConstants/);
+  assert.match(patcher, /g_iosSwappedVS/);
+  assert.match(patcher, /g_iosSwappedPS/);
+  assert.match(patcher, /g_iosZeroSurveyBuffer/);
 
-  // 4. Compact 10s diagnostic Perf1Hz includes GPU ms + Metal draw/pass/barrier stats near the front
+  // 4. Compact 10s diagnostic Perf1Hz reports constant-cache hit rate & upload MB
   assert.match(lsHeader, /void MarathonIOS_PerfRecordMetalStats\(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers\);/);
-  assert.match(lsMm, /void MarathonIOS_PerfRecordMetalStats\(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers\)/);
-  assert.match(lsMm, /baseFPS=%5\.1f outFPS=%5\.1f\(%u\/%u\) gpu=%\.1fms wf=%\.1f drw=%u pass=%u\(%u\/%u\)/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordConstCacheStats\(uint32_t hits, uint32_t misses, uint32_t uploadKB\);/);
+  assert.match(lsMm, /void MarathonIOS_PerfRecordConstCacheStats\(uint32_t hits, uint32_t misses, uint32_t uploadKB\)/);
+  assert.match(lsMm, /baseFPS=%5\.1f outFPS=%5\.1f\(%u\/%u\) gpu=%\.1fms wf=%\.1f drw=%u pass=%u cc=%u%%\(%\.1fMB\)/);
 
   // 5. Zero forbidden trademarks and 100% byte-for-byte parity across all 23 generated files
   for (const file of files) {
@@ -2302,4 +2310,5 @@ test('Apple Silicon Metal GPU & render-thread optimizations for high-draw-call h
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
 

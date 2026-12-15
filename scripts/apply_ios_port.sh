@@ -5586,6 +5586,7 @@ if metal_cpp.exists():
             "#include <atomic>\n"
             "#include <chrono>\n"
             "#include <cstdio>\n"
+            "#include <cstring>\n"
             "#include <vector>\n"
             "#include \"ios_bc_decode.h\"\n"
             'extern "C" void MarathonIOS_LogLine(const char* tag, const char* msg);\n'
@@ -5738,60 +5739,31 @@ if metal_cpp.exists():
             "        flushBatch(s_writeBatch, MTL::ResourceUsageWrite);\n"
             "        flushBatch(s_rwBatch, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);\n"
             "    }\n"
-            "    // Apple TBDR render-pass preservation helper: checks if a barrier texture is bound to the active framebuffer.\n"
-            "    static inline bool isIOSAttachmentMatching(const MetalAttachment &attachment, const RenderTexture *texture) {\n"
-            "        if (texture == nullptr) return false;\n"
-            "        if (attachment.texture == nullptr && attachment.textureView == nullptr) return false;\n"
-            "        return attachment.getTexture() == static_cast<const ExtendedRenderTexture *>(texture)->getTexture();\n"
-            "    }\n"
-            "    static inline bool isIOSFramebufferAttachment(const MetalFramebuffer *framebuffer, const RenderTexture *texture) {\n"
-            "        if (framebuffer == nullptr || texture == nullptr) return false;\n"
-            "        for (const MetalAttachment &attachment : framebuffer->colorAttachments) {\n"
-            "            if (isIOSAttachmentMatching(attachment, texture)) return true;\n"
-            "        }\n"
-            "        return isIOSAttachmentMatching(framebuffer->depthAttachment, texture);\n"
-            "    }\n"
-            "    // MARATHON_IOS_APPLE_SILICON_AFBC_FASTPATH: On Apple Silicon GPUs (Apple7-Apple9 TBDR),\n"
-            "    // MTLTextureUsagePixelFormatView disables hardware lossless texture & framebuffer compression (AFBC/DCC).\n"
-            "    // Only enable PixelFormatView on the few formats that actually request swizzled/reinterpreted views\n"
-            "    // (D3DFMT_L8/blank R8_UNORM, D3DFMT_X8R8G8B8 RGBA8, depth/stencil views, or A13-A16 software BC decode).\n"
-            "    static inline bool needsIOSPixelFormatView(RenderFormat format, bool isDepthPixelFormat) {\n"
-            "        if (isDepthPixelFormat || !g_iosSupportsBC.load(std::memory_order_relaxed)) return true;\n"
-            "        switch (format) {\n"
-            "            case RenderFormat::R8_UNORM:\n"
-            "            case RenderFormat::R8G8B8A8_UNORM:\n"
-            "            case RenderFormat::R8G8B8A8_TYPELESS:\n"
-            "                return true;\n"
-            "            default:\n"
-            "                return false;\n"
-            "        }\n"
-            "    }\n"
             "    static inline bool isIOSIdentitySwizzle(const RenderComponentMapping &m) {\n"
             "        return (m.r == RenderSwizzle::IDENTITY || m.r == RenderSwizzle::R) &&\n"
             "               (m.g == RenderSwizzle::IDENTITY || m.g == RenderSwizzle::G) &&\n"
             "               (m.b == RenderSwizzle::IDENTITY || m.b == RenderSwizzle::B) &&\n"
             "               (m.a == RenderSwizzle::IDENTITY || m.a == RenderSwizzle::A);\n"
             "    }\n"
-            "    // Batched MTLResidencySet commits (coalesces per-allocation residencySet->commit() into 1 commit before submit)\n"
-            "    static std::atomic<bool> g_iosResidencyDirty{false};\n"
-            "    static inline void flushIOSResidencySet(MetalDevice *device) {\n"
-            "        if (device == nullptr || device->residencySet == nullptr) return;\n"
-            "        if (g_iosResidencyDirty.exchange(false, std::memory_order_acq_rel)) {\n"
-            "            std::lock_guard lock(device->resourcesMutex);\n"
-            "            device->residencySet->commit();\n"
-            "        }\n"
-            "    }\n"
-            "    // Render-thread per-encoder fence deduplication & frame draw/pass/barrier telemetry\n"
-            "    static MTL::RenderCommandEncoder *g_iosWaitedRenderEncoder = nullptr;\n"
-            "    static int g_iosLastWaitedRenderFence[MetalBarrierStage::COUNT] = { -1, -1, -1 };\n"
+            "    // MARATHON_IOS_FLAT_PUSH_CONSTANTS & MARATHON_IOS_VB_OFFSET_FASTPATH:\n"
+            "    // Per-encoder flat caches on render thread (eliminates 15,000+ std::vector copies & redundant setVertexBuffer calls/frame!)\n"
+            "    static MTL::RenderCommandEncoder *g_iosLastPushEncoder = nullptr;\n"
+            "    static uint8_t g_iosLastPushBytes[64] = {};\n"
+            "    static uint32_t g_iosLastPushSize = 0;\n"
+            "    static uint32_t g_iosLastPushBinding = 0;\n"
+            "    static uint32_t g_iosLastPushStages = 0;\n"
+            "    static MTL::RenderCommandEncoder *g_iosBoundVBEncoder = nullptr;\n"
+            "    static MTL::Buffer *g_iosBoundVB[MAX_VERTEX_BUFFER_BINDINGS] = {};\n"
+            "    static uint64_t g_iosBoundVBOffset[MAX_VERTEX_BUFFER_BINDINGS] = {};\n"
             "    static uint32_t g_iosFrameDraws = 0;\n"
             "    static uint32_t g_iosFramePasses = 0;\n"
-            "    static uint32_t g_iosFrameKeptBarriers = 0;\n"
-            "    static uint32_t g_iosFrameSplitBarriers = 0;\n"
-            "    static inline void resetIOSRenderEncoderFenceCache() {\n"
-            "        g_iosWaitedRenderEncoder = nullptr;\n"
-            "        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {\n"
-            "            g_iosLastWaitedRenderFence[i] = -1;\n"
+            "    static inline void resetIOSRenderEncoderStateCache() {\n"
+            "        g_iosLastPushEncoder = nullptr;\n"
+            "        g_iosLastPushSize = 0;\n"
+            "        g_iosBoundVBEncoder = nullptr;\n"
+            "        for (uint32_t i = 0; i < MAX_VERTEX_BUFFER_BINDINGS; ++i) {\n"
+            "            g_iosBoundVB[i] = nullptr;\n"
+            "            g_iosBoundVBOffset[i] = 0;\n"
             "        }\n"
             "    }\n"
             "#endif",
@@ -5970,10 +5942,6 @@ if metal_cpp.exists():
 #endif
         descriptor->setTextureType(textureType);
         descriptor->setStorageMode(MTL::StorageModePrivate);
-#if !PLUME_MACOS
-        // Plume performs explicit MTL::Fence synchronization; untracked textures avoid implicit Metal driver hazard stalls!
-        descriptor->setHazardTrackingMode(MTL::HazardTrackingModeUntracked);
-#endif
         descriptor->setPixelFormat(pixelFormat);
         descriptor->setWidth(desc.width);
         descriptor->setHeight(desc.height);
@@ -5987,21 +5955,16 @@ if metal_cpp.exists():
             (pixelFormat == MTL::PixelFormatDepth16Unorm) ||
             (pixelFormat == MTL::PixelFormatDepth32Float) ||
             (pixelFormat == MTL::PixelFormatDepth32Float_Stencil8);
-#if PLUME_MACOS
-        // Add shader write usage ONLY for single-sample color render targets on macOS compute resolve fallback
-        if (desc.multisampling.sampleCount == 1 && (desc.flags & RenderTextureFlag::RENDER_TARGET) && !isDepthPixelFormat) {
+        // Add shader write usage ONLY for single-sample COLOR render targets (never depth/stencil -> prevents Invalid Resource 00000009!)
+        if (desc.multisampling.sampleCount == 1 && (usage & MTL::TextureUsageRenderTarget) && !isDepthPixelFormat) {
             usage |= MTL::TextureUsageShaderWrite;
         }
-#endif
         if (isDepthPixelFormat) {
             usage &= ~MTL::TextureUsageShaderWrite;
         }
 #if !PLUME_MACOS
-        // Preserve Apple Silicon hardware lossless texture & framebuffer compression (AFBC/DCC):
-        // ONLY set PixelFormatView on formats that actually create swizzled/reinterpreted views!
-        if (needsIOSPixelFormatView(desc.format, isDepthPixelFormat)) {
-            usage |= MTL::TextureUsagePixelFormatView;
-        }
+        // Always allow PixelFormatView on iOS so swizzled Xbox 360 DXT/BC/L8/RGBA/depth texture views NEVER fail!
+        usage |= MTL::TextureUsagePixelFormatView;
 #endif
         descriptor->setUsage(usage);
 
@@ -6649,16 +6612,14 @@ if metal_cpp.exists():
         assert old_acq_full in msrc, "Failed to locate acquireTexture body in plume_metal.cpp"
         msrc = msrc.replace(old_acq_full, new_acq_full, 1)
 
-        # 2f. MetalCommandList::begin/end, barrierWait deduplication, & MetalCommandQueue::executeCommandLists: RETAINED commandBuffer() + batched residencySet commit on iOS!
+        # 2f. MetalCommandList::begin/end & MetalCommandQueue::executeCommandLists: RETAINED commandBuffer() + draw/pass stats on iOS
         old_cl_begin = '''        startedEncoding = false;
         mtl = queue->mtl->commandBufferWithUnretainedReferences();'''
         new_cl_begin = '''        startedEncoding = false;
 #if !PLUME_MACOS
-        resetIOSRenderEncoderFenceCache();
+        resetIOSRenderEncoderStateCache();
         g_iosFrameDraws = 0;
         g_iosFramePasses = 0;
-        g_iosFrameKeptBarriers = 0;
-        g_iosFrameSplitBarriers = 0;
         mtl = queue->mtl->commandBuffer();
 #else
         mtl = queue->mtl->commandBufferWithUnretainedReferences();
@@ -6677,50 +6638,13 @@ if metal_cpp.exists():
         }
 #if !PLUME_MACOS
         if (g_iosFrameDraws > 0 || g_iosFramePasses > 0) {
-            MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, g_iosFrameKeptBarriers, g_iosFrameSplitBarriers);
+            MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, 0u, 0u);
         }
-        resetIOSRenderEncoderFenceCache();
+        resetIOSRenderEncoderStateCache();
 #endif
     }'''
         assert old_cl_end in msrc, "Failed to locate MetalCommandList::end tail in plume_metal.cpp"
         msrc = msrc.replace(old_cl_end, new_cl_end, 1)
-
-        old_bwait_render = '''    void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
-        constexpr uint32_t beforeStages = MTL::RenderStageVertex | MTL::RenderStageFragment;
-        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
-            int &fenceIndex = fenceSlots.wait[stage][i];
-            if (fenceIndex != -1) {
-                const MTL::Fence* fence = fences[i][fenceIndex];
-                encoder->waitForFence(fence, beforeStages);
-            }
-        }
-    }'''
-        new_bwait_render = '''    void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
-        constexpr uint32_t beforeStages = MTL::RenderStageVertex | MTL::RenderStageFragment;
-#if !PLUME_MACOS
-        if (encoder != g_iosWaitedRenderEncoder) {
-            g_iosWaitedRenderEncoder = encoder;
-            for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
-                g_iosLastWaitedRenderFence[i] = -1;
-            }
-        }
-#endif
-        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
-            int &fenceIndex = fenceSlots.wait[stage][i];
-            if (fenceIndex != -1) {
-#if !PLUME_MACOS
-                if (fenceIndex <= g_iosLastWaitedRenderFence[i]) {
-                    continue;
-                }
-                g_iosLastWaitedRenderFence[i] = fenceIndex;
-#endif
-                const MTL::Fence* fence = fences[i][fenceIndex];
-                encoder->waitForFence(fence, beforeStages);
-            }
-        }
-    }'''
-        assert old_bwait_render in msrc, "Failed to locate MetalCommandList::barrierWait(RenderCommandEncoder) in plume_metal.cpp"
-        msrc = msrc.replace(old_bwait_render, new_bwait_render, 1)
 
         old_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
@@ -6728,7 +6652,6 @@ if metal_cpp.exists():
         new_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
 #if !PLUME_MACOS
-        flushIOSResidencySet(device);
         MTL::CommandBuffer* cmdBuffer = mtl->commandBuffer();
 #else
         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
@@ -6736,57 +6659,188 @@ if metal_cpp.exists():
         assert old_wait_cb in msrc, "Failed to locate MetalCommandQueue::executeCommandLists wait cmdBuffer in plume_metal.cpp"
         msrc = msrc.replace(old_wait_cb, new_wait_cb, 1)
 
-        # 2f2. HUGE HUB WORLD & HEAVY-MOD TBDR OPTIMIZATION: Keep active Metal render pass alive across texture barriers
-        #      that do NOT reference the current framebuffer's color/depth attachments + deduplicate mid-pass waitForFence!
-        old_barriers_end = '''        // End passes on all barriers to finish work and update the appropriate barrier fences.
-        endOtherEncoders(EncoderType::None);
-        handlePendingClears();
+        # 2f2. MARATHON_IOS_FLAT_PUSH_CONSTANTS & MARATHON_IOS_VB_OFFSET_FASTPATH:
+        #      Eliminate 15,000+ std::vector<PushConstantData> deep copies & redundant setVertexBuffer calls per frame!
+        old_set_pc = '''        pushConstants.resize(activeGraphicsPipelineLayout->pushConstantRanges.size());
+        pushConstants[rangeIndex].data.resize(alignUp(range.size));
+        memcpy(pushConstants[rangeIndex].data.data() + offset, data, size == 0 ? range.size : size);
+        pushConstants[rangeIndex].binding = range.binding;
+        pushConstants[rangeIndex].set = range.set;
+        pushConstants[rangeIndex].offset = range.offset;
+        pushConstants[rangeIndex].size = alignUp(range.size);
+        pushConstants[rangeIndex].stageFlags = range.stageFlags;
 
-        setBarrier(srcStageMask, destStageMask);'''
-        new_barriers_end = '''#if !PLUME_MACOS
-        // MARATHON_IOS_TBDR_BARRIER_KEEP_PASS: On Apple TBDR GPUs, splitting a render pass forces tile memory
-        // store+reload to DRAM. If no transitioned texture is an attachment of targetFramebuffer, keep the active
-        // render pass alive and ONLY wait on newly-updated earlier fences once (zero redundant mid-pass stalls!).
-        if (activeType == EncoderType::Render && activeRenderEncoder != nullptr && targetFramebuffer != nullptr &&
-            bufferBarriersCount == 0 && !pendingClears.active) {
-            bool usesAttachment = false;
-            for (uint32_t i = 0; i < textureBarriersCount && !usesAttachment; i++) {
-                usesAttachment = isIOSFramebufferAttachment(targetFramebuffer, textureBarriers[i].texture);
-            }
-            if (!usesAttachment) {
-                if (srcStageMask != 0) {
-                    for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
-                        if ((srcStageMask & (1ULL << i)) == 0) continue;
-                        const int upd = fenceSlots.update[i];
-                        if (upd < 0) continue;
-                        for (int j = 0; j < MetalBarrierStage::COUNT; ++j) {
-                            if ((destStageMask & (1ULL << j)) != 0 && upd > fenceSlots.wait[j][i]) {
-                                fenceSlots.wait[j][i] = upd;
-                            }
-                        }
-                        if (upd > fenceSlots.wait[i][i]) {
-                            fenceSlots.wait[i][i] = upd;
-                        }
-                    }
-                    // Preserve WAR safety if this is the very first render pass before any GRAPHICS fence exists
-                    if (fenceSlots.update[MetalBarrierStage::GRAPHICS] < 0) {
-                        fenceSlots.updateDirtyBits |= (1u << MetalBarrierStage::GRAPHICS);
-                    }
-                    barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
-                }
-                ++g_iosFrameKeptBarriers;
-                return;
-            }
-            ++g_iosFrameSplitBarriers;
+        dirtyGraphicsState.pushConstants = 1;'''
+        new_set_pc = '''        const uint32_t alignedSize = alignUp(range.size);
+        const uint32_t copySize = (size == 0) ? range.size : size;
+        if (pushConstants.size() != activeGraphicsPipelineLayout->pushConstantRanges.size()) {
+            pushConstants.resize(activeGraphicsPipelineLayout->pushConstantRanges.size());
+        }
+        auto &pc = pushConstants[rangeIndex];
+        if (pc.data.size() != alignedSize) {
+            pc.data.resize(alignedSize);
+        }
+#if !PLUME_MACOS
+        if (pc.binding == range.binding &&
+            pc.set == range.set &&
+            pc.offset == range.offset &&
+            pc.size == alignedSize &&
+            pc.stageFlags == range.stageFlags &&
+            std::memcmp(pc.data.data() + offset, data, copySize) == 0) {
+            return;
         }
 #endif
-        // End passes on all barriers to finish work and update the appropriate barrier fences.
-        endOtherEncoders(EncoderType::None);
-        handlePendingClears();
+        memcpy(pc.data.data() + offset, data, copySize);
+        pc.binding = range.binding;
+        pc.set = range.set;
+        pc.offset = range.offset;
+        pc.size = alignedSize;
+        pc.stageFlags = range.stageFlags;
 
-        setBarrier(srcStageMask, destStageMask);'''
-        assert old_barriers_end in msrc, "Failed to locate MetalCommandList::barriers endOtherEncoders in plume_metal.cpp"
-        msrc = msrc.replace(old_barriers_end, new_barriers_end, 1)
+        dirtyGraphicsState.pushConstants = 1;'''
+        assert old_set_pc in msrc, "Failed to locate MetalCommandList::setGraphicsPushConstants in plume_metal.cpp"
+        msrc = msrc.replace(old_set_pc, new_set_pc, 1)
+
+        old_set_vb = '''                const uint32_t bufferIndex = startSlot + i;
+                vertexBuffers[bufferIndex] = interfaceBuffer->mtl;
+                vertexBufferOffsets[bufferIndex] = newOffset;
+                dirtyGraphicsState.vertexBufferSlots |= 1 << bufferIndex;'''
+        new_set_vb = '''                const uint32_t bufferIndex = startSlot + i;
+#if !PLUME_MACOS
+                if (vertexBuffers[bufferIndex] != interfaceBuffer->mtl || vertexBufferOffsets[bufferIndex] != newOffset) {
+                    vertexBuffers[bufferIndex] = interfaceBuffer->mtl;
+                    vertexBufferOffsets[bufferIndex] = newOffset;
+                    dirtyGraphicsState.vertexBufferSlots |= 1 << bufferIndex;
+                }
+#else
+                vertexBuffers[bufferIndex] = interfaceBuffer->mtl;
+                vertexBufferOffsets[bufferIndex] = newOffset;
+                dirtyGraphicsState.vertexBufferSlots |= 1 << bufferIndex;
+#endif'''
+        assert old_set_vb in msrc, "Failed to locate MetalCommandList::setVertexBuffers loop in plume_metal.cpp"
+        msrc = msrc.replace(old_set_vb, new_set_vb, 1)
+
+        old_bind_vb_pc = '''        // Vertex buffers - use bitmask for per-slot tracking
+        if (dirtyGraphicsState.vertexBufferSlots != 0) {
+            uint32_t vertexBufferSlots = dirtyGraphicsState.vertexBufferSlots;
+            while (vertexBufferSlots > 0) {
+                const uint32_t i = __builtin_ctzll(vertexBufferSlots);
+                activeRenderEncoder->setVertexBuffer(vertexBuffers[i], vertexBufferOffsets[i], VERTEX_BUFFERS_BINDING_INDEX + i);
+                vertexBufferSlots &= ~(1U << i);
+            }
+            dirtyGraphicsState.vertexBufferSlots = 0;
+        }'''
+        new_bind_vb_pc = '''        // Vertex buffers - use bitmask for per-slot tracking
+        if (dirtyGraphicsState.vertexBufferSlots != 0) {
+#if !PLUME_MACOS
+            if (g_iosBoundVBEncoder != activeRenderEncoder) {
+                g_iosBoundVBEncoder = activeRenderEncoder;
+                for (uint32_t s = 0; s < MAX_VERTEX_BUFFER_BINDINGS; ++s) {
+                    g_iosBoundVB[s] = nullptr;
+                    g_iosBoundVBOffset[s] = 0;
+                }
+            }
+            uint32_t vertexBufferSlots = dirtyGraphicsState.vertexBufferSlots;
+            while (vertexBufferSlots > 0) {
+                const uint32_t i = __builtin_ctzll(vertexBufferSlots);
+                MTL::Buffer *buf = vertexBuffers[i];
+                const uint64_t off = vertexBufferOffsets[i];
+                if (g_iosBoundVB[i] != buf) {
+                    activeRenderEncoder->setVertexBuffer(buf, off, VERTEX_BUFFERS_BINDING_INDEX + i);
+                    g_iosBoundVB[i] = buf;
+                    g_iosBoundVBOffset[i] = off;
+                } else if (buf != nullptr && g_iosBoundVBOffset[i] != off) {
+                    activeRenderEncoder->setVertexBufferOffset(off, VERTEX_BUFFERS_BINDING_INDEX + i);
+                    g_iosBoundVBOffset[i] = off;
+                }
+                vertexBufferSlots &= ~(1U << i);
+            }
+#else
+            uint32_t vertexBufferSlots = dirtyGraphicsState.vertexBufferSlots;
+            while (vertexBufferSlots > 0) {
+                const uint32_t i = __builtin_ctzll(vertexBufferSlots);
+                activeRenderEncoder->setVertexBuffer(vertexBuffers[i], vertexBufferOffsets[i], VERTEX_BUFFERS_BINDING_INDEX + i);
+                vertexBufferSlots &= ~(1U << i);
+            }
+#endif
+            dirtyGraphicsState.vertexBufferSlots = 0;
+        }'''
+        assert old_bind_vb_pc in msrc, "Failed to locate checkForUpdatesInGraphicsState vertexBufferSlots in plume_metal.cpp"
+        msrc = msrc.replace(old_bind_vb_pc, new_bind_vb_pc, 1)
+
+        old_flush_pc = '''        // Push constants
+        if (dirtyGraphicsState.pushConstants) {
+            if (pushConstants != stateCache.lastPushConstants) {
+                for (const PushConstantData &pushConstant : pushConstants) {
+                    const uint32_t bindIndex = PUSH_CONSTANTS_BINDING_INDEX + pushConstant.binding;
+                    if (pushConstant.stageFlags & RenderShaderStageFlag::VERTEX) {
+                        activeRenderEncoder->setVertexBytes(pushConstant.data.data(), pushConstant.size, bindIndex);
+                    }
+                    if (pushConstant.stageFlags & RenderShaderStageFlag::PIXEL) {
+                        activeRenderEncoder->setFragmentBytes(pushConstant.data.data(), pushConstant.size, bindIndex);
+                    }
+                }
+                stateCache.lastPushConstants = pushConstants;
+            }
+            dirtyGraphicsState.pushConstants = 0;
+        }'''
+        new_flush_pc = '''        // Push constants
+        if (dirtyGraphicsState.pushConstants) {
+#if !PLUME_MACOS
+            if (pushConstants.size() == 1 && pushConstants[0].size <= sizeof(g_iosLastPushBytes)) {
+                const PushConstantData &pc = pushConstants[0];
+                const uint32_t stages = static_cast<uint32_t>(pc.stageFlags);
+                if (g_iosLastPushEncoder != activeRenderEncoder ||
+                    g_iosLastPushBinding != pc.binding ||
+                    g_iosLastPushStages != stages ||
+                    g_iosLastPushSize != pc.size ||
+                    std::memcmp(g_iosLastPushBytes, pc.data.data(), pc.size) != 0) {
+                    const uint32_t bindIndex = PUSH_CONSTANTS_BINDING_INDEX + pc.binding;
+                    if (pc.stageFlags & RenderShaderStageFlag::VERTEX) {
+                        activeRenderEncoder->setVertexBytes(pc.data.data(), pc.size, bindIndex);
+                    }
+                    if (pc.stageFlags & RenderShaderStageFlag::PIXEL) {
+                        activeRenderEncoder->setFragmentBytes(pc.data.data(), pc.size, bindIndex);
+                    }
+                    g_iosLastPushEncoder = activeRenderEncoder;
+                    g_iosLastPushBinding = pc.binding;
+                    g_iosLastPushStages = stages;
+                    g_iosLastPushSize = pc.size;
+                    std::memcpy(g_iosLastPushBytes, pc.data.data(), pc.size);
+                }
+            } else {
+                g_iosLastPushEncoder = nullptr;
+                if (pushConstants != stateCache.lastPushConstants) {
+                    for (const PushConstantData &pushConstant : pushConstants) {
+                        const uint32_t bindIndex = PUSH_CONSTANTS_BINDING_INDEX + pushConstant.binding;
+                        if (pushConstant.stageFlags & RenderShaderStageFlag::VERTEX) {
+                            activeRenderEncoder->setVertexBytes(pushConstant.data.data(), pushConstant.size, bindIndex);
+                        }
+                        if (pushConstant.stageFlags & RenderShaderStageFlag::PIXEL) {
+                            activeRenderEncoder->setFragmentBytes(pushConstant.data.data(), pushConstant.size, bindIndex);
+                        }
+                    }
+                    stateCache.lastPushConstants = pushConstants;
+                }
+            }
+#else
+            if (pushConstants != stateCache.lastPushConstants) {
+                for (const PushConstantData &pushConstant : pushConstants) {
+                    const uint32_t bindIndex = PUSH_CONSTANTS_BINDING_INDEX + pushConstant.binding;
+                    if (pushConstant.stageFlags & RenderShaderStageFlag::VERTEX) {
+                        activeRenderEncoder->setVertexBytes(pushConstant.data.data(), pushConstant.size, bindIndex);
+                    }
+                    if (pushConstant.stageFlags & RenderShaderStageFlag::PIXEL) {
+                        activeRenderEncoder->setFragmentBytes(pushConstant.data.data(), pushConstant.size, bindIndex);
+                    }
+                }
+                stateCache.lastPushConstants = pushConstants;
+            }
+#endif
+            dirtyGraphicsState.pushConstants = 0;
+        }'''
+        assert old_flush_pc in msrc, "Failed to locate checkForUpdatesInGraphicsState pushConstants in plume_metal.cpp"
+        msrc = msrc.replace(old_flush_pc, new_flush_pc, 1)
 
         # 2f3. Zero-AutoreleasePool-churn per-draw hot path + render pass counter on iOS
         old_draw_pair = '''        MetalAutoreleasePool releasePool;
@@ -6836,7 +6890,7 @@ if metal_cpp.exists():
         new_check_re = '''        if (activeRenderEncoder == nullptr) {
 #if !PLUME_MACOS
             MetalAutoreleasePool passPool;
-            resetIOSRenderEncoderFenceCache();
+            resetIOSRenderEncoderStateCache();
             ++g_iosFramePasses;
 #endif
             // target frame buffer & sample positions affect the descriptor
@@ -6972,7 +7026,7 @@ if metal_cpp.exists():
             bindEncoderResources(activeRenderEncoder, false);
 #else
             g_iosLastRenderEncoder = nullptr;
-            resetIOSRenderEncoderFenceCache();
+            resetIOSRenderEncoderStateCache();
 #endif'''
         assert old_end_render in msrc, "Failed to locate endActiveRenderEncoder in plume_metal.cpp"
         msrc = msrc.replace(old_end_render, new_end_render, 1)
@@ -7149,7 +7203,6 @@ if metal_cpp.exists():
                 if (nullBuffer != nullptr) {
                     addResource(static_cast<MetalBuffer*>(nullBuffer.get())->mtl, false);
                 }
-                flushIOSResidencySet(this);
                 residencySet->requestResidency();
             }
 #endif
@@ -7271,11 +7324,7 @@ if metal_cpp.exists():
             std::lock_guard lock(resourcesMutex);
             if (residencySet != nullptr) {
                 residencySet->addAllocation(resource);
-#if PLUME_MACOS
                 residencySet->commit();
-#else
-                g_iosResidencyDirty.store(true, std::memory_order_release);
-#endif
             }
             if (addressable) {
                 gpuAddressableResources.push_back(resource);
@@ -7301,11 +7350,7 @@ if metal_cpp.exists():
             std::lock_guard lock(resourcesMutex);
             if (residencySet != nullptr) {
                 residencySet->removeAllocation(resource);
-#if PLUME_MACOS
                 residencySet->commit();
-#else
-                g_iosResidencyDirty.store(true, std::memory_order_release);
-#endif
             }'''
         assert old_rem_res in msrc, "Failed to locate MetalDevice::removeResource in plume_metal.cpp"
         msrc = msrc.replace(old_rem_res, new_rem_res, 1)
@@ -8077,11 +8122,105 @@ static bool g_iosFrameSawLeftHalf = false;
 static bool g_iosFrameSawRightHalf = false;
 static int g_iosLastSplitLayout = 0;
 static int g_iosSplitGraceFrames = 0;
+// MARATHON_IOS_CONST_CACHE: Incremental NEON pre-swapped shader constants + per-frame 2-way bit-exact
+// XXH3_64bits + memcmp constant buffer deduplication cache (collapses 127 MB/frame constant churn on 15k-draw mods!)
+static uint32_t g_iosSwappedVS[0x400]{};
+static uint32_t g_iosSwappedPS[0x380]{};
+struct MarathonIOSConstCacheEntry
+{
+    uint64_t hash = 0;
+    const RenderBuffer* buffer = nullptr;
+    uint64_t offset = 0;
+    uint8_t* memory = nullptr;
+    uint64_t deviceAddress = 0;
+    uint32_t gen = 0;
+};
+static constexpr size_t kMarathonIOSConstCacheSets = 512;
+static MarathonIOSConstCacheEntry g_iosConstCacheVS[kMarathonIOSConstCacheSets * 2];
+static MarathonIOSConstCacheEntry g_iosConstCachePS[kMarathonIOSConstCacheSets * 2];
+static MarathonIOSConstCacheEntry g_iosConstCacheShared[kMarathonIOSConstCacheSets * 2];
+static uint32_t g_iosConstCacheGen = 1;
+static uint32_t g_iosConstCacheHits = 0;
+static uint32_t g_iosConstCacheMisses = 0;
+static uint64_t g_iosConstUploadBytes = 0;
+static std::unique_ptr<RenderBuffer> g_iosZeroSurveyBuffer;
+
+static inline void MarathonIOS_ByteSwapCopy32(uint8_t* dst8, const uint8_t* src8, size_t size)
+{
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 64 <= size; i += 64)
+    {
+        vst1q_u8(dst8 + i +  0, vrev32q_u8(vld1q_u8(src8 + i +  0)));
+        vst1q_u8(dst8 + i + 16, vrev32q_u8(vld1q_u8(src8 + i + 16)));
+        vst1q_u8(dst8 + i + 32, vrev32q_u8(vld1q_u8(src8 + i + 32)));
+        vst1q_u8(dst8 + i + 48, vrev32q_u8(vld1q_u8(src8 + i + 48)));
+    }
+    for (; i + 16 <= size; i += 16)
+    {
+        vst1q_u8(dst8 + i, vrev32q_u8(vld1q_u8(src8 + i)));
+    }
+#endif
+    for (; i + 4 <= size; i += 4)
+    {
+        uint32_t v;
+        std::memcpy(&v, src8 + i, 4);
+        v = __builtin_bswap32(v);
+        std::memcpy(dst8 + i, &v, 4);
+    }
+}
+
+static inline UploadAllocation MarathonIOS_UploadCachedConstants(
+    MarathonIOSConstCacheEntry* cache,
+    const void* data,
+    uint32_t size,
+    uint32_t alignment)
+{
+    const uint64_t hash = XXH3_64bits(data, size);
+    const size_t base = (static_cast<size_t>(hash) & (kMarathonIOSConstCacheSets - 1)) * 2;
+    const uint32_t gen = g_iosConstCacheGen;
+    for (size_t w = 0; w < 2; ++w)
+    {
+        auto& e = cache[base + w];
+        if (e.gen == gen && e.hash == hash && e.memory != nullptr && std::memcmp(e.memory, data, size) == 0)
+        {
+            ++g_iosConstCacheHits;
+            return { e.buffer, e.offset, e.memory, e.deviceAddress };
+        }
+    }
+    ++g_iosConstCacheMisses;
+    g_iosConstUploadBytes += (size + alignment - 1) & ~(alignment - 1);
+    auto alloc = g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), size, alignment);
+    const size_t victim = (cache[base].gen != gen) ? 0u : ((cache[base + 1].gen != gen) ? 1u : (static_cast<size_t>(hash >> 16) & 1u));
+    auto& dst = cache[base + victim];
+    dst.hash = hash;
+    dst.buffer = alloc.buffer;
+    dst.offset = alloc.offset;
+    dst.memory = alloc.memory;
+    dst.deviceAddress = alloc.deviceAddress;
+    dst.gen = gen;
+    return alloc;
+}
 #endif
 
 static void BeginCommandList()
 {
 #if defined(MARATHON_IOS_PORT)
+    if (g_iosConstCacheHits + g_iosConstCacheMisses > 0)
+    {
+        MarathonIOS_PerfRecordConstCacheStats(g_iosConstCacheHits, g_iosConstCacheMisses, static_cast<uint32_t>((g_iosConstUploadBytes + 1023ULL) >> 10));
+    }
+    g_iosConstCacheHits = 0;
+    g_iosConstCacheMisses = 0;
+    g_iosConstUploadBytes = 0;
+    ++g_iosConstCacheGen;
+    if (g_iosConstCacheGen == 0)
+    {
+        std::memset(g_iosConstCacheVS, 0, sizeof(g_iosConstCacheVS));
+        std::memset(g_iosConstCachePS, 0, sizeof(g_iosConstCachePS));
+        std::memset(g_iosConstCacheShared, 0, sizeof(g_iosConstCacheShared));
+        g_iosConstCacheGen = 1;
+    }
     g_iosUiOverlayHasContent = false;
     g_iosFrameDepthTexture = nullptr;
     g_iosFrameSawTopHalf = false;
@@ -8547,8 +8686,14 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
 #if defined(MARATHON_IOS_PORT)
     if (std::memcmp(&g_vertexShaderConstants[args.index], args.memory, args.size) == 0)
         return;
-#endif
     memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
+    MarathonIOS_ByteSwapCopy32(
+        reinterpret_cast<uint8_t*>(&g_iosSwappedVS[args.index]),
+        reinterpret_cast<const uint8_t*>(args.memory),
+        args.size);
+#else
+    memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
+#endif
     g_dirtyStates.vertexShaderConstants = true;
 }
 
@@ -8558,12 +8703,125 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
 #if defined(MARATHON_IOS_PORT)
     if (std::memcmp(&g_pixelShaderConstants[args.index], args.memory, args.size) == 0)
         return;
-#endif
     memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
+    MarathonIOS_ByteSwapCopy32(
+        reinterpret_cast<uint8_t*>(&g_iosSwappedPS[args.index]),
+        reinterpret_cast<const uint8_t*>(args.memory),
+        args.size);
+#else
+    memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
+#endif
     g_dirtyStates.pixelShaderConstants = true;
 }'''
         assert old_set_consts in vsrc, "Failed to locate SetVertexShaderConstants/SetPixelShaderConstants in gpu/video.cpp"
         vsrc = vsrc.replace(old_set_consts, new_set_consts, 1)
+
+        old_flush_consts = '''    if (g_dirtyStates.vertexShaderConstants)
+    {
+        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(g_vertexShaderConstants, sizeof(g_vertexShaderConstants), 0x100);
+        SetRootDescriptor(vertexShaderConstants, 0);
+    }
+
+    if (g_dirtyStates.pixelShaderConstants)
+    {
+        auto pixelShaderConstants = g_uploadAllocators[g_frame].allocate<true>(g_pixelShaderConstants, sizeof(g_pixelShaderConstants), 0x100);
+        SetRootDescriptor(pixelShaderConstants, 1);
+    }
+
+    if (g_dirtyStates.sharedConstants)
+    {
+        auto sharedConstants = g_uploadAllocators[g_frame].allocate<false>(&g_sharedConstants, sizeof(g_sharedConstants), 0x100);
+        SetRootDescriptor(sharedConstants, 2);
+    }'''
+        new_flush_consts = '''#if defined(MARATHON_IOS_PORT)
+    const uint32_t iosConstAlign = (g_backend == Backend::METAL) ? 0x10u : 0x100u;
+    if (g_dirtyStates.vertexShaderConstants)
+    {
+        auto vertexShaderConstants = MarathonIOS_UploadCachedConstants(g_iosConstCacheVS, g_iosSwappedVS, sizeof(g_iosSwappedVS), iosConstAlign);
+        SetRootDescriptor(vertexShaderConstants, 0);
+    }
+
+    if (g_dirtyStates.pixelShaderConstants)
+    {
+        auto pixelShaderConstants = MarathonIOS_UploadCachedConstants(g_iosConstCachePS, g_iosSwappedPS, sizeof(g_iosSwappedPS), iosConstAlign);
+        SetRootDescriptor(pixelShaderConstants, 1);
+    }
+
+    if (g_dirtyStates.sharedConstants)
+    {
+        auto sharedConstants = MarathonIOS_UploadCachedConstants(g_iosConstCacheShared, &g_sharedConstants, sizeof(g_sharedConstants), iosConstAlign);
+        SetRootDescriptor(sharedConstants, 2);
+    }
+#else
+    if (g_dirtyStates.vertexShaderConstants)
+    {
+        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(g_vertexShaderConstants, sizeof(g_vertexShaderConstants), 0x100);
+        SetRootDescriptor(vertexShaderConstants, 0);
+    }
+
+    if (g_dirtyStates.pixelShaderConstants)
+    {
+        auto pixelShaderConstants = g_uploadAllocators[g_frame].allocate<true>(g_pixelShaderConstants, sizeof(g_pixelShaderConstants), 0x100);
+        SetRootDescriptor(pixelShaderConstants, 1);
+    }
+
+    if (g_dirtyStates.sharedConstants)
+    {
+        auto sharedConstants = g_uploadAllocators[g_frame].allocate<false>(&g_sharedConstants, sizeof(g_sharedConstants), 0x100);
+        SetRootDescriptor(sharedConstants, 2);
+    }
+#endif'''
+        assert old_flush_consts in vsrc, "Failed to locate FlushRenderStateForRenderThread constants block in gpu/video.cpp"
+        vsrc = vsrc.replace(old_flush_consts, new_flush_consts, 1)
+
+        old_cond_survey = '''static void ProcRenderCommand(const RenderCommands::SetConditionalSurvey& args)
+{
+    if (args.enabled)
+    {
+        // Clear previous survey result first.
+        auto uploadBuffer = g_device->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(uint32_t)));
+        memset(uploadBuffer->map(), 0, sizeof(uint32_t));
+        uploadBuffer->unmap();
+
+        auto& commandList = g_commandLists[g_frame];
+        commandList->barriers(RenderBarrierStage::COPY, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::WRITE));
+        commandList->copyBufferRegion(g_conditionalSurveyBuffer->at(args.index * sizeof(uint32_t)), uploadBuffer->at(0), sizeof(uint32_t));
+        commandList->barriers(RenderBarrierStage::GRAPHICS, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
+
+        g_tempBuffers[g_frame].emplace_back(std::move(uploadBuffer));
+    }'''
+        new_cond_survey = '''static void ProcRenderCommand(const RenderCommands::SetConditionalSurvey& args)
+{
+    if (args.enabled)
+    {
+#if defined(MARATHON_IOS_PORT)
+        // Reuse a single persistent zeroed 4-byte buffer (eliminates per-call MTLBuffer alloc/free + residencySet->commit() churn!)
+        if (g_iosZeroSurveyBuffer == nullptr)
+        {
+            g_iosZeroSurveyBuffer = g_device->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(uint32_t)));
+            memset(g_iosZeroSurveyBuffer->map(), 0, sizeof(uint32_t));
+            g_iosZeroSurveyBuffer->unmap();
+        }
+        auto& commandList = g_commandLists[g_frame];
+        commandList->barriers(RenderBarrierStage::COPY, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::WRITE));
+        commandList->copyBufferRegion(g_conditionalSurveyBuffer->at(args.index * sizeof(uint32_t)), g_iosZeroSurveyBuffer->at(0), sizeof(uint32_t));
+        commandList->barriers(RenderBarrierStage::GRAPHICS, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
+#else
+        // Clear previous survey result first.
+        auto uploadBuffer = g_device->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(uint32_t)));
+        memset(uploadBuffer->map(), 0, sizeof(uint32_t));
+        uploadBuffer->unmap();
+
+        auto& commandList = g_commandLists[g_frame];
+        commandList->barriers(RenderBarrierStage::COPY, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::WRITE));
+        commandList->copyBufferRegion(g_conditionalSurveyBuffer->at(args.index * sizeof(uint32_t)), uploadBuffer->at(0), sizeof(uint32_t));
+        commandList->barriers(RenderBarrierStage::GRAPHICS, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
+
+        g_tempBuffers[g_frame].emplace_back(std::move(uploadBuffer));
+#endif
+    }'''
+        assert old_cond_survey in vsrc, "Failed to locate ProcRenderCommand(SetConditionalSurvey) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_cond_survey, new_cond_survey, 1)
 
         # Export exact 0-frame-lag touch coordinate mapper for InstallerWizard & MessageWindow
         vsrc += '''
