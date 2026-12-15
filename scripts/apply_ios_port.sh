@@ -7243,6 +7243,7 @@ if metal_cpp.exists():
         old_barriers_tail = '''        // End passes on all barriers to finish work and update the appropriate barrier fences.
         endOtherEncoders(EncoderType::None);
         handlePendingClears();
+
         setBarrier(srcStageMask, destStageMask);
     }'''
         new_barriers_tail = '''#if !PLUME_MACOS
@@ -7278,6 +7279,7 @@ if metal_cpp.exists():
         // End passes on all barriers to finish work and update the appropriate barrier fences.
         endOtherEncoders(EncoderType::None);
         handlePendingClears();
+
         setBarrier(srcStageMask, destStageMask);
     }'''
         assert old_barriers_tail in msrc, "Failed to locate MetalCommandList::barriers tail in plume_metal.cpp"
