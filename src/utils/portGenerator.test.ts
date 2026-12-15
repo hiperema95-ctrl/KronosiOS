@@ -2311,4 +2311,75 @@ test('Bit-exact Metal & shader constant cache optimizations for high-draw-call m
   }
 });
 
+test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overhead pass classifier, and non-truncated MOD1Hz diagnostics', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const modMgrH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
+  const modMgrMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Lock-free atomic Mod runtime state API (defaults to false/0/0)
+  assert.match(modMgrH, /#include <stdint\.h>/);
+  assert.match(modMgrH, /void MarathonIOS_SetModRuntimeState\(bool active, uint32_t activeModCount, uint32_t indexedFileCount\);/);
+  assert.match(modMgrH, /bool MarathonIOS_IsModRuntimeActive\(void\);/);
+  assert.match(modMgrH, /uint32_t MarathonIOS_GetActiveModCount\(void\);/);
+  assert.match(modMgrH, /uint32_t MarathonIOS_GetModIndexedFileCount\(void\);/);
+
+  assert.match(modMgrMm, /#include <atomic>/);
+  assert.match(modMgrMm, /static std::atomic<bool> g_modRuntimeActive\{false\};/);
+  assert.match(modMgrMm, /static std::atomic<uint32_t> g_activeModCount\{0\};/);
+  assert.match(modMgrMm, /static std::atomic<uint32_t> g_modIndexedFileCount\{0\};/);
+  assert.match(modMgrMm, /void MarathonIOS_SetModRuntimeState\(bool active, uint32_t activeModCount, uint32_t indexedFileCount\)/);
+  assert.match(modMgrMm, /bool MarathonIOS_IsModRuntimeActive\(void\)/);
+  assert.match(modMgrMm, /uint32_t MarathonIOS_GetActiveModCount\(void\)/);
+  assert.match(modMgrMm, /uint32_t MarathonIOS_GetModIndexedFileCount\(void\)/);
+
+  // 2. ModLoader::Init runtime gate + U8 Read-only basename matching + U8SET_V2 cache invalidation
+  assert.match(patcher, /MarathonIOS_SetModRuntimeState\(false, 0u, 0u\);/);
+  assert.match(
+    patcher,
+    /MarathonIOS_SetModRuntimeState\(!g_mods\.empty\(\), static_cast<uint32_t>\(g_mods\.size\(\)\), static_cast<uint32_t>\(totalIndexedFiles\)\);/
+  );
+  assert.match(patcher, /static bool IsPathInModReadOnly\(const Mod& mod, const std::string& lowerRel\)/);
+  assert.match(patcher, /mod\.readOnlyLower\.contains\(lowerRel\.substr\(lastSlash \+ 1\)\)/);
+  assert.match(patcher, /!IsPathInModReadOnly\(mod, lowerRel\)/);
+  assert.match(patcher, /if \(IsPathInModReadOnly\(\*hits\[0\]\.mod, lowerRel\)\)/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(setHash, "U8SET_V2"\);/);
+
+  // 3. Zero-overhead Mod pass classifier in video.cpp & plume_metal.cpp (strictly gated on MarathonIOS_IsModRuntimeActive)
+  assert.match(patcher, /void setIOSModActivePassKind\(uint32_t kind\);/);
+  assert.match(patcher, /plume::setIOSModActivePassKind\(passKind\);/);
+  assert.match(patcher, /g_iosModDrawsByPass\[g_iosModActivePassKind\]/);
+  assert.match(patcher, /g_iosModPassesByPass\[g_iosModActivePassKind\]/);
+  assert.match(patcher, /MarathonIOS_PerfRecordModPassStats\(/);
+
+  // 4. Non-truncated MOD1Hz diagnostic telemetry line (< 180 chars) & expanded kDiagMaxPerfRows (24) with 12000B cap intact
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordModPassStats\(/);
+  assert.match(lsMm, /#include <ios_mod_manager\.h>/);
+  assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{/);
+  assert.match(
+    lsMm,
+    /"MOD1Hz: mods=%u cpu=%\.1fms\(enc=%\.1f pace=%\.1f\) estCpu=%\.1fms \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\]"/
+  );
+  assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
+  assert.match(platformMm, /kDiagMaxReportBytes\s*=\s*12000;/);
+
+  // 5. Hygiene checks (zero forbidden trademarks, zero ObjC++ block trailing return types) & 100% 23-file byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 

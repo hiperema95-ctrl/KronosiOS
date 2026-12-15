@@ -5598,6 +5598,8 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);\n'
             'extern "C" void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);\n'
             'extern "C" void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers);\n'
+            'extern "C" void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost, uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);\n'
+            'extern "C" bool MarathonIOS_IsModRuntimeActive(void);\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\n'
             "#endif\n"
@@ -5757,6 +5759,9 @@ if metal_cpp.exists():
             "    static uint64_t g_iosBoundVBOffset[MAX_VERTEX_BUFFER_BINDINGS] = {};\n"
             "    static uint32_t g_iosFrameDraws = 0;\n"
             "    static uint32_t g_iosFramePasses = 0;\n"
+            "    static uint32_t g_iosModActivePassKind = 0;\n"
+            "    static uint32_t g_iosModDrawsByPass[5] = {};\n"
+            "    static uint32_t g_iosModPassesByPass[5] = {};\n"
             "    static inline void resetIOSRenderEncoderStateCache() {\n"
             "        g_iosLastPushEncoder = nullptr;\n"
             "        g_iosLastPushSize = 0;\n"
@@ -6620,6 +6625,11 @@ if metal_cpp.exists():
         resetIOSRenderEncoderStateCache();
         g_iosFrameDraws = 0;
         g_iosFramePasses = 0;
+        if (MarathonIOS_IsModRuntimeActive()) {
+            g_iosModActivePassKind = 0;
+            std::memset(g_iosModDrawsByPass, 0, sizeof(g_iosModDrawsByPass));
+            std::memset(g_iosModPassesByPass, 0, sizeof(g_iosModPassesByPass));
+        }
         mtl = queue->mtl->commandBuffer();
 #else
         mtl = queue->mtl->commandBufferWithUnretainedReferences();
@@ -6639,6 +6649,13 @@ if metal_cpp.exists():
 #if !PLUME_MACOS
         if (g_iosFrameDraws > 0 || g_iosFramePasses > 0) {
             MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, 0u, 0u);
+            if (MarathonIOS_IsModRuntimeActive()) {
+                MarathonIOS_PerfRecordModPassStats(
+                    g_iosModDrawsByPass[0], g_iosModDrawsByPass[1], g_iosModDrawsByPass[2],
+                    g_iosModDrawsByPass[3], g_iosModDrawsByPass[4],
+                    g_iosModPassesByPass[0], g_iosModPassesByPass[1], g_iosModPassesByPass[2],
+                    g_iosModPassesByPass[3], g_iosModPassesByPass[4]);
+            }
         }
         resetIOSRenderEncoderStateCache();
 #endif
@@ -6862,6 +6879,9 @@ if metal_cpp.exists():
         MetalAutoreleasePool releasePool;
 #else
         ++g_iosFrameDraws;
+        if (MarathonIOS_IsModRuntimeActive()) {
+            ++g_iosModDrawsByPass[g_iosModActivePassKind];
+        }
 #endif
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
@@ -6876,6 +6896,9 @@ if metal_cpp.exists():
         MetalAutoreleasePool releasePool;
 #else
         ++g_iosFrameDraws;
+        if (MarathonIOS_IsModRuntimeActive()) {
+            ++g_iosModDrawsByPass[g_iosModActivePassKind];
+        }
 #endif
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
@@ -6892,6 +6915,9 @@ if metal_cpp.exists():
             MetalAutoreleasePool passPool;
             resetIOSRenderEncoderStateCache();
             ++g_iosFramePasses;
+            if (MarathonIOS_IsModRuntimeActive()) {
+                ++g_iosModPassesByPass[g_iosModActivePassKind];
+            }
 #endif
             // target frame buffer & sample positions affect the descriptor
             MTL::RenderPassDescriptor *renderDescriptor = MTL::RenderPassDescriptor::renderPassDescriptor();'''
@@ -7466,6 +7492,10 @@ if metal_cpp.exists():
         mcl->endActiveBlitEncoder();
         mcl->endActiveResolveTextureComputeEncoder();
     }
+
+    void setIOSModActivePassKind(uint32_t kind) {
+        g_iosModActivePassKind = (kind < 5u) ? kind : 4u;
+    }
 #endif
 }'''
         assert old_tail in msrc, "Failed to locate CreateMetalInterface tail in plume_metal.cpp"
@@ -7591,6 +7621,7 @@ if vid_cpp.exists():
             "#include <pthread/qos.h>\n"
             "#include <ios_virtual_controller.h>\n"
             "#include <ios_lossless_scaler.h>\n"
+            "#include <ios_mod_manager.h>\n"
             "#include <ios_p2_server.h>\n"
             "static std::atomic<uint64_t> g_iosPerfLastEncodeUs{0};\n"
             'extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float* outX, float* outY);\n'
@@ -7607,6 +7638,7 @@ if vid_cpp.exists():
             "    void* getIOSMetalLayerPtr(const RenderSwapChain* sc);\n"
             "    void* getIOSMetalDrawableTexturePtr(const RenderSwapChain* sc, uint32_t index);\n"
             "    void flushIOSMetalCommandListEncoders(RenderCommandList* cl);\n"
+            "    void setIOSModActivePassKind(uint32_t kind);\n"
             "}\n"
             "#endif\n" + vsrc
         )
@@ -8286,6 +8318,42 @@ static void BeginCommandList()
     {
         g_iosFrameDepthTexture = depthStencil->texture;
     }
+    if (MarathonIOS_IsModRuntimeActive())
+    {
+        const auto internalSize = RenderResolution::GetInternalSize();
+        uint32_t passKind = 4u;
+        if (renderTarget != nullptr && depthStencil != nullptr)
+        {
+            if (internalSize.Width >= 2 && internalSize.Height >= 2 &&
+                renderTarget->width <= internalSize.Width / 2 &&
+                renderTarget->height <= internalSize.Height / 2)
+            {
+                passKind = 3u; // Reflection
+            }
+            else
+            {
+                passKind = 0u; // Main
+            }
+        }
+        else if (renderTarget == nullptr && depthStencil != nullptr)
+        {
+            if (depthStencil->width == depthStencil->height &&
+                depthStencil->width >= 256 &&
+                depthStencil->width != internalSize.Width)
+            {
+                passKind = 2u; // ShadowDepth
+            }
+            else
+            {
+                passKind = 1u; // ZPrepass
+            }
+        }
+        else
+        {
+            passKind = 4u; // PostOrUI
+        }
+        plume::setIOSModActivePassKind(passKind);
+    }
 #endif
     if (settingForClear || g_dirtyStates.renderTargetAndDepthStencil)'''
         assert old_set_fb in vsrc, "Failed to locate SetFramebuffer in gpu/video.cpp"
@@ -8332,6 +8400,10 @@ static void BeginCommandList()
         g_iosUiOverlayFramebuffer != nullptr;
     if (iosSeparateUi)
     {
+        if (MarathonIOS_IsModRuntimeActive())
+        {
+            plume::setIOSModActivePassKind(4u);
+        }
         auto& uiCmd = g_commandLists[g_frame];
         uiCmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(g_iosUiOverlayTexture.get(), RenderTextureLayout::COLOR_WRITE));
         uiCmd->setFramebuffer(g_iosUiOverlayFramebuffer.get());
@@ -8475,6 +8547,12 @@ static void BeginCommandList()
 #endif
             if (!iosMetalFXEncoded && iosHasDrawable)
             {
+#if defined(MARATHON_IOS_PORT)
+                if (MarathonIOS_IsModRuntimeActive())
+                {
+                    plume::setIOSModActivePassKind(4u);
+                }
+#endif
                 commandList->barriers(RenderBarrierStage::GRAPHICS, srcBarriers, std::size(srcBarriers));
                 commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
                 commandList->setPipeline(g_gammaCorrectionPipeline.get());
@@ -10209,6 +10287,18 @@ namespace marathon_ios_mods
         return name.empty() ? std::string("merged.arc") : name;
     }
 
+    static bool IsPathInModReadOnly(const Mod& mod, const std::string& lowerRel)
+    {
+        if (mod.readOnlyLower.empty() || lowerRel.empty())
+            return false;
+        if (mod.readOnlyLower.contains(lowerRel))
+            return true;
+        const size_t lastSlash = lowerRel.rfind('/');
+        if (lastSlash != std::string::npos && lastSlash + 1 < lowerRel.size())
+            return mod.readOnlyLower.contains(lowerRel.substr(lastSlash + 1));
+        return false;
+    }
+
     std::filesystem::path ResolveModPath(std::string_view root, const std::filesystem::path& fsPath, bool canBeMergedAr)
     {
         const std::string lowerRel = NormalizeRelPathLower(fsPath.generic_string());
@@ -10226,7 +10316,7 @@ namespace marathon_ios_mods
 
         for (const auto& mod : g_mods)
         {
-            if (mod.type == ModType::UMM && mod.merge && canBeMergedAr && !mod.readOnlyLower.contains(lowerRel))
+            if (mod.type == ModType::UMM && mod.merge && canBeMergedAr && !IsPathInModReadOnly(mod, lowerRel))
                 continue;
 
             auto idxIt = mod.fileIndex.find(lowerRel);
@@ -10256,7 +10346,7 @@ namespace marathon_ios_mods
             return {};
 
         // If highest-priority mod explicitly marks this .arc as Read-only, replace vanilla directly without merging
-        if (hits[0].mod->readOnlyLower.contains(lowerRel))
+        if (IsPathInModReadOnly(*hits[0].mod, lowerRel))
             return hits[0].path;
 
         // Build bottom-up merge stack: Vanilla Base .arc -> Lowest Priority Mod -> ... -> Highest Priority Mod
@@ -10352,7 +10442,7 @@ namespace marathon_ios_mods
         }
 
         uint64_t setHash = 14695981039346656037ull;
-        Fnv1a64UpdateStr(setHash, "U8SET_V1");
+        Fnv1a64UpdateStr(setHash, "U8SET_V2");
         for (const auto& mod : g_mods)
         {
             Fnv1a64UpdateStr(setHash, mod.name);
@@ -10639,6 +10729,7 @@ void ModLoader::Init()
 {
     using namespace marathon_ios_mods;
     g_mods.clear();
+    MarathonIOS_SetModRuntimeState(false, 0u, 0u);
     g_modInitGeneration.fetch_add(1, std::memory_order_relaxed);
     MarathonIOS_EnsureModsDirectory();
 
@@ -10804,6 +10895,8 @@ void ModLoader::Init()
     }
     if (g_mods.size() > 6)
         namesSummary += fmt::format(" (+{} more)", g_mods.size() - 6);
+
+    MarathonIOS_SetModRuntimeState(!g_mods.empty(), static_cast<uint32_t>(g_mods.size()), static_cast<uint32_t>(totalIndexedFiles));
 
     char modLog[320];
     std::snprintf(modLog, sizeof(modLog), "source=%s active=%zu files=%zu%s%s",

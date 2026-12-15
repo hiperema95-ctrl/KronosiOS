@@ -47,6 +47,7 @@
 #include <thread>
 
 #include <ios_lossless_scaler.h>
+#include <ios_mod_manager.h>
 #include <ios_virtual_controller.h>
 #include <ios_p2_server.h>
 
@@ -682,6 +683,17 @@ struct PerfTelemetryCounters {
     std::atomic<uint64_t> metalKeptBarriersSum{0};
     std::atomic<uint64_t> metalSplitBarriersSum{0};
     std::atomic<uint32_t> metalStatsCount{0};
+    std::atomic<uint64_t> modDrwMainSum{0};
+    std::atomic<uint64_t> modDrwZPreSum{0};
+    std::atomic<uint64_t> modDrwShdwSum{0};
+    std::atomic<uint64_t> modDrwReflSum{0};
+    std::atomic<uint64_t> modDrwPostSum{0};
+    std::atomic<uint64_t> modPassMainSum{0};
+    std::atomic<uint64_t> modPassZPreSum{0};
+    std::atomic<uint64_t> modPassShdwSum{0};
+    std::atomic<uint64_t> modPassReflSum{0};
+    std::atomic<uint64_t> modPassPostSum{0};
+    std::atomic<uint32_t> modPassStatsCount{0};
     std::atomic<uint64_t> constCacheHitsSum{0};
     std::atomic<uint64_t> constCacheMissesSum{0};
     std::atomic<uint64_t> constUploadKBSum{0};
@@ -2249,6 +2261,21 @@ void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t 
     g_perf.metalStatsCount.fetch_add(1, std::memory_order_relaxed);
 }
 
+void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost,
+                                        uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost) {
+    g_perf.modDrwMainSum.fetch_add(drwMain, std::memory_order_relaxed);
+    g_perf.modDrwZPreSum.fetch_add(drwZPre, std::memory_order_relaxed);
+    g_perf.modDrwShdwSum.fetch_add(drwShdw, std::memory_order_relaxed);
+    g_perf.modDrwReflSum.fetch_add(drwRefl, std::memory_order_relaxed);
+    g_perf.modDrwPostSum.fetch_add(drwPost, std::memory_order_relaxed);
+    g_perf.modPassMainSum.fetch_add(passMain, std::memory_order_relaxed);
+    g_perf.modPassZPreSum.fetch_add(passZPre, std::memory_order_relaxed);
+    g_perf.modPassShdwSum.fetch_add(passShdw, std::memory_order_relaxed);
+    g_perf.modPassReflSum.fetch_add(passRefl, std::memory_order_relaxed);
+    g_perf.modPassPostSum.fetch_add(passPost, std::memory_order_relaxed);
+    g_perf.modPassStatsCount.fetch_add(1, std::memory_order_relaxed);
+}
+
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB) {
     g_perf.constCacheHitsSum.fetch_add(hits, std::memory_order_relaxed);
     g_perf.constCacheMissesSum.fetch_add(misses, std::memory_order_relaxed);
@@ -2447,6 +2474,44 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                   pSub, pacerP, pOvw, pEarly, pNilL, pNilD, pSzM, pNilCb, pErrCb,
                   avgNextDrwMs, maxNextDrwMs);
     MarathonIOS_PerfLogWriteRaw(line);
+
+    if (MarathonIOS_IsModRuntimeActive()) {
+        const uint64_t dMain = g_perf.modDrwMainSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t dZPre = g_perf.modDrwZPreSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t dShdw = g_perf.modDrwShdwSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t dRefl = g_perf.modDrwReflSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t dPost = g_perf.modDrwPostSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t pMain = g_perf.modPassMainSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t pZPre = g_perf.modPassZPreSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t pShdw = g_perf.modPassShdwSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t pRefl = g_perf.modPassReflSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t pPost = g_perf.modPassPostSum.exchange(0, std::memory_order_relaxed);
+        const uint32_t mpCnt = g_perf.modPassStatsCount.exchange(0, std::memory_order_relaxed);
+
+        const uint32_t avgDMain = (mpCnt > 0) ? static_cast<uint32_t>(dMain / mpCnt) : 0u;
+        const uint32_t avgDZPre = (mpCnt > 0) ? static_cast<uint32_t>(dZPre / mpCnt) : 0u;
+        const uint32_t avgDShdw = (mpCnt > 0) ? static_cast<uint32_t>(dShdw / mpCnt) : 0u;
+        const uint32_t avgDRefl = (mpCnt > 0) ? static_cast<uint32_t>(dRefl / mpCnt) : 0u;
+        const uint32_t avgDPost = (mpCnt > 0) ? static_cast<uint32_t>(dPost / mpCnt) : 0u;
+        const uint32_t avgPMain = (mpCnt > 0) ? static_cast<uint32_t>(pMain / mpCnt) : 0u;
+        const uint32_t avgPZPre = (mpCnt > 0) ? static_cast<uint32_t>(pZPre / mpCnt) : 0u;
+        const uint32_t avgPShdw = (mpCnt > 0) ? static_cast<uint32_t>(pShdw / mpCnt) : 0u;
+        const uint32_t avgPRefl = (mpCnt > 0) ? static_cast<uint32_t>(pRefl / mpCnt) : 0u;
+        const uint32_t avgPPost = (mpCnt > 0) ? static_cast<uint32_t>(pPost / mpCnt) : 0u;
+
+        const double estCpuMs = (avgWfMs > 0.5 && avgPlumeGpuMs > avgWfMs)
+            ? std::max(0.0, avgPlumeGpuMs - avgWfMs)
+            : std::max(0.0, avgFrameMs - avgWfMs - avgPaceMs);
+
+        char modLine[192];
+        std::snprintf(modLine, sizeof(modLine),
+                      "MOD1Hz: mods=%u cpu=%.1fms(enc=%.1f pace=%.1f) estCpu=%.1fms | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u]",
+                      MarathonIOS_GetActiveModCount(),
+                      avgFrameMs, avgEncMs, avgPaceMs, estCpuMs,
+                      avgDMain, avgDZPre, avgDShdw, avgDRefl, avgDPost,
+                      avgPMain, avgPZPre, avgPShdw, avgPRefl, avgPPost);
+        MarathonIOS_PerfLogWriteRaw(modLine);
+    }
 }
 
 void MarathonIOS_LosslessOnSuspendChanged(bool suspended) {

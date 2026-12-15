@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,12 @@ typedef void (*MarathonIOS_ModStringCallback)(const char* value, void* userData)
 
 // Ensures Documents/MarathonRecomp/mods exists so ChaosLoaderiOS and iOS Files always see it.
 void MarathonIOS_EnsureModsDirectory(void);
+
+// Lock-free atomic Mod runtime state (single authoritative isolation gate: false when zero active mods).
+void MarathonIOS_SetModRuntimeState(bool active, uint32_t activeModCount, uint32_t indexedFileCount);
+bool MarathonIOS_IsModRuntimeActive(void);
+uint32_t MarathonIOS_GetActiveModCount(void);
+uint32_t MarathonIOS_GetModIndexedFileCount(void);
 
 // Reads active mod load order & enabled codes written by ChaosLoaderiOS:
 //   1. <userRoot>/mods/.modloader/profiles/profiles.json -> active profile JSON (Default.json)

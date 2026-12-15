@@ -145,6 +145,8 @@ void MarathonIOS_PerfRecordPlumeGpuMs(double gpuMs);
 void MarathonIOS_PerfRecordWaitFenceMs(double waitMs);
 void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);
 void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers);
+void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost,
+                                        uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB);
 void MarathonIOS_PerfLogTick1Hz(void);
 

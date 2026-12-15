@@ -4,7 +4,12 @@
 
 #import <Foundation/Foundation.h>
 #include <ios_mod_manager.h>
+#include <atomic>
 #include <cstdio>
+
+static std::atomic<bool> g_modRuntimeActive{false};
+static std::atomic<uint32_t> g_activeModCount{0};
+static std::atomic<uint32_t> g_modIndexedFileCount{0};
 
 static void SetSourceLabel(char* outSourceBuf, size_t outSourceBufSize, const char* label) {
     if (outSourceBuf && outSourceBufSize > 0) {
@@ -108,6 +113,24 @@ void MarathonIOS_EnsureModsDirectory(void) {
         NSURL *modsRoot = [docs URLByAppendingPathComponent:@"MarathonRecomp/mods" isDirectory:YES];
         [fm createDirectoryAtURL:modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
     }
+}
+
+void MarathonIOS_SetModRuntimeState(bool active, uint32_t activeModCount, uint32_t indexedFileCount) {
+    g_activeModCount.store(active ? activeModCount : 0u, std::memory_order_relaxed);
+    g_modIndexedFileCount.store(active ? indexedFileCount : 0u, std::memory_order_relaxed);
+    g_modRuntimeActive.store(active, std::memory_order_release);
+}
+
+bool MarathonIOS_IsModRuntimeActive(void) {
+    return g_modRuntimeActive.load(std::memory_order_acquire);
+}
+
+uint32_t MarathonIOS_GetActiveModCount(void) {
+    return g_activeModCount.load(std::memory_order_acquire);
+}
+
+uint32_t MarathonIOS_GetModIndexedFileCount(void) {
+    return g_modIndexedFileCount.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,

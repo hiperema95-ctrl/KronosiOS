@@ -194,7 +194,7 @@ struct DiagCollapsedEntry {
 static constexpr uint64_t kDiagSessionDurationMs  = 10000ULL;
 static constexpr size_t   kDiagMaxPreWindowLines  = 20;
 static constexpr size_t   kDiagMaxLiveLogEntries  = 56;
-static constexpr size_t   kDiagMaxPerfRows        = 12;
+static constexpr size_t   kDiagMaxPerfRows        = 24;
 static constexpr size_t   kDiagMaxPerfEvents      = 28;
 static constexpr size_t   kDiagMaxLineChars       = 190;
 static constexpr size_t   kDiagMaxReportBytes     = 12000;
