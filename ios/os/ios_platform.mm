@@ -86,7 +86,7 @@
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
-    if (suspended) {
+    if (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) {
         self.displayLink.paused = YES;
         return;
     }
@@ -1682,8 +1682,9 @@ void MarathonIOS_WaitUntilActive(void) {
 
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {
     const BOOL suspended = IsRenderingPaused() ? YES : NO;
+    const BOOL modActive = MarathonIOS_IsModRuntimeActive() ? YES : NO;
     static std::atomic<int> s_lastAppliedKey{-1};
-    const int key = (targetFps << 1) | (suspended ? 1 : 0);
+    const int key = (targetFps << 2) | (suspended ? 2 : 0) | (modActive ? 1 : 0);
     if (s_lastAppliedKey.exchange(key, std::memory_order_acq_rel) == key) return;
 
     auto updateBlock = ^{

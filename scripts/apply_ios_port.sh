@@ -6111,6 +6111,36 @@ if metal_cpp.exists():
             "        if (matchesIOSModAttachment(fb->depthAttachment, tex)) return true;\n"
             "        return false;\n"
             "    }\n"
+            "    // Step B1: Track skipped shadow depth maps that already received a clean clear so empty shadow passes are skipped\n"
+            "    static constexpr size_t kIOSModMaxClearedShadowTex = 16;\n"
+            "    static const MTL::Texture* g_iosModClearedShadowTex[kIOSModMaxClearedShadowTex]{};\n"
+            "    static uint32_t g_iosModClearedShadowTexCount = 0;\n"
+            "    static int g_iosModLastShadowClearTier = 0;\n"
+            "    static inline bool isIOSModShadowTexCleared(const MTL::Texture* tex) {\n"
+            "        if (tex == nullptr) return false;\n"
+            "        for (uint32_t i = 0; i < g_iosModClearedShadowTexCount; ++i) {\n"
+            "            if (g_iosModClearedShadowTex[i] == tex) return true;\n"
+            "        }\n"
+            "        return false;\n"
+            "    }\n"
+            "    static inline void markIOSModShadowTexCleared(const MTL::Texture* tex) {\n"
+            "        if (tex == nullptr || isIOSModShadowTexCleared(tex)) return;\n"
+            "        if (g_iosModClearedShadowTexCount < kIOSModMaxClearedShadowTex) {\n"
+            "            g_iosModClearedShadowTex[g_iosModClearedShadowTexCount++] = tex;\n"
+            "        }\n"
+            "    }\n"
+            "    static inline void unmarkIOSModShadowTexCleared(const MTL::Texture* tex) {\n"
+            "        if (tex == nullptr) return;\n"
+            "        for (uint32_t i = 0; i < g_iosModClearedShadowTexCount; ++i) {\n"
+            "            if (g_iosModClearedShadowTex[i] == tex) {\n"
+            "                g_iosModClearedShadowTex[i] = g_iosModClearedShadowTex[--g_iosModClearedShadowTexCount];\n"
+            "                return;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    static inline void resetIOSModClearedShadowTex() {\n"
+            "        g_iosModClearedShadowTexCount = 0;\n"
+            "    }\n"
             "    // Phase 3.5 Mod 3D Mipmap lodMinClamp (Tier 2: 1.0, Tier 3: 2.0, maxAnisotropy=1; 2D single-mip UI samplers untouched!)\n"
             "    struct IOSModSamplerVariant {\n"
             "        MTL::SamplerState* base = nullptr;\n"
@@ -6540,6 +6570,9 @@ if metal_cpp.exists():
 
     MetalTexture::~MetalTexture() {
         MetalAutoreleasePool releasePool;
+#if !PLUME_MACOS
+        unmarkIOSModShadowTexCleared(mtl);
+#endif
         device->removeResource(mtl);
         if (mtl != nullptr) {
             mtl->release();
@@ -7189,6 +7222,10 @@ if metal_cpp.exists():
         g_iosFrameSplitBarriers = 0;
         if (MarathonIOS_IsModRuntimeActive()) {
             const int modTier = MarathonIOS_GetModPerfTier();
+            if (modTier < g_iosModLastShadowClearTier) {
+                resetIOSModClearedShadowTex();
+            }
+            g_iosModLastShadowClearTier = modTier;
             refreshIOSModBoundSamplersForTier(modTier);
             g_iosModActivePassKind = 0;
             std::memset(g_iosModDrawsByPass, 0, sizeof(g_iosModDrawsByPass));
@@ -7199,6 +7236,9 @@ if metal_cpp.exists():
             g_iosModShadowPassIndex = 0;
             g_iosModCurrentShadowPassDraws = 0;
             g_iosModSkipShadowDraws = false;
+        } else if (g_iosModClearedShadowTexCount > 0 || g_iosModLastShadowClearTier != 0) {
+            resetIOSModClearedShadowTex();
+            g_iosModLastShadowClearTier = 0;
         }
         mtl = MarathonIOS_IsModRuntimeActive()
             ? queue->mtl->commandBufferWithUnretainedReferences()
@@ -7239,7 +7279,10 @@ if metal_cpp.exists():
         assert old_cl_end in msrc, "Failed to locate MetalCommandList::end tail in plume_metal.cpp"
         msrc = msrc.replace(old_cl_end, new_cl_end, 1)
 
-        # 2f1. Step A4 Mod-only TBDR non-attachment barrier pass keeper (strictly inactive on Vanilla!)
+        # 2f1. Step A4 / Step B3 Mod-only TBDR non-attachment barrier pass keeper (strictly inactive on Vanilla!)
+        #      gpu/video.cpp FlushBarriers() emits RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY;
+        #      keeping the active render pass when no barrier touches the active framebuffer attachments avoids
+        #      redundant TBDR tile store/reload splits while preserving strict fence ordering on prior encoders.
         old_barriers_tail = '''        // End passes on all barriers to finish work and update the appropriate barrier fences.
         endOtherEncoders(EncoderType::None);
         handlePendingClears();
@@ -7254,7 +7297,7 @@ if metal_cpp.exists():
             bufferBarriersCount == 0 &&
             !pendingClears.active &&
             textureBarriersCount > 0 &&
-            (stages & ~RenderBarrierStage::GRAPHICS) == 0) {
+            (stages & ~(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY)) == 0) {
             bool touchesActiveTarget = false;
             for (uint32_t i = 0; i < textureBarriersCount; ++i) {
                 if (textureBarriers[i].layout == RenderTextureLayout::PRESENT ||
@@ -7284,6 +7327,27 @@ if metal_cpp.exists():
     }'''
         assert old_barriers_tail in msrc, "Failed to locate MetalCommandList::barriers tail in plume_metal.cpp"
         msrc = msrc.replace(old_barriers_tail, new_barriers_tail, 1)
+
+        # 2f1b. Step B1 Mod-only empty shadow pass skip (clears once on transition frame, then skips empty TBDR shadow clears!)
+        old_clear_ds = '''        if (clearDepth || clearStencil) {
+            // For full framebuffer clears, use the more efficient load action clear
+            if (clearRectsCount == 0) {
+                const size_t depthIndex = targetFramebuffer->colorAttachments.size();'''
+        new_clear_ds = '''        if (clearDepth || clearStencil) {
+            // For full framebuffer clears, use the more efficient load action clear
+            if (clearRectsCount == 0) {
+#if !PLUME_MACOS
+                if (MarathonIOS_IsModRuntimeActive() && g_iosModActivePassKind == 2u && g_iosModSkipShadowDraws) {
+                    const MTL::Texture *depthMtl = targetFramebuffer->depthAttachment.getTexture();
+                    if (isIOSModShadowTexCleared(depthMtl)) {
+                        return;
+                    }
+                    markIOSModShadowTexCleared(depthMtl);
+                }
+#endif
+                const size_t depthIndex = targetFramebuffer->colorAttachments.size();'''
+        assert old_clear_ds in msrc, "Failed to locate MetalCommandList::clearDepthStencil full clear in plume_metal.cpp"
+        msrc = msrc.replace(old_clear_ds, new_clear_ds, 1)
 
         old_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
@@ -7508,6 +7572,9 @@ if metal_cpp.exists():
                     ++g_iosModShadowDrawsSkipped;
                     return;
                 }
+                if (targetFramebuffer != nullptr) {
+                    unmarkIOSModShadowTexCleared(targetFramebuffer->depthAttachment.getTexture());
+                }
             }
             ++g_iosModDrawsByPass[g_iosModActivePassKind];
         }
@@ -7540,6 +7607,9 @@ if metal_cpp.exists():
                         ++g_iosModShadowDrawsCulled;
                         return;
                     }
+                }
+                if (targetFramebuffer != nullptr) {
+                    unmarkIOSModShadowTexCleared(targetFramebuffer->depthAttachment.getTexture());
                 }
             }
             ++g_iosModDrawsByPass[g_iosModActivePassKind];
@@ -8158,8 +8228,9 @@ if metal_cpp.exists():
             g_iosModCurrentShadowPassDraws = 0u;
         }
         const int tier = MarathonIOS_GetModPerfTier();
-        const uint32_t maxCascades = (tier >= 3) ? 1u : ((tier == 2) ? 2u : ((tier == 1) ? 3u : 4u));
-        g_iosModSkipShadowDraws = (g_iosModPrevFrameShadowDraws > 3000u) && (g_iosModShadowPassIndex >= maxCascades);
+        const uint32_t maxCascades = (tier >= 4) ? 0u : ((tier == 3) ? 1u : ((tier == 2) ? 2u : ((tier == 1) ? 3u : 4u)));
+        const uint32_t shadowSkipThreshold = (tier >= 4) ? 1500u : 3000u;
+        g_iosModSkipShadowDraws = (g_iosModPrevFrameShadowDraws > shadowSkipThreshold) && (g_iosModShadowPassIndex >= maxCascades);
     }
 
     bool isIOSModSkippingShadowPass() {
@@ -8853,6 +8924,8 @@ static uint32_t g_iosSwappedVSHighWater = 64u;
 static uint32_t g_iosSwappedPSHighWater = 64u;
 static uint32_t g_iosModLastPassKind = 4u;
 static const GuestSurface* g_iosModLastShadowDepth = nullptr;
+static bool g_iosModConstCacheBypass = false;
+static uint32_t g_iosModConstCacheProbeCountdown = 0u;
 static uint32_t g_iosConstCacheGen = 1;
 static uint32_t g_iosConstCacheHits = 0;
 static uint32_t g_iosConstCacheMisses = 0;
@@ -8922,6 +8995,12 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
     uint32_t fullSize,
     uint32_t alignment)
 {
+    if (g_iosModConstCacheBypass)
+    {
+        ++g_iosConstCacheMisses;
+        g_iosConstUploadBytes += (fullSize + alignment - 1) & ~(alignment - 1);
+        return g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), fullSize, alignment);
+    }
     if (modCache.empty())
     {
         modCache.resize(kMarathonIOSModConstCacheSets * kMarathonIOSModConstCacheWays);
@@ -8969,6 +9048,36 @@ static void BeginCommandList()
     if (g_iosConstCacheHits + g_iosConstCacheMisses > 0)
     {
         MarathonIOS_PerfRecordConstCacheStats(g_iosConstCacheHits, g_iosConstCacheMisses, static_cast<uint32_t>((g_iosConstUploadBytes + 1023ULL) >> 10));
+    }
+    if (MarathonIOS_IsModRuntimeActive())
+    {
+        const uint32_t totalConstOps = g_iosConstCacheHits + g_iosConstCacheMisses;
+        if (g_iosModConstCacheBypass)
+        {
+            if (g_iosModConstCacheProbeCountdown > 0u)
+            {
+                --g_iosModConstCacheProbeCountdown;
+            }
+            if (g_iosModConstCacheProbeCountdown == 0u)
+            {
+                // Re-probe 1 full frame every 120 frames to detect when hit rate recovers >= 25%
+                g_iosModConstCacheBypass = false;
+            }
+        }
+        else if (totalConstOps >= 64u)
+        {
+            const uint32_t hitPct = static_cast<uint32_t>((static_cast<uint64_t>(g_iosConstCacheHits) * 100ULL) / totalConstOps);
+            if (hitPct < 25u)
+            {
+                g_iosModConstCacheBypass = true;
+                g_iosModConstCacheProbeCountdown = 120u;
+            }
+        }
+    }
+    else
+    {
+        g_iosModConstCacheBypass = false;
+        g_iosModConstCacheProbeCountdown = 0u;
     }
     g_iosConstCacheHits = 0;
     g_iosConstCacheMisses = 0;
@@ -10222,16 +10331,16 @@ if 'NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"' not in lsrc:
         'endif()'
     )
     lchanged = True
-if "target_compile_options(MarathonRecompLib PRIVATE -fvisibility=hidden)" not in lsrc:
+if "target_compile_options(MarathonRecompLib PRIVATE -fvisibility=hidden" not in lsrc:
     lsrc += (
         '\nif (CMAKE_SYSTEM_NAME STREQUAL "iOS")\n'
-        '    target_compile_options(MarathonRecompLib PRIVATE -fvisibility=hidden)\n'
+        '    target_compile_options(MarathonRecompLib PRIVATE -fvisibility=hidden $<$<CONFIG:Release>:-O3>)\n'
         'endif()\n'
     )
     lchanged = True
 if lchanged:
     lib_cm.write_text(lsrc, encoding="utf-8")
-    print("Patched MarathonRecompLib/CMakeLists.txt for IMPORTED XenosRecomp compatibility + -fvisibility=hidden on iOS.")
+    print("Patched MarathonRecompLib/CMakeLists.txt for IMPORTED XenosRecomp compatibility + -fvisibility=hidden -O3 on iOS.")
 
 # 5. update_checker.cpp: std::system() is unavailable on iOS SDK -> use MarathonIOS_OpenURL
 if upd_cpp.exists():

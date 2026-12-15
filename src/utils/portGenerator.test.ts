@@ -2363,7 +2363,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
   assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{/);
   assert.match(
     lsMm,
-    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?(?: cullS=%u)?(?: rSkip=%d)?"/
+    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?(?: cullS=%u)?(?: tbdrKeep=%u)?(?: rSkip=%d)?"/
   );
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxReportBytes\s*=\s*12000;/);
@@ -2456,7 +2456,8 @@ test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cac
   assert.match(patcher, /extern "C" void MarathonIOS_PerfRecordModShadowSkip\(uint32_t skippedDraws\);/);
   assert.match(patcher, /void setIOSModShadowCascadeState\(uint32_t passKind, bool isNewShadowPass\)/);
   assert.match(patcher, /bool isIOSModSkippingShadowPass\(\)/);
-  assert.match(patcher, /g_iosModPrevFrameShadowDraws > 3000u/);
+  assert.match(patcher, /const uint32_t shadowSkipThreshold = \(tier >= 4\) \? 1500u : 3000u;/);
+  assert.match(patcher, /g_iosModPrevFrameShadowDraws > shadowSkipThreshold/);
   assert.match(patcher, /g_iosModShadowPassIndex >= maxCascades/);
   assert.match(patcher, /plume::setIOSModShadowCascadeState\(passKind, isNewShadowPass\);/);
   assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && plume::isIOSModSkippingShadowPass\(\)\)\s*\{\s*const bool keepVS = g_dirtyStates\.vertexShaderConstants;/);
@@ -2610,7 +2611,7 @@ test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibili
 
   // A3: -fvisibility=hidden on static targets, iOS Game Mode keys in Info.plist, and Mod auxiliary thread QoS isolation
   assert.match(targetCmake, /target_compile_options\(\$\{TARGET_NAME\} PRIVATE -fvisibility=hidden\)/);
-  assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden\)/);
+  assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden/);
   assert.match(infoPlist, /<key>LSApplicationCategoryType<\/key>\s*<string>public\.app-category\.games<\/string>/);
   assert.match(infoPlist, /<key>GCSupportsGameMode<\/key>\s*<true\/>/);
   assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && \(params\.value != 0 \|\| params\.flags != 0\)\)\s*\{\s*pthread_set_qos_class_self_np\(QOS_CLASS_USER_INITIATED, 0\);\s*\}\s*else\s*\{\s*pthread_set_qos_class_self_np\(QOS_CLASS_USER_INTERACTIVE, 0\);\s*\}/);
@@ -2648,6 +2649,64 @@ test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibili
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 60Hz CADisplayLink pause, GRAPHICS|COPY TBDR keeper + tbdrKeep telemetry, and adaptive <25% Mod constant cache bypass', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // B1: Mod Tier 4 ("Thermal/Overload 60-FPS Lock") — 480p floor, 2s escalation from Tier 3, 30s step-up hysteresis,
+  //     maxCascades=0 (shadowSkipThreshold=1500) + empty shadow pass skip on already-cleared skipped shadow maps
+  assert.match(lsMm, /const int clampedTier = std::clamp\(tier, 0, 4\);/);
+  assert.match(lsMm, /const float minHeightPx = \(clampedTier >= 4\) \? 480\.0f : 540\.0f;/);
+  assert.match(lsMm, /const bool tier4Overload = \(curTier == 3\) && \(\(baseFps < 56\.0\) \|\| \(avgPlumeGpuMs > 16\.0\)\);/);
+  assert.match(lsMm, /ModPerf: thermal\/overload lock Tier %d->%d/);
+  assert.match(lsMm, /\(curTier >= 4\)\s*\?\s*\(\(avgPlumeGpuMs < 10\.5\) && \(baseFps >= 58\.8\)\)/);
+  assert.match(lsMm, /int MarathonIOS_GetModPerfTier\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return 0;\s*return std::clamp\(g_modPerfTier\.load\(std::memory_order_acquire\), 0, 4\);/);
+  assert.match(patcher, /const uint32_t maxCascades = \(tier >= 4\) \? 0u : \(\(tier == 3\) \? 1u : \(\(tier == 2\) \? 2u : \(\(tier == 1\) \? 3u : 4u\)\)\);/);
+  assert.match(patcher, /const uint32_t shadowSkipThreshold = \(tier >= 4\) \? 1500u : 3000u;/);
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && g_iosModActivePassKind == 2u && g_iosModSkipShadowDraws\)\s*\{\s*const MTL::Texture \*depthMtl = targetFramebuffer->depthAttachment\.getTexture\(\);\s*if \(isIOSModShadowTexCleared\(depthMtl\)\)\s*\{\s*return;\s*\}\s*markIOSModShadowTexCleared\(depthMtl\);\s*\}/);
+  assert.match(patcher, /unmarkIOSModShadowTexCleared\(mtl\);/);
+
+  // B2: CPU P-Core Relief — explicit -O3 on MarathonRecompLib iOS Release + CADisplayLink paused in Mod 60Hz mode
+  assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden \$<\$<CONFIG:Release>:-O3>\)/);
+  assert.match(platformMm, /if \(suspended \|\| \(MarathonIOS_IsModRuntimeActive\(\) && fps < 100\)\) \{\s*self\.displayLink\.paused = YES;\s*return;\s*\}/);
+  assert.match(platformMm, /const BOOL modActive = MarathonIOS_IsModRuntimeActive\(\) \? YES : NO;/);
+  assert.match(lsMm, /if \(!g_modDirectProMotionSynced\.exchange\(true, std::memory_order_acq_rel\)\) \{\s*MarathonIOS_NotifyFrameGenChanged\(\);\s*\}/);
+
+  // B3: Fix Step A4 TBDR barrier keeper for FlushBarriers() GRAPHICS|COPY stage mask + tbdrKeep=%u in MOD1Hz
+  assert.match(patcher, /\(stages & ~\(RenderBarrierStage::GRAPHICS \| RenderBarrierStage::COPY\)\) == 0/);
+  assert.match(lsMm, /const uint32_t avgTbdrKeep = \(mStatCnt > 0\) \? static_cast<uint32_t>\(mKeepSum \/ mStatCnt\) : 0u;/);
+  assert.match(lsMm, /skipS=%u cullS=%u tbdrKeep=%u/);
+
+  // B4: Adaptive low-hit (<25%) bypass for Mod constant cache hashing with 120-frame re-probe (Vanilla untouched)
+  assert.match(patcher, /static bool g_iosModConstCacheBypass = false;/);
+  assert.match(patcher, /static uint32_t g_iosModConstCacheProbeCountdown = 0u;/);
+  assert.match(patcher, /if \(g_iosModConstCacheBypass\)\s*\{\s*\+\+g_iosConstCacheMisses;/);
+  assert.match(patcher, /if \(hitPct < 25u\)\s*\{\s*g_iosModConstCacheBypass = true;\s*g_iosModConstCacheProbeCountdown = 120u;\s*\}/);
+
+  // Strict unsafe Metal bans, hygiene checks, and 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
