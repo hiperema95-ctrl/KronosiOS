@@ -633,6 +633,17 @@ static std::atomic<int> g_fgOverloadSec{0};
 static std::atomic<int> g_fgHeadroomSec{0};
 static std::atomic<bool> g_mfxSuspended{false};
 
+// Isolated Mod Runtime Perf Controller state (strictly untouched when !MarathonIOS_IsModRuntimeActive())
+static std::atomic<bool> g_lastFrameWasLoading{false};
+static std::atomic<int> g_modPerfTier{0};
+static std::atomic<float> g_modOutScaleCap{1.00f};
+static std::atomic<float> g_modRenderScaleCap{1.00f};
+static std::atomic<int> g_modOverloadSec{0};
+static std::atomic<int> g_modHeadroomSec{0};
+static std::atomic<int> g_modFgOverloadSec{0};
+static std::atomic<int> g_modFgHeadroomSec{0};
+static std::atomic<double> g_modLastTierChangeSec{0.0};
+
 // Capabilities & active status
 // Tier 2 native Metal 3 bidirectional interpolator is always supported on every Metal iPhone,
 // while Tier 1 Apple MTLFXFrameInterpolator is preferred automatically when exposed by iOS!
@@ -1459,7 +1470,11 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     const uint32_t outW = reqOutW;
     const uint32_t outH = reqOutH;
 
-    if (g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == outW && g_mfx.outH == outH &&
+    const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive() &&
+        !needRingResources && !needTemporalResources &&
+        (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady);
+    if (!modShouldReleaseUnusedPool &&
+        g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == outW && g_mfx.outH == outH &&
         (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
         (!needTemporalResources || g_mfx.temporalResourcesReady)) {
         return true;
@@ -1956,6 +1971,183 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
     }
 }
 
+// Isolated Mod Runtime Performance Controller (Phase 1):
+// Runs ONLY when MarathonIOS_IsModRuntimeActive() == true. Leaves vanilla UpdateThermalResolutionGuardian &
+// vanilla AutoFG 100% untouched. Protects locked 60 baseFPS on heavy mods even when UnrestrictedThermal=ON:
+//   - Immediate Smart FG2x Bypass: pauses FG2x in 1s (severe) or 2s (overload) to release ~200 MiB ring pool & UI pass.
+//   - Proportional Single-Jump Dual DRS: jumps straight to Tier 1/2/3 in ONE resize using avgPlumeGpuMs / 13.2.
+//   - Thermal policy: th=0,1,2 NEVER cap resolution on heat alone; only th>=3 Critical enforces a safety ceiling when !unrestricted.
+static void UpdateModRuntimePerfController(int thermal, double nowSec, double avgPlumeGpuMs,
+                                           double baseFps, uint32_t avgDraws, uint32_t baseF) {
+    if (g_mfxSuspended.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    static constexpr float kModTierOutCaps[4] = { 1.00f, 0.70f, 0.58f, 0.50f };
+    static constexpr float kModTierResCaps[4] = { 1.00f, 0.75f, 0.62f, 0.52f };
+
+    const bool isLoading = g_lastFrameWasLoading.load(std::memory_order_acquire);
+    const bool validSample = (baseF > 0u) && !isLoading && (avgPlumeGpuMs > 0.1) && (baseFps > 5.0);
+    const bool unrestrictedThermalNow = g_unrestrictedThermal.load(std::memory_order_acquire);
+    const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
+    int curTier = std::clamp(g_modPerfTier.load(std::memory_order_acquire), 0, 3);
+
+    // 1. Proportional Single-Jump Dual DRS (evaluated before FG resume check so curTier is current)
+    const int minThermalTier = (!unrestrictedThermalNow && thermal >= 3) ? 2 : 0;
+    if (curTier < minThermalTier) {
+        const int prevTier = curTier;
+        curTier = minThermalTier;
+        g_modPerfTier.store(curTier, std::memory_order_release);
+        g_modOutScaleCap.store(kModTierOutCaps[curTier], std::memory_order_release);
+        g_modRenderScaleCap.store(kModTierResCaps[curTier], std::memory_order_release);
+        g_modOverloadSec.store(0, std::memory_order_relaxed);
+        g_modHeadroomSec.store(0, std::memory_order_relaxed);
+        g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
+        char msg[208];
+        std::snprintf(msg, sizeof(msg),
+                      "ModPerf: critical thermal (th=%d) -> Tier %d->%d (outCap=%.2f resCap=%.2f gpu=%.1fms)",
+                      thermal, prevTier, curTier, kModTierOutCaps[curTier], kModTierResCaps[curTier], avgPlumeGpuMs);
+        MarathonIOS_LogLine("THERMAL", msg);
+        MarathonIOS_PerfLogEvent("MODPERF", msg);
+    } else {
+        const double lastChangeSec = g_modLastTierChangeSec.load(std::memory_order_relaxed);
+        const bool inSettleGrace = (lastChangeSec > 0.0) && ((nowSec - lastChangeSec) < 2.0);
+        if (!inSettleGrace && validSample && (avgPlumeGpuMs > 15.6) && (baseFps < 57.5)) {
+            g_modHeadroomSec.store(0, std::memory_order_relaxed);
+            const bool severeGpu = (avgPlumeGpuMs > 22.0);
+            const int sec = g_modOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
+            const int neededSec = severeGpu ? 1 : 2;
+            if (sec >= neededSec && curTier < 3) {
+                const double gpuOverloadRatio = avgPlumeGpuMs / 13.2;
+                int ratioTier = 1;
+                if (gpuOverloadRatio > 2.40) {
+                    ratioTier = 3;
+                } else if (gpuOverloadRatio > 1.55) {
+                    ratioTier = 2;
+                }
+                const int targetTier = std::min(3, std::max(curTier + 1, ratioTier));
+                const int prevTier = curTier;
+                curTier = targetTier;
+                g_modPerfTier.store(curTier, std::memory_order_release);
+                g_modOutScaleCap.store(kModTierOutCaps[curTier], std::memory_order_release);
+                g_modRenderScaleCap.store(kModTierResCaps[curTier], std::memory_order_release);
+                g_modOverloadSec.store(0, std::memory_order_relaxed);
+                g_modHeadroomSec.store(0, std::memory_order_relaxed);
+                g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
+                char msg[208];
+                std::snprintf(msg, sizeof(msg),
+                              "ModPerf: single-jump Tier %d->%d (gpu=%.1fms ratio=%.2f baseFPS=%.1f outCap=%.2f resCap=%.2f)",
+                              prevTier, curTier, avgPlumeGpuMs, gpuOverloadRatio, baseFps,
+                              kModTierOutCaps[curTier], kModTierResCaps[curTier]);
+                MarathonIOS_LogLine("THERMAL", msg);
+                MarathonIOS_PerfLogEvent("MODPERF", msg);
+            }
+        } else {
+            g_modOverloadSec.store(0, std::memory_order_relaxed);
+            if (!inSettleGrace && curTier > minThermalTier && validSample &&
+                (avgPlumeGpuMs < 8.5) && (baseFps >= 58.8)) {
+                const int sec = g_modHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sec >= 30) {
+                    const int prevTier = curTier;
+                    curTier = std::max(minThermalTier, curTier - 1);
+                    g_modPerfTier.store(curTier, std::memory_order_release);
+                    g_modOutScaleCap.store(kModTierOutCaps[curTier], std::memory_order_release);
+                    g_modRenderScaleCap.store(kModTierResCaps[curTier], std::memory_order_release);
+                    g_modHeadroomSec.store(0, std::memory_order_relaxed);
+                    g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
+                    char msg[208];
+                    std::snprintf(msg, sizeof(msg),
+                                  "ModPerf: 30s headroom -> step-up Tier %d->%d (gpu=%.1fms baseFPS=%.1f outCap=%.2f resCap=%.2f)",
+                                  prevTier, curTier, avgPlumeGpuMs, baseFps,
+                                  kModTierOutCaps[curTier], kModTierResCaps[curTier]);
+                    MarathonIOS_LogLine("THERMAL", msg);
+                    MarathonIOS_PerfLogEvent("MODPERF", msg);
+                }
+            } else if (!validSample || (avgPlumeGpuMs > 10.5) || (baseFps < 57.5)) {
+                g_modHeadroomSec.store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // 2. Immediate Smart FG2x Guardrail (applies EVEN when UnrestrictedThermal=ON to protect true 60 baseFPS & VRAM!)
+    if (fgWantedNow != MARATHON_IOS_FG_OFF) {
+        const bool isAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire);
+        if (!isAutoPaused) {
+            if (baseF > 0u && !isLoading) {
+                const bool severeFgOverload = (avgPlumeGpuMs > 22.0) || (avgDraws > 9500u);
+                const bool normalFgOverload = (avgPlumeGpuMs > 15.5) || (baseFps < 55.0);
+                if (severeFgOverload || normalFgOverload) {
+                    const int sec = g_modFgOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const int neededSec = severeFgOverload ? 1 : 2;
+                    if (sec >= neededSec) {
+                        g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+                        g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+                        g_fgAutoPaused.store(true, std::memory_order_release);
+                        g_fgRuntimeActive.store(false, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+                            FlushPacerQueueLocked();
+                        }
+                        g_mfx.pacerCv.notify_all();
+                        MarathonIOS_NotifyFrameGenChanged();
+                        char msg[208];
+                        std::snprintf(msg, sizeof(msg),
+                                      "ModPerf: auto-paused FG2x to protect 60 baseFPS (gpu=%.1fms baseFPS=%.1f drw=%u tier=%d)",
+                                      avgPlumeGpuMs, baseFps, avgDraws, curTier);
+                        MarathonIOS_LogLine("THERMAL", msg);
+                        MarathonIOS_PerfLogEvent("AUTOFG", msg);
+                    }
+                } else {
+                    g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+                }
+            }
+        } else {
+            // Resume FG2x ONLY after 12 consecutive seconds of genuine headroom at max scale (tier == 0)
+            const bool fgHeadroom = validSample && (curTier == 0) &&
+                                    (thermal < 3 || unrestrictedThermalNow) &&
+                                    (avgPlumeGpuMs < 10.0) && (baseFps >= 58.5);
+            if (fgHeadroom) {
+                const int sec = g_modFgHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sec >= 12) {
+                    g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+                    g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+                    g_fgAutoPaused.store(false, std::memory_order_release);
+                    g_fgRuntimeActive.store(true, std::memory_order_release);
+                    os_unfair_lock_lock(&g_mfx.lock);
+                    g_mfx.forceResetNext = true;
+                    g_mfx.hasHistory = false;
+                    g_mfx.loggedActiveMode = false;
+                    os_unfair_lock_unlock(&g_mfx.lock);
+                    MarathonIOS_NotifyFrameGenChanged();
+                    char msg[208];
+                    std::snprintf(msg, sizeof(msg),
+                                  "ModPerf: 12s headroom at max scale (gpu=%.1fms baseFPS=%.1f) -> resuming FG2x",
+                                  avgPlumeGpuMs, baseFps);
+                    MarathonIOS_LogLine("THERMAL", msg);
+                    MarathonIOS_PerfLogEvent("AUTOFG", msg);
+                }
+            } else {
+                g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+int MarathonIOS_GetModPerfTier(void) {
+    if (!MarathonIOS_IsModRuntimeActive()) return 0;
+    return std::clamp(g_modPerfTier.load(std::memory_order_acquire), 0, 3);
+}
+
+float MarathonIOS_GetModOutScaleCap(void) {
+    if (!MarathonIOS_IsModRuntimeActive()) return 1.00f;
+    return std::clamp(g_modOutScaleCap.load(std::memory_order_acquire), 0.45f, 1.00f);
+}
+
+float MarathonIOS_GetModRenderScaleCap(void) {
+    if (!MarathonIOS_IsModRuntimeActive()) return 1.00f;
+    return std::clamp(g_modRenderScaleCap.load(std::memory_order_acquire), 0.50f, 1.00f);
+}
+
 void MarathonIOS_SetOutputResolutionScale(float scale) {
     const float clamped = std::clamp(scale, 0.45f, 1.00f);
     const float prev = g_outputResScale.exchange(clamped, std::memory_order_acq_rel);
@@ -1974,7 +2166,10 @@ void MarathonIOS_SetOutputResolutionScale(float scale) {
 
 float MarathonIOS_GetOutputResolutionScale(void) {
     const float userScale = g_outputResScale.load(std::memory_order_acquire);
-    const float cap = g_thermalScaleCap.load(std::memory_order_acquire);
+    float cap = g_thermalScaleCap.load(std::memory_order_acquire);
+    if (MarathonIOS_IsModRuntimeActive()) {
+        cap = std::min(cap, g_modOutScaleCap.load(std::memory_order_acquire));
+    }
     return std::clamp(std::min(userScale, cap), 0.45f, 1.00f);
 }
 
@@ -1997,6 +2192,14 @@ void MarathonIOS_SetPerformanceMode(int mode) {
     g_fgAutoPaused.store(false, std::memory_order_release);
     g_fgOverloadSec.store(0, std::memory_order_relaxed);
     g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+    g_modPerfTier.store(0, std::memory_order_release);
+    g_modOutScaleCap.store(1.00f, std::memory_order_release);
+    g_modRenderScaleCap.store(1.00f, std::memory_order_release);
+    g_modOverloadSec.store(0, std::memory_order_relaxed);
+    g_modHeadroomSec.store(0, std::memory_order_relaxed);
+    g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+    g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+    g_modLastTierChangeSec.store(0.0, std::memory_order_relaxed);
     if (prev != mode) {
         static const char* kModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
         char buf[128];
@@ -2071,8 +2274,10 @@ bool MarathonIOS_NeedsSeparateUiOverlay(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
     // Separate premultiplied UI render pass is ONLY needed when Temporal upscaling, 2x FrameGen,
     // or Dedicated 2P Split-Screen is active (keeps ImGui/FPS badge 100% uncropped on Host and off Client!).
+    const bool fgNeedsUi = (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
+                           (!MarathonIOS_IsModRuntimeActive() || !g_fgAutoPaused.load(std::memory_order_acquire));
     return g_upscaleMode.load(std::memory_order_acquire) == MARATHON_IOS_MFX_TEMPORAL ||
-           g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF ||
+           fgNeedsUi ||
            MarathonIOS_P2IsDedicatedSplitActive();
 }
 
@@ -2359,91 +2564,95 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     const double avgUploadMB = (ccCnt > 0) ? (static_cast<double>(ccUpKB) / (ccCnt * 1024.0)) : 0.0;
 
     const int curThermal = MarathonIOS_GetThermalState();
-    UpdateThermalResolutionGuardian(curThermal, now, avgPlumeGpuMs, baseFps);
-
-    // Coordinated GPU-Headroom Auto-Pause & Auto-Resume for FrameGen:
-    // Priority 1: If experimental UnrestrictedThermal is enabled, NEVER auto-pause FG2x (user explicitly allowed max heat!).
-    // Priority 2: ThermalGuardian sheds output resolution first (down to 0.45) to keep 120 FPS alive!
-    // Priority 3: Hysteresis-hardened AutoFG (pause after 5s severe overload; resume only once GPU < 13.5ms for 5s -> zero ping-pong!).
     const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
     const int perfModeNow = g_perfMode.load(std::memory_order_acquire);
     const bool unrestrictedThermalNow = g_unrestrictedThermal.load(std::memory_order_acquire);
-    const bool manualNoThrottle = unrestrictedThermalNow ||
-                                  (perfModeNow == MARATHON_IOS_PERF_ADVANCED &&
-                                   !g_thermalScalingEnabled.load(std::memory_order_acquire));
-    if (fgWantedNow != MARATHON_IOS_FG_OFF && !g_mfxSuspended.load(std::memory_order_acquire)) {
-        const bool isAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire);
-        const float effOutScale = MarathonIOS_GetOutputResolutionScale();
-        if (unrestrictedThermalNow) {
-            if (isAutoPaused) {
-                g_fgAutoPaused.store(false, std::memory_order_release);
-                g_fgRuntimeActive.store(true, std::memory_order_release);
-                g_fgOverloadSec.store(0, std::memory_order_relaxed);
-                g_fgHeadroomSec.store(0, std::memory_order_relaxed);
-                os_unfair_lock_lock(&g_mfx.lock);
-                g_mfx.forceResetNext = true;
-                g_mfx.hasHistory = false;
-                g_mfx.loggedActiveMode = false;
-                os_unfair_lock_unlock(&g_mfx.lock);
-                MarathonIOS_NotifyFrameGenChanged();
-            }
-        } else if (!isAutoPaused) {
-            const bool criticalThermal = (curThermal >= 3);
-            const bool catastrophicOverload = !manualNoThrottle && (baseFps > 5.0) &&
-                ((perfModeNow == MARATHON_IOS_PERF_BOOST)
-                    ? (effOutScale <= 0.485f && avgPlumeGpuMs > 22.0)
-                    : (avgPlumeGpuMs > 24.0 || (effOutScale <= 0.555f && (avgPlumeGpuMs > 19.5 || (baseFps < 48.0 && avgPlumeGpuMs > 17.5)))));
-            const int pauseThresholdSec = criticalThermal ? 3 : 5;
-            if (criticalThermal || catastrophicOverload) {
-                const int sec = g_fgOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (sec >= pauseThresholdSec) {
-                    g_fgOverloadSec.store(0, std::memory_order_relaxed);
-                    g_fgHeadroomSec.store(0, std::memory_order_relaxed);
-                    g_fgAutoPaused.store(true, std::memory_order_release);
-                    g_fgRuntimeActive.store(false, std::memory_order_release);
-                    {
-                        std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
-                        FlushPacerQueueLocked();
-                    }
-                    g_mfx.pacerCv.notify_all();
-                    MarathonIOS_NotifyFrameGenChanged();
-                    char msg[208];
-                    std::snprintf(msg, sizeof(msg),
-                                  "GPU overloaded[m=%d] (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> auto-pausing FG2x to protect 60 FPS",
-                                  perfModeNow, avgPlumeGpuMs, baseFps, curThermal, effOutScale);
-                    MarathonIOS_LogLine("THERMAL", msg);
-                    MarathonIOS_PerfLogEvent("AUTOFG", msg);
-                }
-            } else {
-                g_fgOverloadSec.store(0, std::memory_order_relaxed);
-            }
-        } else {
-            // Require genuine headroom (< 13.5ms GPU at >= 54 baseFPS for 5 consecutive seconds) to prevent ping-pong!
-            const bool hasHeadroom = (curThermal < 3) && (avgPlumeGpuMs > 0.1 && avgPlumeGpuMs < 13.5) && (baseFps >= 54.0);
-            if (hasHeadroom) {
-                const int sec = g_fgHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (sec >= 5) {
-                    g_fgHeadroomSec.store(0, std::memory_order_relaxed);
-                    g_fgOverloadSec.store(0, std::memory_order_relaxed);
+    if (!MarathonIOS_IsModRuntimeActive()) {
+        UpdateThermalResolutionGuardian(curThermal, now, avgPlumeGpuMs, baseFps);
+
+        // Coordinated GPU-Headroom Auto-Pause & Auto-Resume for FrameGen:
+        // Priority 1: If experimental UnrestrictedThermal is enabled, NEVER auto-pause FG2x (user explicitly allowed max heat!).
+        // Priority 2: ThermalGuardian sheds output resolution first (down to 0.45) to keep 120 FPS alive!
+        // Priority 3: Hysteresis-hardened AutoFG (pause after 5s severe overload; resume only once GPU < 13.5ms for 5s -> zero ping-pong!).
+        const bool manualNoThrottle = unrestrictedThermalNow ||
+                                      (perfModeNow == MARATHON_IOS_PERF_ADVANCED &&
+                                       !g_thermalScalingEnabled.load(std::memory_order_acquire));
+        if (fgWantedNow != MARATHON_IOS_FG_OFF && !g_mfxSuspended.load(std::memory_order_acquire)) {
+            const bool isAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire);
+            const float effOutScale = MarathonIOS_GetOutputResolutionScale();
+            if (unrestrictedThermalNow) {
+                if (isAutoPaused) {
                     g_fgAutoPaused.store(false, std::memory_order_release);
                     g_fgRuntimeActive.store(true, std::memory_order_release);
+                    g_fgOverloadSec.store(0, std::memory_order_relaxed);
+                    g_fgHeadroomSec.store(0, std::memory_order_relaxed);
                     os_unfair_lock_lock(&g_mfx.lock);
                     g_mfx.forceResetNext = true;
                     g_mfx.hasHistory = false;
                     g_mfx.loggedActiveMode = false;
                     os_unfair_lock_unlock(&g_mfx.lock);
                     MarathonIOS_NotifyFrameGenChanged();
-                    char msg[208];
-                    std::snprintf(msg, sizeof(msg),
-                                  "GPU headroom restored[m=%d] (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> resuming FG2x",
-                                  perfModeNow, avgPlumeGpuMs, baseFps, curThermal, effOutScale);
-                    MarathonIOS_LogLine("THERMAL", msg);
-                    MarathonIOS_PerfLogEvent("AUTOFG", msg);
+                }
+            } else if (!isAutoPaused) {
+                const bool criticalThermal = (curThermal >= 3);
+                const bool catastrophicOverload = !manualNoThrottle && (baseFps > 5.0) &&
+                    ((perfModeNow == MARATHON_IOS_PERF_BOOST)
+                        ? (effOutScale <= 0.485f && avgPlumeGpuMs > 22.0)
+                        : (avgPlumeGpuMs > 24.0 || (effOutScale <= 0.555f && (avgPlumeGpuMs > 19.5 || (baseFps < 48.0 && avgPlumeGpuMs > 17.5)))));
+                const int pauseThresholdSec = criticalThermal ? 3 : 5;
+                if (criticalThermal || catastrophicOverload) {
+                    const int sec = g_fgOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (sec >= pauseThresholdSec) {
+                        g_fgOverloadSec.store(0, std::memory_order_relaxed);
+                        g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+                        g_fgAutoPaused.store(true, std::memory_order_release);
+                        g_fgRuntimeActive.store(false, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+                            FlushPacerQueueLocked();
+                        }
+                        g_mfx.pacerCv.notify_all();
+                        MarathonIOS_NotifyFrameGenChanged();
+                        char msg[208];
+                        std::snprintf(msg, sizeof(msg),
+                                      "GPU overloaded[m=%d] (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> auto-pausing FG2x to protect 60 FPS",
+                                      perfModeNow, avgPlumeGpuMs, baseFps, curThermal, effOutScale);
+                        MarathonIOS_LogLine("THERMAL", msg);
+                        MarathonIOS_PerfLogEvent("AUTOFG", msg);
+                    }
+                } else {
+                    g_fgOverloadSec.store(0, std::memory_order_relaxed);
                 }
             } else {
-                g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+                // Require genuine headroom (< 13.5ms GPU at >= 54 baseFPS for 5 consecutive seconds) to prevent ping-pong!
+                const bool hasHeadroom = (curThermal < 3) && (avgPlumeGpuMs > 0.1 && avgPlumeGpuMs < 13.5) && (baseFps >= 54.0);
+                if (hasHeadroom) {
+                    const int sec = g_fgHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (sec >= 5) {
+                        g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+                        g_fgOverloadSec.store(0, std::memory_order_relaxed);
+                        g_fgAutoPaused.store(false, std::memory_order_release);
+                        g_fgRuntimeActive.store(true, std::memory_order_release);
+                        os_unfair_lock_lock(&g_mfx.lock);
+                        g_mfx.forceResetNext = true;
+                        g_mfx.hasHistory = false;
+                        g_mfx.loggedActiveMode = false;
+                        os_unfair_lock_unlock(&g_mfx.lock);
+                        MarathonIOS_NotifyFrameGenChanged();
+                        char msg[208];
+                        std::snprintf(msg, sizeof(msg),
+                                      "GPU headroom restored[m=%d] (gpu=%.1fms baseFPS=%.1f th=%d out=%.2f) -> resuming FG2x",
+                                      perfModeNow, avgPlumeGpuMs, baseFps, curThermal, effOutScale);
+                        MarathonIOS_LogLine("THERMAL", msg);
+                        MarathonIOS_PerfLogEvent("AUTOFG", msg);
+                    }
+                } else {
+                    g_fgHeadroomSec.store(0, std::memory_order_relaxed);
+                }
             }
         }
+    } else {
+        UpdateModRuntimePerfController(curThermal, now, avgPlumeGpuMs, baseFps, avgDraws, baseF);
     }
 
     static const char* kPerfTags[5] = { "Norm", "Eco", "Boost", "Ultra", "Adv" };
@@ -2505,8 +2714,12 @@ void MarathonIOS_PerfLogTick1Hz(void) {
 
         char modLine[192];
         std::snprintf(modLine, sizeof(modLine),
-                      "MOD1Hz: mods=%u cpu=%.1fms(enc=%.1f pace=%.1f) estCpu=%.1fms | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u]",
+                      "MOD1Hz: mods=%u tier=%d modOut=%.2f modRes=%.2f fgPause=%d cpu=%.1f(e=%.1f p=%.1f) estCpu=%.1f | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u]",
                       MarathonIOS_GetActiveModCount(),
+                      MarathonIOS_GetModPerfTier(),
+                      MarathonIOS_GetModOutScaleCap(),
+                      MarathonIOS_GetModRenderScaleCap(),
+                      g_fgAutoPaused.load(std::memory_order_acquire) ? 1 : 0,
                       avgFrameMs, avgEncMs, avgPaceMs, estCpuMs,
                       avgDMain, avgDZPre, avgDShdw, avgDRefl, avgDPost,
                       avgPMain, avgPZPre, avgPShdw, avgPRefl, avgPPost);
@@ -2578,6 +2791,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) {
         return false;
     }
+    g_lastFrameWasLoading.store(in->isLoading, std::memory_order_release);
 
     const int upscaleMode = g_upscaleMode.load(std::memory_order_acquire);
     const int fgWanted = g_frameGenMode.load(std::memory_order_acquire);

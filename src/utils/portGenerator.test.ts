@@ -2363,7 +2363,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
   assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{/);
   assert.match(
     lsMm,
-    /"MOD1Hz: mods=%u cpu=%\.1fms\(enc=%\.1f pace=%\.1f\) estCpu=%\.1fms \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\]"/
+    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\]"/
   );
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxReportBytes\s*=\s*12000;/);
@@ -2380,6 +2380,61 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Single-Jump Dual DRS, and uncorrupted Config::Save', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Mod Runtime Perf Controller C API & vanilla-safe getters
+  assert.match(lsHeader, /int MarathonIOS_GetModPerfTier\(void\);/);
+  assert.match(lsHeader, /float MarathonIOS_GetModOutScaleCap\(void\);/);
+  assert.match(lsHeader, /float MarathonIOS_GetModRenderScaleCap\(void\);/);
+
+  assert.match(lsMm, /static std::atomic<bool> g_lastFrameWasLoading\{false\};/);
+  assert.match(lsMm, /static std::atomic<int> g_modPerfTier\{0\};/);
+  assert.match(lsMm, /static std::atomic<float> g_modOutScaleCap\{1\.00f\};/);
+  assert.match(lsMm, /static std::atomic<float> g_modRenderScaleCap\{1\.00f\};/);
+  assert.match(lsMm, /g_lastFrameWasLoading\.store\(in->isLoading, std::memory_order_release\);/);
+
+  // 2. Vanilla Untouched Contract: vanilla branch still executes UpdateThermalResolutionGuardian + vanilla AutoFG untouched
+  assert.match(lsMm, /static void UpdateThermalResolutionGuardian\(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps\)/);
+  assert.match(lsMm, /if \(!MarathonIOS_IsModRuntimeActive\(\)\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);/);
+  assert.match(lsMm, /\} else \{\s*UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, baseFps, avgDraws, baseF\);\s*\}/);
+
+  // 3. Smart FG2x Guardrail + Proportional Single-Jump Dual DRS + Lean Ring-Pool Release + Separate UI Pass Release
+  assert.match(lsMm, /static constexpr float kModTierOutCaps\[4\] = \{ 1\.00f, 0\.70f, 0\.58f, 0\.50f \};/);
+  assert.match(lsMm, /static constexpr float kModTierResCaps\[4\] = \{ 1\.00f, 0\.75f, 0\.62f, 0\.52f \};/);
+  assert.match(lsMm, /const double gpuOverloadRatio = avgPlumeGpuMs \/ 13\.2;/);
+  assert.match(lsMm, /ModPerf: auto-paused FG2x to protect 60 baseFPS/);
+  assert.match(lsMm, /ModPerf: single-jump Tier %d->%d/);
+  assert.match(lsMm, /const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive\(\)/);
+  assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*cap = std::min\(cap, g_modOutScaleCap\.load\(std::memory_order_acquire\)\);\s*\}/);
+  assert.match(lsMm, /\(!MarathonIOS_IsModRuntimeActive\(\) \|\| !g_fgAutoPaused\.load\(std::memory_order_acquire\)\)/);
+
+  // 4. Isolated Mod RAM Video Caps + RAII Config::Save() Protection + App::Update Single-Transition Trigger
+  assert.match(patcher, /struct IOSModConfigSaveScope/);
+  assert.match(patcher, /IOSModConfigSaveScope iosModSaveScope;/);
+  assert.match(patcher, /extern "C" bool MarathonIOS_SyncModRuntimeVideoOverrides\(void\)/);
+  assert.match(patcher, /if \(!MarathonIOS_IsModRuntimeActive\(\) \|\| g_iosP2EcoLockActive\)/);
+  assert.match(patcher, /else if \(MarathonIOS_IsModRuntimeActive\(\)\)\s*\{\s*if \(MarathonIOS_SyncModRuntimeVideoOverrides\(\)\)/);
+
+  // 5. Hygiene & 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
