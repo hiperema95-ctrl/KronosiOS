@@ -6139,7 +6139,7 @@ if gt_p.exists():
             '#include <pthread/qos.h>\\n'
             'extern "C" bool MarathonIOS_IsModRuntimeActive(void);\\n'
             'extern "C" void* objc_autoreleasePoolPush(void);\\n'
-            'extern "C" void objc_autoreleasePoolPop(void);\\n'
+            'extern "C" void objc_autoreleasePoolPop(void*);\\n'
             '#endif',
             1
         )
