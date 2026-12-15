@@ -2459,7 +2459,7 @@ test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cac
   assert.match(patcher, /g_iosModPrevFrameShadowDraws > 3000u/);
   assert.match(patcher, /g_iosModShadowPassIndex >= maxCascades/);
   assert.match(patcher, /plume::setIOSModShadowCascadeState\(passKind, isNewShadowPass\);/);
-  assert.match(patcher, /if \(plume::isIOSModSkippingShadowPass\(\)\)\s*\{\s*g_iosModSkippedConstFlush = true;\s*\}/);
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && plume::isIOSModSkippingShadowPass\(\)\)\s*\{\s*const bool keepVS = g_dirtyStates\.vertexShaderConstants;/);
 
   // 3. 8x larger 4-way Mod constant cache (2048x4 = 8192 slots) + high-water active-byte hashing (vanilla 512x2 untouched)
   assert.match(patcher, /static constexpr size_t kMarathonIOSConstCacheSets = 512;/);
@@ -2493,7 +2493,7 @@ test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cac
   }
 });
 
-test('Phase 3: Mod-only Emergency 60Hz-sim/30Hz-render skip (dormant unless Tier 3 <55 baseFPS) and clean stage-transition Tier 0 reset', () => {
+test('Phase 3: Clean stage-transition Mod Tier 0 reset (strictly Mod-gated)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
 
@@ -2501,35 +2501,15 @@ test('Phase 3: Mod-only Emergency 60Hz-sim/30Hz-render skip (dormant unless Tier
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Phase 3 Mod Emergency Render-Skip + Stage-Transition Reset API (vanilla returns false / no-op)
-  assert.match(lsHeader, /bool MarathonIOS_IsModEmergencyRenderSkipActive\(void\);/);
+  // 1. Stage-Transition Reset API (vanilla returns no-op)
   assert.match(lsHeader, /void MarathonIOS_NotifyModStageTransition\(void\);/);
-
-  assert.match(lsMm, /static std::atomic<bool> g_modEmergencySkipActive\{false\};/);
-  assert.match(lsMm, /bool MarathonIOS_IsModEmergencyRenderSkipActive\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return false;/);
   assert.match(lsMm, /void MarathonIOS_NotifyModStageTransition\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
-  assert.match(lsMm, /curTier >= 3 && \(baseFps < 55\.0\)/);
-  assert.match(lsMm, /enabling 60Hz-sim\/30Hz-render skip/);
-  assert.match(lsMm, /disabling emergency render-skip \(60Hz render\)/);
-  assert.match(lsMm, /stage transition -> reset Tier %d->0 & rSkip %d->0/);
-  assert.match(lsMm, /rSkip=%d/);
+  assert.match(lsMm, /stage transition -> reset Tier %d->0/);
 
-  // 2. Plume + Video.cpp clean frame-skip (zero-drawable acquireTexture skip, true rendered-frame GPU/draw stats, MetalFX/gamma bypass, stale const safety)
-  assert.match(patcher, /void setIOSModSkipNextAcquire\(bool skip\);/);
-  assert.match(patcher, /void setIOSModSkipCurrentFrame\(bool skip\);/);
-  assert.match(patcher, /bool isIOSModSkippingCurrentFrame\(\);/);
-  assert.match(patcher, /if \(MarathonIOS_MetalFXOwnsPresentation\(\) \|\| g_iosModSkipNextAcquire\.load\(std::memory_order_acquire\)\)/);
-  assert.match(patcher, /if \(!g_iosModSkipCurrentFrame && \(g_iosFrameDraws > 0 \|\| g_iosFramePasses > 0\)\)/);
-  assert.match(patcher, /const bool iosSkipGpuMetric = g_iosModSkipCurrentFrame;/);
-  assert.match(patcher, /if \(!iosSkipGpuMetric\) \{\s*MarathonIOS_PerfRecordPlumeGpuMs\(getIOSCommandBufferGpuMs\(cmdBuffer\)\);\s*\}/);
-  assert.match(patcher, /MarathonIOS_IsModEmergencyRenderSkipActive\(\) &&\s*!App::s_isLoading && !App::s_isPaused && !OptionsMenu::s_isVisible/);
-  assert.match(patcher, /if \(plume::isIOSModSkippingCurrentFrame\(\)\)\s*\{\s*g_iosModSkippedConstFlush = true;\s*\}/);
-  assert.match(patcher, /if \(!g_iosModSkipCurrentFrame && g_backend == Backend::METAL && \(MarathonIOS_IsMetalFXActive\(\) \|\| !iosHasDrawable\)\)/);
-
-  // 3. Stage-transition reset wired into patches/loading_patches.cpp (strictly Mod-gated)
+  // 2. Stage-transition reset wired into patches/loading_patches.cpp (strictly Mod-gated)
   assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\)\)\s*MarathonIOS_NotifyModStageTransition\(\);/);
 
-  // 4. Hygiene bans & 100% 23-file byte-for-byte parity
+  // 3. Hygiene bans & 100% 23-file byte-for-byte parity
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
     assert.doesNotMatch(
@@ -2542,7 +2522,7 @@ test('Phase 3: Mod-only Emergency 60Hz-sim/30Hz-render skip (dormant unless Tier
   }
 });
 
-test('Phase 3.5 Hotfix: Pause-safe zero-drawable rSkip + self-protect cooldown, 3D mipmap lodMinClamp, per-encoder state dedup, and Cascade-0 shadow culling/half-rate reuse', () => {
+test('Phase 3.5: Active-gameplay atomic, 3D mipmap lodMinClamp, per-encoder state dedup, and Cascade-0 shadow micro-caster culling', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
 
@@ -2552,27 +2532,13 @@ test('Phase 3.5 Hotfix: Pause-safe zero-drawable rSkip + self-protect cooldown, 
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Pause-safe active-gameplay atomic + zero-drawable rSkip BEFORE CheckSwapChain + ImGui/clear skip + encoder flush
+  // 1. Active-gameplay atomic wired in mod manager & video
   assert.match(modMgrH, /void MarathonIOS_SetModActiveGameplay\(bool inGameplay\);/);
   assert.match(modMgrH, /bool MarathonIOS_IsModActiveGameplay\(void\);/);
   assert.match(modMgrMm, /static std::atomic<bool> g_modActiveGameplay\{false\};/);
   assert.match(patcher, /MarathonIOS_SetModActiveGameplay\(iosInGameplay\);/);
-  assert.match(patcher, /!Video::s_needsResize && MarathonIOS_IsModActiveGameplay\(\)/);
-  assert.match(patcher, /g_iosModPendingSkipFrame\.store\(iosSkipNextFrame, std::memory_order_release\);/);
-  assert.match(patcher, /plume::setIOSModSkipNextAcquire\(iosSkipNextFrame\);/);
-  assert.match(patcher, /if \(MarathonIOS_MetalFXOwnsPresentation\(\) \|\| g_iosModSkipNextAcquire\.load\(std::memory_order_acquire\)\)/);
-  assert.doesNotMatch(patcher, /const bool iosSkipPresent = g_iosModSkipCurrentFrame;/);
-  assert.match(patcher, /static void ProcRenderCommand\(const RenderCommands::DrawImGui& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(g_iosModSkipCurrentFrame\)\s*\{\s*return;\s*\}/);
-  assert.match(patcher, /if \(g_iosModSkipCurrentFrame\)\s*\{\s*plume::flushIOSMetalCommandListEncoders\(commandList\.get\(\)\);\s*\}/);
 
-  // 2. rSkip self-protection guard (3s baseFPS < 48 or gpu_ms > 28ms -> 60s cooldown)
-  assert.match(lsMm, /static std::atomic<int> g_modEmergencySkipBadSec\{0\};/);
-  assert.match(lsMm, /static std::atomic<double> g_modEmergencySkipCooldownUntilSec\{0\.0\};/);
-  assert.match(lsMm, /const bool skipHurting = validSample && \(\(baseFps < 48\.0\) \|\| \(avgPlumeGpuMs > 28\.0\)\);/);
-  assert.match(lsMm, /g_modEmergencySkipCooldownUntilSec\.store\(nowSec \+ 60\.0, std::memory_order_relaxed\);/);
-  assert.match(lsMm, /rSkip self-protect triggered/);
-
-  // 3. Mod-path 3D mipmap lodMinClamp (Tier 2: 1.0, Tier 3: 2.0, maxAniso=1; 2D NotMipmapped untouched) + per-encoder state dedup
+  // 2. Mod-path 3D mipmap lodMinClamp (Tier 2: 1.0, Tier 3: 2.0, maxAniso=1; 2D NotMipmapped untouched) + per-encoder state dedup
   assert.match(patcher, /const uint32_t maxAniso = \(tier >= 2\) \? 1u : 2u;/);
   assert.match(patcher, /if \(desc->mipFilter\(\) == MTL::SamplerMipFilterNotMipmapped\) return;/);
   assert.match(patcher, /desc->setLodMinClamp\(std::max\(origLodMin, 1\.0f\)\);/);
@@ -2588,19 +2554,90 @@ test('Phase 3.5 Hotfix: Pause-safe zero-drawable rSkip + self-protect cooldown, 
   assert.match(patcher, /iosDedupSetViewport/);
   assert.match(patcher, /iosDedupSetScissorRect/);
 
-  // 4. Cascade-0 shadow micro-caster culling (Tier 2: <=48, Tier 3: <=96, ShadowDepth only) + half-rate shadow reuse at Tier 3 (>2000 draws) without clearing depth
+  // 3. Deterministic Cascade-0 shadow micro-caster culling (Tier 2: <=48, Tier 3: <=96, ShadowDepth only)
   assert.match(lsHeader, /void MarathonIOS_PerfRecordModShadowCull\(uint32_t culledDraws\);/);
   assert.match(lsMm, /void MarathonIOS_PerfRecordModShadowCull\(uint32_t culledDraws\)/);
   assert.match(lsMm, /cullS=%u/);
   assert.match(patcher, /const uint32_t cullThresh = \(modTier >= 3\) \? 96u : 48u;/);
   assert.match(patcher, /if \(indexCountPerInstance <= cullThresh\) \{\s*\+\+g_iosModShadowDrawsCulled;\s*return;\s*\}/);
-  assert.match(patcher, /if \(!g_iosModSkipCurrentFrame && modTier >= 3 && g_iosModPrevFrameShadowDraws > 2000u\)/);
-  assert.match(patcher, /if \(g_iosModHalfRateShadowSkipFrame\) \{\s*g_iosModSkipShadowDraws = true;\s*return;\s*\}/);
-  assert.match(patcher, /g_iosModActivePassKind == 2u && g_iosModHalfRateShadowSkipFrame/);
   assert.match(patcher, /MarathonIOS_PerfRecordModShadowCull\(g_iosModShadowDrawsCulled\);/);
 
-  // 5. Hygiene bans & 100% 23-file byte-for-byte parity
+  // 4. Hygiene bans & 100% 23-file byte-for-byte parity
   for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibility=hidden + Game Mode + Mod QoS, and Mod-gated TBDR barrier keeper/unretained CB/540p floor/direct gamma blit', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const targetCmake = files.find((f) => f.path === 'cmake/iOSPortTarget.cmake')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // A1: Obsolete rSkip & HalfRateShadow symbols must be 100% removed across header, scaler, and patcher
+  for (const text of [lsHeader, lsMm, patcher]) {
+    assert.doesNotMatch(text, /g_modEmergencySkipActive/);
+    assert.doesNotMatch(text, /MarathonIOS_IsModEmergencyRenderSkipActive/);
+    assert.doesNotMatch(text, /g_modEmergencySkipBadSec/);
+    assert.doesNotMatch(text, /g_modEmergencySkipCooldownUntilSec/);
+    assert.doesNotMatch(text, /g_iosModHalfRateShadowSkipFrame/);
+    assert.doesNotMatch(text, /g_iosModShadowFrameParity/);
+    assert.doesNotMatch(text, /g_iosModSkipCurrentFrame/);
+    assert.doesNotMatch(text, /g_iosModPendingSkipFrame/);
+    assert.doesNotMatch(text, /g_iosModSkipFrameCounter/);
+    assert.doesNotMatch(text, /setIOSModSkipNextAcquire/);
+    assert.doesNotMatch(text, /setIOSModSkipCurrentFrame/);
+    assert.doesNotMatch(text, /isIOSModSkippingCurrentFrame/);
+  }
+
+  // A2: Constant cache fix (no g_iosModSkippedConstFlush forceFlush, preserve dirty VS/PS/Shared across reset, O(1) Mod cache without std::swap or shift)
+  assert.doesNotMatch(patcher, /g_iosModSkippedConstFlush/);
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && plume::isIOSModSkippingShadowPass\(\)\)\s*\{\s*const bool keepVS = g_dirtyStates\.vertexShaderConstants;\s*const bool keepPS = g_dirtyStates\.pixelShaderConstants;\s*const bool keepShared = g_dirtyStates\.sharedConstants;\s*g_dirtyStates = DirtyStates\(false\);\s*g_dirtyStates\.vertexShaderConstants = keepVS;\s*g_dirtyStates\.pixelShaderConstants = keepPS;\s*g_dirtyStates\.sharedConstants = keepShared;\s*\}/);
+  assert.match(patcher, /const uint64_t hash = XXH3_64bits\(data, fullSize\);/);
+  assert.match(patcher, /\(\(static_cast<size_t>\(hash >> 16\) \+ gen\) & \(kMarathonIOSModConstCacheWays - 1u\)\)/);
+  assert.doesNotMatch(patcher, /std::swap\(modCache\[base\], modCache\[base \+ w\]\)/);
+
+  // A3: -fvisibility=hidden on static targets, iOS Game Mode keys in Info.plist, and Mod auxiliary thread QoS isolation
+  assert.match(targetCmake, /target_compile_options\(\$\{TARGET_NAME\} PRIVATE -fvisibility=hidden\)/);
+  assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden\)/);
+  assert.match(infoPlist, /<key>LSApplicationCategoryType<\/key>\s*<string>public\.app-category\.games<\/string>/);
+  assert.match(infoPlist, /<key>GCSupportsGameMode<\/key>\s*<true\/>/);
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && \(params\.value != 0 \|\| params\.flags != 0\)\)\s*\{\s*pthread_set_qos_class_self_np\(QOS_CLASS_USER_INITIATED, 0\);\s*\}\s*else\s*\{\s*pthread_set_qos_class_self_np\(QOS_CLASS_USER_INTERACTIVE, 0\);\s*\}/);
+
+  // A4: Mod-only TBDR non-attachment barrier pass keeper (strictly gated by MarathonIOS_IsModRuntimeActive()),
+  //     Mod-only unretained command buffer, 540p Eco*ModPerf floor, and direct gamma blit when FG == Off
+  assert.match(patcher, /static inline bool isIOSModFramebufferAttachment\(const MetalFramebuffer\* fb, const RenderTexture\* tex\)/);
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) &&\s*activeType == EncoderType::Render &&\s*activeRenderEncoder != nullptr &&\s*targetFramebuffer != nullptr &&\s*bufferBarriersCount == 0 &&\s*!pendingClears\.active &&\s*textureBarriersCount > 0/);
+  assert.match(patcher, /if \(!touchesActiveTarget\) \{\s*setBarrier\(srcStageMask, destStageMask\);\s*barrierWait\(MetalBarrierStage::GRAPHICS, activeRenderEncoder\);\s*\+\+g_iosFrameKeptBarriers;\s*return;\s*\}/);
+  assert.match(patcher, /mtl = MarathonIOS_IsModRuntimeActive\(\)\s*\? queue->mtl->commandBufferWithUnretainedReferences\(\)\s*: queue->mtl->commandBuffer\(\);/);
+  assert.match(lsHeader, /float MarathonIOS_GetModRenderScaleFloor\(void\);/);
+  assert.match(lsHeader, /void MarathonIOS_NotifyModDirectBlit\(bool isLoading\);/);
+  assert.match(lsMm, /ComputeModTierScaleCaps\(/);
+  assert.match(lsMm, /float MarathonIOS_GetModRenderScaleFloor\(void\)/);
+  assert.match(lsMm, /void MarathonIOS_NotifyModDirectBlit\(bool isLoading\)/);
+  assert.match(patcher, /const float resFloor = MarathonIOS_GetModRenderScaleFloor\(\);/);
+  assert.match(patcher, /const bool iosModDirectGammaBlit =\s*MarathonIOS_IsModRuntimeActive\(\) &&\s*iosHasDrawable &&\s*\(MarathonIOS_GetFrameGenOutputFPS\(\) < 100\)/);
+  assert.match(patcher, /MarathonIOS_NotifyModDirectBlit\(App::s_isLoading\);/);
+
+  // Unsafe Metal bans remain strictly enforced
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
     assert.doesNotMatch(
       file.content,

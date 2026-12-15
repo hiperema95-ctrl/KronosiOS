@@ -4,6 +4,8 @@ function(marathon_configure_ios_target TARGET_NAME)
         return()
     endif()
 
+    target_compile_options(${TARGET_NAME} PRIVATE -fvisibility=hidden)
+
     target_include_directories(${TARGET_NAME} PRIVATE
         "${CMAKE_SOURCE_DIR}/MarathonRecomp/ios_compat/include"
     )
