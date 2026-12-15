@@ -6837,6 +6837,7 @@ if metal_cpp.exists():
             "    static uint32_t g_iosModShadowPassIndex = 0;\\n"
             "    static uint32_t g_iosModCurrentShadowPassDraws = 0;\\n"
             "    static bool g_iosModSkipShadowDraws = false;\\n"
+            "    static bool g_iosModSkipCurrentFrame = false;\\n"
             "    static inline void resetIOSRenderEncoderStateCache() {\\n"
             "        g_iosLastPushEncoder = nullptr;\\n"
             "        g_iosLastPushSize = 0;\\n"
@@ -7552,10 +7553,15 @@ if metal_cpp.exists():
         new_present_sched = '''#if !PLUME_MACOS
         // Apple-recommended scheduled-handler presentation (matches upstream Plume & avoids 40 FPS
         // CAImageQueue VBlank stalling observed with presentDrawable: on 60Hz iOS OLED displays!).
-        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
+        // Phase 3 Mod Emergency Render-Skip: on skipped frames, release drawable unpresented so CoreAnimation
+        // cleanly holds the last rendered frame with zero flicker, zero black flash, and zero drawable leaks!
+        const bool iosSkipPresent = g_iosModSkipCurrentFrame;
+        presentBuffer->addScheduledHandler([drawableMtl, iosSkipPresent](MTL::CommandBuffer* cmdBuffer) {
             (void)cmdBuffer;
-            presentIOSDrawable(drawableMtl, 60);
-            MarathonIOS_PerfRecordPlumePresent();
+            if (!iosSkipPresent) {
+                presentIOSDrawable(drawableMtl, 60);
+                MarathonIOS_PerfRecordPlumePresent();
+            }
         });
 #else
         presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
@@ -7727,7 +7733,7 @@ if metal_cpp.exists():
             vertexBufferOffsets[i] = 0;
         }
 #if !PLUME_MACOS
-        if (g_iosFrameDraws > 0 || g_iosFramePasses > 0) {
+        if (!g_iosModSkipCurrentFrame && (g_iosFrameDraws > 0 || g_iosFramePasses > 0)) {
             MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, 0u, 0u);
             if (MarathonIOS_IsModRuntimeActive()) {
                 g_iosModPrevFrameShadowDraws = g_iosModShadowDrawsAttempted;
@@ -7962,6 +7968,9 @@ if metal_cpp.exists():
         MetalAutoreleasePool releasePool;
 #else
         if (MarathonIOS_IsModRuntimeActive()) {
+            if (g_iosModSkipCurrentFrame) {
+                return;
+            }
             if (g_iosModActivePassKind == 2u) {
                 ++g_iosModShadowDrawsAttempted;
                 ++g_iosModCurrentShadowPassDraws;
@@ -7987,6 +7996,9 @@ if metal_cpp.exists():
         MetalAutoreleasePool releasePool;
 #else
         if (MarathonIOS_IsModRuntimeActive()) {
+            if (g_iosModSkipCurrentFrame) {
+                return;
+            }
             if (g_iosModActivePassKind == 2u) {
                 ++g_iosModShadowDrawsAttempted;
                 ++g_iosModCurrentShadowPassDraws;
@@ -8271,13 +8283,20 @@ if metal_cpp.exists():
             });
         }'''
         new_exec_done = '''        if (signalFence != nullptr) {
-            interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
 #if !PLUME_MACOS
+            const bool iosSkipGpuMetric = g_iosModSkipCurrentFrame;
+            interfaceCommandList->mtl->addCompletedHandler([signalFence, iosSkipGpuMetric](MTL::CommandBuffer* cmdBuffer) {
                 logIOSMetalCmdBufferError("exec", cmdBuffer);
-                MarathonIOS_PerfRecordPlumeGpuMs(getIOSCommandBufferGpuMs(cmdBuffer));
-#endif
+                if (!iosSkipGpuMetric) {
+                    MarathonIOS_PerfRecordPlumeGpuMs(getIOSCommandBufferGpuMs(cmdBuffer));
+                }
                 dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
             });
+#else
+            interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
+                dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
+            });
+#endif
         }'''
         assert old_exec_done in msrc, "Failed to locate executeCommandLists completed handler in plume_metal.cpp"
         msrc = msrc.replace(old_exec_done, new_exec_done, 1)
@@ -8614,6 +8633,14 @@ if metal_cpp.exists():
     bool isIOSModSkippingShadowPass() {
         return g_iosModSkipShadowDraws;
     }
+
+    void setIOSModSkipCurrentFrame(bool skip) {
+        g_iosModSkipCurrentFrame = skip;
+    }
+
+    bool isIOSModSkippingCurrentFrame() {
+        return g_iosModSkipCurrentFrame;
+    }
 #endif
 }'''
         assert old_tail in msrc, "Failed to locate CreateMetalInterface tail in plume_metal.cpp"
@@ -8759,6 +8786,8 @@ if vid_cpp.exists():
             "    void setIOSModActivePassKind(uint32_t kind);\\n"
             "    void setIOSModShadowCascadeState(uint32_t passKind, bool isNewShadowPass);\\n"
             "    bool isIOSModSkippingShadowPass();\\n"
+            "    void setIOSModSkipCurrentFrame(bool skip);\\n"
+            "    bool isIOSModSkippingCurrentFrame();\\n"
             "}\\n"
             "#endif\\n" + vsrc
         )
@@ -9303,6 +9332,8 @@ static uint32_t g_iosSwappedPSHighWater = 64u;
 static uint32_t g_iosModLastPassKind = 4u;
 static const GuestSurface* g_iosModLastShadowDepth = nullptr;
 static bool g_iosModSkippedConstFlush = false;
+static bool g_iosModSkipCurrentFrame = false;
+static uint32_t g_iosModSkipFrameCounter = 0u;
 static uint32_t g_iosConstCacheGen = 1;
 static uint32_t g_iosConstCacheHits = 0;
 static uint32_t g_iosConstCacheMisses = 0;
@@ -9448,7 +9479,18 @@ static void BeginCommandList()
     }
     g_iosModLastPassKind = 4u;
     g_iosModLastShadowDepth = nullptr;
-    g_iosModSkippedConstFlush = false;
+    g_iosModSkipCurrentFrame = false;
+    if (MarathonIOS_IsModRuntimeActive() &&
+        MarathonIOS_IsModEmergencyRenderSkipActive() &&
+        !App::s_isLoading && !App::s_isPaused && !OptionsMenu::s_isVisible)
+    {
+        g_iosModSkipCurrentFrame = ((g_iosModSkipFrameCounter++ & 1u) != 0u);
+    }
+    else
+    {
+        g_iosModSkipFrameCounter = 0u;
+    }
+    plume::setIOSModSkipCurrentFrame(g_iosModSkipCurrentFrame);
     g_iosUiOverlayHasContent = false;
     g_iosFrameDepthTexture = nullptr;
     g_iosFrameSawTopHalf = false;
@@ -9680,7 +9722,7 @@ static void BeginCommandList()
                 ? plume::getIOSMetalDrawableTexturePtr(g_swapChain.get(), g_backBufferIndex)
                 : nullptr;
             iosHasDrawable = (g_backend != Backend::METAL) || (iosDrawableTex != nullptr);
-            if (g_backend == Backend::METAL && (MarathonIOS_IsMetalFXActive() || !iosHasDrawable))
+            if (!g_iosModSkipCurrentFrame && g_backend == Backend::METAL && (MarathonIOS_IsMetalFXActive() || !iosHasDrawable))
             {
                 commandList->barriers(RenderBarrierStage::GRAPHICS, srcBarriers, std::size(srcBarriers));
                 if (g_iosUiOverlayHasContent && g_iosUiOverlayTexture != nullptr)
@@ -9749,7 +9791,11 @@ static void BeginCommandList()
                 g_iosPerfLastEncodeUs.store(encUs, std::memory_order_relaxed);
             }
 #endif
-            if (!iosMetalFXEncoded && iosHasDrawable)
+            if (!iosMetalFXEncoded && iosHasDrawable
+#if defined(MARATHON_IOS_PORT)
+                && !g_iosModSkipCurrentFrame
+#endif
+            )
             {
 #if defined(MARATHON_IOS_PORT)
                 if (MarathonIOS_IsModRuntimeActive())
@@ -9768,14 +9814,17 @@ static void BeginCommandList()
                 commandList->drawInstanced(3, 1, 0, 0);
             }
 #if defined(MARATHON_IOS_PORT)
-            if (g_backend == Backend::METAL && MarathonIOS_P2NeedsVideoCapture() && g_intermediaryBackBufferTexture != nullptr)
+            if (!g_iosModSkipCurrentFrame)
             {
-                plume::flushIOSMetalCommandListEncoders(commandList.get());
-                MarathonIOS_P2CaptureMetalFrame(
-                    plume::getIOSMetalCommandBufferPtr(commandList.get()),
-                    plume::getIOSMetalTexturePtr(g_intermediaryBackBufferTexture.get()),
-                    (g_iosUiOverlayHasContent && g_iosUiOverlayTexture) ? plume::getIOSMetalTexturePtr(g_iosUiOverlayTexture.get()) : nullptr,
-                    constants.gamma);
+                if (g_backend == Backend::METAL && MarathonIOS_P2NeedsVideoCapture() && g_intermediaryBackBufferTexture != nullptr)
+                {
+                    plume::flushIOSMetalCommandListEncoders(commandList.get());
+                    MarathonIOS_P2CaptureMetalFrame(
+                        plume::getIOSMetalCommandBufferPtr(commandList.get()),
+                        plume::getIOSMetalTexturePtr(g_intermediaryBackBufferTexture.get()),
+                        (g_iosUiOverlayHasContent && g_iosUiOverlayTexture) ? plume::getIOSMetalTexturePtr(g_iosUiOverlayTexture.get()) : nullptr,
+                        constants.gamma);
+                }
             }
 #endif
             commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));'''
@@ -10025,7 +10074,11 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
     const uint32_t iosConstAlign = (g_backend == Backend::METAL) ? 0x10u : 0x100u;
     if (MarathonIOS_IsModRuntimeActive())
     {
-        if (plume::isIOSModSkippingShadowPass())
+        if (plume::isIOSModSkippingCurrentFrame())
+        {
+            g_iosModSkippedConstFlush = true;
+        }
+        else if (plume::isIOSModSkippingShadowPass())
         {
             g_iosModSkippedConstFlush = true;
         }
@@ -12231,7 +12284,7 @@ if loading_cpp.exists():
         assert '#include <app.h>' in lsrc, "Failed to locate #include <app.h> in patches/loading_patches.cpp"
         lsrc = lsrc.replace(
             '#include <app.h>',
-            '#include <app.h>\\n#if defined(MARATHON_IOS_PORT)\\n#include <patches/aspect_ratio_patches.h>\\n#include <ui/black_bar.h>\\n#endif',
+            '#include <app.h>\\n#if defined(MARATHON_IOS_PORT)\\n#include <ios_lossless_scaler.h>\\n#include <ios_mod_manager.h>\\n#include <patches/aspect_ratio_patches.h>\\n#include <ui/black_bar.h>\\n#endif',
             1
         )
         old_load_start = '    App::s_isLoading = true;'
@@ -12240,6 +12293,9 @@ if loading_cpp.exists():
     // MARATHON_IOS_ULTRAWIDE_FIX: Ensure loading/interlude screens never inherit stale 16:9 black bars in ultrawide.
     if (Config::AspectRatio != EAspectRatio::Original && g_aspectRatio > WIDE_ASPECT_RATIO)
         BlackBar::Hide();
+    // Phase 3 Mod Stage-Transition Reset: restore Tier 0 full scale & clear emergency render-skip between stages (vanilla untouched).
+    if (MarathonIOS_IsModRuntimeActive())
+        MarathonIOS_NotifyModStageTransition();
 #endif'''
         assert old_load_start in lsrc, "Failed to locate App::s_isLoading = true in patches/loading_patches.cpp"
         lsrc = lsrc.replace(old_load_start, new_load_start, 1)

@@ -111,10 +111,12 @@ bool MarathonIOS_IsFrameGenSupported(void);
 bool MarathonIOS_IsFrameGenRuntimeActive(void);
 const char* MarathonIOS_GetActiveBackendTag(void);
 
-// Isolated Mod Runtime Perf Controller (strictly inactive in vanilla; defaults 0 / 1.00f / 1.00f)
+// Isolated Mod Runtime Perf Controller (strictly inactive in vanilla; defaults 0 / 1.00f / 1.00f / false)
 int MarathonIOS_GetModPerfTier(void);
 float MarathonIOS_GetModOutScaleCap(void);
 float MarathonIOS_GetModRenderScaleCap(void);
+bool MarathonIOS_IsModEmergencyRenderSkipActive(void);
+void MarathonIOS_NotifyModStageTransition(void);
 
 // Thermal-aware base engine FPS (60) and output display FPS (120); returns 0 when FrameGen is inactive.
 int MarathonIOS_GetFrameGenBaseFPS(void);

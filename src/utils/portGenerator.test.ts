@@ -2363,7 +2363,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
   assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{/);
   assert.match(
     lsMm,
-    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?"/
+    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?(?: rSkip=%d)?"/
   );
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxReportBytes\s*=\s*12000;/);
@@ -2492,6 +2492,56 @@ test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cac
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Phase 3: Mod-only Emergency 60Hz-sim/30Hz-render skip (dormant unless Tier 3 <55 baseFPS) and clean stage-transition Tier 0 reset', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Phase 3 Mod Emergency Render-Skip + Stage-Transition Reset API (vanilla returns false / no-op)
+  assert.match(lsHeader, /bool MarathonIOS_IsModEmergencyRenderSkipActive\(void\);/);
+  assert.match(lsHeader, /void MarathonIOS_NotifyModStageTransition\(void\);/);
+
+  assert.match(lsMm, /static std::atomic<bool> g_modEmergencySkipActive\{false\};/);
+  assert.match(lsMm, /bool MarathonIOS_IsModEmergencyRenderSkipActive\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return false;/);
+  assert.match(lsMm, /void MarathonIOS_NotifyModStageTransition\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
+  assert.match(lsMm, /curTier >= 3 && \(baseFps < 55\.0\)/);
+  assert.match(lsMm, /enabling 60Hz-sim\/30Hz-render skip/);
+  assert.match(lsMm, /disabling emergency render-skip \(60Hz render\)/);
+  assert.match(lsMm, /stage transition -> reset Tier %d->0 & rSkip %d->0/);
+  assert.match(lsMm, /rSkip=%d/);
+
+  // 2. Plume + Video.cpp clean frame-skip (unpresented drawable release, true rendered-frame GPU/draw stats, MetalFX/gamma bypass, stale const safety)
+  assert.match(patcher, /void setIOSModSkipCurrentFrame\(bool skip\);/);
+  assert.match(patcher, /bool isIOSModSkippingCurrentFrame\(\);/);
+  assert.match(patcher, /const bool iosSkipPresent = g_iosModSkipCurrentFrame;/);
+  assert.match(patcher, /if \(!iosSkipPresent\) \{\s*presentIOSDrawable\(drawableMtl, 60\);\s*MarathonIOS_PerfRecordPlumePresent\(\);\s*\}/);
+  assert.match(patcher, /if \(!g_iosModSkipCurrentFrame && \(g_iosFrameDraws > 0 \|\| g_iosFramePasses > 0\)\)/);
+  assert.match(patcher, /const bool iosSkipGpuMetric = g_iosModSkipCurrentFrame;/);
+  assert.match(patcher, /if \(!iosSkipGpuMetric\) \{\s*MarathonIOS_PerfRecordPlumeGpuMs\(getIOSCommandBufferGpuMs\(cmdBuffer\)\);\s*\}/);
+  assert.match(patcher, /MarathonIOS_IsModEmergencyRenderSkipActive\(\) &&\s*!App::s_isLoading && !App::s_isPaused && !OptionsMenu::s_isVisible/);
+  assert.match(patcher, /if \(plume::isIOSModSkippingCurrentFrame\(\)\)\s*\{\s*g_iosModSkippedConstFlush = true;\s*\}/);
+  assert.match(patcher, /if \(!g_iosModSkipCurrentFrame && g_backend == Backend::METAL && \(MarathonIOS_IsMetalFXActive\(\) \|\| !iosHasDrawable\)\)/);
+
+  // 3. Stage-transition reset wired into patches/loading_patches.cpp (strictly Mod-gated)
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\)\)\s*MarathonIOS_NotifyModStageTransition\(\);/);
+
+  // 4. Hygiene bans & 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
