@@ -2363,7 +2363,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
   assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{/);
   assert.match(
     lsMm,
-    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\]"/
+    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?"/
   );
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxReportBytes\s*=\s*12000;/);
@@ -2434,6 +2434,65 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cache, bounded VFS negative cache, and Guest Thread log suppression', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Mod shadow cascade skip telemetry & CPU draw-call overload step-down trigger (vanilla untouched)
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordModShadowSkip\(uint32_t skippedDraws\);/);
+  assert.match(lsMm, /std::atomic<uint64_t> modShdwSkipSum\{0\};/);
+  assert.match(lsMm, /void MarathonIOS_PerfRecordModShadowSkip\(uint32_t skippedDraws\)/);
+  assert.match(lsMm, /const bool cpuDrawOverload = \(avgDraws > 7500u\) && \(baseFps < 54\.0\);/);
+  assert.match(lsMm, /skipS=%u/);
+
+  // 2. Plume + Video.cpp tier-gated shadow cascade skipping (>3000 shadow draw guard + stale const flush safety)
+  assert.match(patcher, /extern "C" int MarathonIOS_GetModPerfTier\(void\);/);
+  assert.match(patcher, /extern "C" void MarathonIOS_PerfRecordModShadowSkip\(uint32_t skippedDraws\);/);
+  assert.match(patcher, /void setIOSModShadowCascadeState\(uint32_t passKind, bool isNewShadowPass\)/);
+  assert.match(patcher, /bool isIOSModSkippingShadowPass\(\)/);
+  assert.match(patcher, /g_iosModPrevFrameShadowDraws > 3000u/);
+  assert.match(patcher, /g_iosModShadowPassIndex >= maxCascades/);
+  assert.match(patcher, /plume::setIOSModShadowCascadeState\(passKind, isNewShadowPass\);/);
+  assert.match(patcher, /if \(plume::isIOSModSkippingShadowPass\(\)\)\s*\{\s*g_iosModSkippedConstFlush = true;\s*\}/);
+
+  // 3. 8x larger 4-way Mod constant cache (2048x4 = 8192 slots) + high-water active-byte hashing (vanilla 512x2 untouched)
+  assert.match(patcher, /static constexpr size_t kMarathonIOSConstCacheSets = 512;/);
+  assert.match(patcher, /static constexpr size_t kMarathonIOSModConstCacheSets = 2048;/);
+  assert.match(patcher, /static constexpr size_t kMarathonIOSModConstCacheWays = 4;/);
+  assert.match(patcher, /MarathonIOS_UploadCachedConstantsMod\(/);
+  assert.match(patcher, /g_iosSwappedVSHighWater/);
+  assert.match(patcher, /g_iosSwappedPSHighWater/);
+
+  // 4. Bounded read-only VFS negative cache in kernel/io/file_system.cpp (strictly Mod-gated & excludes writable paths)
+  assert.match(patcher, /kMarathonIOSVfsMissCacheCap = 4096/);
+  assert.match(patcher, /MarathonIOS_BuildReadOnlyAssetProbeKey\(const char\* lpFileName, std::string& outKey\)/);
+  assert.match(patcher, /outKey\.find\("mlsave"\)/);
+  assert.match(patcher, /MarathonIOS_IsModRuntimeActive\(\) &&\s*MarathonIOS_BuildReadOnlyAssetProbeKey/);
+
+  // 5. Guest Thread hot-path "Loading file:" log suppressor in ios_platform.mm (strictly Mod-gated, preserves Errors/Warnings)
+  assert.match(platformMm, /#include <ios_mod_manager\.h>/);
+  assert.match(platformMm, /MarathonIOS_IsModRuntimeActive\(\) &&\s*type != ELogType::Error && type != ELogType::Warning/);
+  assert.match(platformMm, /std::memcmp\(str\.data\(\), "Loading file: ", 14\) == 0/);
+
+  // 6. Hygiene bans & 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

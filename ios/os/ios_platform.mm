@@ -47,6 +47,7 @@
 
 #include <ios_virtual_controller.h>
 #include <ios_lossless_scaler.h>
+#include <ios_mod_manager.h>
 #include <os/locale.h>
 #include <os/logger.h>
 #include <os/media.h>
@@ -2196,6 +2197,14 @@ void Init() {
 }
 
 void Log(const std::string_view str, ELogType type, const char* func) {
+    // Phase 2 Mod Hot-Path Log Suppressor: prevent repeated "Loading file:" asset probes from stalling
+    // the Guest Thread on os_log_with_type + g_logFileMutex during modded gameplay (vanilla untouched).
+    if (MarathonIOS_IsModRuntimeActive() &&
+        type != ELogType::Error && type != ELogType::Warning &&
+        ((str.size() >= 14 && std::memcmp(str.data(), "Loading file: ", 14) == 0) ||
+         (str.size() >= 18 && std::memcmp(str.data(), "[*] Loading file: ", 18) == 0))) {
+        return;
+    }
     if (!g_marathonLog) Init();
     std::string msg(str);
     const char* level = (type == ELogType::Error) ? "ERR" :

@@ -4404,8 +4404,66 @@ if fs_p.exists():
     else
         return INVALID_FILE_ATTRIBUTES;
 }'''
-        new_attrs = '''uint32_t XGetFileAttributesA(const char* lpFileName)
+        new_attrs = '''#if defined(MARATHON_IOS_PORT)
+#include <cctype>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <ios_mod_manager.h>
+
+static std::mutex g_iosVfsMissMutex;
+static std::unordered_set<std::string> g_iosVfsMissCache;
+static constexpr size_t kMarathonIOSVfsMissCacheCap = 4096;
+
+static bool MarathonIOS_BuildReadOnlyAssetProbeKey(const char* lpFileName, std::string& outKey)
 {
+    if (!lpFileName || lpFileName[0] == 0)
+        return false;
+    const size_t len = std::strlen(lpFileName);
+    if (len == 0 || len > 256)
+        return false;
+    outKey.clear();
+    outKey.reserve(len);
+    for (size_t i = 0; i < len; ++i)
+    {
+        unsigned char uc = static_cast<unsigned char>(lpFileName[i]);
+        char c = (uc == 92) ? '/' : static_cast<char>(std::tolower(uc));
+        outKey.push_back(c);
+    }
+    // Never cache writable/save/config/log/mod paths — strictly read-only game asset probes!
+    if (outKey.find("save") != std::string::npos ||
+        outKey.find("mlsave") != std::string::npos ||
+        outKey.find("config") != std::string::npos ||
+        outKey.find(".sav") != std::string::npos ||
+        outKey.find(".toml") != std::string::npos ||
+        outKey.find(".log") != std::string::npos ||
+        outKey.find(".ini") != std::string::npos ||
+        outKey.find(".json") != std::string::npos ||
+        outKey.find(".tmp") != std::string::npos ||
+        outKey.find("cache") != std::string::npos ||
+        outKey.find("logs/") != std::string::npos ||
+        outKey.find("mods/") != std::string::npos)
+    {
+        return false;
+    }
+    return true;
+}
+#endif
+
+uint32_t XGetFileAttributesA(const char* lpFileName)
+{
+#if defined(MARATHON_IOS_PORT)
+    std::string iosMissKey;
+    const bool iosUseMissCache = MarathonIOS_IsModRuntimeActive() &&
+                                 MarathonIOS_BuildReadOnlyAssetProbeKey(lpFileName, iosMissKey);
+    if (iosUseMissCache)
+    {
+        std::lock_guard<std::mutex> lk(g_iosVfsMissMutex);
+        if (g_iosVfsMissCache.find(iosMissKey) != g_iosVfsMissCache.end())
+            return INVALID_FILE_ATTRIBUTES;
+    }
+#endif
     std::filesystem::path filePath = FileSystem::ResolvePath(lpFileName, true);
     std::error_code ec;
     if (!std::filesystem::exists(filePath, ec))
@@ -4419,12 +4477,23 @@ if fs_p.exists():
     else if (std::filesystem::is_regular_file(filePath, ec))
         return FILE_ATTRIBUTE_NORMAL;
     else
+    {
+#if defined(MARATHON_IOS_PORT)
+        if (iosUseMissCache)
+        {
+            std::lock_guard<std::mutex> lk(g_iosVfsMissMutex);
+            if (g_iosVfsMissCache.size() >= kMarathonIOSVfsMissCacheCap)
+                g_iosVfsMissCache.clear();
+            g_iosVfsMissCache.insert(std::move(iosMissKey));
+        }
+#endif
         return INVALID_FILE_ATTRIBUTES;
+    }
 }'''
         assert old_attrs in fsrc, "Failed to locate XGetFileAttributesA in kernel/io/file_system.cpp"
         fsrc = fsrc.replace(old_attrs, new_attrs, 1)
         fs_p.write_text(fsrc, encoding="utf-8")
-        print("Patched kernel/io/file_system.cpp: case-insensitive APFS filePath update + non-throwing XGetFileAttributesA.")
+        print("Patched kernel/io/file_system.cpp: case-insensitive APFS filePath update + non-throwing XGetFileAttributesA + Mod VFS miss cache.")
 
 # 6b. kernel/xboxkrnl.cpp (or legacy kernel/imports.cpp): FIX CRITICO DEADLOCK CASUALE SU ARM64 (compare_exchange_weak spurious failure -> wait(true) / wait(0) infinito!)
 imp_p = pathlib.Path(sys.argv[6])
@@ -6596,7 +6665,9 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordNextDrawableUs(uint64_t us);\\n'
             'extern "C" void MarathonIOS_PerfRecordMetalStats(uint32_t draws, uint32_t passes, uint32_t keptBarriers, uint32_t splitBarriers);\\n'
             'extern "C" void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost, uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);\\n'
+            'extern "C" void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws);\\n'
             'extern "C" bool MarathonIOS_IsModRuntimeActive(void);\\n'
+            'extern "C" int MarathonIOS_GetModPerfTier(void);\\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\\n'
             "#endif\\n"
@@ -6759,6 +6830,13 @@ if metal_cpp.exists():
             "    static uint32_t g_iosModActivePassKind = 0;\\n"
             "    static uint32_t g_iosModDrawsByPass[5] = {};\\n"
             "    static uint32_t g_iosModPassesByPass[5] = {};\\n"
+            "    // Phase 2 Mod Shadow Cascade Budget (strictly inactive in vanilla & lightweight mods <= 3000 shadow draws)\\n"
+            "    static uint32_t g_iosModPrevFrameShadowDraws = 0;\\n"
+            "    static uint32_t g_iosModShadowDrawsAttempted = 0;\\n"
+            "    static uint32_t g_iosModShadowDrawsSkipped = 0;\\n"
+            "    static uint32_t g_iosModShadowPassIndex = 0;\\n"
+            "    static uint32_t g_iosModCurrentShadowPassDraws = 0;\\n"
+            "    static bool g_iosModSkipShadowDraws = false;\\n"
             "    static inline void resetIOSRenderEncoderStateCache() {\\n"
             "        g_iosLastPushEncoder = nullptr;\\n"
             "        g_iosLastPushSize = 0;\\n"
@@ -7626,6 +7704,11 @@ if metal_cpp.exists():
             g_iosModActivePassKind = 0;
             std::memset(g_iosModDrawsByPass, 0, sizeof(g_iosModDrawsByPass));
             std::memset(g_iosModPassesByPass, 0, sizeof(g_iosModPassesByPass));
+            g_iosModShadowDrawsAttempted = 0;
+            g_iosModShadowDrawsSkipped = 0;
+            g_iosModShadowPassIndex = 0;
+            g_iosModCurrentShadowPassDraws = 0;
+            g_iosModSkipShadowDraws = false;
         }
         mtl = queue->mtl->commandBuffer();
 #else
@@ -7647,6 +7730,8 @@ if metal_cpp.exists():
         if (g_iosFrameDraws > 0 || g_iosFramePasses > 0) {
             MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, 0u, 0u);
             if (MarathonIOS_IsModRuntimeActive()) {
+                g_iosModPrevFrameShadowDraws = g_iosModShadowDrawsAttempted;
+                MarathonIOS_PerfRecordModShadowSkip(g_iosModShadowDrawsSkipped);
                 MarathonIOS_PerfRecordModPassStats(
                     g_iosModDrawsByPass[0], g_iosModDrawsByPass[1], g_iosModDrawsByPass[2],
                     g_iosModDrawsByPass[3], g_iosModDrawsByPass[4],
@@ -7654,6 +7739,7 @@ if metal_cpp.exists():
                     g_iosModPassesByPass[3], g_iosModPassesByPass[4]);
             }
         }
+        g_iosModSkipShadowDraws = false;
         resetIOSRenderEncoderStateCache();
 #endif
     }'''
@@ -7875,10 +7961,18 @@ if metal_cpp.exists():
         new_draw_pair = '''#if PLUME_MACOS
         MetalAutoreleasePool releasePool;
 #else
-        ++g_iosFrameDraws;
         if (MarathonIOS_IsModRuntimeActive()) {
+            if (g_iosModActivePassKind == 2u) {
+                ++g_iosModShadowDrawsAttempted;
+                ++g_iosModCurrentShadowPassDraws;
+                if (g_iosModSkipShadowDraws) {
+                    ++g_iosModShadowDrawsSkipped;
+                    return;
+                }
+            }
             ++g_iosModDrawsByPass[g_iosModActivePassKind];
         }
+        ++g_iosFrameDraws;
 #endif
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
@@ -7892,10 +7986,18 @@ if metal_cpp.exists():
 #if PLUME_MACOS
         MetalAutoreleasePool releasePool;
 #else
-        ++g_iosFrameDraws;
         if (MarathonIOS_IsModRuntimeActive()) {
+            if (g_iosModActivePassKind == 2u) {
+                ++g_iosModShadowDrawsAttempted;
+                ++g_iosModCurrentShadowPassDraws;
+                if (g_iosModSkipShadowDraws) {
+                    ++g_iosModShadowDrawsSkipped;
+                    return;
+                }
+            }
             ++g_iosModDrawsByPass[g_iosModActivePassKind];
         }
+        ++g_iosFrameDraws;
 #endif
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
@@ -8493,6 +8595,25 @@ if metal_cpp.exists():
     void setIOSModActivePassKind(uint32_t kind) {
         g_iosModActivePassKind = (kind < 5u) ? kind : 4u;
     }
+
+    void setIOSModShadowCascadeState(uint32_t passKind, bool isNewShadowPass) {
+        g_iosModActivePassKind = (passKind < 5u) ? passKind : 4u;
+        if (!MarathonIOS_IsModRuntimeActive() || g_iosModActivePassKind != 2u) {
+            g_iosModSkipShadowDraws = false;
+            return;
+        }
+        if (isNewShadowPass && g_iosModCurrentShadowPassDraws > 0u) {
+            ++g_iosModShadowPassIndex;
+            g_iosModCurrentShadowPassDraws = 0u;
+        }
+        const int tier = MarathonIOS_GetModPerfTier();
+        const uint32_t maxCascades = (tier >= 3) ? 1u : ((tier == 2) ? 2u : ((tier == 1) ? 3u : 4u));
+        g_iosModSkipShadowDraws = (g_iosModPrevFrameShadowDraws > 3000u) && (g_iosModShadowPassIndex >= maxCascades);
+    }
+
+    bool isIOSModSkippingShadowPass() {
+        return g_iosModSkipShadowDraws;
+    }
 #endif
 }'''
         assert old_tail in msrc, "Failed to locate CreateMetalInterface tail in plume_metal.cpp"
@@ -8636,6 +8757,8 @@ if vid_cpp.exists():
             "    void* getIOSMetalDrawableTexturePtr(const RenderSwapChain* sc, uint32_t index);\\n"
             "    void flushIOSMetalCommandListEncoders(RenderCommandList* cl);\\n"
             "    void setIOSModActivePassKind(uint32_t kind);\\n"
+            "    void setIOSModShadowCascadeState(uint32_t passKind, bool isNewShadowPass);\\n"
+            "    bool isIOSModSkippingShadowPass();\\n"
             "}\\n"
             "#endif\\n" + vsrc
         )
@@ -9168,6 +9291,18 @@ static constexpr size_t kMarathonIOSConstCacheSets = 512;
 static MarathonIOSConstCacheEntry g_iosConstCacheVS[kMarathonIOSConstCacheSets * 2];
 static MarathonIOSConstCacheEntry g_iosConstCachePS[kMarathonIOSConstCacheSets * 2];
 static MarathonIOSConstCacheEntry g_iosConstCacheShared[kMarathonIOSConstCacheSets * 2];
+// Phase 2 Mod-only 8x larger 4-way constant cache (2048 sets x 4 ways = 8192 slots, lazily allocated only when mods active!)
+// + monotonic high-water active-byte hashing (100% bit-exact since bytes >= highWater are guaranteed 0x00).
+static constexpr size_t kMarathonIOSModConstCacheSets = 2048;
+static constexpr size_t kMarathonIOSModConstCacheWays = 4;
+static std::vector<MarathonIOSConstCacheEntry> g_iosModConstCacheVS;
+static std::vector<MarathonIOSConstCacheEntry> g_iosModConstCachePS;
+static std::vector<MarathonIOSConstCacheEntry> g_iosModConstCacheShared;
+static uint32_t g_iosSwappedVSHighWater = 64u;
+static uint32_t g_iosSwappedPSHighWater = 64u;
+static uint32_t g_iosModLastPassKind = 4u;
+static const GuestSurface* g_iosModLastShadowDepth = nullptr;
+static bool g_iosModSkippedConstFlush = false;
 static uint32_t g_iosConstCacheGen = 1;
 static uint32_t g_iosConstCacheHits = 0;
 static uint32_t g_iosConstCacheMisses = 0;
@@ -9230,6 +9365,61 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstants(
     dst.gen = gen;
     return alloc;
 }
+
+static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
+    std::vector<MarathonIOSConstCacheEntry>& modCache,
+    const void* data,
+    uint32_t fullSize,
+    uint32_t activeSize,
+    uint32_t alignment)
+{
+    if (modCache.empty())
+    {
+        modCache.resize(kMarathonIOSModConstCacheSets * kMarathonIOSModConstCacheWays);
+    }
+    const uint32_t hashLen = (activeSize > 0u && activeSize < fullSize) ? activeSize : fullSize;
+    const uint64_t hash = XXH3_64bits(data, hashLen);
+    const size_t base = (static_cast<size_t>(hash) & (kMarathonIOSModConstCacheSets - 1)) * kMarathonIOSModConstCacheWays;
+    const uint32_t gen = g_iosConstCacheGen;
+    for (size_t w = 0; w < kMarathonIOSModConstCacheWays; ++w)
+    {
+        auto& e = modCache[base + w];
+        if (e.gen == gen && e.hash == hash && e.memory != nullptr && std::memcmp(e.memory, data, hashLen) == 0)
+        {
+            ++g_iosConstCacheHits;
+            UploadAllocation hitAlloc{ e.buffer, e.offset, e.memory, e.deviceAddress };
+            if (w > 0u)
+            {
+                std::swap(modCache[base], modCache[base + w]);
+            }
+            return hitAlloc;
+        }
+    }
+    ++g_iosConstCacheMisses;
+    g_iosConstUploadBytes += (fullSize + alignment - 1) & ~(alignment - 1);
+    auto alloc = g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), fullSize, alignment);
+    size_t victim = kMarathonIOSModConstCacheWays - 1u;
+    for (size_t w = 0; w < kMarathonIOSModConstCacheWays; ++w)
+    {
+        if (modCache[base + w].gen != gen)
+        {
+            victim = w;
+            break;
+        }
+    }
+    for (size_t w = victim; w > 0u; --w)
+    {
+        modCache[base + w] = modCache[base + w - 1u];
+    }
+    auto& dst = modCache[base];
+    dst.hash = hash;
+    dst.buffer = alloc.buffer;
+    dst.offset = alloc.offset;
+    dst.memory = alloc.memory;
+    dst.deviceAddress = alloc.deviceAddress;
+    dst.gen = gen;
+    return alloc;
+}
 #endif
 
 static void BeginCommandList()
@@ -9248,8 +9438,17 @@ static void BeginCommandList()
         std::memset(g_iosConstCacheVS, 0, sizeof(g_iosConstCacheVS));
         std::memset(g_iosConstCachePS, 0, sizeof(g_iosConstCachePS));
         std::memset(g_iosConstCacheShared, 0, sizeof(g_iosConstCacheShared));
+        if (!g_iosModConstCacheVS.empty())
+            std::memset(g_iosModConstCacheVS.data(), 0, g_iosModConstCacheVS.size() * sizeof(MarathonIOSConstCacheEntry));
+        if (!g_iosModConstCachePS.empty())
+            std::memset(g_iosModConstCachePS.data(), 0, g_iosModConstCachePS.size() * sizeof(MarathonIOSConstCacheEntry));
+        if (!g_iosModConstCacheShared.empty())
+            std::memset(g_iosModConstCacheShared.data(), 0, g_iosModConstCacheShared.size() * sizeof(MarathonIOSConstCacheEntry));
         g_iosConstCacheGen = 1;
     }
+    g_iosModLastPassKind = 4u;
+    g_iosModLastShadowDepth = nullptr;
+    g_iosModSkippedConstFlush = false;
     g_iosUiOverlayHasContent = false;
     g_iosFrameDepthTexture = nullptr;
     g_iosFrameSawTopHalf = false;
@@ -9350,6 +9549,14 @@ static void BeginCommandList()
             passKind = 4u; // PostOrUI
         }
         plume::setIOSModActivePassKind(passKind);
+        const bool isNewShadowPass = (passKind == 2u) &&
+            (settingForClear || g_iosModLastPassKind != 2u || depthStencil != g_iosModLastShadowDepth);
+        plume::setIOSModShadowCascadeState(passKind, isNewShadowPass);
+        g_iosModLastPassKind = passKind;
+        if (passKind == 2u)
+        {
+            g_iosModLastShadowDepth = depthStencil;
+        }
     }
 #endif
     if (settingForClear || g_dirtyStates.renderTargetAndDepthStencil)'''
@@ -9766,6 +9973,9 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
         reinterpret_cast<uint8_t*>(&g_iosSwappedVS[args.index]),
         reinterpret_cast<const uint8_t*>(args.memory),
         args.size);
+    const uint32_t vsEndByte = (static_cast<uint32_t>(args.index * sizeof(uint32_t) + args.size) + 15u) & ~15u;
+    if (vsEndByte > g_iosSwappedVSHighWater)
+        g_iosSwappedVSHighWater = (vsEndByte <= sizeof(g_iosSwappedVS)) ? vsEndByte : static_cast<uint32_t>(sizeof(g_iosSwappedVS));
 #else
     memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
 #endif
@@ -9783,6 +9993,9 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
         reinterpret_cast<uint8_t*>(&g_iosSwappedPS[args.index]),
         reinterpret_cast<const uint8_t*>(args.memory),
         args.size);
+    const uint32_t psEndByte = (static_cast<uint32_t>(args.index * sizeof(uint32_t) + args.size) + 15u) & ~15u;
+    if (psEndByte > g_iosSwappedPSHighWater)
+        g_iosSwappedPSHighWater = (psEndByte <= sizeof(g_iosSwappedPS)) ? psEndByte : static_cast<uint32_t>(sizeof(g_iosSwappedPS));
 #else
     memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
 #endif
@@ -9810,22 +10023,57 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
     }'''
         new_flush_consts = '''#if defined(MARATHON_IOS_PORT)
     const uint32_t iosConstAlign = (g_backend == Backend::METAL) ? 0x10u : 0x100u;
-    if (g_dirtyStates.vertexShaderConstants)
+    if (MarathonIOS_IsModRuntimeActive())
     {
-        auto vertexShaderConstants = MarathonIOS_UploadCachedConstants(g_iosConstCacheVS, g_iosSwappedVS, sizeof(g_iosSwappedVS), iosConstAlign);
-        SetRootDescriptor(vertexShaderConstants, 0);
-    }
+        if (plume::isIOSModSkippingShadowPass())
+        {
+            g_iosModSkippedConstFlush = true;
+        }
+        else
+        {
+            const bool forceFlush = g_iosModSkippedConstFlush;
+            g_iosModSkippedConstFlush = false;
+            if (g_dirtyStates.vertexShaderConstants || forceFlush)
+            {
+                auto vertexShaderConstants = MarathonIOS_UploadCachedConstantsMod(
+                    g_iosModConstCacheVS, g_iosSwappedVS, sizeof(g_iosSwappedVS), g_iosSwappedVSHighWater, iosConstAlign);
+                SetRootDescriptor(vertexShaderConstants, 0);
+            }
 
-    if (g_dirtyStates.pixelShaderConstants)
-    {
-        auto pixelShaderConstants = MarathonIOS_UploadCachedConstants(g_iosConstCachePS, g_iosSwappedPS, sizeof(g_iosSwappedPS), iosConstAlign);
-        SetRootDescriptor(pixelShaderConstants, 1);
-    }
+            if (g_dirtyStates.pixelShaderConstants || forceFlush)
+            {
+                auto pixelShaderConstants = MarathonIOS_UploadCachedConstantsMod(
+                    g_iosModConstCachePS, g_iosSwappedPS, sizeof(g_iosSwappedPS), g_iosSwappedPSHighWater, iosConstAlign);
+                SetRootDescriptor(pixelShaderConstants, 1);
+            }
 
-    if (g_dirtyStates.sharedConstants)
+            if (g_dirtyStates.sharedConstants || forceFlush)
+            {
+                auto sharedConstants = MarathonIOS_UploadCachedConstantsMod(
+                    g_iosModConstCacheShared, &g_sharedConstants, sizeof(g_sharedConstants), sizeof(g_sharedConstants), iosConstAlign);
+                SetRootDescriptor(sharedConstants, 2);
+            }
+        }
+    }
+    else
     {
-        auto sharedConstants = MarathonIOS_UploadCachedConstants(g_iosConstCacheShared, &g_sharedConstants, sizeof(g_sharedConstants), iosConstAlign);
-        SetRootDescriptor(sharedConstants, 2);
+        if (g_dirtyStates.vertexShaderConstants)
+        {
+            auto vertexShaderConstants = MarathonIOS_UploadCachedConstants(g_iosConstCacheVS, g_iosSwappedVS, sizeof(g_iosSwappedVS), iosConstAlign);
+            SetRootDescriptor(vertexShaderConstants, 0);
+        }
+
+        if (g_dirtyStates.pixelShaderConstants)
+        {
+            auto pixelShaderConstants = MarathonIOS_UploadCachedConstants(g_iosConstCachePS, g_iosSwappedPS, sizeof(g_iosSwappedPS), iosConstAlign);
+            SetRootDescriptor(pixelShaderConstants, 1);
+        }
+
+        if (g_dirtyStates.sharedConstants)
+        {
+            auto sharedConstants = MarathonIOS_UploadCachedConstants(g_iosConstCacheShared, &g_sharedConstants, sizeof(g_sharedConstants), iosConstAlign);
+            SetRootDescriptor(sharedConstants, 2);
+        }
     }
 #else
     if (g_dirtyStates.vertexShaderConstants)
