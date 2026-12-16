@@ -115,11 +115,13 @@ const char* MarathonIOS_GetActiveBackendTag(void);
 bool MarathonIOS_IsReactiveNativeActive(void);
 void MarathonIOS_NotifyReactiveDirectBlit(bool isLoading);
 
-// Isolated Mod Runtime Perf Controller (strictly inactive in vanilla; defaults 0 / 1.00f / 1.00f / 0.50f)
+// Isolated Mod Runtime Perf Controller (strictly inactive in vanilla; defaults 0 / 1.00f / 1.00f / 0.50f / 0.0f)
 int MarathonIOS_GetModPerfTier(void);
 float MarathonIOS_GetModOutScaleCap(void);
 float MarathonIOS_GetModRenderScaleCap(void);
 float MarathonIOS_GetModRenderScaleFloor(void);
+float MarathonIOS_GetModDynamicFarDistanceCap(void);
+void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
 
