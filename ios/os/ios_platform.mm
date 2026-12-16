@@ -931,9 +931,10 @@ static void RegisterIOSLifecycleObservers() {
             const bool lpmNow = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false;
             const bool prev = g_lowPowerMode.exchange(lpmNow, std::memory_order_acq_rel);
             if (prev != lpmNow) {
+                MarathonIOS_NotifyFrameGenChanged();
                 const char* msg = lpmNow
-                    ? "Low Power Mode ON — iOS caps CPU/GPU clocks & frame rate (~40 FPS on 60Hz devices)"
-                    : "Low Power Mode OFF — full iOS CPU/GPU clocks restored";
+                    ? "Low Power Mode ON — routing cleanly to Eco 60 FPS profile (MFX-S, config.toml untouched)"
+                    : "Low Power Mode OFF — restoring user Performance Mode & clocks";
                 MarathonIOS_LogLine("POWER", msg);
                 MarathonIOS_PerfLogEvent("POWER", msg);
             }

@@ -111,6 +111,10 @@ bool MarathonIOS_IsFrameGenSupported(void);
 bool MarathonIOS_IsFrameGenRuntimeActive(void);
 const char* MarathonIOS_GetActiveBackendTag(void);
 
+// Reactive <60 baseFPS Backend=NATIVE fallback (unified for Vanilla & Mods; strictly inactive while holding 60 FPS)
+bool MarathonIOS_IsReactiveNativeActive(void);
+void MarathonIOS_NotifyReactiveDirectBlit(bool isLoading);
+
 // Isolated Mod Runtime Perf Controller (strictly inactive in vanilla; defaults 0 / 1.00f / 1.00f / 0.50f)
 int MarathonIOS_GetModPerfTier(void);
 float MarathonIOS_GetModOutScaleCap(void);

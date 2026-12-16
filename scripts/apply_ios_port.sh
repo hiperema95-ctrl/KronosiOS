@@ -8236,6 +8236,12 @@ if metal_cpp.exists():
     bool isIOSModSkippingShadowPass() {
         return g_iosModSkipShadowDraws;
     }
+
+    void recordIOSModSkippedShadowDraw() {
+        ++g_iosModShadowDrawsAttempted;
+        ++g_iosModCurrentShadowPassDraws;
+        ++g_iosModShadowDrawsSkipped;
+    }
 #endif
 }'''
         assert old_tail in msrc, "Failed to locate CreateMetalInterface tail in plume_metal.cpp"
@@ -8381,6 +8387,7 @@ if vid_cpp.exists():
             "    void setIOSModActivePassKind(uint32_t kind);\n"
             "    void setIOSModShadowCascadeState(uint32_t passKind, bool isNewShadowPass);\n"
             "    bool isIOSModSkippingShadowPass();\n"
+            "    void recordIOSModSkippedShadowDraw();\n"
             "}\n"
             "#endif\n" + vsrc
         )
@@ -8922,6 +8929,8 @@ static std::vector<MarathonIOSConstCacheEntry> g_iosModConstCachePS;
 static std::vector<MarathonIOSConstCacheEntry> g_iosModConstCacheShared;
 static uint32_t g_iosSwappedVSHighWater = 64u;
 static uint32_t g_iosSwappedPSHighWater = 64u;
+static bool g_iosSwappedVSDeferred = false;
+static bool g_iosSwappedPSDeferred = false;
 static uint32_t g_iosModLastPassKind = 4u;
 static const GuestSurface* g_iosModLastShadowDepth = nullptr;
 static bool g_iosModConstCacheBypass = false;
@@ -9329,17 +9338,16 @@ static void BeginCommandList()
                 ? plume::getIOSMetalDrawableTexturePtr(g_swapChain.get(), g_backBufferIndex)
                 : nullptr;
             iosHasDrawable = (g_backend != Backend::METAL) || (iosDrawableTex != nullptr);
-            const bool iosModDirectGammaBlit =
-                MarathonIOS_IsModRuntimeActive() &&
+            const bool iosReactiveDirectGammaBlit =
                 iosHasDrawable &&
-                (MarathonIOS_GetFrameGenOutputFPS() < 100) &&
+                MarathonIOS_IsReactiveNativeActive() &&
                 (activeP2Split == MARATHON_P2_SPLIT_NONE) &&
                 !g_iosUiOverlayHasContent;
-            if (iosModDirectGammaBlit)
+            if (iosReactiveDirectGammaBlit)
             {
-                MarathonIOS_NotifyModDirectBlit(App::s_isLoading);
+                MarathonIOS_NotifyReactiveDirectBlit(App::s_isLoading);
             }
-            if (!iosModDirectGammaBlit && g_backend == Backend::METAL && (MarathonIOS_IsMetalFXActive() || !iosHasDrawable))
+            if (!iosReactiveDirectGammaBlit && g_backend == Backend::METAL && (MarathonIOS_IsMetalFXActive() || !iosHasDrawable))
             {
                 commandList->barriers(RenderBarrierStage::GRAPHICS, srcBarriers, std::size(srcBarriers));
                 if (g_iosUiOverlayHasContent && g_iosUiOverlayTexture != nullptr)
@@ -9403,9 +9411,12 @@ static void BeginCommandList()
 
                 const auto tEnc0 = std::chrono::steady_clock::now();
                 iosMetalFXEncoded = MarathonIOS_MetalFXEncodeFrame(&mfxIn);
-                const uint64_t encUs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tEnc0).count());
-                g_iosPerfLastEncodeUs.store(encUs, std::memory_order_relaxed);
+                if (!MarathonIOS_IsModRuntimeActive())
+                {
+                    const uint64_t encUs = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tEnc0).count());
+                    g_iosPerfLastEncodeUs.store(encUs, std::memory_order_relaxed);
+                }
             }
 #endif
             if (!iosMetalFXEncoded && iosHasDrawable)
@@ -9529,11 +9540,19 @@ static void BeginCommandList()
         rt_block = rt_block.replace(
             visit_block,
             "#if defined(MARATHON_IOS_PORT)\n"
+            "            const bool iosModTimeBatch = MarathonIOS_IsModRuntimeActive();\n"
+            "            const auto tIosBatch0 = iosModTimeBatch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};\n"
             "            void* pool = objc_autoreleasePoolPush();\n"
             "#endif\n"
             + visit_block + "\n"
             "#if defined(MARATHON_IOS_PORT)\n"
             "            objc_autoreleasePoolPop(pool);\n"
+            "            if (iosModTimeBatch)\n"
+            "            {\n"
+            "                const uint64_t batchUs = static_cast<uint64_t>(\n"
+            "                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tIosBatch0).count());\n"
+            "                g_iosPerfLastEncodeUs.fetch_add(batchUs, std::memory_order_relaxed);\n"
+            "            }\n"
             "#endif",
             1
         )
@@ -9625,13 +9644,24 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
 {
     assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_vertexShaderConstants));
 #if defined(MARATHON_IOS_PORT)
-    if (std::memcmp(&g_vertexShaderConstants[args.index], args.memory, args.size) == 0)
+    if (MarathonIOS_IsModRuntimeActive() && plume::isIOSModSkippingShadowPass())
+    {
+        // Step C2.3: Defer NEON byte-swapping during skipped shadow passes (1 bulk sync on exit vs 11,688+ per-draw swaps!)
+        memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
+        g_iosSwappedVSDeferred = true;
+        g_dirtyStates.vertexShaderConstants = true;
+        return;
+    }
+    if (!g_iosSwappedVSDeferred && std::memcmp(&g_vertexShaderConstants[args.index], args.memory, args.size) == 0)
         return;
     memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
-    MarathonIOS_ByteSwapCopy32(
-        reinterpret_cast<uint8_t*>(&g_iosSwappedVS[args.index]),
-        reinterpret_cast<const uint8_t*>(args.memory),
-        args.size);
+    if (!g_iosSwappedVSDeferred)
+    {
+        MarathonIOS_ByteSwapCopy32(
+            reinterpret_cast<uint8_t*>(&g_iosSwappedVS[args.index]),
+            reinterpret_cast<const uint8_t*>(args.memory),
+            args.size);
+    }
     const uint32_t vsEndByte = (static_cast<uint32_t>(args.index * sizeof(uint32_t) + args.size) + 15u) & ~15u;
     if (vsEndByte > g_iosSwappedVSHighWater)
         g_iosSwappedVSHighWater = (vsEndByte <= sizeof(g_iosSwappedVS)) ? vsEndByte : static_cast<uint32_t>(sizeof(g_iosSwappedVS));
@@ -9645,13 +9675,23 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
 {
     assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_pixelShaderConstants));
 #if defined(MARATHON_IOS_PORT)
-    if (std::memcmp(&g_pixelShaderConstants[args.index], args.memory, args.size) == 0)
+    if (MarathonIOS_IsModRuntimeActive() && plume::isIOSModSkippingShadowPass())
+    {
+        memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
+        g_iosSwappedPSDeferred = true;
+        g_dirtyStates.pixelShaderConstants = true;
+        return;
+    }
+    if (!g_iosSwappedPSDeferred && std::memcmp(&g_pixelShaderConstants[args.index], args.memory, args.size) == 0)
         return;
     memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
-    MarathonIOS_ByteSwapCopy32(
-        reinterpret_cast<uint8_t*>(&g_iosSwappedPS[args.index]),
-        reinterpret_cast<const uint8_t*>(args.memory),
-        args.size);
+    if (!g_iosSwappedPSDeferred)
+    {
+        MarathonIOS_ByteSwapCopy32(
+            reinterpret_cast<uint8_t*>(&g_iosSwappedPS[args.index]),
+            reinterpret_cast<const uint8_t*>(args.memory),
+            args.size);
+    }
     const uint32_t psEndByte = (static_cast<uint32_t>(args.index * sizeof(uint32_t) + args.size) + 15u) & ~15u;
     if (psEndByte > g_iosSwappedPSHighWater)
         g_iosSwappedPSHighWater = (psEndByte <= sizeof(g_iosSwappedPS)) ? psEndByte : static_cast<uint32_t>(sizeof(g_iosSwappedPS));
@@ -9686,6 +9726,24 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
     {
         if (!plume::isIOSModSkippingShadowPass())
         {
+            if (g_iosSwappedVSDeferred)
+            {
+                MarathonIOS_ByteSwapCopy32(
+                    reinterpret_cast<uint8_t*>(g_iosSwappedVS),
+                    reinterpret_cast<const uint8_t*>(g_vertexShaderConstants),
+                    sizeof(g_vertexShaderConstants));
+                g_iosSwappedVSDeferred = false;
+                g_dirtyStates.vertexShaderConstants = true;
+            }
+            if (g_iosSwappedPSDeferred)
+            {
+                MarathonIOS_ByteSwapCopy32(
+                    reinterpret_cast<uint8_t*>(g_iosSwappedPS),
+                    reinterpret_cast<const uint8_t*>(g_pixelShaderConstants),
+                    sizeof(g_pixelShaderConstants));
+                g_iosSwappedPSDeferred = false;
+                g_dirtyStates.pixelShaderConstants = true;
+            }
             if (g_dirtyStates.vertexShaderConstants)
             {
                 auto vertexShaderConstants = MarathonIOS_UploadCachedConstantsMod(
@@ -9779,6 +9837,100 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
 #endif'''
         assert old_dirty_reset in vsrc, "Failed to locate g_dirtyStates reset in FlushRenderStateForRenderThread in gpu/video.cpp"
         vsrc = vsrc.replace(old_dirty_reset, new_dirty_reset, 1)
+
+        # Step C2.3: Early Host CPU short-circuit for skipped Mod shadow draws BEFORE FlushRenderStateForRenderThread(),
+        # PopulateBarriersForStretchRect(), FlushBarriers(), CreateGraphicsPipelineInRenderThread(), setPipeline(),
+        # setVertexBuffers(), setIndexBuffer(), DrawPrimitiveUP upload allocation, and draw* calls!
+        # Leaves ALL g_dirtyStates untouched so the next non-skipped pass flushes 100% accurately.
+        old_draw_cmds = '''static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
+{
+    SetPrimitiveType(args.primitiveType);
+
+    FlushRenderStateForRenderThread();
+
+    auto& commandList = g_commandLists[g_frame];
+    commandList->drawInstanced(args.primitiveCount, 1, args.startVertex, 0);
+}
+
+static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
+{
+    SetPrimitiveType(args.primitiveType);
+    FlushRenderStateForRenderThread();
+
+    g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
+}
+
+static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
+{
+    SetPrimitiveType(args.primitiveType);
+    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], static_cast<uint8_t>(args.vertexStreamZeroStride));
+
+    auto allocation = g_uploadAllocators[g_frame].allocate<true>(reinterpret_cast<const uint32_t*>(args.vertexStreamZeroData), args.vertexStreamZeroSize, 0x4);'''
+        new_draw_cmds = '''#if defined(MARATHON_IOS_PORT)
+static inline bool MarathonIOS_ShouldSkipModShadowDrawEarly()
+{
+    if (!MarathonIOS_IsModRuntimeActive())
+        return false;
+    auto renderTarget = g_pipelineState.colorWriteEnable ? g_renderTarget : nullptr;
+    auto depthStencil = (g_pipelineState.zEnable || g_pipelineState.stencilEnable) ? g_depthStencil : nullptr;
+    if (renderTarget != nullptr || depthStencil == nullptr)
+        return false;
+    if (!g_pendingResolves.empty())
+        return false;
+    const auto internalSize = RenderResolution::GetInternalSize();
+    if (depthStencil->width != depthStencil->height ||
+        depthStencil->width < 256 ||
+        depthStencil->width == internalSize.Width)
+        return false;
+    const bool isNewShadowPass = (g_iosModLastPassKind != 2u || depthStencil != g_iosModLastShadowDepth);
+    plume::setIOSModShadowCascadeState(2u, isNewShadowPass);
+    g_iosModLastPassKind = 2u;
+    g_iosModLastShadowDepth = depthStencil;
+    if (!plume::isIOSModSkippingShadowPass())
+        return false;
+    plume::recordIOSModSkippedShadowDraw();
+    return true;
+}
+#endif
+
+static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
+{
+    SetPrimitiveType(args.primitiveType);
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_ShouldSkipModShadowDrawEarly())
+        return;
+#endif
+
+    FlushRenderStateForRenderThread();
+
+    auto& commandList = g_commandLists[g_frame];
+    commandList->drawInstanced(args.primitiveCount, 1, args.startVertex, 0);
+}
+
+static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
+{
+    SetPrimitiveType(args.primitiveType);
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_ShouldSkipModShadowDrawEarly())
+        return;
+#endif
+    FlushRenderStateForRenderThread();
+
+    g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
+}
+
+static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
+{
+    SetPrimitiveType(args.primitiveType);
+    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], static_cast<uint8_t>(args.vertexStreamZeroStride));
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_ShouldSkipModShadowDrawEarly())
+        return;
+#endif
+
+    auto allocation = g_uploadAllocators[g_frame].allocate<true>(reinterpret_cast<const uint32_t*>(args.vertexStreamZeroData), args.vertexStreamZeroSize, 0x4);'''
+        assert old_draw_cmds in vsrc, "Failed to locate DrawPrimitive/DrawIndexedPrimitive/DrawPrimitiveUP in gpu/video.cpp"
+        vsrc = vsrc.replace(old_draw_cmds, new_draw_cmds, 1)
 
         old_cond_survey = '''static void ProcRenderCommand(const RenderCommands::SetConditionalSurvey& args)
 {
