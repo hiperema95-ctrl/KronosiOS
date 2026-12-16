@@ -4437,14 +4437,36 @@ static bool IOSModCamNameContainsCI(std::string_view haystack, std::string_view 
     return false;
 }
 
+static bool IOSModCamNameStartsWithCI(std::string_view haystack, std::string_view prefix)
+{
+    if (prefix.empty() || haystack.size() < prefix.size())
+        return false;
+    auto toLowerAscii = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    for (size_t i = 0; i < prefix.size(); ++i)
+    {
+        if (toLowerAscii(static_cast<unsigned char>(haystack[i])) !=
+            toLowerAscii(static_cast<unsigned char>(prefix[i])))
+            return false;
+    }
+    return true;
+}
+
 static bool IsIOSModShadowCameraName(std::string_view name)
 {
-    return IOSModCamNameContainsCI(name, "shadow");
+    return IOSModCamNameStartsWithCI(name, "light") ||
+           IOSModCamNameContainsCI(name, "shadow");
+}
+
+static bool IsIOSModReflectionCameraName(std::string_view name)
+{
+    return IOSModCamNameContainsCI(name, "reflect");
 }
 
 static bool IsIOSModExcludedCameraName(std::string_view name)
 {
-    // Skybox, UI/HUD, menus, cutscenes, and reflections remain strictly EXEMPT.
+    // Skybox (MainSky, ReflectionSky), UI/HUD, menus, and cutscenes remain strictly EXEMPT.
     return IOSModCamNameContainsCI(name, "sky") ||
            IOSModCamNameContainsCI(name, "bg") ||
            IOSModCamNameContainsCI(name, "hud") ||
@@ -4453,8 +4475,7 @@ static bool IsIOSModExcludedCameraName(std::string_view name)
            IOSModCamNameContainsCI(name, "menu") ||
            IOSModCamNameContainsCI(name, "movie") ||
            IOSModCamNameContainsCI(name, "event") ||
-           IOSModCamNameContainsCI(name, "demo") ||
-           IOSModCamNameContainsCI(name, "reflect");
+           IOSModCamNameContainsCI(name, "demo");
 }
 
 static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
@@ -4481,10 +4502,13 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
         s_modCamDiscoveredCount = 0u;
         s_modCamDiscoveryUpdates = 0u;
         s_modCamOverwriteCount = 0u;
+        MarathonIOS_SetModActiveGamePtr(nullptr);
         MarathonIOS_ReportModCameraFarState(0.0f, 0.0f, 0u, 0u);
         MarathonIOS_SetModCameraDiscoverySummary("");
         return;
     }
+
+    MarathonIOS_SetModActiveGamePtr(pGame);
 
     const bool activeGameplay = MarathonIOS_IsModActiveGameplay();
     const float farCap = MarathonIOS_GetModDynamicFarDistanceCap();
@@ -4579,6 +4603,7 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
                 continue;
 
             const bool isShadowCam = IsIOSModShadowCameraName(camName);
+            const bool isReflectionCam = !isShadowCam && IsIOSModReflectionCameraName(camName);
             if (!isShadowCam && nearVal <= 0.0f)
                 continue;
 
@@ -4607,27 +4632,33 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
 
             if (isShadowCam)
             {
-                // Dynamic shadow camera culling by Mod perf tier:
-                // - Tier 4: clamp to 10.0f so Guest PPC frustum culler skips shadow objects BEFORE emitting draws!
-                // - Tier 2/3: clamp to min(origFar, max(3500.0f, (farCap > 0 ? farCap : 22000.0f) * 0.45f))
-                // - Tier 0/1 (or pause/menu): restore origFar cleanly (100% untouched)
-                if (entry->hasApplied && currentFar > entry->lastAppliedFar + 10.0f)
-                {
-                    ++s_modCamOverwriteCount;
-                    if (currentFar > entry->origFar)
-                        entry->origFar = currentFar;
-                }
+                // Step G1: Classify Light0..Light3 (and *shadow*) as shadow cameras (NEVER inflate scene camOver!).
+                // PrepareCalculateCSM resets Light0..3 every frame before GetRenderWorldFBO runs (handled in Step G2).
+                if (currentFar > entry->origFar)
+                    entry->origFar = currentFar;
+
+                const float safeMinFar = std::max(nearVal + 1.0f, 10.0f);
+                const bool isCascade123 =
+                    IOSModCamNameStartsWithCI(camName, "light1") ||
+                    IOSModCamNameStartsWithCI(camName, "light2") ||
+                    IOSModCamNameStartsWithCI(camName, "light3");
 
                 float targetFar = entry->origFar;
                 if (effectiveModTier >= 4)
                 {
-                    const float tier4ShadowFar = (nearVal >= 9.5f && nearVal < 1000.0f) ? (nearVal + 1.0f) : 10.0f;
-                    targetFar = std::min(entry->origFar, tier4ShadowFar);
+                    targetFar = std::min(entry->origFar, safeMinFar);
                 }
                 else if (effectiveModTier >= 2)
                 {
-                    const float shadowTier23Cap = std::max(3500.0f, (farCap > 0.0f ? farCap : 22000.0f) * 0.45f);
-                    targetFar = std::min(entry->origFar, shadowTier23Cap);
+                    if (isCascade123)
+                    {
+                        targetFar = std::min(entry->origFar, safeMinFar);
+                    }
+                    else
+                    {
+                        const float shadowTier23Cap = std::max(3500.0f, (farCap > 0.0f ? farCap : 22000.0f) * 0.45f);
+                        targetFar = std::max(safeMinFar, std::min(entry->origFar, shadowTier23Cap));
+                    }
                 }
 
                 const bool isClamped = (targetFar < entry->origFar - 5.0f);
@@ -4645,6 +4676,27 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
 
                 if (isClamped)
                     ++shadowClampedCount;
+                continue;
+            }
+
+            if (isReflectionCam)
+            {
+                // Step G1: Universal non-sky Reflection* (e.g. Reflection0) clamp at Mod Tier >= 3 (ReflectionSky already exempt via "sky")
+                if (currentFar > entry->origFar)
+                    entry->origFar = currentFar;
+                const float reflCap = (effectiveModTier >= 3 && farCap > 0.0f) ? std::max(5000.0f, farCap * 0.60f) : 0.0f;
+                const float targetFar = (reflCap > 0.0f && entry->origFar > reflCap) ? reflCap : entry->origFar;
+                if (std::fabs(currentFar - targetFar) > 50.0f)
+                {
+                    pCam->SetFar(static_cast<double>(targetFar));
+                    entry->lastAppliedFar = targetFar;
+                    entry->hasApplied = (reflCap > 0.0f && entry->origFar > reflCap);
+                }
+                else if (reflCap <= 0.0f)
+                {
+                    entry->lastAppliedFar = entry->origFar;
+                    entry->hasApplied = false;
+                }
                 continue;
             }
 
@@ -12910,6 +12962,168 @@ if misc_patches_cpp.exists():
 
         misc_patches_cpp.write_text(msrc, encoding="utf-8")
         print("Patched patches/misc_patches.cpp: authoritative +0x00 HUDMainDisplay* life-counter LED sync (MARATHON_IOS_HUD_CHAR_HOOK).")
+
+# 4c. patches/video_patches.cpp: Step G2 Mod-only universal shadow CPU cut (FurtherObjectShadows + GetRenderWorldFBO Light0..Light3 direct-memory clamp)
+video_patches_cpp = aspect_cpp.parent / "video_patches.cpp"
+if video_patches_cpp.exists():
+    vpsrc = video_patches_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_MOD_SHADOW_CUT" not in vpsrc:
+        assert '#include <app.h>' in vpsrc, "Failed to locate #include <app.h> in patches/video_patches.cpp"
+        vpsrc = vpsrc.replace(
+            '#include <app.h>',
+            '#include <app.h>\n'
+            '#if defined(MARATHON_IOS_PORT)\n'
+            '#define MARATHON_IOS_MOD_SHADOW_CUT 1\n'
+            '#include <algorithm>\n'
+            '#include <cmath>\n'
+            '#include <string_view>\n'
+            '#include <ios_mod_manager.h>\n'
+            '#include <ios_lossless_scaler.h>\n'
+            '#endif',
+            1
+        )
+        old_shadow_hooks = '''std::string g_renderWorldFBO;
+
+void GetRenderWorldFBO(PPCRegister& name)
+{
+    const auto pName = xpointer(reinterpret_cast<char*>(name.u32));
+    g_renderWorldFBO = std::string(pName.get());
+}
+
+void FurtherObjectShadows(PPCRegister& scope)
+{
+    if (g_renderWorldFBO != "shadowmap")
+        return;
+
+    scope.u32 = 1;
+}'''
+        new_shadow_hooks = '''std::string g_renderWorldFBO;
+
+#if defined(MARATHON_IOS_PORT)
+static bool IOSVideoPatchEqCI(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        if (ca != cb)
+            return false;
+    }
+    return true;
+}
+
+// Step G2: Direct-memory Light0..Light3 shadow camera clamp right as "shadowmap" begins (AFTER PrepareCalculateCSM).
+// CRITICAL MIDASM-HOOK SAFETY: ZERO GuestToHostFunction calls, ZERO Camera::SetFar(), ZERO heap allocations!
+static void ApplyIOSModShadowMapCameraClampDirect()
+{
+    if (!MarathonIOS_IsModRuntimeActive() || !MarathonIOS_IsModActiveGameplay() || App::s_isLoading)
+        return;
+
+    const int modTier = MarathonIOS_GetModPerfTier();
+    if (modTier < 2)
+        return;
+
+    auto* pGame = static_cast<Sonicteam::GameImp*>(MarathonIOS_GetModActiveGamePtr());
+    if (!pGame || !g_memory.IsInMemoryRange(pGame))
+        return;
+    if (pGame->m_State != Sonicteam::GameImp::GameState_Stage || pGame->m_Screens.empty())
+        return;
+    if (!g_memory.IsInMemoryRange(pGame->m_Screens.data()))
+        return;
+
+    const float farCap = MarathonIOS_GetModDynamicFarDistanceCap();
+    const float light0Tier23Cap = std::max(3500.0f, (farCap > 0.0f ? farCap : 22000.0f) * 0.45f);
+    const size_t outerCount = std::min<size_t>(pGame->m_Screens.size(), 32u);
+
+    for (size_t v = 0; v < outerCount; ++v)
+    {
+        const auto& camVec = pGame->m_Screens[v];
+        if (camVec.empty() || !g_memory.IsInMemoryRange(camVec.data()))
+            continue;
+        const size_t camCount = std::min<size_t>(camVec.size(), 64u);
+        for (size_t camIdx = 0; camIdx < camCount; ++camIdx)
+        {
+            auto* pBaseCam = camVec[camIdx].get();
+            if (!pBaseCam || !g_memory.IsInMemoryRange(pBaseCam))
+                continue;
+            auto* pCam = reinterpret_cast<Sonicteam::SoX::Scenery::CameraImp*>(pBaseCam);
+            const char* rawName = pCam->m_Name.empty() ? "" : pCam->m_Name.c_str();
+            if (!rawName || rawName[0] == '\\0')
+                continue;
+            const std::string_view camName(rawName);
+            const bool isLight0 = IOSVideoPatchEqCI(camName, "Light0");
+            const bool isLight123 = !isLight0 && (
+                IOSVideoPatchEqCI(camName, "Light1") ||
+                IOSVideoPatchEqCI(camName, "Light2") ||
+                IOSVideoPatchEqCI(camName, "Light3")
+            );
+            if (!isLight0 && !isLight123)
+                continue;
+
+            const float nearVal = pCam->m_Near.get();
+            const float curFar = pCam->m_Far.get();
+            if (!std::isfinite(nearVal) || !std::isfinite(curFar))
+                continue;
+            const float safeMinFar = std::max(nearVal + 1.0f, 10.0f);
+
+            if (modTier >= 4)
+            {
+                pCam->m_Far = safeMinFar;
+            }
+            else
+            {
+                if (isLight123)
+                {
+                    pCam->m_Far = safeMinFar;
+                }
+                else
+                {
+                    const float clamped = std::max(safeMinFar, std::min(curFar, light0Tier23Cap));
+                    pCam->m_Far = clamped;
+                }
+            }
+        }
+    }
+}
+#endif
+
+void GetRenderWorldFBO(PPCRegister& name)
+{
+    const auto pName = xpointer(reinterpret_cast<char*>(name.u32));
+    g_renderWorldFBO = std::string(pName.get());
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_IsModRuntimeActive() && g_renderWorldFBO == "shadowmap")
+    {
+        MarathonIOS_RecordModShadowMapPass();
+        ApplyIOSModShadowMapCameraClampDirect();
+    }
+#endif
+}
+
+void FurtherObjectShadows(PPCRegister& scope)
+{
+    if (g_renderWorldFBO != "shadowmap")
+        return;
+
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_IsModRuntimeActive())
+    {
+        MarathonIOS_RecordModShadowOrigScope(scope.u32);
+        if (MarathonIOS_GetModPerfTier() >= 2 || MarathonIOS_GetModDynamicFarDistanceCap() > 0.0f)
+            return;
+    }
+#endif
+
+    scope.u32 = 1;
+}'''
+        assert old_shadow_hooks in vpsrc, "Failed to locate GetRenderWorldFBO/FurtherObjectShadows in patches/video_patches.cpp"
+        vpsrc = vpsrc.replace(old_shadow_hooks, new_shadow_hooks, 1)
+        video_patches_cpp.write_text(vpsrc, encoding="utf-8")
+        print("Patched patches/video_patches.cpp: Step G2 Mod-only FurtherObjectShadows & GetRenderWorldFBO Light0..Light3 direct shadow cut.")
 
 # 5. gpu/video.cpp: unclamp any hardcoded 1280x720 or centered 16:9 pillarbox viewport/scissor on ultrawide render targets
 if video_cpp.exists():

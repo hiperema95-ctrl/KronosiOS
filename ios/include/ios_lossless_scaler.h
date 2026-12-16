@@ -125,6 +125,10 @@ float MarathonIOS_GetModDynamicFarDistanceCap(void);
 void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount);
 void MarathonIOS_SetModCameraDiscoverySummary(const char* summary);
 void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize);
+void MarathonIOS_RecordModShadowMapPass(void);
+void MarathonIOS_RecordModShadowOrigScope(uint32_t origScope);
+void MarathonIOS_SetModActiveGamePtr(void* pGame);
+void* MarathonIOS_GetModActiveGamePtr(void);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
 

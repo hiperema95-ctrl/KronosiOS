@@ -2963,29 +2963,28 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
   assert.match(lsMm, /static char g_modCamDiscoverySummary\[384\] = \{\};/);
   assert.match(lsMm, /void MarathonIOS_SetModCameraDiscoverySummary\(const char\* summary\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
   assert.match(lsMm, /void MarathonIOS_GetModCameraDiscoverySummary\(char\* outBuf, size_t outBufSize\) \{\s*if \(!outBuf \|\| outBufSize == 0\) return;\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) \{\s*outBuf\[0\] = '\\0';\s*return;\s*\}/);
-  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u"/);
+  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shPass=%u shOrigScope=%u"/);
 
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxLineChars\s*=\s*190;/);
   assert.match(platformMm, /const bool modActive = MarathonIOS_IsModRuntimeActive\(\);\s*const size_t maxLineChars = modActive \? 320 : kDiagMaxLineChars;\s*const size_t maxPerfRows = modActive \? 36 : kDiagMaxPerfRows;/);
   assert.match(platformMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*char modCamSummary\[384\] = \{\};\s*MarathonIOS_GetModCameraDiscoverySummary\(modCamSummary, sizeof\(modCamSummary\)\);\s*if \(modCamSummary\[0\] != '\\0'\) \{\s*DiagAppendFmt\(report, "ModCameras: %s\\n", modCamSummary\);\s*\}\s*\}/);
 
-  // F2: Multi-vector GameImp::m_Screens scan & shadow camera dynamic tier clamping (Tier 4 -> 10.0f, Tier 2/3 -> 0.45x, Tier 0/1 -> origFar)
-  assert.match(patcher, /static bool IsIOSModShadowCameraName\(std::string_view name\)\s*\{\s*return IOSModCamNameContainsCI\(name, "shadow"\);\s*\}/);
+  // F2: Multi-vector GameImp::m_Screens scan & shadow camera dynamic tier clamping (extended in Step G for Light0..Light3 + Reflection0)
+  assert.match(patcher, /static bool IsIOSModShadowCameraName\(std::string_view name\)\s*\{\s*return IOSModCamNameStartsWithCI\(name, "light"\) \|\|\s*IOSModCamNameContainsCI\(name, "shadow"\);\s*\}/);
   const excludedBlock = patcher.match(/static bool IsIOSModExcludedCameraName\(std::string_view name\)[\s\S]*?\n\}/);
   assert.ok(excludedBlock, 'Expected IsIOSModExcludedCameraName block in apply_ios_port.sh');
   assert.doesNotMatch(excludedBlock[0], /"shadow"/, 'Shadow cameras must be handled separately instead of excluded');
   assert.match(excludedBlock[0], /"sky"/);
   assert.match(excludedBlock[0], /"hud"/);
   assert.match(excludedBlock[0], /"ui"/);
-  assert.match(excludedBlock[0], /"reflect"/);
 
   assert.match(patcher, /g_memory\.IsInMemoryRange\(pGame->m_Screens\.data\(\)\)/);
   assert.match(patcher, /const size_t outerCount = std::min<size_t>\(pGame->m_Screens\.size\(\), 32u\);/);
   assert.match(patcher, /for \(size_t v = 0; v < outerCount; \+\+v\)/);
   assert.match(patcher, /const int effectiveModTier = activeGameplay \? MarathonIOS_GetModPerfTier\(\) : 0;/);
-  assert.match(patcher, /if \(effectiveModTier >= 4\)\s*\{\s*const float tier4ShadowFar = \(nearVal >= 9\.5f && nearVal < 1000\.0f\) \? \(nearVal \+ 1\.0f\) : 10\.0f;\s*targetFar = std::min\(entry->origFar, tier4ShadowFar\);\s*\}/);
-  assert.match(patcher, /else if \(effectiveModTier >= 2\)\s*\{\s*const float shadowTier23Cap = std::max\(3500\.0f, \(farCap > 0\.0f \? farCap : 22000\.0f\) \* 0\.45f\);\s*targetFar = std::min\(entry->origFar, shadowTier23Cap\);\s*\}/);
+  assert.match(patcher, /const float safeMinFar = std::max\(nearVal \+ 1\.0f, 10\.0f\);/);
+  assert.match(patcher, /const float shadowTier23Cap = std::max\(3500\.0f, \(farCap > 0\.0f \? farCap : 22000\.0f\) \* 0\.45f\);/);
   assert.match(patcher, /MarathonIOS_SetModCameraDiscoverySummary\(summaryBuf\);/);
 
   // F3: Emergency 7000.0f rung gated on Tier 4 AND (estCpuMs > 15.8 || baseFps < 55.0) + smooth step-up + immediate overwrite guard
@@ -3012,3 +3011,77 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Step G: Universal Shadow CPU Cut (video_patches.cpp FurtherObjectShadows + GetRenderWorldFBO Light0..Light3), Reflection0 Tier>=3 clamp, midasm_hook safety, Vanilla freeze, and 23-file parity', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // G1a: Exposed Mod Tier getter (0 on Vanilla) + shadowmap pass/origScope telemetry + lock-free GameImp* bridge + MODCAM1Hz fields
+  assert.match(lsHeader, /int MarathonIOS_GetModPerfTier\(void\);/);
+  assert.match(lsHeader, /void MarathonIOS_RecordModShadowMapPass\(void\);/);
+  assert.match(lsHeader, /void MarathonIOS_RecordModShadowOrigScope\(uint32_t origScope\);/);
+  assert.match(lsHeader, /void MarathonIOS_SetModActiveGamePtr\(void\* pGame\);/);
+  assert.match(lsHeader, /void\* MarathonIOS_GetModActiveGamePtr\(void\);/);
+
+  assert.match(lsMm, /int MarathonIOS_GetModPerfTier\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return 0;/);
+  assert.match(lsMm, /void MarathonIOS_RecordModShadowMapPass\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
+  assert.match(lsMm, /void MarathonIOS_RecordModShadowOrigScope\(uint32_t origScope\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
+  assert.match(lsMm, /void\* MarathonIOS_GetModActiveGamePtr\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return nullptr;/);
+  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shPass=%u shOrigScope=%u"/);
+
+  // G1b: Light0..Light3 classified as shadow cameras (not inflating camOver) + non-sky Reflection0 clamp at Tier >= 3 (ReflectionSky exempt via "sky")
+  assert.match(patcher, /static bool IsIOSModShadowCameraName\(std::string_view name\)\s*\{\s*return IOSModCamNameStartsWithCI\(name, "light"\) \|\|\s*IOSModCamNameContainsCI\(name, "shadow"\);\s*\}/);
+  assert.match(patcher, /static bool IsIOSModReflectionCameraName\(std::string_view name\)\s*\{\s*return IOSModCamNameContainsCI\(name, "reflect"\);\s*\}/);
+  const shadowCamBranch = patcher.match(/if \(isShadowCam\)\s*\{[\s\S]*?if \(isClamped\)\s*\+\+shadowClampedCount;\s*continue;\s*\}/);
+  assert.ok(shadowCamBranch, 'Expected isShadowCam branch in ApplyIOSModDynamicDrawDistance');
+  assert.doesNotMatch(shadowCamBranch[0], /s_modCamOverwriteCount/, 'Light0..3 CSM resets must not inflate scene camOver');
+  assert.match(patcher, /const float reflCap = \(effectiveModTier >= 3 && farCap > 0\.0f\) \? std::max\(5000\.0f, farCap \* 0\.60f\) : 0\.0f;/);
+  assert.match(patcher, /MarathonIOS_SetModActiveGamePtr\(pGame\);/);
+
+  // G2: video_patches.cpp patching in scripts/apply_ios_port.sh (strictly Mod-only, NaN-safe safeMinFar, ZERO GuestToHostFunction / SetFar inside midasm_hooks!)
+  assert.match(patcher, /video_patches_cpp = aspect_cpp\.parent \/ "video_patches\.cpp"/);
+  assert.match(patcher, /#define MARATHON_IOS_MOD_SHADOW_CUT 1/);
+  const videoPatchBlock = patcher.match(/new_shadow_hooks = '''([\s\S]*?)'''/);
+  assert.ok(videoPatchBlock, 'Expected new_shadow_hooks block for video_patches.cpp in scripts/apply_ios_port.sh');
+  const vpCode = videoPatchBlock[1];
+
+  // Critical midasm_hook safety: NO GuestToHostFunction, NO SetFar(), NO GetDocMode(), NO GetGame() inside midasm_hooks!
+  assert.doesNotMatch(vpCode, /GuestToHostFunction\s*</, 'Must NEVER call GuestToHostFunction inside a midasm_hook');
+  assert.doesNotMatch(vpCode, /->SetFar\s*\(/, 'Must NEVER call Camera::SetFar() inside a midasm_hook');
+  assert.doesNotMatch(vpCode, /GetDocMode\s*</, 'Must NEVER call GetDocMode() (which calls GuestToHostFunction via GetName) inside a midasm_hook');
+  assert.doesNotMatch(vpCode, /GetGame\s*\(/, 'Must NEVER call GetGame() inside a midasm_hook');
+
+  // Verify exact Mod-only behavior & Vanilla passthrough in FurtherObjectShadows and GetRenderWorldFBO
+  assert.match(vpCode, /const float safeMinFar = std::max\(nearVal \+ 1\.0f, 10\.0f\);/);
+  assert.match(vpCode, /IOSVideoPatchEqCI\(camName, "Light0"\)/);
+  assert.match(vpCode, /IOSVideoPatchEqCI\(camName, "Light1"\)/);
+  assert.match(vpCode, /IOSVideoPatchEqCI\(camName, "Light2"\)/);
+  assert.match(vpCode, /IOSVideoPatchEqCI\(camName, "Light3"\)/);
+  assert.match(vpCode, /if \(modTier >= 4\)\s*\{\s*pCam->m_Far = safeMinFar;\s*\}/);
+  assert.match(vpCode, /const float clamped = std::max\(safeMinFar, std::min\(curFar, light0Tier23Cap\)\);\s*pCam->m_Far = clamped;/);
+  assert.match(vpCode, /if \(MarathonIOS_IsModRuntimeActive\(\) && g_renderWorldFBO == "shadowmap"\)\s*\{\s*MarathonIOS_RecordModShadowMapPass\(\);\s*ApplyIOSModShadowMapCameraClampDirect\(\);\s*\}/);
+  assert.match(vpCode, /void FurtherObjectShadows\(PPCRegister& scope\)\s*\{\s*if \(g_renderWorldFBO != "shadowmap"\)\s*return;\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_IsModRuntimeActive\(\)\)\s*\{\s*MarathonIOS_RecordModShadowOrigScope\(scope\.u32\);\s*if \(MarathonIOS_GetModPerfTier\(\) >= 2 \|\| MarathonIOS_GetModDynamicFarDistanceCap\(\) > 0\.0f\)\s*return;\s*\}\s*#endif\s*scope\.u32 = 1;\s*\}/);
+
+  // Ironclad Vanilla freeze & 100% 23-file byte-for-byte parity
+  assert.match(lsMm, /if \(!modActiveNow\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);/);
+  assert.match(infoPlist, /<key>LSSupportsGameMode<\/key>\s*<true\/>/);
+  assert.doesNotMatch(infoPlist, /<key>LSApplicationCategoryType<\/key>/);
+  assert.doesNotMatch(infoPlist, /<key>GCSupportsGameMode<\/key>/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+

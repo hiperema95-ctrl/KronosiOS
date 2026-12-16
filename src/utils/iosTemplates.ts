@@ -12287,6 +12287,10 @@ float MarathonIOS_GetModDynamicFarDistanceCap(void);
 void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount);
 void MarathonIOS_SetModCameraDiscoverySummary(const char* summary);
 void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize);
+void MarathonIOS_RecordModShadowMapPass(void);
+void MarathonIOS_RecordModShadowOrigScope(uint32_t origScope);
+void MarathonIOS_SetModActiveGamePtr(void* pGame);
+void* MarathonIOS_GetModActiveGamePtr(void);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
 
@@ -13003,6 +13007,9 @@ static std::atomic<float> g_modCamAppliedFar{0.0f};
 static std::atomic<float> g_modCamOrigFar{0.0f};
 static std::atomic<uint32_t> g_modCamOverwriteCount{0u};
 static std::atomic<uint32_t> g_modCamShadowClampedCount{0u};
+static std::atomic<uint32_t> g_modShadowMapPasses{0u};
+static std::atomic<uint32_t> g_modShadowOrigScope{0u};
+static std::atomic<void*> g_modActiveGamePtr{nullptr};
 static os_unfair_lock g_modCamSummaryLock = OS_UNFAIR_LOCK_INIT;
 static char g_modCamDiscoverySummary[384] = {};
 static std::atomic<int> g_modFgOverloadSec{0};
@@ -14959,6 +14966,29 @@ void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize) {
     os_unfair_lock_unlock(&g_modCamSummaryLock);
 }
 
+void MarathonIOS_RecordModShadowMapPass(void) {
+    if (!MarathonIOS_IsModRuntimeActive()) return;
+    g_modShadowMapPasses.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void MarathonIOS_RecordModShadowOrigScope(uint32_t origScope) {
+    if (!MarathonIOS_IsModRuntimeActive()) return;
+    g_modShadowOrigScope.store(origScope, std::memory_order_relaxed);
+}
+
+void MarathonIOS_SetModActiveGamePtr(void* pGame) {
+    if (!MarathonIOS_IsModRuntimeActive()) {
+        g_modActiveGamePtr.store(nullptr, std::memory_order_release);
+        return;
+    }
+    g_modActiveGamePtr.store(pGame, std::memory_order_release);
+}
+
+void* MarathonIOS_GetModActiveGamePtr(void) {
+    if (!MarathonIOS_IsModRuntimeActive()) return nullptr;
+    return g_modActiveGamePtr.load(std::memory_order_acquire);
+}
+
 void MarathonIOS_NotifyReactiveDirectBlit(bool isLoading) {
     if (!MarathonIOS_IsModRuntimeActive()) return;
     g_lastFrameWasLoading.store(isLoading, std::memory_order_release);
@@ -15039,6 +15069,9 @@ void MarathonIOS_NotifyModStageTransition(void) {
     g_modCamOrigFar.store(0.0f, std::memory_order_relaxed);
     g_modCamOverwriteCount.store(0u, std::memory_order_relaxed);
     g_modCamShadowClampedCount.store(0u, std::memory_order_relaxed);
+    g_modShadowMapPasses.store(0u, std::memory_order_relaxed);
+    g_modShadowOrigScope.store(0u, std::memory_order_relaxed);
+    g_modActiveGamePtr.store(nullptr, std::memory_order_release);
     os_unfair_lock_lock(&g_modCamSummaryLock);
     g_modCamDiscoverySummary[0] = '\\0';
     os_unfair_lock_unlock(&g_modCamSummaryLock);
@@ -15687,15 +15720,19 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                       avgTbdrKeep);
         MarathonIOS_PerfLogWriteRaw(modLine);
 
-        char modCamLine[160];
+        const uint32_t shPassPerSec = g_modShadowMapPasses.exchange(0u, std::memory_order_relaxed);
+        const uint32_t shOrigScope = g_modShadowOrigScope.load(std::memory_order_relaxed);
+        char modCamLine[192];
         std::snprintf(modCamLine, sizeof(modCamLine),
-                      "MODCAM1Hz: farCap=%.0f camFar=%.0f/%.0f camOver=%u shCam=%u tbdr=%u",
+                      "MODCAM1Hz: farCap=%.0f camFar=%.0f/%.0f camOver=%u shCam=%u tbdr=%u shPass=%u shOrigScope=%u",
                       MarathonIOS_GetModDynamicFarDistanceCap(),
                       g_modCamAppliedFar.load(std::memory_order_relaxed),
                       g_modCamOrigFar.load(std::memory_order_relaxed),
                       g_modCamOverwriteCount.load(std::memory_order_relaxed),
                       g_modCamShadowClampedCount.load(std::memory_order_relaxed),
-                      avgTbdrKeep);
+                      avgTbdrKeep,
+                      shPassPerSec,
+                      shOrigScope);
         MarathonIOS_PerfLogWriteRaw(modCamLine);
     }
 }
