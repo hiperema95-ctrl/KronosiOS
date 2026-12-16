@@ -2046,7 +2046,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
     }
 
     const bool isLoading = g_lastFrameWasLoading.load(std::memory_order_acquire);
-    const bool validSample = (baseF > 0u) && !isLoading && (avgPlumeGpuMs > 0.1) && (baseFps > 5.0);
+    const bool validSample = (baseF > 0u) && !isLoading && (avgDraws >= 150u) && (avgPlumeGpuMs > 0.1) && (baseFps > 5.0);
     const bool unrestrictedThermalNow = g_unrestrictedThermal.load(std::memory_order_acquire);
     const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
     int curTier = std::clamp(g_modPerfTier.load(std::memory_order_acquire), 0, 4);
@@ -2232,7 +2232,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
     if (fgWantedNow != MARATHON_IOS_FG_OFF) {
         const bool isAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire);
         if (!isAutoPaused) {
-            if (baseF > 0u && !isLoading) {
+            if (baseF > 0u && !isLoading && avgDraws >= 150u) {
                 const bool severeFgOverload = (avgPlumeGpuMs > 22.0) || (avgDraws > 9500u);
                 const bool normalFgOverload = (avgPlumeGpuMs > 15.5) || (baseFps < 55.0);
                 if (severeFgOverload || normalFgOverload) {
@@ -2259,6 +2259,8 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                 } else {
                     g_modFgOverloadSec.store(0, std::memory_order_relaxed);
                 }
+            } else {
+                g_modFgOverloadSec.store(0, std::memory_order_relaxed);
             }
         } else {
             // Resume FG2x ONLY after 12 consecutive seconds of genuine headroom at max scale (tier == 0)
@@ -2295,17 +2297,17 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
     }
 }
 
-// Step C1: Strictly Reactive <60 baseFPS Backend=NATIVE Fallback (Unified for Vanilla & Mods).
+// Step C1 + D2: Strictly Reactive <60 baseFPS Backend=NATIVE Fallback (Unified for Vanilla & Mods).
 // - NEVER fires on devices holding >= 58 baseFPS (Vanilla stays 100% on user's chosen upscaler + FG2x).
-// - NEVER fires merely because LPM=1 or Eco is active!
-// - Triggers ONLY after 2 consecutive 1Hz ticks of active non-loading gameplay with baseFps < 55.0 or gpu > 15.8ms.
+// - NEVER fires merely because LPM=1 or Eco is active, nor on 2D menus/intros (avgDraws < 150).
+// - Triggers ONLY after 2 consecutive 1Hz ticks of active non-loading 3D gameplay (avgDraws >= 150) with baseFps < 55.0 or gpu > 15.8ms.
 // - Recovers cleanly ONLY after 15 consecutive 1Hz ticks of >= 58.5 baseFPS && gpu < 10.5ms.
-static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, double baseFps, uint32_t baseF) {
+static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, double baseFps, uint32_t avgDraws, uint32_t baseF) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) {
         return;
     }
     const bool isLoading = g_lastFrameWasLoading.load(std::memory_order_acquire);
-    const bool validSample = (baseF > 0u) && !isLoading && (avgPlumeGpuMs > 0.1) && (baseFps > 5.0);
+    const bool validSample = (baseF > 0u) && !isLoading && (avgDraws >= 150u) && (avgPlumeGpuMs > 0.1) && (baseFps > 5.0);
     const bool isMod = MarathonIOS_IsModRuntimeActive();
     const bool unrestrictedThermalNow = g_unrestrictedThermal.load(std::memory_order_acquire);
     const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
@@ -2332,8 +2334,8 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
                 MarathonIOS_NotifyFrameGenChanged();
                 char msg[208];
                 std::snprintf(msg, sizeof(msg),
-                              "ReactiveNative: sustained <60 baseFPS (baseFPS=%.1f gpu=%.1fms mod=%d lpm=%d) -> switching to Backend=NATIVE",
-                              baseFps, avgPlumeGpuMs, isMod ? 1 : 0, MarathonIOS_IsLowPowerModeEnabled() ? 1 : 0);
+                              "ReactiveNative: sustained <60 baseFPS (baseFPS=%.1f gpu=%.1fms drw=%u mod=%d lpm=%d) -> switching to Backend=NATIVE",
+                              baseFps, avgPlumeGpuMs, avgDraws, isMod ? 1 : 0, MarathonIOS_IsLowPowerModeEnabled() ? 1 : 0);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("NATIVE", msg);
             }
@@ -3013,8 +3015,8 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     } else {
         UpdateModRuntimePerfController(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF);
     }
-    // Step C1: Strictly reactive <60 baseFPS Backend=NATIVE fallback (for both Vanilla & Mods; never fires while holding 60 FPS!)
-    UpdateReactiveNativeFallback(curThermal, avgPlumeGpuMs, baseFps, baseF);
+    // Step C1 + D2: Strictly reactive <60 baseFPS Backend=NATIVE fallback (for both Vanilla & Mods; never fires while holding 60 FPS or on menus drw<150!)
+    UpdateReactiveNativeFallback(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF);
 
     static const char* kPerfTags[5] = { "Norm", "Eco", "Boost", "Ultra", "Adv" };
     char line[600];

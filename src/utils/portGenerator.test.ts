@@ -2348,7 +2348,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
   assert.match(patcher, /mod\.readOnlyLower\.contains\(lowerRel\.substr\(lastSlash \+ 1\)\)/);
   assert.match(patcher, /!IsPathInModReadOnly\(mod, lowerRel\)/);
   assert.match(patcher, /if \(IsPathInModReadOnly\(\*hits\[0\]\.mod, lowerRel\)\)/);
-  assert.match(patcher, /Fnv1a64UpdateStr\(setHash, "U8SET_V2"\);/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(setHash, "U8SET_V[23]"\);/);
 
   // 3. Zero-overhead Mod pass classifier in video.cpp & plume_metal.cpp (strictly gated on MarathonIOS_IsModRuntimeActive)
   assert.match(patcher, /void setIOSModActivePassKind\(uint32_t kind\);/);
@@ -2682,11 +2682,11 @@ test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 6
   assert.match(lsMm, /const uint32_t avgTbdrKeep = \(mStatCnt > 0\) \? static_cast<uint32_t>\(mKeepSum \/ mStatCnt\) : 0u;/);
   assert.match(lsMm, /skipS=%u cullS=%u tbdrKeep=%u/);
 
-  // B4: Adaptive low-hit (<25%) bypass for Mod constant cache hashing with 120-frame re-probe (Vanilla untouched)
+  // B4 + D3: Adaptive low-hit bypass for Mod VS constant cache hashing (PS/Shared always deduplicated) with 120-frame re-probe
   assert.match(patcher, /static bool g_iosModConstCacheBypass = false;/);
   assert.match(patcher, /static uint32_t g_iosModConstCacheProbeCountdown = 0u;/);
-  assert.match(patcher, /if \(g_iosModConstCacheBypass\)\s*\{\s*\+\+g_iosConstCacheMisses;/);
-  assert.match(patcher, /if \(hitPct < 25u\)\s*\{\s*g_iosModConstCacheBypass = true;\s*g_iosModConstCacheProbeCountdown = 120u;\s*\}/);
+  assert.match(patcher, /if \(allowBypass && g_iosModConstCacheBypass\)\s*\{\s*\+\+g_iosModVsConstMisses;\s*\+\+g_iosConstCacheMisses;/);
+  assert.match(patcher, /if \(vsHitPct < 15u\)\s*\{\s*g_iosModConstCacheBypass = true;\s*g_iosModConstCacheProbeCountdown = 120u;\s*\}/);
 
   // Strict unsafe Metal bans, hygiene checks, and 100% 23-file byte-for-byte parity
   for (const file of files) {
@@ -2722,12 +2722,12 @@ test('Step C: Clean LPM->Eco routing, strictly reactive <60 FPS Backend=NATIVE f
   assert.match(platformMm, /MarathonIOS_NotifyFrameGenChanged\(\);\s*const char\* msg = lpmNow\s*\?\s*"Low Power Mode ON — routing cleanly to Eco 60 FPS profile/);
   assert.match(lsMm, /const bool lpmNow = MarathonIOS_IsLowPowerModeEnabled\(\);\s*const int perfMode = lpmNow \? MARATHON_IOS_PERF_ECO : g_perfMode\.load\(std::memory_order_acquire\);/);
   assert.match(lsMm, /if \(MarathonIOS_IsLowPowerModeEnabled\(\) && !g_unrestrictedThermal\.load\(std::memory_order_acquire\)\) \{\s*cap = std::min\(cap, 0\.50f\);/);
-  assert.match(lsMm, /static void UpdateReactiveNativeFallback\(int thermal, double avgPlumeGpuMs, double baseFps, uint32_t baseF\)/);
+  assert.match(lsMm, /static void UpdateReactiveNativeFallback\(int thermal, double avgPlumeGpuMs, double baseFps, uint32_t avgDraws, uint32_t baseF\)/);
   assert.match(lsMm, /const bool below60 = validSample && \(\(baseFps < 55\.0\) \|\| \(avgPlumeGpuMs > 15\.8\)\);/);
   assert.match(lsMm, /if \(sec >= 2\) \{\s*g_reactiveNativeOverloadSec\.store\(0, std::memory_order_relaxed\);/);
   assert.match(lsMm, /const bool hasRecoveryHeadroom = validSample && thermalOk &&\s*\(baseFps >= 58\.5\) && \(avgPlumeGpuMs < 10\.5\);/);
   assert.match(lsMm, /if \(sec >= 15\) \{\s*g_reactiveNativeHeadroomSec\.store\(0, std::memory_order_relaxed\);/);
-  assert.match(lsMm, /UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, baseF\);/);
+  assert.match(lsMm, /UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);/);
   assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsReactiveNativeActive\(\) &&\s*\(activeP2Split == MARATHON_P2_SPLIT_NONE\) &&\s*!g_iosUiOverlayHasContent;/);
   assert.doesNotMatch(patcher, /iosModDirectGammaBlit/);
 
@@ -2767,6 +2767,64 @@ test('Step C: Clean LPM->Eco routing, strictly reactive <60 FPS Backend=NATIVE f
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Step D: Switch-style Mod Lua 5.0/5.1 .lub FarDistance clamper (U8SET_V3 cache-only), menu drw>=150 guard, and PS/Shared constant dedup preservation', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // D1: Universal Switch-style Mod Draw-Distance In-Place Lua 5.0/5.1 .lub Clamper (cache-only, never mutates mods/ or Vanilla)
+  assert.match(patcher, /static constexpr float kModMaxFarDistance = 24000\.0f;/);
+  assert.match(patcher, /key == "FarDistance" \|\| key == "FarClip" \|\| key == "DrawDistance"/);
+  assert.match(patcher, /static bool ClampModSceneLubFarDistance\(uint8_t\* data, size_t size, float maxFarDistance = kModMaxFarDistance, uint32_t\* outClampedCount = nullptr\)/);
+  assert.match(patcher, /data\[0\] != 0x1Bu \|\| data\[1\] != 0x4Cu \|\| data\[2\] != 0x75u \|\| data\[3\] != 0x61u/);
+  assert.match(patcher, /if \(version == 0x50u\)/);
+  assert.match(patcher, /else if \(version == 0x51u\)/);
+  assert.match(patcher, /else if \(op == 7u\) \/\/ OP_SETGLOBAL/);
+  assert.match(patcher, /else if \(op == 9u\) \/\/ OP_SETTABLE/);
+  assert.match(patcher, /c\.numVal > static_cast<double>\(maxFarDistance\) && c\.numVal < 1e7/);
+  assert.match(patcher, /\[MODLOD\] Clamped %u FarDistance constants \(max=%\.0f\) across %u mod \.lub files/);
+  assert.match(patcher, /static bool ClampLubPayloadBytes\(std::vector<uint8_t>& raw, uint32_t uncompressedSize, uint32_t& outClampedCount\)/);
+  assert.match(patcher, /static void PrepareModLubClamps\(U8Node& rootDir, uint32_t& outClampedConsts, uint32_t& outClampedFiles\)/);
+  assert.match(patcher, /static std::filesystem::path ResolveClampedLooseModLub\(const std::filesystem::path& srcLub, const std::string& lowerRel\)/);
+  assert.match(patcher, /static std::filesystem::path ResolveClampedSingleModArc\(const std::filesystem::path& srcArc, const std::string& lowerRel\)/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(setHash, "U8SET_V3"\);/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(keyHash, "U8MERGE_V2"\);/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(keyHash, "U8SINGLE_V3"\);/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(keyHash, "LUBCLAMP_V3"\);/);
+
+  // D2: Guard ReactiveNative, ModPerf auto-paused FG2x, and Mod Tier escalation against drw=6 menu/intro false triggers
+  assert.match(lsMm, /const bool validSample = \(baseF > 0u\) && !isLoading && \(avgDraws >= 150u\) && \(avgPlumeGpuMs > 0\.1\) && \(baseFps > 5\.0\);/);
+  assert.match(lsMm, /if \(baseF > 0u && !isLoading && avgDraws >= 150u\)/);
+  assert.match(lsMm, /ReactiveNative: sustained <60 baseFPS \(baseFPS=%\.1f gpu=%\.1fms drw=%u mod=%d lpm=%d\)/);
+
+  // D3: Keep PS and Shared constant caches always active (allowBypass=false); restrict VS bypass to >= 6000 ops && < 15% hit rate
+  assert.match(patcher, /MarathonIOS_UploadCachedConstantsMod\(\s*g_iosModConstCacheVS, g_iosSwappedVS, sizeof\(g_iosSwappedVS\), iosConstAlign, true\);/);
+  assert.match(patcher, /MarathonIOS_UploadCachedConstantsMod\(\s*g_iosModConstCachePS, g_iosSwappedPS, sizeof\(g_iosSwappedPS\), iosConstAlign, false\);/);
+  assert.match(patcher, /MarathonIOS_UploadCachedConstantsMod\(\s*g_iosModConstCacheShared, &g_sharedConstants, sizeof\(g_sharedConstants\), iosConstAlign, false\);/);
+  assert.match(patcher, /else if \(totalVsOps >= 6000u\)\s*\{\s*const uint32_t vsHitPct = static_cast<uint32_t>\(\(static_cast<uint64_t>\(g_iosModVsConstHits\) \* 100ULL\) \/ totalVsOps\);\s*if \(vsHitPct < 15u\)/);
+
+  // Strict unsafe Metal bans, hygiene checks, and 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

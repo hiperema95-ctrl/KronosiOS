@@ -8935,6 +8935,8 @@ static uint32_t g_iosModLastPassKind = 4u;
 static const GuestSurface* g_iosModLastShadowDepth = nullptr;
 static bool g_iosModConstCacheBypass = false;
 static uint32_t g_iosModConstCacheProbeCountdown = 0u;
+static uint32_t g_iosModVsConstHits = 0u;
+static uint32_t g_iosModVsConstMisses = 0u;
 static uint32_t g_iosConstCacheGen = 1;
 static uint32_t g_iosConstCacheHits = 0;
 static uint32_t g_iosConstCacheMisses = 0;
@@ -9002,10 +9004,14 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
     std::vector<MarathonIOSConstCacheEntry>& modCache,
     const void* data,
     uint32_t fullSize,
-    uint32_t alignment)
+    uint32_t alignment,
+    bool allowBypass)
 {
-    if (g_iosModConstCacheBypass)
+    // Step D3: Keep PS and Shared constant caches ALWAYS active (high material/boolean reuse saves ~1.0-1.5MB/frame DRAM traffic!).
+    // Only allow adaptive hashing bypass on the per-draw VS pool under extreme draw volume (>= 6000 VS ops/frame) with < 15% hit rate.
+    if (allowBypass && g_iosModConstCacheBypass)
     {
+        ++g_iosModVsConstMisses;
         ++g_iosConstCacheMisses;
         g_iosConstUploadBytes += (fullSize + alignment - 1) & ~(alignment - 1);
         return g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), fullSize, alignment);
@@ -9025,6 +9031,8 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
         {
             if (e.hash == hash && e.memory != nullptr && std::memcmp(e.memory, data, fullSize) == 0)
             {
+                if (allowBypass)
+                    ++g_iosModVsConstHits;
                 ++g_iosConstCacheHits;
                 return { e.buffer, e.offset, e.memory, e.deviceAddress };
             }
@@ -9034,6 +9042,8 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
             freeSlot = w;
         }
     }
+    if (allowBypass)
+        ++g_iosModVsConstMisses;
     ++g_iosConstCacheMisses;
     g_iosConstUploadBytes += (fullSize + alignment - 1) & ~(alignment - 1);
     auto alloc = g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), fullSize, alignment);
@@ -9060,23 +9070,24 @@ static void BeginCommandList()
     }
     if (MarathonIOS_IsModRuntimeActive())
     {
-        const uint32_t totalConstOps = g_iosConstCacheHits + g_iosConstCacheMisses;
+        const uint32_t totalVsOps = g_iosModVsConstHits + g_iosModVsConstMisses;
         if (g_iosModConstCacheBypass)
         {
             if (g_iosModConstCacheProbeCountdown > 0u)
             {
                 --g_iosModConstCacheProbeCountdown;
             }
-            if (g_iosModConstCacheProbeCountdown == 0u)
+            if (g_iosModConstCacheProbeCountdown == 0u || totalVsOps < 6000u)
             {
-                // Re-probe 1 full frame every 120 frames to detect when hit rate recovers >= 25%
+                // Re-probe 1 full frame every 120 frames (or immediately once draw volume drops below 6000 VS ops/frame)
                 g_iosModConstCacheBypass = false;
+                g_iosModConstCacheProbeCountdown = 0u;
             }
         }
-        else if (totalConstOps >= 64u)
+        else if (totalVsOps >= 6000u)
         {
-            const uint32_t hitPct = static_cast<uint32_t>((static_cast<uint64_t>(g_iosConstCacheHits) * 100ULL) / totalConstOps);
-            if (hitPct < 25u)
+            const uint32_t vsHitPct = static_cast<uint32_t>((static_cast<uint64_t>(g_iosModVsConstHits) * 100ULL) / totalVsOps);
+            if (vsHitPct < 15u)
             {
                 g_iosModConstCacheBypass = true;
                 g_iosModConstCacheProbeCountdown = 120u;
@@ -9088,6 +9099,8 @@ static void BeginCommandList()
         g_iosModConstCacheBypass = false;
         g_iosModConstCacheProbeCountdown = 0u;
     }
+    g_iosModVsConstHits = 0u;
+    g_iosModVsConstMisses = 0u;
     g_iosConstCacheHits = 0;
     g_iosConstCacheMisses = 0;
     g_iosConstUploadBytes = 0;
@@ -9747,21 +9760,21 @@ static void ProcRenderCommand(const RenderCommands::SetPixelShaderConstants& arg
             if (g_dirtyStates.vertexShaderConstants)
             {
                 auto vertexShaderConstants = MarathonIOS_UploadCachedConstantsMod(
-                    g_iosModConstCacheVS, g_iosSwappedVS, sizeof(g_iosSwappedVS), iosConstAlign);
+                    g_iosModConstCacheVS, g_iosSwappedVS, sizeof(g_iosSwappedVS), iosConstAlign, true);
                 SetRootDescriptor(vertexShaderConstants, 0);
             }
 
             if (g_dirtyStates.pixelShaderConstants)
             {
                 auto pixelShaderConstants = MarathonIOS_UploadCachedConstantsMod(
-                    g_iosModConstCachePS, g_iosSwappedPS, sizeof(g_iosSwappedPS), iosConstAlign);
+                    g_iosModConstCachePS, g_iosSwappedPS, sizeof(g_iosSwappedPS), iosConstAlign, false);
                 SetRootDescriptor(pixelShaderConstants, 1);
             }
 
             if (g_dirtyStates.sharedConstants)
             {
                 auto sharedConstants = MarathonIOS_UploadCachedConstantsMod(
-                    g_iosModConstCacheShared, &g_sharedConstants, sizeof(g_sharedConstants), iosConstAlign);
+                    g_iosModConstCacheShared, &g_sharedConstants, sizeof(g_sharedConstants), iosConstAlign, false);
                 SetRootDescriptor(sharedConstants, 2);
             }
         }
@@ -10622,6 +10635,7 @@ if mod_loader_cpp.exists():
             '#include <array>\n'
             '#include <atomic>\n'
             '#include <cctype>\n'
+            '#include <cmath>\n'
             '#include <cstdint>\n'
             '#include <cstdio>\n'
             '#include <cstring>\n'
@@ -10630,7 +10644,10 @@ if mod_loader_cpp.exists():
             '#include <mutex>\n'
             '#include <string>\n'
             '#include <string_view>\n'
+            '#include <unordered_set>\n'
             '#include <vector>\n'
+            '#include <zlib.h>\n'
+            '#include <ios_lossless_scaler.h>\n'
             '#include <ios_mod_manager.h>\n'
             '#include <ios_virtual_controller.h>\n'
             'std::string_view XamGetRootPath(const std::string_view& root);\n'
@@ -10877,6 +10894,571 @@ namespace marathon_ios_mods
         Fnv1a64UpdateU64(h, ticks);
     }
 
+    static constexpr float kModMaxFarDistance = 24000.0f;
+    static constexpr size_t kModMaxLubBytes = 8u * 1024u * 1024u;
+    static std::mutex s_u8MergeMutex;
+    static std::unordered_set<uint64_t> s_cleanModLubCacheKeys;
+    static uint32_t g_modLodTotalClampedConstants = 0u;
+    static uint32_t g_modLodTotalClampedFiles = 0u;
+
+    static inline bool IsModDrawDistanceKey(std::string_view key)
+    {
+        return key == "FarDistance" || key == "FarClip" || key == "DrawDistance";
+    }
+
+    static inline uint32_t ReadU32Endian(const uint8_t* p, bool littleEndian)
+    {
+        if (littleEndian)
+        {
+            return static_cast<uint32_t>(p[0]) |
+                   (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) |
+                   (static_cast<uint32_t>(p[3]) << 24);
+        }
+        return (static_cast<uint32_t>(p[0]) << 24) |
+               (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) |
+               static_cast<uint32_t>(p[3]);
+    }
+
+    static inline uint64_t ReadU64Endian(const uint8_t* p, bool littleEndian)
+    {
+        if (littleEndian)
+        {
+            return static_cast<uint64_t>(ReadU32Endian(p, true)) |
+                   (static_cast<uint64_t>(ReadU32Endian(p + 4, true)) << 32);
+        }
+        return (static_cast<uint64_t>(ReadU32Endian(p, false)) << 32) |
+               static_cast<uint64_t>(ReadU32Endian(p + 4, false));
+    }
+
+    static inline void WriteU32Endian(uint8_t* p, uint32_t v, bool littleEndian)
+    {
+        if (littleEndian)
+        {
+            p[0] = static_cast<uint8_t>(v & 0xFFu);
+            p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        }
+        else
+        {
+            p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            p[3] = static_cast<uint8_t>(v & 0xFFu);
+        }
+    }
+
+    static inline void WriteU64Endian(uint8_t* p, uint64_t v, bool littleEndian)
+    {
+        if (littleEndian)
+        {
+            WriteU32Endian(p, static_cast<uint32_t>(v & 0xFFFFFFFFull), true);
+            WriteU32Endian(p + 4, static_cast<uint32_t>(v >> 32), true);
+        }
+        else
+        {
+            WriteU32Endian(p, static_cast<uint32_t>(v >> 32), false);
+            WriteU32Endian(p + 4, static_cast<uint32_t>(v & 0xFFFFFFFFull), false);
+        }
+    }
+
+    // Step D1: Universal Switch-style Mod Draw-Distance In-Place Lua 5.0/5.1 .lub Clamper.
+    // Strictly validates header + all nested Protos in Phase 1 before touching any byte (0 bytes modified on error, 0-byte size change).
+    static bool ClampModSceneLubFarDistance(uint8_t* data, size_t size, float maxFarDistance = kModMaxFarDistance, uint32_t* outClampedCount = nullptr)
+    {
+        if (outClampedCount)
+            *outClampedCount = 0u;
+        if (!data || size < 20u || !std::isfinite(maxFarDistance) || maxFarDistance <= 0.0f)
+            return false;
+
+        // Validate Lua bytecode magic: 0x1B 'L' 'u' 'a'
+        if (data[0] != 0x1Bu || data[1] != 0x4Cu || data[2] != 0x75u || data[3] != 0x61u)
+            return false;
+
+        const uint8_t version = data[4];
+        bool isLua50 = false;
+        bool littleEndian = false;
+        uint8_t sizeInt = 0u;
+        uint8_t sizeSizeT = 0u;
+        uint8_t sizeInstr = 0u;
+        uint8_t sizeNum = 0u;
+        size_t pos = 0u;
+
+        auto readNumberAt = [&](size_t offset, double& outVal) -> bool
+        {
+            if (offset + sizeNum > size)
+                return false;
+            if (sizeNum == 4u)
+            {
+                const uint32_t bits = ReadU32Endian(data + offset, littleEndian);
+                float fv = 0.0f;
+                std::memcpy(&fv, &bits, sizeof(fv));
+                outVal = static_cast<double>(fv);
+                return true;
+            }
+            if (sizeNum == 8u)
+            {
+                const uint64_t bits = ReadU64Endian(data + offset, littleEndian);
+                double dv = 0.0;
+                std::memcpy(&dv, &bits, sizeof(dv));
+                outVal = dv;
+                return true;
+            }
+            return false;
+        };
+
+        if (version == 0x50u)
+        {
+            // Lua 5.0 (Xbox 360 Sonic '06 standard): 14-byte header + size_lua_Number TEST_NUMBER
+            isLua50 = true;
+            if (data[5] > 1u)
+                return false;
+            littleEndian = (data[5] != 0u);
+            sizeInt = data[6];
+            sizeSizeT = data[7];
+            sizeInstr = data[8];
+            const uint8_t sizeOp = data[9];
+            const uint8_t sizeA = data[10];
+            const uint8_t sizeB = data[11];
+            const uint8_t sizeC = data[12];
+            sizeNum = data[13];
+            if (sizeInt != 4u || (sizeSizeT != 4u && sizeSizeT != 8u) || sizeInstr != 4u ||
+                sizeOp != 6u || sizeA != 8u || sizeB != 9u || sizeC != 9u ||
+                (sizeNum != 4u && sizeNum != 8u))
+                return false;
+            double testNum = 0.0;
+            if (!readNumberAt(14u, testNum) || !std::isfinite(testNum) || std::fabs(testNum - 31415926.53589793) > 10.0)
+                return false;
+            pos = 14u + sizeNum;
+        }
+        else if (version == 0x51u)
+        {
+            // Lua 5.1: 12-byte header
+            isLua50 = false;
+            const uint8_t format = data[5];
+            if (format != 0u || data[6] > 1u)
+                return false;
+            littleEndian = (data[6] != 0u);
+            sizeInt = data[7];
+            sizeSizeT = data[8];
+            sizeInstr = data[9];
+            sizeNum = data[10];
+            const uint8_t integral = data[11];
+            if (sizeInt != 4u || (sizeSizeT != 4u && sizeSizeT != 8u) || sizeInstr != 4u ||
+                (sizeNum != 4u && sizeNum != 8u) || integral != 0u)
+                return false;
+            pos = 12u;
+        }
+        else
+        {
+            return false;
+        }
+
+        auto readU8 = [&](uint8_t& out) -> bool
+        {
+            if (pos + 1u > size)
+                return false;
+            out = data[pos++];
+            return true;
+        };
+
+        auto readInt = [&](uint32_t& out) -> bool
+        {
+            if (pos + 4u > size)
+                return false;
+            out = ReadU32Endian(data + pos, littleEndian);
+            pos += 4u;
+            return true;
+        };
+
+        auto readSizeT = [&](uint64_t& out) -> bool
+        {
+            if (pos + sizeSizeT > size)
+                return false;
+            out = (sizeSizeT == 4u)
+                ? static_cast<uint64_t>(ReadU32Endian(data + pos, littleEndian))
+                : ReadU64Endian(data + pos, littleEndian);
+            pos += sizeSizeT;
+            return true;
+        };
+
+        auto readString = [&](std::string* outStr) -> bool
+        {
+            uint64_t len = 0u;
+            if (!readSizeT(len))
+                return false;
+            if (len == 0u)
+            {
+                if (outStr)
+                    outStr->clear();
+                return true;
+            }
+            if (len > size - pos)
+                return false;
+            if (outStr)
+            {
+                size_t cleanLen = static_cast<size_t>(len);
+                if (cleanLen > 0u && data[pos + cleanLen - 1u] == 0u)
+                    --cleanLen;
+                outStr->assign(reinterpret_cast<const char*>(data + pos), cleanLen);
+            }
+            pos += static_cast<size_t>(len);
+            return true;
+        };
+
+        auto skipLines = [&]() -> bool
+        {
+            uint32_t count = 0u;
+            if (!readInt(count) || count > (1u << 20))
+                return false;
+            const uint64_t bytes = static_cast<uint64_t>(count) * 4ull;
+            if (bytes > size - pos)
+                return false;
+            pos += static_cast<size_t>(bytes);
+            return true;
+        };
+
+        auto skipLocals = [&]() -> bool
+        {
+            uint32_t count = 0u;
+            if (!readInt(count) || count > (1u << 18))
+                return false;
+            for (uint32_t i = 0u; i < count; ++i)
+            {
+                uint32_t startpc = 0u, endpc = 0u;
+                if (!readString(nullptr) || !readInt(startpc) || !readInt(endpc))
+                    return false;
+            }
+            return true;
+        };
+
+        auto skipUpvalues = [&]() -> bool
+        {
+            uint32_t count = 0u;
+            if (!readInt(count) || count > (1u << 16))
+                return false;
+            for (uint32_t i = 0u; i < count; ++i)
+            {
+                if (!readString(nullptr))
+                    return false;
+            }
+            return true;
+        };
+
+        struct LubConst
+        {
+            uint8_t tag = 0u;
+            std::string strVal;
+            double numVal = 0.0;
+            size_t numOffset = 0u;
+        };
+
+        std::vector<size_t> pendingClampOffsets;
+
+        auto analyzeProto = [&](const std::vector<LubConst>& consts, const std::vector<uint32_t>& code)
+        {
+            auto isKeyConst = [&](int kIdx) -> bool
+            {
+                if (kIdx < 0 || static_cast<size_t>(kIdx) >= consts.size())
+                    return false;
+                const auto& c = consts[static_cast<size_t>(kIdx)];
+                return c.tag == 4u && IsModDrawDistanceKey(c.strVal);
+            };
+
+            auto tryScheduleClamp = [&](int valK) -> bool
+            {
+                if (valK < 0 || static_cast<size_t>(valK) >= consts.size())
+                    return false;
+                const auto& c = consts[static_cast<size_t>(valK)];
+                if (c.tag == 3u && std::isfinite(c.numVal) &&
+                    c.numVal > static_cast<double>(maxFarDistance) && c.numVal < 1e7)
+                {
+                    pendingClampOffsets.push_back(c.numOffset);
+                    return true;
+                }
+                return false;
+            };
+
+            std::array<int, 256> regK{};
+            regK.fill(-1);
+
+            auto resolveRK = [&](uint32_t field) -> int
+            {
+                if (isLua50)
+                {
+                    if (field >= 250u)
+                        return static_cast<int>(field - 250u);
+                    return (field < 256u) ? regK[field] : -1;
+                }
+                if ((field & 0x100u) != 0u)
+                    return static_cast<int>(field & 0xFFu);
+                return (field < 256u) ? regK[field] : -1;
+            };
+
+            for (uint32_t ins : code)
+            {
+                const uint32_t op = ins & 0x3Fu;
+                uint32_t A = 0u, B = 0u, C = 0u, Bx = 0u;
+                if (isLua50)
+                {
+                    C = (ins >> 6) & 0x1FFu;
+                    B = (ins >> 15) & 0x1FFu;
+                    A = (ins >> 24) & 0xFFu;
+                    Bx = (ins >> 6) & 0x3FFFFu;
+                }
+                else
+                {
+                    A = (ins >> 6) & 0xFFu;
+                    C = (ins >> 14) & 0x1FFu;
+                    B = (ins >> 23) & 0x1FFu;
+                    Bx = (ins >> 14) & 0x3FFFFu;
+                }
+
+                if (op == 0u) // OP_MOVE: R(A) := R(B)
+                {
+                    regK[A] = (B < 256u) ? regK[B] : -1;
+                }
+                else if (op == 1u) // OP_LOADK: R(A) := Kst(Bx)
+                {
+                    regK[A] = static_cast<int>(Bx);
+                }
+                else if (op == 7u) // OP_SETGLOBAL: Gbl[Kst(Bx)] := R(A)
+                {
+                    const int keyK = static_cast<int>(Bx);
+                    if (isKeyConst(keyK))
+                    {
+                        if (!tryScheduleClamp(regK[A]) && regK[A] < 0)
+                            tryScheduleClamp(keyK + 1);
+                    }
+                }
+                else if (op == 9u) // OP_SETTABLE: R(A)[RK(B)] := RK(C)
+                {
+                    const int keyK = resolveRK(B);
+                    if (isKeyConst(keyK))
+                    {
+                        const int valK = resolveRK(C);
+                        if (!tryScheduleClamp(valK) && valK < 0)
+                            tryScheduleClamp(keyK + 1);
+                    }
+                }
+                else if (op >= 21u) // Branches, comparisons, calls, returns, loops: conservatively reset register tracking
+                {
+                    regK.fill(-1);
+                }
+                else
+                {
+                    regK[A] = -1;
+                }
+            }
+        };
+
+        auto parseProto = [&](auto& self, int depth) -> bool
+        {
+            if (depth > 64)
+                return false;
+
+            if (!readString(nullptr)) // source
+                return false;
+
+            uint32_t lineDefined = 0u;
+            if (!readInt(lineDefined))
+                return false;
+            if (!isLua50)
+            {
+                uint32_t lastLineDefined = 0u;
+                if (!readInt(lastLineDefined))
+                    return false;
+            }
+
+            uint8_t nups = 0u, numparams = 0u, isVararg = 0u, maxstack = 0u;
+            if (!readU8(nups) || !readU8(numparams) || !readU8(isVararg) || !readU8(maxstack))
+                return false;
+
+            auto readCode = [&](std::vector<uint32_t>& outCode) -> bool
+            {
+                uint32_t count = 0u;
+                if (!readInt(count) || count > (1u << 20))
+                    return false;
+                if (static_cast<uint64_t>(count) * 4ull > size - pos)
+                    return false;
+                outCode.resize(count);
+                for (uint32_t i = 0u; i < count; ++i)
+                {
+                    outCode[i] = ReadU32Endian(data + pos, littleEndian);
+                    pos += 4u;
+                }
+                return true;
+            };
+
+            auto readConstantsAndProtos = [&](std::vector<LubConst>& outConsts) -> bool
+            {
+                uint32_t sizek = 0u;
+                if (!readInt(sizek) || sizek > (1u << 18))
+                    return false;
+                outConsts.resize(sizek);
+                for (uint32_t i = 0u; i < sizek; ++i)
+                {
+                    uint8_t tag = 0u;
+                    if (!readU8(tag))
+                        return false;
+                    outConsts[i].tag = tag;
+                    if (tag == 0u) // LUA_TNIL
+                    {
+                    }
+                    else if (tag == 1u) // LUA_TBOOLEAN
+                    {
+                        uint8_t b = 0u;
+                        if (!readU8(b))
+                            return false;
+                    }
+                    else if (tag == 3u) // LUA_TNUMBER
+                    {
+                        outConsts[i].numOffset = pos;
+                        if (!readNumberAt(pos, outConsts[i].numVal))
+                            return false;
+                        pos += sizeNum;
+                    }
+                    else if (tag == 4u) // LUA_TSTRING
+                    {
+                        if (!readString(&outConsts[i].strVal))
+                            return false;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+
+                uint32_t sizep = 0u;
+                if (!readInt(sizep) || sizep > (1u << 16))
+                    return false;
+                for (uint32_t i = 0u; i < sizep; ++i)
+                {
+                    if (!self(self, depth + 1))
+                        return false;
+                }
+                return true;
+            };
+
+            std::vector<LubConst> consts;
+            std::vector<uint32_t> code;
+
+            if (isLua50)
+            {
+                if (!skipLines() || !skipLocals() || !skipUpvalues())
+                    return false;
+                if (!readConstantsAndProtos(consts))
+                    return false;
+                if (!readCode(code))
+                    return false;
+            }
+            else
+            {
+                if (!readCode(code))
+                    return false;
+                if (!readConstantsAndProtos(consts))
+                    return false;
+                if (!skipLines() || !skipLocals() || !skipUpvalues())
+                    return false;
+            }
+
+            analyzeProto(consts, code);
+            return true;
+        };
+
+        if (!parseProto(parseProto, 0))
+            return false;
+
+        if (pendingClampOffsets.empty())
+            return true;
+
+        std::sort(pendingClampOffsets.begin(), pendingClampOffsets.end());
+        pendingClampOffsets.erase(std::unique(pendingClampOffsets.begin(), pendingClampOffsets.end()), pendingClampOffsets.end());
+
+        uint32_t clampedCount = 0u;
+        for (size_t off : pendingClampOffsets)
+        {
+            if (off + sizeNum > size)
+                continue;
+            if (sizeNum == 4u)
+            {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &maxFarDistance, sizeof(bits));
+                WriteU32Endian(data + off, bits, littleEndian);
+            }
+            else
+            {
+                const double dv = static_cast<double>(maxFarDistance);
+                uint64_t bits = 0u;
+                std::memcpy(&bits, &dv, sizeof(bits));
+                WriteU64Endian(data + off, bits, littleEndian);
+            }
+            ++clampedCount;
+        }
+
+        if (outClampedCount)
+            *outClampedCount = clampedCount;
+        return true;
+    }
+
+    static bool ClampLubPayloadBytes(std::vector<uint8_t>& raw, uint32_t uncompressedSize, uint32_t& outClampedCount)
+    {
+        outClampedCount = 0u;
+        if (raw.empty() || raw.size() > kModMaxLubBytes)
+            return false;
+
+        if (uncompressedSize == 0u)
+        {
+            if (raw.size() < 20u || raw[0] != 0x1Bu || raw[1] != 0x4Cu || raw[2] != 0x75u || raw[3] != 0x61u)
+                return false;
+            return ClampModSceneLubFarDistance(raw.data(), raw.size(), kModMaxFarDistance, &outClampedCount) && outClampedCount > 0u;
+        }
+
+        if (uncompressedSize < 20u || uncompressedSize > kModMaxLubBytes)
+            return false;
+
+        std::vector<uint8_t> dec(uncompressedSize);
+        uLongf destLen = static_cast<uLongf>(uncompressedSize);
+        if (uncompress(dec.data(), &destLen, raw.data(), static_cast<uLong>(raw.size())) != Z_OK ||
+            destLen != static_cast<uLongf>(uncompressedSize))
+            return false;
+
+        if (dec[0] != 0x1Bu || dec[1] != 0x4Cu || dec[2] != 0x75u || dec[3] != 0x61u)
+            return false;
+
+        uint32_t clamped = 0u;
+        if (!ClampModSceneLubFarDistance(dec.data(), dec.size(), kModMaxFarDistance, &clamped) || clamped == 0u)
+            return false;
+
+        uLongf compBound = compressBound(static_cast<uLong>(dec.size()));
+        std::vector<uint8_t> recomp(compBound);
+        if (compress2(recomp.data(), &compBound, dec.data(), static_cast<uLong>(dec.size()), Z_DEFAULT_COMPRESSION) != Z_OK ||
+            compBound == 0u)
+            return false;
+
+        recomp.resize(static_cast<size_t>(compBound));
+        raw = std::move(recomp);
+        outClampedCount = clamped;
+        return true;
+    }
+
+    static void LogModLodClampSummary(uint32_t clampedConsts, uint32_t clampedFiles, const std::string& srcLabel)
+    {
+        if (clampedConsts == 0u)
+            return;
+        g_modLodTotalClampedConstants += clampedConsts;
+        g_modLodTotalClampedFiles += clampedFiles;
+        char msg[280];
+        std::snprintf(msg, sizeof(msg),
+                      "[MODLOD] Clamped %u FarDistance constants (max=%.0f) across %u mod .lub files (total=%u/%u, src=%s)",
+                      clampedConsts, static_cast<double>(kModMaxFarDistance), clampedFiles,
+                      g_modLodTotalClampedConstants, g_modLodTotalClampedFiles, srcLabel.c_str());
+        MarathonIOS_LogLine("MODLOD", msg);
+        MarathonIOS_PerfLogEvent("MODLOD", msg);
+    }
+
     struct U8Node
     {
         bool isDir = false;
@@ -10886,8 +11468,63 @@ namespace marathon_ios_mods
         uint32_t srcOffset = 0;
         uint32_t srcLength = 0;
         uint32_t uncompressedSize = 0;
+        std::vector<uint8_t> patchedPayload;
         std::vector<std::unique_ptr<U8Node>> children;
     };
+
+    static void PrepareModLubClamps(U8Node& rootDir, uint32_t& outClampedConsts, uint32_t& outClampedFiles)
+    {
+        outClampedConsts = 0u;
+        outClampedFiles = 0u;
+        if (!MarathonIOS_IsModRuntimeActive())
+            return;
+
+        std::ifstream srcStream;
+        std::filesystem::path openSrcPath;
+
+        auto walk = [&](auto& self, U8Node& node) -> void
+        {
+            if (node.isDir)
+            {
+                for (auto& child : node.children)
+                    self(self, *child);
+                return;
+            }
+            if (!node.lowerName.ends_with(".lub") || node.srcLength < 20u || node.srcLength > kModMaxLubBytes)
+                return;
+
+            if (openSrcPath != node.srcPath)
+            {
+                srcStream.close();
+                srcStream.clear();
+                srcStream.open(node.srcPath, std::ios::binary);
+                openSrcPath = srcStream.is_open() ? node.srcPath : std::filesystem::path{};
+            }
+            if (!srcStream.is_open())
+                return;
+
+            srcStream.clear();
+            srcStream.seekg(static_cast<std::streamoff>(node.srcOffset), std::ios::beg);
+            if (!srcStream.good())
+                return;
+
+            std::vector<uint8_t> raw(node.srcLength);
+            srcStream.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            if (static_cast<size_t>(srcStream.gcount()) != raw.size())
+                return;
+
+            uint32_t clamped = 0u;
+            if (ClampLubPayloadBytes(raw, node.uncompressedSize, clamped) && clamped > 0u)
+            {
+                node.patchedPayload = std::move(raw);
+                node.srcLength = static_cast<uint32_t>(node.patchedPayload.size());
+                outClampedConsts += clamped;
+                ++outClampedFiles;
+            }
+        };
+
+        walk(walk, rootDir);
+    }
 
     static bool HasU8Signature(const std::filesystem::path& arcPath)
     {
@@ -11269,6 +11906,20 @@ namespace marathon_ios_mods
             if (remaining == 0u)
                 continue;
 
+            if (!fe.node->patchedPayload.empty())
+            {
+                out.write(reinterpret_cast<const char*>(fe.node->patchedPayload.data()),
+                          static_cast<std::streamsize>(fe.node->patchedPayload.size()));
+                if (!out.good())
+                {
+                    out.close();
+                    std::filesystem::remove(tmpPath, ec);
+                    return false;
+                }
+                outPos += fe.node->patchedPayload.size();
+                continue;
+            }
+
             if (openSrcPath != fe.node->srcPath)
             {
                 srcStream.close();
@@ -11389,6 +12040,123 @@ namespace marathon_ios_mods
         return false;
     }
 
+    static std::filesystem::path ResolveClampedLooseModLub(const std::filesystem::path& srcLub, const std::string& lowerRel)
+    {
+        if (!MarathonIOS_IsModRuntimeActive() || !lowerRel.ends_with(".lub"))
+            return srcLub;
+
+        std::error_code ec;
+        const uint64_t fsz = std::filesystem::file_size(srcLub, ec);
+        if (ec || fsz < 20ull || fsz > kModMaxLubBytes)
+            return srcLub;
+
+        uint64_t keyHash = 14695981039346656037ull;
+        Fnv1a64UpdateStr(keyHash, "LUBCLAMP_V3");
+        Fnv1a64UpdateStr(keyHash, lowerRel);
+        HashFileMetadata(keyHash, srcLub);
+
+        std::lock_guard<std::mutex> lock(s_u8MergeMutex);
+        if (s_cleanModLubCacheKeys.contains(keyHash))
+            return srcLub;
+
+        const std::filesystem::path cacheDir = GetUserPath() / "mods" / ".merged_arc_cache";
+        char hexKey[32];
+        std::snprintf(hexKey, sizeof(hexKey), "%016llx_", static_cast<unsigned long long>(keyHash));
+        const std::filesystem::path cachePath = cacheDir / (std::string(hexKey) + SanitizeCacheFilename(lowerRel));
+
+        if (std::filesystem::is_regular_file(cachePath, ec) && std::filesystem::file_size(cachePath, ec) == fsz && !ec)
+            return cachePath;
+
+        std::ifstream in(srcLub, std::ios::binary);
+        if (!in.is_open())
+            return srcLub;
+        std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        if (static_cast<size_t>(in.gcount()) != buf.size())
+            return srcLub;
+        in.close();
+
+        uint32_t clamped = 0u;
+        if (!ClampModSceneLubFarDistance(buf.data(), buf.size(), kModMaxFarDistance, &clamped) || clamped == 0u)
+        {
+            s_cleanModLubCacheKeys.insert(keyHash);
+            return srcLub;
+        }
+
+        std::filesystem::create_directories(cacheDir, ec);
+        std::filesystem::path tmpPath = cachePath;
+        tmpPath += ".tmp";
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open())
+            return srcLub;
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        out.flush();
+        const bool ok = out.good();
+        out.close();
+        if (!ok)
+        {
+            std::filesystem::remove(tmpPath, ec);
+            return srcLub;
+        }
+        std::filesystem::rename(tmpPath, cachePath, ec);
+        if (ec)
+        {
+            std::filesystem::remove(tmpPath, ec);
+            return srcLub;
+        }
+
+        LogModLodClampSummary(clamped, 1u, lowerRel);
+        return cachePath;
+    }
+
+    static std::filesystem::path ResolveClampedSingleModArc(const std::filesystem::path& srcArc, const std::string& lowerRel)
+    {
+        if (!MarathonIOS_IsModRuntimeActive() || !HasU8Signature(srcArc))
+            return srcArc;
+
+        uint64_t keyHash = 14695981039346656037ull;
+        Fnv1a64UpdateStr(keyHash, "U8SINGLE_V3");
+        Fnv1a64UpdateStr(keyHash, lowerRel);
+        HashFileMetadata(keyHash, srcArc);
+
+        std::lock_guard<std::mutex> lock(s_u8MergeMutex);
+        if (s_cleanModLubCacheKeys.contains(keyHash))
+            return srcArc;
+
+        const std::filesystem::path cacheDir = GetUserPath() / "mods" / ".merged_arc_cache";
+        char hexKey[32];
+        std::snprintf(hexKey, sizeof(hexKey), "%016llx_", static_cast<unsigned long long>(keyHash));
+        const std::filesystem::path cachePath = cacheDir / (std::string(hexKey) + SanitizeCacheFilename(lowerRel));
+
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(cachePath, ec) && std::filesystem::file_size(cachePath, ec) >= 32ull && !ec)
+            return cachePath;
+
+        U8Node arcRoot;
+        arcRoot.isDir = true;
+        std::array<uint8_t, 16> baseExtra{};
+        if (!OverlayU8Archive(srcArc, arcRoot, baseExtra, true))
+            return srcArc;
+
+        uint32_t clampedConsts = 0u;
+        uint32_t clampedFiles = 0u;
+        PrepareModLubClamps(arcRoot, clampedConsts, clampedFiles);
+        if (clampedConsts == 0u)
+        {
+            s_cleanModLubCacheKeys.insert(keyHash);
+            return srcArc;
+        }
+
+        SortU8Tree(arcRoot);
+        size_t fileCount = 0u;
+        uint64_t totalBytes = 0u;
+        if (!WriteMergedU8Archive(arcRoot, baseExtra, cachePath, fileCount, totalBytes))
+            return srcArc;
+
+        LogModLodClampSummary(clampedConsts, clampedFiles, lowerRel);
+        return cachePath;
+    }
+
     std::filesystem::path ResolveModPath(std::string_view root, const std::filesystem::path& fsPath, bool canBeMergedAr)
     {
         const std::string lowerRel = NormalizeRelPathLower(fsPath.generic_string());
@@ -11413,7 +12181,7 @@ namespace marathon_ios_mods
             if (idxIt != mod.fileIndex.end())
             {
                 if (!isU8Arc)
-                    return idxIt->second;
+                    return ResolveClampedLooseModLub(idxIt->second, lowerRel);
                 hits.push_back({ &mod, idxIt->second });
                 continue;
             }
@@ -11425,7 +12193,7 @@ namespace marathon_ios_mods
                 if (std::filesystem::is_regular_file(modPath, ec))
                 {
                     if (!isU8Arc)
-                        return modPath;
+                        return ResolveClampedLooseModLub(modPath, lowerRel);
                     hits.push_back({ &mod, std::move(modPath) });
                     break;
                 }
@@ -11435,9 +12203,9 @@ namespace marathon_ios_mods
         if (hits.empty())
             return {};
 
-        // If highest-priority mod explicitly marks this .arc as Read-only, replace vanilla directly without merging
+        // If highest-priority mod explicitly marks this .arc as Read-only, replace vanilla directly (with cached FarDistance .lub clamp if needed; never mutates mods/)
         if (IsPathInModReadOnly(*hits[0].mod, lowerRel))
-            return hits[0].path;
+            return ResolveClampedSingleModArc(hits[0].path, lowerRel);
 
         // Build bottom-up merge stack: Vanilla Base .arc -> Lowest Priority Mod -> ... -> Highest Priority Mod
         std::vector<std::filesystem::path> sources;
@@ -11447,9 +12215,9 @@ namespace marathon_ios_mods
         for (size_t i = hits.size(); i-- > 0;)
             sources.emplace_back(hits[i].path);
 
-        // Brand-new .arc provided by a single mod with no vanilla counterpart -> use directly
+        // Brand-new .arc provided by a single mod with no vanilla counterpart -> clamp mod .lub entries into cache if needed
         if (sources.size() <= 1)
-            return hits[0].path;
+            return ResolveClampedSingleModArc(hits[0].path, lowerRel);
 
         for (const auto& src : sources)
         {
@@ -11463,7 +12231,7 @@ namespace marathon_ios_mods
         }
 
         uint64_t keyHash = 14695981039346656037ull;
-        Fnv1a64UpdateStr(keyHash, "U8MERGE_V1");
+        Fnv1a64UpdateStr(keyHash, "U8MERGE_V2");
         Fnv1a64UpdateStr(keyHash, lowerRel);
         for (const auto& src : sources)
             HashFileMetadata(keyHash, src);
@@ -11473,7 +12241,6 @@ namespace marathon_ios_mods
         std::snprintf(hexKey, sizeof(hexKey), "%016llx_", static_cast<unsigned long long>(keyHash));
         const std::filesystem::path cachePath = cacheDir / (std::string(hexKey) + SanitizeCacheFilename(lowerRel));
 
-        static std::mutex s_u8MergeMutex;
         std::lock_guard<std::mutex> lock(s_u8MergeMutex);
 
         std::error_code ec;
@@ -11500,6 +12267,9 @@ namespace marathon_ios_mods
             }
         }
 
+        uint32_t clampedConsts = 0u;
+        uint32_t clampedFiles = 0u;
+        PrepareModLubClamps(mergedRoot, clampedConsts, clampedFiles);
         SortU8Tree(mergedRoot);
 
         size_t mergedFiles = 0;
@@ -11512,6 +12282,8 @@ namespace marathon_ios_mods
             return hits[0].path;
         }
 
+        LogModLodClampSummary(clampedConsts, clampedFiles, lowerRel);
+
         char msg[280];
         std::snprintf(msg, sizeof(msg), "Merged U8 arc: %s (sources=%zu, files=%zu, %.1fMB)",
                       lowerRel.c_str(), sources.size(), mergedFiles,
@@ -11522,6 +12294,13 @@ namespace marathon_ios_mods
 
     static void SyncMergedArcCache(const std::filesystem::path& modsRoot)
     {
+        {
+            std::lock_guard<std::mutex> lock(s_u8MergeMutex);
+            s_cleanModLubCacheKeys.clear();
+            g_modLodTotalClampedConstants = 0u;
+            g_modLodTotalClampedFiles = 0u;
+        }
+
         const std::filesystem::path cacheDir = modsRoot / ".merged_arc_cache";
         std::error_code ec;
         if (g_mods.empty())
@@ -11532,7 +12311,7 @@ namespace marathon_ios_mods
         }
 
         uint64_t setHash = 14695981039346656037ull;
-        Fnv1a64UpdateStr(setHash, "U8SET_V2");
+        Fnv1a64UpdateStr(setHash, "U8SET_V3");
         for (const auto& mod : g_mods)
         {
             Fnv1a64UpdateStr(setHash, mod.name);
@@ -11541,15 +12320,15 @@ namespace marathon_ios_mods
             for (const auto& ro : roSorted)
                 Fnv1a64UpdateStr(setHash, ro);
 
-            std::vector<std::pair<std::string, std::filesystem::path>> arcEntries;
+            std::vector<std::pair<std::string, std::filesystem::path>> trackedEntries;
             for (const auto& kv : mod.fileIndex)
             {
-                if (kv.first.ends_with(".arc"))
-                    arcEntries.emplace_back(kv.first, kv.second);
+                if (kv.first.ends_with(".arc") || kv.first.ends_with(".lub"))
+                    trackedEntries.emplace_back(kv.first, kv.second);
             }
-            std::sort(arcEntries.begin(), arcEntries.end(),
+            std::sort(trackedEntries.begin(), trackedEntries.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (const auto& kv : arcEntries)
+            for (const auto& kv : trackedEntries)
             {
                 Fnv1a64UpdateStr(setHash, kv.first);
                 HashFileMetadata(setHash, kv.second);
@@ -11575,7 +12354,7 @@ namespace marathon_ios_mods
             for (const auto& entry : std::filesystem::directory_iterator(cacheDir, std::filesystem::directory_options::skip_permission_denied, ec))
             {
                 const std::string fn = entry.path().filename().string();
-                if (fn.ends_with(".arc") || fn.ends_with(".tmp"))
+                if (fn.ends_with(".arc") || fn.ends_with(".lub") || fn.ends_with(".tmp"))
                     std::filesystem::remove(entry.path(), ec);
             }
         }
