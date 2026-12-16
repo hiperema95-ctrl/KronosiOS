@@ -4399,14 +4399,16 @@ static void InstallIOSDedicated2PCameraHooks(Sonicteam::DocMarathonState* pDoc)
     MarathonIOS_LogLine("P2_CAM", logBuf);
 }
 
-// Step E3: Universal Dynamic Mod Draw-Distance Hook (strictly Mod-only; Vanilla 100% untouched!).
+// Step E3 + F2/F3: Universal Dynamic Mod Draw-Distance & Shadow Camera Culling Hook (strictly Mod-only; Vanilla 100% untouched!).
 // Executes on the Guest PPC CPU thread inside PPC_FUNC(sub_825EA610) (Sonicteam::DocMarathonState::Update)
 // where *GetPPCContext() is live and valid, right BEFORE __imp__sub_825EA610 runs FrustumCullingTask.
+// NOTE: Pinned upstream commit 048de7b names GameImp's outer camera vector list `m_Screens` (offset 0x11D8; renamed `m_vvspCameras` later).
 struct IOSModCamTrackEntry
 {
     uintptr_t camPtr = 0;
     float origFar = 0.0f;
     float lastAppliedFar = 0.0f;
+    bool isShadow = false;
     bool hasApplied = false;
 };
 
@@ -4435,8 +4437,14 @@ static bool IOSModCamNameContainsCI(std::string_view haystack, std::string_view 
     return false;
 }
 
+static bool IsIOSModShadowCameraName(std::string_view name)
+{
+    return IOSModCamNameContainsCI(name, "shadow");
+}
+
 static bool IsIOSModExcludedCameraName(std::string_view name)
 {
+    // Skybox, UI/HUD, menus, cutscenes, and reflections remain strictly EXEMPT.
     return IOSModCamNameContainsCI(name, "sky") ||
            IOSModCamNameContainsCI(name, "bg") ||
            IOSModCamNameContainsCI(name, "hud") ||
@@ -4446,7 +4454,6 @@ static bool IsIOSModExcludedCameraName(std::string_view name)
            IOSModCamNameContainsCI(name, "movie") ||
            IOSModCamNameContainsCI(name, "event") ||
            IOSModCamNameContainsCI(name, "demo") ||
-           IOSModCamNameContainsCI(name, "shadow") ||
            IOSModCamNameContainsCI(name, "reflect");
 }
 
@@ -4455,9 +4462,10 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
     if (!MarathonIOS_IsModRuntimeActive())
         return;
 
-    static IOSModCamTrackEntry s_modCamTracker[16]{};
+    static IOSModCamTrackEntry s_modCamTracker[32]{};
     static uint32_t s_modCamTrackerCount = 0u;
-    static bool s_modCamStageDiscovered = false;
+    static uint32_t s_modCamDiscoveredCount = 0u;
+    static uint32_t s_modCamDiscoveryUpdates = 0u;
     static uint32_t s_modCamOverwriteCount = 0u;
 
     const auto pGameMode = pDoc ? pDoc->GetDocMode<Sonicteam::GameMode>("GameMode") : nullptr;
@@ -4465,30 +4473,60 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
     const bool inActiveStage = (pGame != nullptr) &&
                                (pGame->m_State == Sonicteam::GameImp::GameState_Stage) &&
                                !App::s_isLoading &&
-                               !pGame->m_Screens.empty();
+                               !pGame->m_Screens.empty() &&
+                               g_memory.IsInMemoryRange(pGame->m_Screens.data());
     if (!inActiveStage)
     {
         s_modCamTrackerCount = 0u;
-        s_modCamStageDiscovered = false;
+        s_modCamDiscoveredCount = 0u;
+        s_modCamDiscoveryUpdates = 0u;
         s_modCamOverwriteCount = 0u;
-        MarathonIOS_ReportModCameraFarState(0.0f, 0.0f, 0u);
+        MarathonIOS_ReportModCameraFarState(0.0f, 0.0f, 0u, 0u);
+        MarathonIOS_SetModCameraDiscoverySummary("");
         return;
     }
 
+    const bool activeGameplay = MarathonIOS_IsModActiveGameplay();
     const float farCap = MarathonIOS_GetModDynamicFarDistanceCap();
-    const size_t screenCount = std::min<size_t>(pGame->m_Screens.size(), 4u);
-    bool loggedAnyScreen0Cam = false;
+    const int effectiveModTier = activeGameplay ? MarathonIOS_GetModPerfTier() : 0;
+    const size_t outerCount = std::min<size_t>(pGame->m_Screens.size(), 32u);
+
     bool hasPrimaryReport = false;
     bool primaryIsMain = false;
     float reportAppliedFar = 0.0f;
     float reportOrigFar = 0.0f;
+    uint32_t shadowClampedCount = 0u;
+    uint32_t validCamTotal = 0u;
 
-    for (size_t screenIdx = 0; screenIdx < screenCount; ++screenIdx)
+    // First count valid cameras across all outer lists so late-spawned shadow cameras trigger a clean discovery update (max 4 per stage)
+    for (size_t v = 0; v < outerCount; ++v)
     {
-        const auto& camVec = pGame->m_Screens[screenIdx];
-        if (camVec.empty())
+        const auto& camVec = pGame->m_Screens[v];
+        if (camVec.empty() || !g_memory.IsInMemoryRange(camVec.data()))
             continue;
-        const size_t camCount = std::min<size_t>(camVec.size(), 32u);
+        const size_t camCount = std::min<size_t>(camVec.size(), 64u);
+        for (size_t camIdx = 0; camIdx < camCount; ++camIdx)
+        {
+            auto* pBaseCam = camVec[camIdx].get();
+            if (pBaseCam && g_memory.IsInMemoryRange(pBaseCam))
+                ++validCamTotal;
+        }
+    }
+
+    const bool shouldRefreshDiscovery =
+        (validCamTotal > 0u) &&
+        (s_modCamDiscoveryUpdates < 4u) &&
+        (s_modCamDiscoveryUpdates == 0u || validCamTotal != s_modCamDiscoveredCount);
+
+    char summaryBuf[384] = {};
+    size_t summaryLen = 0u;
+
+    for (size_t v = 0; v < outerCount; ++v)
+    {
+        const auto& camVec = pGame->m_Screens[v];
+        if (camVec.empty() || !g_memory.IsInMemoryRange(camVec.data()))
+            continue;
+        const size_t camCount = std::min<size_t>(camVec.size(), 64u);
         for (size_t camIdx = 0; camIdx < camCount; ++camIdx)
         {
             auto* pBaseCam = camVec[camIdx].get();
@@ -4507,27 +4545,42 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
             const float nearVal = pCam->m_Near.get();
             const float currentFar = pCam->m_Far.get();
 
-            if (!s_modCamStageDiscovered && screenIdx == 0u)
+            if (shouldRefreshDiscovery)
             {
                 char discBuf[192];
                 std::snprintf(discBuf, sizeof(discBuf),
-                              "[MODCAM] idx=%zu name='%.*s' near=%.1f far=%.1f",
-                              camIdx,
-                              static_cast<int>(std::min<size_t>(camName.size(), 64u)),
+                              "[MODCAM] v=%zu idx=%zu name='%.*s' near=%.1f far=%.1f",
+                              v, camIdx,
+                              static_cast<int>(std::min<size_t>(camName.size(), 48u)),
                               camName.data() ? camName.data() : "",
                               nearVal, currentFar);
                 MarathonIOS_LogLine("MODCAM", discBuf);
                 MarathonIOS_PerfLogEvent("MODCAM", discBuf);
-                loggedAnyScreen0Cam = true;
+                if (summaryLen + 8u < sizeof(summaryBuf))
+                {
+                    const int wrote = std::snprintf(
+                        summaryBuf + summaryLen, sizeof(summaryBuf) - summaryLen,
+                        "%sv%zu[%zu:%.*s=%.0f]",
+                        (summaryLen > 0u) ? " " : "",
+                        v, camIdx,
+                        static_cast<int>(std::min<size_t>(camName.size(), 20u)),
+                        camName.data() ? camName.data() : "?",
+                        std::isfinite(currentFar) ? currentFar : 0.0f);
+                    if (wrote > 0)
+                        summaryLen = std::min<size_t>(summaryLen + static_cast<size_t>(wrote), sizeof(summaryBuf) - 1u);
+                }
             }
 
-            // Strict skybox / UI / shadow / reflection / local-camera exclusion filter
-            if (IsIOSModExcludedCameraName(camName) ||
-                !std::isfinite(nearVal) || nearVal <= 0.0f ||
-                !std::isfinite(currentFar))
-            {
+            if (!std::isfinite(nearVal) || !std::isfinite(currentFar))
                 continue;
-            }
+
+            // Strict skybox / UI / menu / cutscene / reflection exclusion filter (never clamp sky/UI!)
+            if (IsIOSModExcludedCameraName(camName))
+                continue;
+
+            const bool isShadowCam = IsIOSModShadowCameraName(camName);
+            if (!isShadowCam && nearVal <= 0.0f)
+                continue;
 
             IOSModCamTrackEntry* entry = nullptr;
             const uintptr_t camKey = reinterpret_cast<uintptr_t>(pCam);
@@ -4541,16 +4594,61 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
             }
             if (!entry)
             {
-                if (currentFar <= 6000.0f || s_modCamTrackerCount >= 16u)
+                const float minRegisterFar = isShadowCam ? 20.0f : 6000.0f;
+                if (currentFar <= minRegisterFar || s_modCamTrackerCount >= 32u)
                     continue;
                 entry = &s_modCamTracker[s_modCamTrackerCount++];
                 entry->camPtr = camKey;
                 entry->origFar = currentFar;
                 entry->lastAppliedFar = currentFar;
+                entry->isShadow = isShadowCam;
                 entry->hasApplied = false;
             }
 
-            // Overwrite detection: detect if RenderAction::SetClip or stage script resets m_Far each frame
+            if (isShadowCam)
+            {
+                // Dynamic shadow camera culling by Mod perf tier:
+                // - Tier 4: clamp to 10.0f so Guest PPC frustum culler skips shadow objects BEFORE emitting draws!
+                // - Tier 2/3: clamp to min(origFar, max(3500.0f, (farCap > 0 ? farCap : 22000.0f) * 0.45f))
+                // - Tier 0/1 (or pause/menu): restore origFar cleanly (100% untouched)
+                if (entry->hasApplied && currentFar > entry->lastAppliedFar + 10.0f)
+                {
+                    ++s_modCamOverwriteCount;
+                    if (currentFar > entry->origFar)
+                        entry->origFar = currentFar;
+                }
+
+                float targetFar = entry->origFar;
+                if (effectiveModTier >= 4)
+                {
+                    const float tier4ShadowFar = (nearVal >= 9.5f && nearVal < 1000.0f) ? (nearVal + 1.0f) : 10.0f;
+                    targetFar = std::min(entry->origFar, tier4ShadowFar);
+                }
+                else if (effectiveModTier >= 2)
+                {
+                    const float shadowTier23Cap = std::max(3500.0f, (farCap > 0.0f ? farCap : 22000.0f) * 0.45f);
+                    targetFar = std::min(entry->origFar, shadowTier23Cap);
+                }
+
+                const bool isClamped = (targetFar < entry->origFar - 5.0f);
+                if (std::fabs(currentFar - targetFar) > 5.0f)
+                {
+                    pCam->SetFar(static_cast<double>(targetFar));
+                    entry->lastAppliedFar = targetFar;
+                    entry->hasApplied = isClamped;
+                }
+                else if (!isClamped)
+                {
+                    entry->lastAppliedFar = entry->origFar;
+                    entry->hasApplied = false;
+                }
+
+                if (isClamped)
+                    ++shadowClampedCount;
+                continue;
+            }
+
+            // Scene camera overwrite guard: detect if spring/script/RenderAction::SetClip resets m_Far above targetFar
             if (entry->hasApplied && currentFar > entry->lastAppliedFar + 10.0f)
             {
                 ++s_modCamOverwriteCount;
@@ -4573,7 +4671,7 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
                 entry->hasApplied = false;
             }
 
-            if (screenIdx == 0u)
+            if (v == 0u || !hasPrimaryReport)
             {
                 const bool isMain = (camName == "Main" || camName == "MainCamera");
                 if (!hasPrimaryReport || (isMain && !primaryIsMain))
@@ -4587,11 +4685,15 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
         }
     }
 
-    if (loggedAnyScreen0Cam)
-        s_modCamStageDiscovered = true;
+    if (shouldRefreshDiscovery && summaryLen > 0u)
+    {
+        s_modCamDiscoveredCount = validCamTotal;
+        ++s_modCamDiscoveryUpdates;
+        MarathonIOS_SetModCameraDiscoverySummary(summaryBuf);
+    }
 
-    if (hasPrimaryReport)
-        MarathonIOS_ReportModCameraFarState(reportAppliedFar, reportOrigFar, s_modCamOverwriteCount);
+    if (hasPrimaryReport || shadowClampedCount > 0u)
+        MarathonIOS_ReportModCameraFarState(reportAppliedFar, reportOrigFar, s_modCamOverwriteCount, shadowClampedCount);
 }
 #endif
 

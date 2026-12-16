@@ -1119,7 +1119,10 @@ static void DiagRecordLogLine(double elapsedSec, const char* tag, const char* ms
 
 static void DiagRecordPerfLine(double elapsedSec, const char* line) {
     if (!g_diagSessionActive.load(std::memory_order_acquire) || !line) return;
-    std::string clean = DiagSanitizeLine(line, kDiagMaxLineChars);
+    const bool modActive = MarathonIOS_IsModRuntimeActive();
+    const size_t maxLineChars = modActive ? 320 : kDiagMaxLineChars;
+    const size_t maxPerfRows = modActive ? 36 : kDiagMaxPerfRows;
+    std::string clean = DiagSanitizeLine(line, maxLineChars);
     if (clean.empty()) return;
 
     const bool isEvent = (std::strncmp(clean.c_str(), "EVENT", 5) == 0 ||
@@ -1144,8 +1147,8 @@ static void DiagRecordPerfLine(double elapsedSec, const char* line) {
         } else {
             g_diagPerfEventsDropped++;
         }
-    } else if (g_diagPerfRows.size() < kDiagMaxPerfRows) {
-        char rowBuf[240];
+    } else if (g_diagPerfRows.size() < maxPerfRows) {
+        char rowBuf[384];
         std::snprintf(rowBuf, sizeof(rowBuf), "[+%6.1fs] %s", elapsedSec, clean.c_str());
         g_diagPerfRows.emplace_back(rowBuf);
     }
@@ -2862,6 +2865,13 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
                   mfxCfg.renderScale, mfxCfg.outputResolutionScale,
                   mfxCfg.baseFpsLimit, g_effectiveTargetFps.load(std::memory_order_acquire),
                   measuredOutFps, MarathonIOS_GetThermalScalingEnabled() ? 1 : 0, backendTag);
+    if (MarathonIOS_IsModRuntimeActive()) {
+        char modCamSummary[384] = {};
+        MarathonIOS_GetModCameraDiscoverySummary(modCamSummary, sizeof(modCamSummary));
+        if (modCamSummary[0] != '\\0') {
+            DiagAppendFmt(report, "ModCameras: %s\\n", modCamSummary);
+        }
+    }
     if (!perfRowsCopy.empty()) {
         DiagAppendStr(report, "Perf1Hz:\\n");
         for (const auto& row : perfRowsCopy) {
@@ -12156,6 +12166,7 @@ export function generateLosslessScalerHeader(): string {
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -12273,7 +12284,9 @@ float MarathonIOS_GetModOutScaleCap(void);
 float MarathonIOS_GetModRenderScaleCap(void);
 float MarathonIOS_GetModRenderScaleFloor(void);
 float MarathonIOS_GetModDynamicFarDistanceCap(void);
-void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount);
+void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount);
+void MarathonIOS_SetModCameraDiscoverySummary(const char* summary);
+void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
 
@@ -12979,9 +12992,9 @@ static std::atomic<float> g_modRenderScaleFloor{0.50f};
 static std::atomic<int> g_modOverloadSec{0};
 static std::atomic<int> g_modHeadroomSec{0};
 
-// Step E2: Universal Dynamic Mod Draw-Distance Controller state (strictly Mod-only; 0.0f = unlimited)
-static constexpr float kModDynamicFarLadder[7] = {
-    0.0f, 45000.0f, 30000.0f, 22000.0f, 16000.0f, 12000.0f, 9000.0f
+// Step E2 + F3: Universal Dynamic Mod Draw-Distance Controller state (strictly Mod-only; 0.0f = unlimited)
+static constexpr float kModDynamicFarLadder[8] = {
+    0.0f, 45000.0f, 30000.0f, 22000.0f, 16000.0f, 12000.0f, 9000.0f, 7000.0f
 };
 static std::atomic<int> g_modFarLadderIdx{0};
 static std::atomic<float> g_modDynamicFarCap{0.0f};
@@ -12989,6 +13002,9 @@ static std::atomic<int> g_modFarHeadroomSec{0};
 static std::atomic<float> g_modCamAppliedFar{0.0f};
 static std::atomic<float> g_modCamOrigFar{0.0f};
 static std::atomic<uint32_t> g_modCamOverwriteCount{0u};
+static std::atomic<uint32_t> g_modCamShadowClampedCount{0u};
+static os_unfair_lock g_modCamSummaryLock = OS_UNFAIR_LOCK_INIT;
+static char g_modCamDiscoverySummary[384] = {};
 static std::atomic<int> g_modFgOverloadSec{0};
 static std::atomic<int> g_modFgHeadroomSec{0};
 static std::atomic<double> g_modLastTierChangeSec{0.0};
@@ -14734,7 +14750,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
         }
     }
 
-    // 3. Universal Dynamic Mod Draw-Distance Budget Controller (Step E2 — strictly Mod-only; 0.0f = unlimited)
+    // 3. Universal Dynamic Mod Draw-Distance Budget Controller (Step E2 + F3 — strictly Mod-only; 0.0f = unlimited)
     const bool activeGameplay = MarathonIOS_IsModActiveGameplay();
     if (isLoading || !activeGameplay) {
         const int prevIdx = g_modFarLadderIdx.exchange(0, std::memory_order_acq_rel);
@@ -14745,45 +14761,60 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
             MarathonIOS_PerfLogEvent("MODCAM", "ModFar: reset to unlimited (loading/menu)");
         }
     } else if (validSample) {
-        static constexpr int kMaxFarIdx = 6; // kModDynamicFarLadder[6] = 9000.0f (~90m safety floor)
-        const int curFarIdx = std::clamp(g_modFarLadderIdx.load(std::memory_order_acquire), 0, kMaxFarIdx);
+        static constexpr int kNormalMaxFarIdx = 6; // kModDynamicFarLadder[6] = 9000.0f (~90m)
+        static constexpr int kEmergencyFarIdx = 7; // kModDynamicFarLadder[7] = 7000.0f (~70m emergency rung)
+        const int curFarIdx = std::clamp(g_modFarLadderIdx.load(std::memory_order_acquire), 0, kEmergencyFarIdx);
         const uint32_t totalSceneDraws = avgDraws + avgShdwSkip;
         const bool perfTighten =
             ((estCpuMs > 15.0) || ((baseFps < 57.0) && (avgDraws > 2500u))) &&
             ((estCpuMs > 14.0) || (baseFps < 58.0));
         const bool thermalTighten = (thermal >= 2) && (estCpuMs > 13.5);
-        if ((perfTighten || thermalTighten) && curFarIdx < kMaxFarIdx) {
+        const bool emergencyTighten =
+            (curTier >= 4) && ((estCpuMs > 15.8) || (baseFps < 55.0));
+        const bool allowStepDown =
+            ((perfTighten || thermalTighten) && curFarIdx < kNormalMaxFarIdx) ||
+            (emergencyTighten && curFarIdx < kEmergencyFarIdx);
+        if (allowStepDown) {
             g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+            const int targetMaxIdx = emergencyTighten ? kEmergencyFarIdx : kNormalMaxFarIdx;
             const int dropSteps = ((estCpuMs > 19.0) || (totalSceneDraws > 10000u)) ? 2 : 1;
-            const int nextFarIdx = std::min(kMaxFarIdx, curFarIdx + dropSteps);
-            const float prevCap = kModDynamicFarLadder[curFarIdx];
-            const float nextCap = kModDynamicFarLadder[nextFarIdx];
-            g_modFarLadderIdx.store(nextFarIdx, std::memory_order_release);
-            g_modDynamicFarCap.store(nextCap, std::memory_order_release);
-            char msg[208];
-            std::snprintf(msg, sizeof(msg),
-                          "ModFar: tighten %.0f->%.0f (rung %d->%d estCpu=%.1fms baseFPS=%.1f drw=%u skipS=%u th=%d)",
-                          prevCap, nextCap, curFarIdx, nextFarIdx, estCpuMs, baseFps, avgDraws, avgShdwSkip, thermal);
-            MarathonIOS_LogLine("MODCAM", msg);
-            MarathonIOS_PerfLogEvent("MODCAM", msg);
-        } else if (curFarIdx > 0 && (estCpuMs < 12.2) && (baseFps >= 58.8) && (thermal <= 1)) {
-            const int sec = g_modFarHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (sec >= 6) {
-                g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
-                const int nextFarIdx = std::max(0, curFarIdx - 1);
+            const int nextFarIdx = std::min(targetMaxIdx, curFarIdx + dropSteps);
+            if (nextFarIdx != curFarIdx) {
                 const float prevCap = kModDynamicFarLadder[curFarIdx];
                 const float nextCap = kModDynamicFarLadder[nextFarIdx];
                 g_modFarLadderIdx.store(nextFarIdx, std::memory_order_release);
                 g_modDynamicFarCap.store(nextCap, std::memory_order_release);
                 char msg[208];
                 std::snprintf(msg, sizeof(msg),
-                              "ModFar: 6s headroom -> restore %.0f->%.0f (rung %d->%d estCpu=%.1fms baseFPS=%.1f th=%d)",
-                              prevCap, nextCap, curFarIdx, nextFarIdx, estCpuMs, baseFps, thermal);
+                              "ModFar: tighten %.0f->%.0f (rung %d->%d estCpu=%.1fms baseFPS=%.1f drw=%u skipS=%u th=%d tier=%d)",
+                              prevCap, nextCap, curFarIdx, nextFarIdx, estCpuMs, baseFps, avgDraws, avgShdwSkip, thermal, curTier);
                 MarathonIOS_LogLine("MODCAM", msg);
                 MarathonIOS_PerfLogEvent("MODCAM", msg);
             }
         } else {
-            g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+            const bool canStepUpFromEmergency =
+                (curFarIdx == kEmergencyFarIdx) && (estCpuMs < 12.8) && (baseFps >= 58.5) && (thermal <= 1);
+            const bool canStepUpNormal =
+                (curFarIdx > 0 && curFarIdx < kEmergencyFarIdx) && (estCpuMs < 12.2) && (baseFps >= 58.8) && (thermal <= 1);
+            if (canStepUpFromEmergency || canStepUpNormal) {
+                const int sec = g_modFarHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sec >= 6) {
+                    g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+                    const int nextFarIdx = std::max(0, curFarIdx - 1);
+                    const float prevCap = kModDynamicFarLadder[curFarIdx];
+                    const float nextCap = kModDynamicFarLadder[nextFarIdx];
+                    g_modFarLadderIdx.store(nextFarIdx, std::memory_order_release);
+                    g_modDynamicFarCap.store(nextCap, std::memory_order_release);
+                    char msg[208];
+                    std::snprintf(msg, sizeof(msg),
+                                  "ModFar: 6s headroom -> restore %.0f->%.0f (rung %d->%d estCpu=%.1fms baseFPS=%.1f th=%d)",
+                                  prevCap, nextCap, curFarIdx, nextFarIdx, estCpuMs, baseFps, thermal);
+                    MarathonIOS_LogLine("MODCAM", msg);
+                    MarathonIOS_PerfLogEvent("MODCAM", msg);
+                }
+            } else {
+                g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+            }
         }
     }
 }
@@ -14895,14 +14926,37 @@ float MarathonIOS_GetModDynamicFarDistanceCap(void) {
         return 0.0f;
     }
     const float cap = g_modDynamicFarCap.load(std::memory_order_acquire);
-    return (cap > 0.0f) ? std::max(9000.0f, cap) : 0.0f;
+    return (cap > 0.0f) ? std::max(7000.0f, cap) : 0.0f;
 }
 
-void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount) {
+void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount) {
     if (!MarathonIOS_IsModRuntimeActive()) return;
     g_modCamAppliedFar.store((appliedFar > 0.0f && std::isfinite(appliedFar)) ? appliedFar : 0.0f, std::memory_order_relaxed);
     g_modCamOrigFar.store((origFar > 0.0f && std::isfinite(origFar)) ? origFar : 0.0f, std::memory_order_relaxed);
     g_modCamOverwriteCount.store(overwriteCount, std::memory_order_relaxed);
+    g_modCamShadowClampedCount.store(shadowClampedCount, std::memory_order_relaxed);
+}
+
+void MarathonIOS_SetModCameraDiscoverySummary(const char* summary) {
+    if (!MarathonIOS_IsModRuntimeActive()) return;
+    os_unfair_lock_lock(&g_modCamSummaryLock);
+    if (!summary || summary[0] == '\\0') {
+        g_modCamDiscoverySummary[0] = '\\0';
+    } else {
+        std::snprintf(g_modCamDiscoverySummary, sizeof(g_modCamDiscoverySummary), "%s", summary);
+    }
+    os_unfair_lock_unlock(&g_modCamSummaryLock);
+}
+
+void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize) {
+    if (!outBuf || outBufSize == 0) return;
+    if (!MarathonIOS_IsModRuntimeActive()) {
+        outBuf[0] = '\\0';
+        return;
+    }
+    os_unfair_lock_lock(&g_modCamSummaryLock);
+    std::snprintf(outBuf, outBufSize, "%s", g_modCamDiscoverySummary);
+    os_unfair_lock_unlock(&g_modCamSummaryLock);
 }
 
 void MarathonIOS_NotifyReactiveDirectBlit(bool isLoading) {
@@ -14984,6 +15038,10 @@ void MarathonIOS_NotifyModStageTransition(void) {
     g_modCamAppliedFar.store(0.0f, std::memory_order_relaxed);
     g_modCamOrigFar.store(0.0f, std::memory_order_relaxed);
     g_modCamOverwriteCount.store(0u, std::memory_order_relaxed);
+    g_modCamShadowClampedCount.store(0u, std::memory_order_relaxed);
+    os_unfair_lock_lock(&g_modCamSummaryLock);
+    g_modCamDiscoverySummary[0] = '\\0';
+    os_unfair_lock_unlock(&g_modCamSummaryLock);
     if (prevTier > 0) {
         char msg[192];
         std::snprintf(msg, sizeof(msg),
@@ -15613,7 +15671,7 @@ void MarathonIOS_PerfLogTick1Hz(void) {
     if (modActiveNow) {
         char modLine[384];
         std::snprintf(modLine, sizeof(modLine),
-                      "MOD1Hz: mods=%u tier=%d modOut=%.2f modRes=%.2f gpuFree=%d rNat=%d fgPause=%d cpu=%.1f(e=%.1f p=%.1f) estCpu=%.1f | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u] skipS=%u cullS=%u tbdrKeep=%u farCap=%.0f camFar=%.0f/%.0f camOver=%u",
+                      "MOD1Hz: mods=%u tier=%d modOut=%.2f modRes=%.2f gpuFree=%d rNat=%d fgPause=%d cpu=%.1f(e=%.1f p=%.1f) estCpu=%.1f | drw[m=%u z=%u s=%u r=%u p=%u] pass[m=%u z=%u s=%u r=%u p=%u] skipS=%u cullS=%u tbdrKeep=%u",
                       MarathonIOS_GetActiveModCount(),
                       MarathonIOS_GetModPerfTier(),
                       MarathonIOS_GetModOutScaleCap(),
@@ -15626,12 +15684,19 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                       avgPMain, avgPZPre, avgPShdw, avgPRefl, avgPPost,
                       avgShdwSkip,
                       avgShdwCull,
-                      avgTbdrKeep,
+                      avgTbdrKeep);
+        MarathonIOS_PerfLogWriteRaw(modLine);
+
+        char modCamLine[160];
+        std::snprintf(modCamLine, sizeof(modCamLine),
+                      "MODCAM1Hz: farCap=%.0f camFar=%.0f/%.0f camOver=%u shCam=%u tbdr=%u",
                       MarathonIOS_GetModDynamicFarDistanceCap(),
                       g_modCamAppliedFar.load(std::memory_order_relaxed),
                       g_modCamOrigFar.load(std::memory_order_relaxed),
-                      g_modCamOverwriteCount.load(std::memory_order_relaxed));
-        MarathonIOS_PerfLogWriteRaw(modLine);
+                      g_modCamOverwriteCount.load(std::memory_order_relaxed),
+                      g_modCamShadowClampedCount.load(std::memory_order_relaxed),
+                      avgTbdrKeep);
+        MarathonIOS_PerfLogWriteRaw(modCamLine);
     }
 }
 

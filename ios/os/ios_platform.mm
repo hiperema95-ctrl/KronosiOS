@@ -290,7 +290,10 @@ static void DiagRecordLogLine(double elapsedSec, const char* tag, const char* ms
 
 static void DiagRecordPerfLine(double elapsedSec, const char* line) {
     if (!g_diagSessionActive.load(std::memory_order_acquire) || !line) return;
-    std::string clean = DiagSanitizeLine(line, kDiagMaxLineChars);
+    const bool modActive = MarathonIOS_IsModRuntimeActive();
+    const size_t maxLineChars = modActive ? 320 : kDiagMaxLineChars;
+    const size_t maxPerfRows = modActive ? 36 : kDiagMaxPerfRows;
+    std::string clean = DiagSanitizeLine(line, maxLineChars);
     if (clean.empty()) return;
 
     const bool isEvent = (std::strncmp(clean.c_str(), "EVENT", 5) == 0 ||
@@ -315,8 +318,8 @@ static void DiagRecordPerfLine(double elapsedSec, const char* line) {
         } else {
             g_diagPerfEventsDropped++;
         }
-    } else if (g_diagPerfRows.size() < kDiagMaxPerfRows) {
-        char rowBuf[240];
+    } else if (g_diagPerfRows.size() < maxPerfRows) {
+        char rowBuf[384];
         std::snprintf(rowBuf, sizeof(rowBuf), "[+%6.1fs] %s", elapsedSec, clean.c_str());
         g_diagPerfRows.emplace_back(rowBuf);
     }
@@ -2033,6 +2036,13 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
                   mfxCfg.renderScale, mfxCfg.outputResolutionScale,
                   mfxCfg.baseFpsLimit, g_effectiveTargetFps.load(std::memory_order_acquire),
                   measuredOutFps, MarathonIOS_GetThermalScalingEnabled() ? 1 : 0, backendTag);
+    if (MarathonIOS_IsModRuntimeActive()) {
+        char modCamSummary[384] = {};
+        MarathonIOS_GetModCameraDiscoverySummary(modCamSummary, sizeof(modCamSummary));
+        if (modCamSummary[0] != '\0') {
+            DiagAppendFmt(report, "ModCameras: %s\n", modCamSummary);
+        }
+    }
     if (!perfRowsCopy.empty()) {
         DiagAppendStr(report, "Perf1Hz:\n");
         for (const auto& row : perfRowsCopy) {

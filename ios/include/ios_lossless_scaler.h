@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -121,7 +122,9 @@ float MarathonIOS_GetModOutScaleCap(void);
 float MarathonIOS_GetModRenderScaleCap(void);
 float MarathonIOS_GetModRenderScaleFloor(void);
 float MarathonIOS_GetModDynamicFarDistanceCap(void);
-void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount);
+void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount);
+void MarathonIOS_SetModCameraDiscoverySummary(const char* summary);
+void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
 
