@@ -13096,10 +13096,13 @@ void GetRenderWorldFBO(PPCRegister& name)
     const auto pName = xpointer(reinterpret_cast<char*>(name.u32));
     g_renderWorldFBO = std::string(pName.get());
 #if defined(MARATHON_IOS_PORT)
-    if (MarathonIOS_IsModRuntimeActive() && g_renderWorldFBO == "shadowmap")
+    if (MarathonIOS_IsModRuntimeActive())
     {
-        MarathonIOS_RecordModShadowMapPass();
-        ApplyIOSModShadowMapCameraClampDirect();
+        MarathonIOS_RecordModRenderWorldFBO(g_renderWorldFBO.c_str());
+        if (g_renderWorldFBO == "shadowmap")
+        {
+            ApplyIOSModShadowMapCameraClampDirect();
+        }
     }
 #endif
 }
@@ -13107,14 +13110,22 @@ void GetRenderWorldFBO(PPCRegister& name)
 void FurtherObjectShadows(PPCRegister& scope)
 {
     if (g_renderWorldFBO != "shadowmap")
+    {
+#if defined(MARATHON_IOS_PORT)
+        if (MarathonIOS_IsModRuntimeActive())
+            MarathonIOS_RecordModFurtherShadowHook(false, scope.u32);
+#endif
         return;
+    }
 
 #if defined(MARATHON_IOS_PORT)
+    // Step H1: Runs ONCE at stage RenderScript load (while Tier == 0).
+    // On Mods, return early unconditionally so Sonic '06 keeps its original Xbox 360 shadow-caster scope
+    // instead of baking distant stage-mesh shadows across all 4 CSM cascades. Vanilla stays 100% untouched.
     if (MarathonIOS_IsModRuntimeActive())
     {
-        MarathonIOS_RecordModShadowOrigScope(scope.u32);
-        if (MarathonIOS_GetModPerfTier() >= 2 || MarathonIOS_GetModDynamicFarDistanceCap() > 0.0f)
-            return;
+        MarathonIOS_RecordModFurtherShadowHook(true, scope.u32);
+        return;
     }
 #endif
 

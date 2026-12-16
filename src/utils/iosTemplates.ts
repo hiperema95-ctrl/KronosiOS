@@ -2871,6 +2871,11 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
         if (modCamSummary[0] != '\\0') {
             DiagAppendFmt(report, "ModCameras: %s\\n", modCamSummary);
         }
+        char modFboSummary[384] = {};
+        MarathonIOS_GetModFboDiscoverySummary(modFboSummary, sizeof(modFboSummary));
+        if (modFboSummary[0] != '\\0') {
+            DiagAppendFmt(report, "ModFBOs: %s\\n", modFboSummary);
+        }
     }
     if (!perfRowsCopy.empty()) {
         DiagAppendStr(report, "Perf1Hz:\\n");
@@ -12287,8 +12292,9 @@ float MarathonIOS_GetModDynamicFarDistanceCap(void);
 void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount);
 void MarathonIOS_SetModCameraDiscoverySummary(const char* summary);
 void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize);
-void MarathonIOS_RecordModShadowMapPass(void);
-void MarathonIOS_RecordModShadowOrigScope(uint32_t origScope);
+void MarathonIOS_RecordModRenderWorldFBO(const char* fboName);
+void MarathonIOS_RecordModFurtherShadowHook(bool isShadowMap, uint32_t origScope);
+void MarathonIOS_GetModFboDiscoverySummary(char* outBuf, size_t outBufSize);
 void MarathonIOS_SetModActiveGamePtr(void* pGame);
 void* MarathonIOS_GetModActiveGamePtr(void);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
@@ -13007,11 +13013,16 @@ static std::atomic<float> g_modCamAppliedFar{0.0f};
 static std::atomic<float> g_modCamOrigFar{0.0f};
 static std::atomic<uint32_t> g_modCamOverwriteCount{0u};
 static std::atomic<uint32_t> g_modCamShadowClampedCount{0u};
-static std::atomic<uint32_t> g_modShadowMapPasses{0u};
+static std::atomic<uint32_t> g_modShadowLoadSkip{0u};
+static std::atomic<uint32_t> g_modShadowHookCalls{0u};
 static std::atomic<uint32_t> g_modShadowOrigScope{0u};
+static std::atomic<uint32_t> g_modFboLoadCount{0u};
 static std::atomic<void*> g_modActiveGamePtr{nullptr};
 static os_unfair_lock g_modCamSummaryLock = OS_UNFAIR_LOCK_INIT;
 static char g_modCamDiscoverySummary[384] = {};
+static os_unfair_lock g_modFboSummaryLock = OS_UNFAIR_LOCK_INIT;
+static char g_modFboUniqueNames[12][32] = {};
+static uint32_t g_modFboUniqueCount = 0u;
 static std::atomic<int> g_modFgOverloadSec{0};
 static std::atomic<int> g_modFgHeadroomSec{0};
 static std::atomic<double> g_modLastTierChangeSec{0.0};
@@ -14966,14 +14977,59 @@ void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize) {
     os_unfair_lock_unlock(&g_modCamSummaryLock);
 }
 
-void MarathonIOS_RecordModShadowMapPass(void) {
+void MarathonIOS_RecordModRenderWorldFBO(const char* fboName) {
     if (!MarathonIOS_IsModRuntimeActive()) return;
-    g_modShadowMapPasses.fetch_add(1u, std::memory_order_relaxed);
+    g_modFboLoadCount.fetch_add(1u, std::memory_order_relaxed);
+    if (!fboName || fboName[0] == '\\0') return;
+    os_unfair_lock_lock(&g_modFboSummaryLock);
+    bool exists = false;
+    for (uint32_t i = 0; i < g_modFboUniqueCount; ++i) {
+        if (std::strncmp(g_modFboUniqueNames[i], fboName, sizeof(g_modFboUniqueNames[i]) - 1) == 0) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && g_modFboUniqueCount < 12u) {
+        std::snprintf(g_modFboUniqueNames[g_modFboUniqueCount], sizeof(g_modFboUniqueNames[0]), "%s", fboName);
+        ++g_modFboUniqueCount;
+    }
+    os_unfair_lock_unlock(&g_modFboSummaryLock);
 }
 
-void MarathonIOS_RecordModShadowOrigScope(uint32_t origScope) {
+void MarathonIOS_RecordModFurtherShadowHook(bool isShadowMap, uint32_t origScope) {
     if (!MarathonIOS_IsModRuntimeActive()) return;
-    g_modShadowOrigScope.store(origScope, std::memory_order_relaxed);
+    g_modShadowHookCalls.fetch_add(1u, std::memory_order_relaxed);
+    if (isShadowMap) {
+        g_modShadowOrigScope.store(origScope, std::memory_order_relaxed);
+        g_modShadowLoadSkip.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void MarathonIOS_GetModFboDiscoverySummary(char* outBuf, size_t outBufSize) {
+    if (!outBuf || outBufSize == 0) return;
+    if (!MarathonIOS_IsModRuntimeActive()) {
+        outBuf[0] = '\\0';
+        return;
+    }
+    const uint32_t fboLoads = g_modFboLoadCount.load(std::memory_order_relaxed);
+    const uint32_t hookCalls = g_modShadowHookCalls.load(std::memory_order_relaxed);
+    const uint32_t shLoadSkip = g_modShadowLoadSkip.load(std::memory_order_relaxed);
+    const uint32_t shOrig = g_modShadowOrigScope.load(std::memory_order_relaxed);
+
+    os_unfair_lock_lock(&g_modFboSummaryLock);
+    int n = std::snprintf(outBuf, outBufSize,
+                          "loads=%u hooks=%u shLoad=%u shOrig=%u fbos=[",
+                          fboLoads, hookCalls, shLoadSkip, shOrig);
+    size_t pos = (n > 0) ? std::min<size_t>(static_cast<size_t>(n), outBufSize - 1) : 0u;
+    for (uint32_t i = 0; i < g_modFboUniqueCount && pos + 2 < outBufSize; ++i) {
+        int w = std::snprintf(outBuf + pos, outBufSize - pos, "%s%s", (i > 0u) ? "," : "", g_modFboUniqueNames[i]);
+        if (w > 0) pos = std::min<size_t>(pos + static_cast<size_t>(w), outBufSize - 1);
+    }
+    if (pos + 1 < outBufSize) {
+        outBuf[pos++] = ']';
+        outBuf[pos] = '\\0';
+    }
+    os_unfair_lock_unlock(&g_modFboSummaryLock);
 }
 
 void MarathonIOS_SetModActiveGamePtr(void* pGame) {
@@ -15069,8 +15125,6 @@ void MarathonIOS_NotifyModStageTransition(void) {
     g_modCamOrigFar.store(0.0f, std::memory_order_relaxed);
     g_modCamOverwriteCount.store(0u, std::memory_order_relaxed);
     g_modCamShadowClampedCount.store(0u, std::memory_order_relaxed);
-    g_modShadowMapPasses.store(0u, std::memory_order_relaxed);
-    g_modShadowOrigScope.store(0u, std::memory_order_relaxed);
     g_modActiveGamePtr.store(nullptr, std::memory_order_release);
     os_unfair_lock_lock(&g_modCamSummaryLock);
     g_modCamDiscoverySummary[0] = '\\0';
@@ -15720,18 +15774,18 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                       avgTbdrKeep);
         MarathonIOS_PerfLogWriteRaw(modLine);
 
-        const uint32_t shPassPerSec = g_modShadowMapPasses.exchange(0u, std::memory_order_relaxed);
+        const uint32_t shLoadSkip = g_modShadowLoadSkip.load(std::memory_order_relaxed);
         const uint32_t shOrigScope = g_modShadowOrigScope.load(std::memory_order_relaxed);
         char modCamLine[192];
         std::snprintf(modCamLine, sizeof(modCamLine),
-                      "MODCAM1Hz: farCap=%.0f camFar=%.0f/%.0f camOver=%u shCam=%u tbdr=%u shPass=%u shOrigScope=%u",
+                      "MODCAM1Hz: farCap=%.0f camFar=%.0f/%.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u",
                       MarathonIOS_GetModDynamicFarDistanceCap(),
                       g_modCamAppliedFar.load(std::memory_order_relaxed),
                       g_modCamOrigFar.load(std::memory_order_relaxed),
                       g_modCamOverwriteCount.load(std::memory_order_relaxed),
                       g_modCamShadowClampedCount.load(std::memory_order_relaxed),
                       avgTbdrKeep,
-                      shPassPerSec,
+                      shLoadSkip,
                       shOrigScope);
         MarathonIOS_PerfLogWriteRaw(modCamLine);
     }

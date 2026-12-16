@@ -2042,6 +2042,11 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
         if (modCamSummary[0] != '\0') {
             DiagAppendFmt(report, "ModCameras: %s\n", modCamSummary);
         }
+        char modFboSummary[384] = {};
+        MarathonIOS_GetModFboDiscoverySummary(modFboSummary, sizeof(modFboSummary));
+        if (modFboSummary[0] != '\0') {
+            DiagAppendFmt(report, "ModFBOs: %s\n", modFboSummary);
+        }
     }
     if (!perfRowsCopy.empty()) {
         DiagAppendStr(report, "Perf1Hz:\n");
