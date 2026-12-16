@@ -8893,10 +8893,20 @@ static void DrawFPS()
         new_begin_cl = '''#if defined(MARATHON_IOS_PORT)
 static std::unique_ptr<RenderTexture> g_iosUiOverlayTexture;
 static std::unique_ptr<RenderFramebuffer> g_iosUiOverlayFramebuffer;
+static std::vector<std::unique_ptr<RenderTexture>> g_iosRetiredUiTextures[4];
+static std::vector<std::unique_ptr<RenderFramebuffer>> g_iosRetiredUiFramebuffers[4];
 static uint32_t g_iosUiOverlayWidth = 0;
 static uint32_t g_iosUiOverlayHeight = 0;
 static bool g_iosUiOverlayHasContent = false;
 static RenderTexture* g_iosFrameDepthTexture = nullptr;
+static inline void MarathonIOS_RetireUiOverlay()
+{
+    const uint32_t slot = g_frame & 3u;
+    if (g_iosUiOverlayFramebuffer)
+        g_iosRetiredUiFramebuffers[slot].push_back(std::move(g_iosUiOverlayFramebuffer));
+    if (g_iosUiOverlayTexture)
+        g_iosRetiredUiTextures[slot].push_back(std::move(g_iosUiOverlayTexture));
+}
 static bool g_iosFrameSawTopHalf = false;
 static bool g_iosFrameSawBottomHalf = false;
 static bool g_iosFrameSawLeftHalf = false;
@@ -9064,6 +9074,12 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
 static void BeginCommandList()
 {
 #if defined(MARATHON_IOS_PORT)
+    {
+        // Safe deferred UI overlay release: g_commandFences[g_frame] has already completed before BeginCommandList().
+        const uint32_t retireSlot = g_frame & 3u;
+        g_iosRetiredUiFramebuffers[retireSlot].clear();
+        g_iosRetiredUiTextures[retireSlot].clear();
+    }
     if (g_iosConstCacheHits + g_iosConstCacheMisses > 0)
     {
         MarathonIOS_PerfRecordConstCacheStats(g_iosConstCacheHits, g_iosConstCacheMisses, static_cast<uint32_t>((g_iosConstUploadBytes + 1023ULL) >> 10));
@@ -9145,7 +9161,7 @@ static void BeginCommandList()
             {
                 if (width > 0 && height > 0 && (g_iosUiOverlayWidth != width || g_iosUiOverlayHeight != height || !g_iosUiOverlayTexture))
                 {
-                    g_iosUiOverlayFramebuffer.reset();
+                    MarathonIOS_RetireUiOverlay();
                     g_iosUiOverlayTexture = g_device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
                     if (g_iosUiOverlayTexture)
                     {
@@ -9161,9 +9177,8 @@ static void BeginCommandList()
             }
             else if (g_iosUiOverlayTexture || g_iosUiOverlayFramebuffer)
             {
-                // Free ~8-12 MB full-res UI overlay when running Spatial/Native + FG=Off (all 60Hz devices)
-                g_iosUiOverlayFramebuffer.reset();
-                g_iosUiOverlayTexture.reset();
+                // Retire old UI overlay safely until GPU finishes previous frame (zero mid-flight use-after-free on mode switches!)
+                MarathonIOS_RetireUiOverlay();
                 g_iosUiOverlayWidth = 0;
                 g_iosUiOverlayHeight = 0;
             }
@@ -9255,7 +9270,7 @@ static void BeginCommandList()
                               g_iosUiOverlayHeight != g_intermediaryBackBufferTextureHeight) &&
         g_intermediaryBackBufferTextureWidth > 0 && g_intermediaryBackBufferTextureHeight > 0)
     {
-        g_iosUiOverlayFramebuffer.reset();
+        MarathonIOS_RetireUiOverlay();
         g_iosUiOverlayTexture = g_device->createTexture(RenderTextureDesc::Texture2D(
             g_intermediaryBackBufferTextureWidth, g_intermediaryBackBufferTextureHeight, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
         if (g_iosUiOverlayTexture)
@@ -9353,6 +9368,7 @@ static void BeginCommandList()
             iosHasDrawable = (g_backend != Backend::METAL) || (iosDrawableTex != nullptr);
             const bool iosReactiveDirectGammaBlit =
                 iosHasDrawable &&
+                MarathonIOS_IsModRuntimeActive() &&
                 MarathonIOS_IsReactiveNativeActive() &&
                 (activeP2Split == MARATHON_P2_SPLIT_NONE) &&
                 !g_iosUiOverlayHasContent;

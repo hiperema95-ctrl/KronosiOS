@@ -2403,7 +2403,7 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
   // 2. Vanilla Untouched Contract: vanilla branch still executes UpdateThermalResolutionGuardian + vanilla AutoFG untouched
   assert.match(lsMm, /static void UpdateThermalResolutionGuardian\(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps\)/);
   assert.match(lsMm, /if \(!MarathonIOS_IsModRuntimeActive\(\)\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);/);
-  assert.match(lsMm, /\} else \{\s*UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF\);\s*\}/);
+  assert.match(lsMm, /\} else \{\s*UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);\s*\}/);
 
   // 3. Smart FG2x Guardrail + Proportional Single-Jump Dual DRS + Lean Ring-Pool Release + Separate UI Pass Release
   assert.match(lsMm, /static constexpr float kModTierOutCaps\[4\] = \{ 1\.00f, 0\.70f, 0\.58f, 0\.50f \};/);
@@ -2413,7 +2413,7 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
   assert.match(lsMm, /ModPerf: single-jump Tier %d->%d/);
   assert.match(lsMm, /const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive\(\)/);
   assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*cap = std::min\(cap, g_modOutScaleCap\.load\(std::memory_order_acquire\)\);\s*\}/);
-  assert.match(lsMm, /if \(g_reactiveNativeActive\.load\(std::memory_order_acquire\)\) return false;/);
+  assert.match(lsMm, /if \(MarathonIOS_IsReactiveNativeActive\(\)\) return false;/);
 
   // 4. Isolated Mod RAM Video Caps + RAII Config::Save() Protection + App::Update Single-Transition Trigger
   assert.match(patcher, /struct IOSModConfigSaveScope/);
@@ -2609,15 +2609,16 @@ test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibili
   assert.match(patcher, /\(\(static_cast<size_t>\(hash >> 16\) \+ gen\) & \(kMarathonIOSModConstCacheWays - 1u\)\)/);
   assert.doesNotMatch(patcher, /std::swap\(modCache\[base\], modCache\[base \+ w\]\)/);
 
-  // A3: -fvisibility=hidden on static targets, iOS Game Mode keys in Info.plist, and Mod auxiliary thread QoS isolation
+  // A3: -fvisibility=hidden on static targets, LSSupportsGameMode retained (LSApplicationCategoryType & GCSupportsGameMode reverted to prevent Vanilla thermal regression), and Mod auxiliary thread QoS isolation
   assert.match(targetCmake, /target_compile_options\(\$\{TARGET_NAME\} PRIVATE -fvisibility=hidden\)/);
   assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden/);
-  assert.match(infoPlist, /<key>LSApplicationCategoryType<\/key>\s*<string>public\.app-category\.games<\/string>/);
-  assert.match(infoPlist, /<key>GCSupportsGameMode<\/key>\s*<true\/>/);
+  assert.match(infoPlist, /<key>LSSupportsGameMode<\/key>\s*<true\/>/);
+  assert.doesNotMatch(infoPlist, /<key>LSApplicationCategoryType<\/key>/);
+  assert.doesNotMatch(infoPlist, /<key>GCSupportsGameMode<\/key>/);
   assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && \(params\.value != 0 \|\| params\.flags != 0\)\)\s*\{\s*pthread_set_qos_class_self_np\(QOS_CLASS_USER_INITIATED, 0\);\s*\}\s*else\s*\{\s*pthread_set_qos_class_self_np\(QOS_CLASS_USER_INTERACTIVE, 0\);\s*\}/);
 
   // A4: Mod-only TBDR non-attachment barrier pass keeper (strictly gated by MarathonIOS_IsModRuntimeActive()),
-  //     Mod-only unretained command buffer, 540p Eco*ModPerf floor, and direct gamma blit when FG == Off
+  //     Mod-only unretained command buffer, 540p Eco*ModPerf floor, and Mod-gated direct gamma blit when FG == Off
   assert.match(patcher, /static inline bool isIOSModFramebufferAttachment\(const MetalFramebuffer\* fb, const RenderTexture\* tex\)/);
   assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) &&\s*activeType == EncoderType::Render &&\s*activeRenderEncoder != nullptr &&\s*targetFramebuffer != nullptr &&\s*bufferBarriersCount == 0 &&\s*!pendingClears\.active &&\s*textureBarriersCount > 0/);
   assert.match(patcher, /if \(!touchesActiveTarget\) \{\s*setBarrier\(srcStageMask, destStageMask\);\s*barrierWait\(MetalBarrierStage::GRAPHICS, activeRenderEncoder\);\s*\+\+g_iosFrameKeptBarriers;\s*return;\s*\}/);
@@ -2628,7 +2629,7 @@ test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibili
   assert.match(lsMm, /float MarathonIOS_GetModRenderScaleFloor\(void\)/);
   assert.match(lsMm, /void MarathonIOS_NotifyModDirectBlit\(bool isLoading\)/);
   assert.match(patcher, /const float resFloor = MarathonIOS_GetModRenderScaleFloor\(\);/);
-  assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsReactiveNativeActive\(\)/);
+  assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsModRuntimeActive\(\) &&\s*MarathonIOS_IsReactiveNativeActive\(\)/);
   assert.match(patcher, /MarathonIOS_NotifyReactiveDirectBlit\(App::s_isLoading\);/);
 
   // Unsafe Metal bans remain strictly enforced
@@ -2723,12 +2724,12 @@ test('Step C: Clean LPM->Eco routing, strictly reactive <60 FPS Backend=NATIVE f
   assert.match(lsMm, /const bool lpmNow = MarathonIOS_IsLowPowerModeEnabled\(\);\s*const int perfMode = lpmNow \? MARATHON_IOS_PERF_ECO : g_perfMode\.load\(std::memory_order_acquire\);/);
   assert.match(lsMm, /if \(MarathonIOS_IsLowPowerModeEnabled\(\) && !g_unrestrictedThermal\.load\(std::memory_order_acquire\)\) \{\s*cap = std::min\(cap, 0\.50f\);/);
   assert.match(lsMm, /static void UpdateReactiveNativeFallback\(int thermal, double avgPlumeGpuMs, double baseFps, uint32_t avgDraws, uint32_t baseF\)/);
-  assert.match(lsMm, /const bool below60 = validSample && \(\(baseFps < 55\.0\) \|\| \(avgPlumeGpuMs > 15\.8\)\);/);
-  assert.match(lsMm, /if \(sec >= 2\) \{\s*g_reactiveNativeOverloadSec\.store\(0, std::memory_order_relaxed\);/);
-  assert.match(lsMm, /const bool hasRecoveryHeadroom = validSample && thermalOk &&\s*\(baseFps >= 58\.5\) && \(avgPlumeGpuMs < 10\.5\);/);
-  assert.match(lsMm, /if \(sec >= 15\) \{\s*g_reactiveNativeHeadroomSec\.store\(0, std::memory_order_relaxed\);/);
+  assert.match(lsMm, /const bool below52 = validSample && \(baseFps < 52\.0\);/);
+  assert.match(lsMm, /if \(sec >= 3\) \{\s*g_reactiveNativeOverloadSec\.store\(0, std::memory_order_relaxed\);/);
+  assert.match(lsMm, /const bool hasRecoveryHeadroom = validSample && thermalOk &&\s*\(baseFps >= 58\.0\) && \(avgPlumeGpuMs < 14\.5\);/);
+  assert.match(lsMm, /if \(sec >= 10\) \{\s*g_reactiveNativeHeadroomSec\.store\(0, std::memory_order_relaxed\);/);
   assert.match(lsMm, /UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);/);
-  assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsReactiveNativeActive\(\) &&\s*\(activeP2Split == MARATHON_P2_SPLIT_NONE\) &&\s*!g_iosUiOverlayHasContent;/);
+  assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsModRuntimeActive\(\) &&\s*MarathonIOS_IsReactiveNativeActive\(\) &&\s*\(activeP2Split == MARATHON_P2_SPLIT_NONE\) &&\s*!g_iosUiOverlayHasContent;/);
   assert.doesNotMatch(patcher, /iosModDirectGammaBlit/);
 
   // C2.2: Avoid crushing resolution to 480p when CPU-bound with ample GPU headroom (gpu < 11.5ms && wf < 1.0ms -> 600p)
@@ -2795,10 +2796,10 @@ test('Step D: Switch-style Mod Lua 5.0/5.1 .lub FarDistance clamper (U8SET_V3 ca
   assert.match(patcher, /Fnv1a64UpdateStr\(keyHash, "U8SINGLE_V3"\);/);
   assert.match(patcher, /Fnv1a64UpdateStr\(keyHash, "LUBCLAMP_V3"\);/);
 
-  // D2: Guard ReactiveNative, ModPerf auto-paused FG2x, and Mod Tier escalation against drw=6 menu/intro false triggers
+  // D2: Guard ReactiveNative (Mod-only), ModPerf auto-paused FG2x, and Mod Tier escalation against drw=6 menu/intro false triggers
   assert.match(lsMm, /const bool validSample = \(baseF > 0u\) && !isLoading && \(avgDraws >= 150u\) && \(avgPlumeGpuMs > 0\.1\) && \(baseFps > 5\.0\);/);
   assert.match(lsMm, /if \(baseF > 0u && !isLoading && avgDraws >= 150u\)/);
-  assert.match(lsMm, /ReactiveNative: sustained <60 baseFPS \(baseFPS=%\.1f gpu=%\.1fms drw=%u mod=%d lpm=%d\)/);
+  assert.match(lsMm, /ReactiveNative\[MOD\]: sustained <52 baseFPS \(baseFPS=%\.1f gpu=%\.1fms drw=%u lpm=%d\)/);
 
   // D3: Keep PS and Shared constant caches always active (allowBypass=false); restrict VS bypass to >= 6000 ops && < 15% hit rate
   assert.match(patcher, /MarathonIOS_UploadCachedConstantsMod\(\s*g_iosModConstCacheVS, g_iosSwappedVS, sizeof\(g_iosSwappedVS\), iosConstAlign, true\);/);
@@ -2824,6 +2825,76 @@ test('Step D: Switch-style Mod Lua 5.0/5.1 .lub FarDistance clamper (U8SET_V3 ca
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Vanilla Restore & Live MetalFX Crash Hotfix: strict mod=0 ReactiveNative lock, Mod-only <52 baseFPS fallback, epoch-drained MetalFX pool/pacer safety, 4-slot deferred UI overlay retirement, and Info.plist thermal key revert', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const targetCmake = files.find((f) => f.path === 'cmake/iOSPortTarget.cmake')!.content;
+
+  // 1. Strict mod=0 Vanilla isolation for ReactiveNative (never triggers or runs on Vanilla)
+  assert.match(lsMm, /bool MarathonIOS_IsReactiveNativeActive\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return false;\s*return g_reactiveNativeActive\.load\(std::memory_order_acquire\);\s*\}/);
+  assert.match(lsMm, /static void UpdateReactiveNativeFallback\([\s\S]*?if \(!MarathonIOS_IsModRuntimeActive\(\) \|\| g_mfxSuspended\.load\(std::memory_order_acquire\)\) \{\s*return;\s*\}/);
+  assert.match(lsMm, /if \(!MarathonIOS_IsModRuntimeActive\(\)\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);[\s\S]*?\} else \{\s*UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);\s*\}/);
+  assert.match(lsMm, /void MarathonIOS_NotifyReactiveDirectBlit\(bool isLoading\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
+  assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsModRuntimeActive\(\) &&\s*MarathonIOS_IsReactiveNativeActive\(\) &&\s*\(activeP2Split == MARATHON_P2_SPLIT_NONE\) &&\s*!g_iosUiOverlayHasContent;/);
+
+  // 2. Mod-only ReactiveNative thresholds: <52 baseFPS for 3s (never on gpu>15.8ms alone), recover >=58 baseFPS && <14.5ms GPU for 10s
+  assert.match(lsMm, /const bool below52 = validSample && \(baseFps < 52\.0\);/);
+  assert.doesNotMatch(lsMm, /UpdateReactiveNativeFallback[\s\S]{0,600}avgPlumeGpuMs > 15\.8/);
+  assert.match(lsMm, /if \(sec >= 3\) \{\s*g_reactiveNativeOverloadSec\.store\(0, std::memory_order_relaxed\);/);
+  assert.match(lsMm, /const bool hasRecoveryHeadroom = validSample && thermalOk &&\s*\(baseFps >= 58\.0\) && \(avgPlumeGpuMs < 14\.5\);/);
+  assert.match(lsMm, /if \(sec >= 10\) \{\s*g_reactiveNativeHeadroomSec\.store\(0, std::memory_order_relaxed\);/);
+  assert.match(lsMm, /else if \(!validSample \|\| \(baseFps < 56\.5\) \|\| \(avgPlumeGpuMs > 15\.5\)\)/);
+
+  // 3. Live MetalFX pool teardown & pacer sizeMismatch crash fix (epoch invalidation, DrainPacerInFlight, ARC retirement on CB completion, !isLoading guard, 4-slot deferred UI overlay retirement)
+  assert.match(lsMm, /uint64_t epoch = 0;/);
+  assert.match(lsMm, /std::atomic<uint64_t> pacerEpoch\{1\};/);
+  assert.match(lsMm, /std::condition_variable pacerIdleCv;/);
+  assert.match(lsMm, /bool pacerPresenting = false;/);
+  assert.match(lsMm, /id<MTLCommandBuffer> lastPacerCb = nil;/);
+  assert.match(lsMm, /static void DrainPacerInFlight\(bool waitGpu\)/);
+  assert.match(lsMm, /static NSMutableArray\* CollectMetalFXObjectsForRetirementLocked\(\)/);
+  assert.match(lsMm, /static bool NeedsMetalFXResourceRebuildLocked\(/);
+  assert.match(lsMm, /if \(!isLoading && \(g_mfx\.ringResourcesReady \|\| g_mfx\.temporalResourcesReady\)\)/);
+  assert.match(lsMm, /DrainPacerInFlight\(\/\*waitGpu=\*\/true\);/);
+  assert.match(lsMm, /\[cmdBuf addCompletedHandler:\^\(id<MTLCommandBuffer> _Nonnull completedCb\)\s*\{\s*\(void\)completedCb;\s*\(void\)keepAliveUntilGpuDone;\s*\}\];/);
+  assert.match(patcher, /static std::vector<std::unique_ptr<RenderTexture>> g_iosRetiredUiTextures\[4\];/);
+  assert.match(patcher, /static std::vector<std::unique_ptr<RenderFramebuffer>> g_iosRetiredUiFramebuffers\[4\];/);
+  assert.match(patcher, /static inline void MarathonIOS_RetireUiOverlay\(\)/);
+  assert.match(patcher, /const uint32_t retireSlot = g_frame & 3u;\s*g_iosRetiredUiFramebuffers\[retireSlot\]\.clear\(\);\s*g_iosRetiredUiTextures\[retireSlot\]\.clear\(\);/);
+
+  // 4. Info.plist thermal key revert while preserving LSSupportsGameMode, -fvisibility=hidden, -O3, and Step D Mod optimizations
+  assert.match(infoPlist, /<key>LSSupportsGameMode<\/key>\s*<true\/>/);
+  assert.doesNotMatch(infoPlist, /<key>LSApplicationCategoryType<\/key>/);
+  assert.doesNotMatch(infoPlist, /<key>GCSupportsGameMode<\/key>/);
+  assert.match(targetCmake, /target_compile_options\(\$\{TARGET_NAME\} PRIVATE -fvisibility=hidden\)/);
+  assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden \$<\$<CONFIG:Release>:-O3>\)/);
+  assert.match(patcher, /static bool ClampModSceneLubFarDistance\(/);
+  assert.match(patcher, /Fnv1a64UpdateStr\(setHash, "U8SET_V3"\);/);
+
+  // 5. Strict unsafe Metal bans, hygiene checks, and 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

@@ -832,6 +832,7 @@ struct PacerFramePair {
     MfxCompositeParams compParams{};
     uint32_t expectedW = 0;
     uint32_t expectedH = 0;
+    uint64_t epoch = 0;
     int targetOutFps = 120;
     bool useFusedInterp = false;
     bool hasFrameB = false;
@@ -913,10 +914,14 @@ struct MetalFXPipelineState {
     // Dedicated single-owner frame pacer thread FIFO queue (eliminates 1-slot overwrite half-rate drops!)
     std::mutex pacerMutex;
     std::condition_variable pacerCv;
+    std::condition_variable pacerIdleCv;
     PacerFramePair pairQueue[kPacerQueueCapacity];
     uint32_t queueHead = 0;
     uint32_t queueCount = 0;
     bool pacerStarted = false;
+    bool pacerPresenting = false;
+    std::atomic<uint64_t> pacerEpoch{1};
+    id<MTLCommandBuffer> lastPacerCb = nil;
 
     // Serializes [layer nextDrawable] & atomic CATransaction resize bridge (zero 1ms black flash on resolution step-down!)
     std::mutex layerPresentMutex;
@@ -930,6 +935,7 @@ struct MetalFXPipelineState {
 static MetalFXPipelineState g_mfx;
 
 static void FlushPacerQueueLocked() {
+    g_mfx.pacerEpoch.fetch_add(1, std::memory_order_acq_rel);
     for (uint32_t i = 0; i < MetalFXPipelineState::kPacerQueueCapacity; ++i) {
         g_mfx.pairQueue[i] = PacerFramePair{};
     }
@@ -937,8 +943,33 @@ static void FlushPacerQueueLocked() {
     g_mfx.queueCount = 0;
 }
 
+// Fully drains queued AND currently-popped in-flight pacer frames and optionally waits for
+// the last committed pacer command buffer before releasing/recreating MetalFX ring textures.
+// MUST NOT be called while holding g_mfx.lock or g_mfx.layerPresentMutex!
+static void DrainPacerInFlight(bool waitGpu) {
+    id<MTLCommandBuffer> inflightCb = nil;
+    {
+        std::unique_lock<std::mutex> lk(g_mfx.pacerMutex);
+        FlushPacerQueueLocked();
+        g_mfx.pacerCv.notify_all();
+        if (g_mfx.pacerPresenting) {
+            g_mfx.pacerIdleCv.wait_for(lk, std::chrono::milliseconds(150), []() {
+                return !g_mfx.pacerPresenting;
+            });
+        }
+        inflightCb = g_mfx.lastPacerCb;
+        g_mfx.lastPacerCb = nil;
+    }
+    if (waitGpu && inflightCb != nil) {
+        [inflightCb waitUntilCompleted];
+    }
+}
+
 static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (pair.epoch != 0 && pair.epoch != g_mfx.pacerEpoch.load(std::memory_order_acquire)) {
         return false;
     }
     // If user turned FG Off (or AutoFG paused it), immediately abort any pending 2x pair so
@@ -959,7 +990,8 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
             return false;
         }
         std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
-        if (g_mfxSuspended.load(std::memory_order_acquire)) {
+        if (g_mfxSuspended.load(std::memory_order_acquire) ||
+            (pair.epoch != 0 && pair.epoch != g_mfx.pacerEpoch.load(std::memory_order_acquire))) {
             return false;
         }
         const double tDrw0 = MonotonicNowSec();
@@ -1075,6 +1107,10 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
                 g_perf.pacerGpuCount.fetch_add(1, std::memory_order_relaxed);
             }
         }];
+        {
+            std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+            g_mfx.lastPacerCb = cb;
+        }
         [cb commit];
         return true;
     }
@@ -1086,6 +1122,14 @@ static void RunMetalFXPacerThread() {
 
     std::chrono::steady_clock::time_point lastFrameATime{};
     double emaBasePeriodUs = 16667.0;
+
+    struct PacerPresentingScope {
+        ~PacerPresentingScope() {
+            std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+            g_mfx.pacerPresenting = false;
+            g_mfx.pacerIdleCv.notify_all();
+        }
+    };
 
     for (;;) {
         PacerFramePair pair{};
@@ -1100,9 +1144,12 @@ static void RunMetalFXPacerThread() {
             g_mfx.pairQueue[g_mfx.queueHead] = PacerFramePair{};
             g_mfx.queueHead = (g_mfx.queueHead + 1u) % MetalFXPipelineState::kPacerQueueCapacity;
             g_mfx.queueCount--;
+            g_mfx.pacerPresenting = true;
         }
+        PacerPresentingScope presentingGuard{};
 
         if (g_mfxSuspended.load(std::memory_order_acquire) ||
+            (pair.epoch != 0 && pair.epoch != g_mfx.pacerEpoch.load(std::memory_order_acquire)) ||
             (pair.hasFrameB && !g_fgRuntimeActive.load(std::memory_order_acquire))) {
             continue;
         }
@@ -1113,6 +1160,7 @@ static void RunMetalFXPacerThread() {
         {
             auto gpuReadyPred = [&]() {
                 if (g_mfxSuspended.load(std::memory_order_acquire)) return true;
+                if (pair.epoch != 0 && pair.epoch != g_mfx.pacerEpoch.load(std::memory_order_acquire)) return true;
                 if (pair.hasFrameB && !g_fgRuntimeActive.load(std::memory_order_acquire)) return true;
                 if (pair.waitEventValue == 0) return true;
                 if (g_mfx.gpuCompletedEventValue.load(std::memory_order_acquire) >= pair.waitEventValue) return true;
@@ -1136,6 +1184,7 @@ static void RunMetalFXPacerThread() {
         }
 
         if (g_mfxSuspended.load(std::memory_order_acquire) ||
+            (pair.epoch != 0 && pair.epoch != g_mfx.pacerEpoch.load(std::memory_order_acquire)) ||
             (pair.hasFrameB && !g_fgRuntimeActive.load(std::memory_order_acquire))) {
             continue;
         }
@@ -1194,6 +1243,7 @@ static void RunMetalFXPacerThread() {
                 std::unique_lock<std::mutex> lk(g_mfx.pacerMutex);
                 g_mfx.pacerCv.wait_until(lk, tBDue, [&]() {
                     if (g_mfxSuspended.load(std::memory_order_acquire)) return true;
+                    if (pair.epoch != 0 && pair.epoch != g_mfx.pacerEpoch.load(std::memory_order_acquire)) return true;
                     if (!g_fgRuntimeActive.load(std::memory_order_acquire)) return true;
                     // Only wake early if minSep has passed since Frame A AND >= 2 frames are queued with GPU ready
                     if (g_mfx.queueCount >= 2u && std::chrono::steady_clock::now() >= tMinSep) {
@@ -1211,6 +1261,7 @@ static void RunMetalFXPacerThread() {
                 g_perf.pacerWokeEarly.fetch_add(1, std::memory_order_relaxed);
             }
             if (!g_mfxSuspended.load(std::memory_order_acquire) &&
+                (pair.epoch == 0 || pair.epoch == g_mfx.pacerEpoch.load(std::memory_order_acquire)) &&
                 g_fgRuntimeActive.load(std::memory_order_acquire)) {
                 PresentSingleFrameToLayer(pair, /*isFrameB=*/true);
             }
@@ -1476,7 +1527,53 @@ static id CreateAppleFrameInterpolatorLocked(id<MTLDevice> dev,
     return nil;
 }
 
-static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH, bool needTemporalResources, bool needRingResources) {
+static NSMutableArray* CollectMetalFXObjectsForRetirementLocked() {
+    NSMutableArray *retired = [NSMutableArray arrayWithCapacity:48];
+    auto addObj = [&](id obj) {
+        if (obj != nil) [retired addObject:obj];
+    };
+#if MARATHON_HAS_METALFX_SDK
+    addObj(g_mfx.temporalScaler);
+    addObj(g_mfx.spatialScaler);
+#endif
+    addObj(g_mfx.frameInterpolator);
+    addObj(g_mfx.colorInputTex);
+    addObj(g_mfx.depthFullTex);
+    addObj(g_mfx.motionTex);
+    addObj(g_mfx.luma4Ring[0]);
+    addObj(g_mfx.luma4Ring[1]);
+    addObj(g_mfx.luma8Ring[0]);
+    addObj(g_mfx.luma8Ring[1]);
+    addObj(g_mfx.flow8Tex);
+    for (uint32_t i = 0; i < MetalFXPipelineState::kRingSlots; ++i) {
+        addObj(g_mfx.flow4Ring[i]);
+        addObj(g_mfx.depth4Ring[i]);
+        addObj(g_mfx.upscaledRing[i]);
+        addObj(g_mfx.uiRing[i]);
+        addObj(g_mfx.appleFiInterpRing[i]);
+    }
+    return retired;
+}
+
+static bool NeedsMetalFXResourceRebuildLocked(uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH, bool needTemporalResources, bool needRingResources, bool isLoading) {
+    if (reqOutW < 64 || reqOutH < 64) return false;
+    const uint32_t minInW = std::max<uint32_t>(64, (reqOutW + 2) / 3);
+    const uint32_t minInH = std::max<uint32_t>(64, (reqOutH + 2) / 3);
+    const uint32_t inW = std::clamp(reqInW, minInW, reqOutW);
+    const uint32_t inH = std::clamp(reqInH, minInH, reqOutH);
+    const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive() && !isLoading &&
+        !needRingResources && !needTemporalResources &&
+        (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady);
+    if (!modShouldReleaseUnusedPool &&
+        g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == reqOutW && g_mfx.outH == reqOutH &&
+        (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
+        (!needTemporalResources || g_mfx.temporalResourcesReady)) {
+        return false;
+    }
+    return true;
+}
+
+static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uint32_t reqInH, uint32_t reqOutW, uint32_t reqOutH, bool needTemporalResources, bool needRingResources, bool isLoading, NSMutableArray* __strong* outRetired) {
     if (!dev || reqOutW < 64 || reqOutH < 64) return false;
 
     const uint32_t minInW = std::max<uint32_t>(64, (reqOutW + 2) / 3);
@@ -1486,14 +1583,12 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     const uint32_t outW = reqOutW;
     const uint32_t outH = reqOutH;
 
-    const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive() &&
-        !needRingResources && !needTemporalResources &&
-        (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady);
-    if (!modShouldReleaseUnusedPool &&
-        g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == outW && g_mfx.outH == outH &&
-        (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
-        (!needTemporalResources || g_mfx.temporalResourcesReady)) {
+    if (!NeedsMetalFXResourceRebuildLocked(reqInW, reqInH, reqOutW, reqOutH, needTemporalResources, needRingResources, isLoading)) {
         return true;
+    }
+
+    if (outRetired) {
+        *outRetired = CollectMetalFXObjectsForRetirementLocked();
     }
 
     {
@@ -2297,28 +2392,25 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
     }
 }
 
-// Step C1 + D2: Strictly Reactive <60 baseFPS Backend=NATIVE Fallback (Unified for Vanilla & Mods).
-// - NEVER fires on devices holding >= 58 baseFPS (Vanilla stays 100% on user's chosen upscaler + FG2x).
-// - NEVER fires merely because LPM=1 or Eco is active, nor on 2D menus/intros (avgDraws < 150).
-// - Triggers ONLY after 2 consecutive 1Hz ticks of active non-loading 3D gameplay (avgDraws >= 150) with baseFps < 55.0 or gpu > 15.8ms.
-// - Recovers cleanly ONLY after 15 consecutive 1Hz ticks of >= 58.5 baseFPS && gpu < 10.5ms.
+// Mod-ONLY Reactive <52 baseFPS Backend=NATIVE Fallback (NEVER runs on Vanilla mod=0!).
+// - When !MarathonIOS_IsModRuntimeActive(), Vanilla stays 100% untouched on original UpdateThermalResolutionGuardian + AutoFG.
+// - Inside Mod runtime ONLY: triggers ONLY after 3 consecutive 1Hz ticks of active 3D gameplay (avgDraws >= 150, !isLoading) with baseFps < 52.0 (NEVER on gpu>15.8ms alone!).
+// - Recovers cleanly once baseFps >= 58.0 && avgPlumeGpuMs < 14.5 for 10 consecutive 1Hz ticks (or immediately on stage transition).
 static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, double baseFps, uint32_t avgDraws, uint32_t baseF) {
-    if (g_mfxSuspended.load(std::memory_order_acquire)) {
+    if (!MarathonIOS_IsModRuntimeActive() || g_mfxSuspended.load(std::memory_order_acquire)) {
         return;
     }
     const bool isLoading = g_lastFrameWasLoading.load(std::memory_order_acquire);
     const bool validSample = (baseF > 0u) && !isLoading && (avgDraws >= 150u) && (avgPlumeGpuMs > 0.1) && (baseFps > 5.0);
-    const bool isMod = MarathonIOS_IsModRuntimeActive();
     const bool unrestrictedThermalNow = g_unrestrictedThermal.load(std::memory_order_acquire);
     const int fgWantedNow = g_frameGenMode.load(std::memory_order_acquire);
-    const int curTier = isMod ? std::clamp(g_modPerfTier.load(std::memory_order_acquire), 0, 4) : 0;
     const bool reactiveNow = g_reactiveNativeActive.load(std::memory_order_acquire);
 
     if (!reactiveNow) {
-        const bool below60 = validSample && ((baseFps < 55.0) || (avgPlumeGpuMs > 15.8));
-        if (below60) {
+        const bool below52 = validSample && (baseFps < 52.0);
+        if (below52) {
             const int sec = g_reactiveNativeOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (sec >= 2) {
+            if (sec >= 3) {
                 g_reactiveNativeOverloadSec.store(0, std::memory_order_relaxed);
                 g_reactiveNativeHeadroomSec.store(0, std::memory_order_relaxed);
                 g_reactiveNativeActive.store(true, std::memory_order_release);
@@ -2334,8 +2426,8 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
                 MarathonIOS_NotifyFrameGenChanged();
                 char msg[208];
                 std::snprintf(msg, sizeof(msg),
-                              "ReactiveNative: sustained <60 baseFPS (baseFPS=%.1f gpu=%.1fms drw=%u mod=%d lpm=%d) -> switching to Backend=NATIVE",
-                              baseFps, avgPlumeGpuMs, avgDraws, isMod ? 1 : 0, MarathonIOS_IsLowPowerModeEnabled() ? 1 : 0);
+                              "ReactiveNative[MOD]: sustained <52 baseFPS (baseFPS=%.1f gpu=%.1fms drw=%u lpm=%d) -> switching to Backend=NATIVE",
+                              baseFps, avgPlumeGpuMs, avgDraws, MarathonIOS_IsLowPowerModeEnabled() ? 1 : 0);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("NATIVE", msg);
             }
@@ -2343,12 +2435,12 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
             g_reactiveNativeOverloadSec.store(0, std::memory_order_relaxed);
         }
     } else {
-        const bool thermalOk = isMod ? (curTier == 0) : (thermal < 3 || unrestrictedThermalNow);
+        const bool thermalOk = (thermal < 3 || unrestrictedThermalNow);
         const bool hasRecoveryHeadroom = validSample && thermalOk &&
-                                         (baseFps >= 58.5) && (avgPlumeGpuMs < 10.5);
+                                         (baseFps >= 58.0) && (avgPlumeGpuMs < 14.5);
         if (hasRecoveryHeadroom) {
             const int sec = g_reactiveNativeHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (sec >= 15) {
+            if (sec >= 10) {
                 g_reactiveNativeHeadroomSec.store(0, std::memory_order_relaxed);
                 g_reactiveNativeOverloadSec.store(0, std::memory_order_relaxed);
                 g_reactiveNativeActive.store(false, std::memory_order_release);
@@ -2365,18 +2457,19 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
                 MarathonIOS_NotifyFrameGenChanged();
                 char msg[208];
                 std::snprintf(msg, sizeof(msg),
-                              "ReactiveNative: 15s headroom restored (baseFPS=%.1f gpu=%.1fms mod=%d) -> restoring upscaler/FG",
-                              baseFps, avgPlumeGpuMs, isMod ? 1 : 0);
+                              "ReactiveNative[MOD]: 10s headroom restored (baseFPS=%.1f gpu=%.1fms) -> restoring upscaler/FG",
+                              baseFps, avgPlumeGpuMs);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("NATIVE", msg);
             }
-        } else if (!validSample || (baseFps < 57.5) || (avgPlumeGpuMs > 12.0)) {
+        } else if (!validSample || (baseFps < 56.5) || (avgPlumeGpuMs > 15.5)) {
             g_reactiveNativeHeadroomSec.store(0, std::memory_order_relaxed);
         }
     }
 }
 
 bool MarathonIOS_IsReactiveNativeActive(void) {
+    if (!MarathonIOS_IsModRuntimeActive()) return false;
     return g_reactiveNativeActive.load(std::memory_order_acquire);
 }
 
@@ -2401,12 +2494,16 @@ float MarathonIOS_GetModRenderScaleFloor(void) {
 }
 
 void MarathonIOS_NotifyReactiveDirectBlit(bool isLoading) {
+    if (!MarathonIOS_IsModRuntimeActive()) return;
     g_lastFrameWasLoading.store(isLoading, std::memory_order_release);
     g_activeBackendCode.store(0, std::memory_order_relaxed);
     if (!g_reactiveDirectProMotionSynced.exchange(true, std::memory_order_acq_rel)) {
         MarathonIOS_NotifyFrameGenChanged();
     }
-    if (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady) {
+    // Never tear down the MetalFX pool while shaders/stage assets are actively loading!
+    if (!isLoading && (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady)) {
+        // Drain any active pacer presentation + wait for last pacer CB BEFORE clearing ring textures!
+        DrainPacerInFlight(/*waitGpu=*/true);
         os_unfair_lock_lock(&g_mfx.lock);
         if (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady) {
             {
@@ -2544,6 +2641,16 @@ void MarathonIOS_SetPerformanceMode(int mode) {
     g_modGpuFreeSec.store(0, std::memory_order_relaxed);
     g_modGpuBusySec.store(0, std::memory_order_relaxed);
     if (prev != mode) {
+        os_unfair_lock_lock(&g_mfx.lock);
+        g_mfx.forceResetNext = true;
+        g_mfx.hasHistory = false;
+        g_mfx.loggedActiveMode = false;
+        os_unfair_lock_unlock(&g_mfx.lock);
+        {
+            std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+            FlushPacerQueueLocked();
+        }
+        g_mfx.pacerCv.notify_all();
         static const char* kModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
         char buf[128];
         std::snprintf(buf, sizeof(buf), "PerformanceMode=%s (%d)", kModeNames[mode], mode);
@@ -2620,8 +2727,8 @@ bool MarathonIOS_IsMetalFXActive(void) {
 bool MarathonIOS_NeedsSeparateUiOverlay(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
     if (MarathonIOS_P2IsDedicatedSplitActive()) return true;
-    // Skip separate UI overlay pass when strictly reactive Backend=NATIVE direct blit is active.
-    if (g_reactiveNativeActive.load(std::memory_order_acquire)) return false;
+    // Skip separate UI overlay pass when Mod-only reactive Backend=NATIVE direct blit is active.
+    if (MarathonIOS_IsReactiveNativeActive()) return false;
     // Separate premultiplied UI render pass is ONLY needed when Temporal upscaling or active 2x FrameGen runs.
     const bool fgNeedsUi = (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
                            !MarathonIOS_IsLowPowerModeEnabled() &&
@@ -2641,11 +2748,11 @@ bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled) {
 bool MarathonIOS_MetalFXOwnsPresentation(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
     // Single-owner deferred presentation is ONLY used when 2x Frame Generation is actively running
-    // (so RunMetalFXPacerThread exclusively owns the 3-drawable pool). When FG=Off, LPM=1, or reactive NATIVE,
+    // (so RunMetalFXPacerThread exclusively owns the 3-drawable pool). When FG=Off, LPM=1, or Mod reactive NATIVE,
     // use clean PlumeDirect + Apple-recommended addScheduledHandler([drawable present])!
     return (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
            !g_fgAutoPaused.load(std::memory_order_acquire) &&
-           !g_reactiveNativeActive.load(std::memory_order_acquire) &&
+           !MarathonIOS_IsReactiveNativeActive() &&
            !MarathonIOS_IsLowPowerModeEnabled();
 }
 
@@ -3014,9 +3121,9 @@ void MarathonIOS_PerfLogTick1Hz(void) {
         }
     } else {
         UpdateModRuntimePerfController(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF);
+        // Mod-ONLY reactive <52 baseFPS Backend=NATIVE fallback (NEVER runs on Vanilla mod=0!)
+        UpdateReactiveNativeFallback(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF);
     }
-    // Step C1 + D2: Strictly reactive <60 baseFPS Backend=NATIVE fallback (for both Vanilla & Mods; never fires while holding 60 FPS or on menus drw<150!)
-    UpdateReactiveNativeFallback(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF);
 
     static const char* kPerfTags[5] = { "Norm", "Eco", "Boost", "Ultra", "Adv" };
     char line[600];
@@ -3132,6 +3239,18 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
     // presentsWithTransaction = YES committed (or waiting on pacerQueue FIFO) permanently freezes video while
     // game simulation & audio keep running! Updating contentsScale & drawableSize inside an explicit
     // disableActions CATransaction under layerPresentMutex takes <0.05ms and is 100% deadlock-free.
+    // Bump pacer epoch + drain any active pacer presentation BEFORE resizing CAMetalLayer so
+    // RunMetalFXPacerThread NEVER acquires or presents an old-size drawable after CATransaction resize!
+    if (!CGSizeEqualToSize(layer.drawableSize, expected)) {
+        std::unique_lock<std::mutex> lk(g_mfx.pacerMutex);
+        FlushPacerQueueLocked();
+        g_mfx.pacerCv.notify_all();
+        if (g_mfx.pacerPresenting) {
+            g_mfx.pacerIdleCv.wait_for(lk, std::chrono::milliseconds(50), []() {
+                return !g_mfx.pacerPresenting;
+            });
+        }
+    }
     bool sizeChanged = false;
     {
         std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
@@ -3211,11 +3330,25 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 
     const bool needTemporalResources = (upscaleMode == MARATHON_IOS_MFX_TEMPORAL);
     const bool fgAutoPausedEarly = g_fgAutoPaused.load(std::memory_order_acquire) ||
-                                   g_reactiveNativeActive.load(std::memory_order_acquire) ||
+                                   MarathonIOS_IsReactiveNativeActive() ||
                                    MarathonIOS_IsLowPowerModeEnabled();
     const bool fgActiveEarly = (fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPausedEarly && (layer != nil);
     const bool needRingResources = needTemporalResources || fgActiveEarly;
-    const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH, needTemporalResources, needRingResources);
+    if (NeedsMetalFXResourceRebuildLocked(reqInW, reqInH, outW, outH, needTemporalResources, needRingResources, in->isLoading)) {
+        // Release g_mfx.lock before draining in-flight pacer frames & GPU CB to avoid holding os_unfair_lock across waits!
+        os_unfair_lock_unlock(&g_mfx.lock);
+        DrainPacerInFlight(/*waitGpu=*/true);
+        os_unfair_lock_lock(&g_mfx.lock);
+    }
+    NSMutableArray *retiredMfxObjects = nil;
+    const bool resReady = EnsureMetalFXResourcesLocked(queue.device, reqInW, reqInH, outW, outH, needTemporalResources, needRingResources, in->isLoading, &retiredMfxObjects);
+    if (retiredMfxObjects != nil && retiredMfxObjects.count > 0) {
+        NSArray *keepAliveUntilGpuDone = [retiredMfxObjects copy];
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCb) {
+            (void)completedCb;
+            (void)keepAliveUntilGpuDone;
+        }];
+    }
     if (!resReady) {
         id<MTLRenderPipelineState> compPSO = g_mfx.compositePSO;
         os_unfair_lock_unlock(&g_mfx.lock);
@@ -3293,7 +3426,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     const bool useSpatial = (upscaleMode == MARATHON_IOS_MFX_SPATIAL) ||
                             (upscaleMode == MARATHON_IOS_MFX_TEMPORAL && !useTemporal);
     const bool fgAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire) ||
-                              g_reactiveNativeActive.load(std::memory_order_acquire) ||
+                              MarathonIOS_IsReactiveNativeActive() ||
                               MarathonIOS_IsLowPowerModeEnabled();
     const bool fgEnabled = (fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPaused && (layer != nil);
     // Prefer ultra-light zero-write fused Metal 3 Bidir FG2x (<0.4ms Plume overhead!) over stacking
@@ -3442,6 +3575,7 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 
         {
             std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+            pair.epoch = g_mfx.pacerEpoch.load(std::memory_order_acquire);
             if (g_mfx.queueCount >= MetalFXPipelineState::kPacerQueueCapacity) {
                 g_mfx.queueHead = (g_mfx.queueHead + 1u) % MetalFXPipelineState::kPacerQueueCapacity;
                 g_mfx.queueCount--;
