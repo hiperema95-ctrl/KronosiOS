@@ -281,16 +281,46 @@ jobs:
                git -C MarathonRecomp-Upstream remote add origin "${p.upstreamRepoUrl}" && \\
                git -C MarathonRecomp-Upstream fetch --depth 1 origin "\${REF}" && \\
                git -C MarathonRecomp-Upstream checkout --detach FETCH_HEAD && \\
+               git -C MarathonRecomp-Upstream config submodule.thirdparty/vcpkg.update none && \\
+               git -C MarathonRecomp-Upstream submodule sync --recursive && \\
                (git -C MarathonRecomp-Upstream submodule update --init --recursive --depth 1 || \\
-                git -C MarathonRecomp-Upstream submodule update --init --recursive); then
-              CLONED=1
-              break
+                git -C MarathonRecomp-Upstream submodule update --init --recursive --force); then
+              if [ ! -f MarathonRecomp-Upstream/tools/XenonRecomp/CMakeLists.txt ] || \\
+                 [ ! -f MarathonRecomp-Upstream/tools/XenonRecomp/thirdparty/fmt/CMakeLists.txt ] || \\
+                 [ ! -f MarathonRecomp-Upstream/tools/XenosRecomp/CMakeLists.txt ] || \\
+                 [ ! -f MarathonRecomp-Upstream/tools/XenosRecomp/thirdparty/fmt/CMakeLists.txt ]; then
+                echo "WARN: tools/XenonRecomp o tools/XenosRecomp incompleti -> forzo submodule update dedicato..."
+                git -C MarathonRecomp-Upstream submodule deinit -f -- tools/XenonRecomp tools/XenosRecomp || true
+                rm -rf MarathonRecomp-Upstream/.git/modules/tools/XenonRecomp MarathonRecomp-Upstream/.git/modules/tools/XenosRecomp
+                git -C MarathonRecomp-Upstream submodule update --init --recursive --force -- tools/XenonRecomp tools/XenosRecomp || true
+              fi
+              SUBMOD_OK=1
+              for REQ_SUB in \\
+                tools/XenonRecomp/CMakeLists.txt \\
+                tools/XenonRecomp/thirdparty/fmt/CMakeLists.txt \\
+                tools/XenosRecomp/CMakeLists.txt \\
+                tools/XenosRecomp/XenosRecomp/air_compiler.cpp \\
+                tools/XenosRecomp/thirdparty/fmt/CMakeLists.txt \\
+                thirdparty/plume/CMakeLists.txt \\
+                thirdparty/SDL/CMakeLists.txt \\
+                thirdparty/SDL_mixer/CMakeLists.txt \\
+                thirdparty/msdf-atlas-gen/CMakeLists.txt \\
+                MarathonRecompResources/images/game_icon_mac.png; do
+                if [ ! -f "MarathonRecomp-Upstream/\${REQ_SUB}" ]; then
+                  echo "WARN: Submodule file mancante dopo clone: \${REQ_SUB}"
+                  SUBMOD_OK=0
+                fi
+              done
+              if [ "\${SUBMOD_OK}" -eq 1 ]; then
+                CLONED=1
+                break
+              fi
             fi
-            echo "WARN: git clone fallito (tentativo \${ATTEMPT}/3), riprovo tra 5s..."
+            echo "WARN: git clone o submodule fallito (tentativo \${ATTEMPT}/3), riprovo tra 5s..."
             sleep 5
           done
           if [ "\${CLONED}" -ne 1 ]; then
-            echo "::error::Impossibile clonare sonicnext-dev/MarathonRecomp dopo 3 tentativi."
+            echo "::error::Impossibile clonare sonicnext-dev/MarathonRecomp e i suoi submodule dopo 3 tentativi."
             exit 1
           fi
           cd MarathonRecomp-Upstream
@@ -406,6 +436,11 @@ ${secretSection}
         env:
           VCPKG_ROOT: \${{ github.workspace }}/ios-deps/vcpkg-ios-stub
         run: |
+          if [ ! -f tools/XenonRecomp/CMakeLists.txt ] || [ ! -f tools/XenosRecomp/CMakeLists.txt ]; then
+            echo "::error::tools/XenonRecomp o tools/XenosRecomp non inizializzati!"
+            git submodule status --recursive || true
+            exit 1
+          fi
           cmake -S . -B "\${GITHUB_WORKSPACE}/build-host" -G Ninja \\
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\
             -DCMAKE_BUILD_TYPE=Release \\
@@ -877,6 +912,9 @@ echo "==> [3/8] Patch XenosRecomp AIR Compiler per target iOS Metal SDK (-sdk ip
 python3 - "\${UPSTREAM_DIR}/tools/XenosRecomp/XenosRecomp/air_compiler.cpp" << 'PY_XENOS'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
+if not p.exists():
+    print(f"ERROR: Missing required submodule file {p} (tools/XenosRecomp not initialized!)", file=sys.stderr)
+    sys.exit(1)
 if p.exists():
     src = p.read_text(encoding="utf-8")
     if "XENOS_RECOMP_METAL_IOS" not in src:

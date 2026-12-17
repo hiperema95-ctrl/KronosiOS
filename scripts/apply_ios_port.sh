@@ -52,6 +52,9 @@ echo "==> [3/8] Patch XenosRecomp AIR Compiler per target iOS Metal SDK (-sdk ip
 python3 - "${UPSTREAM_DIR}/tools/XenosRecomp/XenosRecomp/air_compiler.cpp" << 'PY_XENOS'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
+if not p.exists():
+    print(f"ERROR: Missing required submodule file {p} (tools/XenosRecomp not initialized!)", file=sys.stderr)
+    sys.exit(1)
 if p.exists():
     src = p.read_text(encoding="utf-8")
     if "XENOS_RECOMP_METAL_IOS" not in src:
