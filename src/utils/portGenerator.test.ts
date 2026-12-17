@@ -2667,7 +2667,7 @@ test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 6
   assert.match(lsMm, /ModPerf: thermal\/overload lock Tier %d->%d/);
   assert.match(lsMm, /\(curTier >= 4\)\s*\?\s*\(\(avgPlumeGpuMs < 10\.5\) && \(baseFps >= 58\.8\)\)/);
   assert.match(lsMm, /int MarathonIOS_GetModPerfTier\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return 0;\s*return std::clamp\(g_modPerfTier\.load\(std::memory_order_acquire\), 0, 4\);/);
-  assert.match(patcher, /const uint32_t maxCascades = \(tier >= 4\) \? 0u : \(\(tier == 3\) \? 1u : \(\(tier == 2\) \? 2u : \(\(tier == 1\) \? 3u : 4u\)\)\);/);
+  assert.match(patcher, /const uint32_t maxCascades = \(tier >= 4\) \? 0u : \(\(tier >= 2\) \? 1u : \(\(tier == 1\) \? 3u : 4u\)\);/);
   assert.match(patcher, /const uint32_t shadowSkipThreshold = \(tier >= 4\) \? 1500u : 3000u;/);
   assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\) && g_iosModActivePassKind == 2u && g_iosModSkipShadowDraws\)\s*\{\s*const MTL::Texture \*depthMtl = targetFramebuffer->depthAttachment\.getTexture\(\);\s*if \(isIOSModShadowTexCleared\(depthMtl\)\)\s*\{\s*return;\s*\}\s*markIOSModShadowTexCleared\(depthMtl\);\s*\}/);
   assert.match(patcher, /unmarkIOSModShadowTexCleared\(mtl\);/);
@@ -2894,16 +2894,16 @@ test('Step E: Universal Dynamic Mod Draw-Distance Controller (CameraImp::SetFar)
   assert.match(patcher, /if \(IsPathInModReadOnly\(\*hits\[0\]\.mod, lowerRel\)\)\s*return hits\[0\]\.path;/);
   assert.match(patcher, /Fnv1a64UpdateStr\(setHash, "U8SET_V4"\);/);
 
-  // E2: Real-Time Dynamic Draw-Distance Budget Controller (strictly Mod-only, 0.0f on Vanilla, ladder with 7000.0f emergency floor)
+  // E2: Real-Time Dynamic Draw-Distance Budget Controller (strictly Mod-only, 0.0f on Vanilla, extended in Step I3 to 9 rungs ending at 5000.0f)
   assert.match(lsHeader, /float MarathonIOS_GetModDynamicFarDistanceCap\(void\);/);
   assert.match(lsHeader, /void MarathonIOS_ReportModCameraFarState\(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount\);/);
-  assert.match(lsMm, /static constexpr float kModDynamicFarLadder\[8\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f\s*\};/);
+  assert.match(lsMm, /static constexpr float kModDynamicFarLadder\[9\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f\s*\};/);
   assert.match(lsMm, /float MarathonIOS_GetModDynamicFarDistanceCap\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return 0\.0f;/);
-  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(7000\.0f, cap\) : 0\.0f;/);
-  assert.match(lsMm, /const bool perfTighten =\s*\(\(estCpuMs > 15\.0\) \|\| \(\(baseFps < 57\.0\) && \(avgDraws > 2500u\)\)\) &&\s*\(\(estCpuMs > 14\.0\) \|\| \(baseFps < 58\.0\)\);/);
-  assert.match(lsMm, /const bool thermalTighten = \(thermal >= 2\) && \(estCpuMs > 13\.5\);/);
-  assert.match(lsMm, /const int dropSteps = \(\(estCpuMs > 19\.0\) \|\| \(totalSceneDraws > 10000u\)\) \? 2 : 1;/);
-  assert.match(lsMm, /const bool canStepUpNormal =\s*\(curFarIdx > 0 && curFarIdx < kEmergencyFarIdx\) && \(estCpuMs < 12\.2\) && \(baseFps >= 58\.8\) && \(thermal <= 1\);/);
+  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(5000\.0f, cap\) : 0\.0f;/);
+  assert.match(lsMm, /const bool cpuTighten = \(estCpuMs > 15\.0\);/);
+  assert.match(lsMm, /const bool thermalTighten = \(thermal >= 2\) && \(\(estCpuMs > 13\.5\) \|\| \(avgPlumeGpuMs > 14\.0\)\);/);
+  assert.match(lsMm, /const int dropSteps = \(\(estCpuMs > 19\.0\) \|\| \(avgPlumeGpuMs > 18\.0\) \|\| \(totalSceneDraws > 10000u\)\) \? 2 : 1;/);
+  assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(estCpuMs < 13\.0\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/);
   assert.match(lsMm, /MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u/);
 
   // E3: Safe Guest-Thread CameraImp::SetFar hook inside PPC_FUNC(sub_825EA610) (DocMarathonState::Update)
@@ -2987,11 +2987,11 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
   assert.match(patcher, /const float shadowTier23Cap = std::max\(3500\.0f, \(farCap > 0\.0f \? farCap : 22000\.0f\) \* 0\.45f\);/);
   assert.match(patcher, /MarathonIOS_SetModCameraDiscoverySummary\(summaryBuf\);/);
 
-  // F3: Emergency 7000.0f rung gated on Tier 4 AND (estCpuMs > 15.8 || baseFps < 55.0) + smooth step-up + immediate overwrite guard
-  assert.match(lsMm, /static constexpr int kNormalMaxFarIdx = 6;/);
-  assert.match(lsMm, /static constexpr int kEmergencyFarIdx = 7;/);
-  assert.match(lsMm, /const bool emergencyTighten =\s*\(curTier >= 4\) && \(\(estCpuMs > 15\.8\) \|\| \(baseFps < 55\.0\)\);/);
-  assert.match(lsMm, /const bool canStepUpFromEmergency =\s*\(curFarIdx == kEmergencyFarIdx\) && \(estCpuMs < 12\.8\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/);
+  // F3 (extended in Step I3): 9-rung ladder with 7000.0f normal cap & 3s Tier 4 gated 5000.0f emergency rung + smooth 6s step-up
+  assert.match(lsMm, /static constexpr int kNormalMaxFarIdx = 7;/);
+  assert.match(lsMm, /static constexpr int kEmergency5kFarIdx = 8;/);
+  assert.match(lsMm, /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(\(avgPlumeGpuMs > 16\.0\) \|\| \(estCpuMs > 16\.0\)\);/);
+  assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(estCpuMs < 13\.0\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/);
   assert.match(patcher, /if \(std::fabs\(currentFar - targetFar\) > 50\.0f\)\s*\{\s*pCam->SetFar\(static_cast<double>\(targetFar\)\);/);
 
   // Vanilla freeze & 100% 23-file byte-for-byte parity
@@ -3148,3 +3148,92 @@ test('Step H: Fix stage-load timing of FurtherObjectShadows (unconditional Mod e
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypass, proactive anti-cook tier escalation, realCpu (cpu-wf-acq), 9-rung farCap ladder, Vanilla freeze, and 23-file parity', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // I1: Early video.cpp shadow draw bypass at the VERY TOP of DrawPrimitive, DrawIndexedPrimitive, and DrawPrimitiveUP
+  //     before SetPrimitiveType / upload allocation / FlushRenderStateForRenderThread, plus Tier 2-3 skips cascades 1..3 (maxCascades=1)
+  assert.match(
+    patcher,
+    /const uint32_t maxCascades = \(tier >= 4\) \? 0u : \(\(tier >= 2\) \? 1u : \(\(tier == 1\) \? 3u : 4u\)\);/
+  );
+  assert.match(
+    patcher,
+    /static void ProcRenderCommand\(const RenderCommands::DrawPrimitive& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)\s*return;\s*#endif\s*SetPrimitiveType\(args\.primitiveType\);/
+  );
+  assert.match(
+    patcher,
+    /static void ProcRenderCommand\(const RenderCommands::DrawIndexedPrimitive& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)\s*return;\s*#endif\s*SetPrimitiveType\(args\.primitiveType\);/
+  );
+  assert.match(
+    patcher,
+    /static void ProcRenderCommand\(const RenderCommands::DrawPrimitiveUP& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)\s*return;\s*#endif\s*SetPrimitiveType\(args\.primitiveType\);/
+  );
+  // State safety: D3D9 state setters (SetVertexShaderConstants / SetPixelShaderConstants) still copy into g_*ShaderConstants
+  assert.match(patcher, /memcpy\(&g_vertexShaderConstants\[args\.index\], args\.memory, args\.size\);/);
+  assert.match(patcher, /memcpy\(&g_pixelShaderConstants\[args\.index\], args\.memory, args\.size\);/);
+
+  // I2: Proactive 3s anti-cook tier escalation (Tier <3 -> 3 when totalSubmittedDraws > 8500 & gpu > 14.0 || baseFps < 57.5;
+  //     Tier 3 -> 4 when gpu > 14.8 || baseFps < 57.0), preserving light mods (gpu < 11.5 && baseFps >= 58.8 && thermal <= 1)
+  assert.match(lsMm, /static std::atomic<int> g_modAntiCookSec\{0\};/);
+  assert.match(lsMm, /const uint32_t totalSubmittedDraws = avgDraws \+ avgShdwSkip;/);
+  assert.match(lsMm, /const bool lightModHeadroom = \(avgPlumeGpuMs < 11\.5\) && \(baseFps >= 58\.8\) && \(thermal <= 1\);/);
+  assert.match(
+    lsMm,
+    /const bool proactiveTier3 = !lightModHeadroom && \(curTier < 3\) &&\s*\(totalSubmittedDraws > 8500u\) && \(\(avgPlumeGpuMs > 14\.0\) \|\| \(baseFps < 57\.5\)\);/
+  );
+  assert.match(
+    lsMm,
+    /const bool proactiveTier4 = !lightModHeadroom && \(curTier == 3\) &&\s*\(\(avgPlumeGpuMs > 14\.8\) \|\| \(baseFps < 57\.0\)\);/
+  );
+  assert.match(lsMm, /const int antiCookSec = g_modAntiCookSec\.fetch_add\(1, std::memory_order_relaxed\) \+ 1;\s*if \(antiCookSec >= 3\)/);
+  assert.match(lsMm, /ModPerf: proactive anti-cook Tier %d->%d/);
+
+  // I3: Accurate realCpu (cpu - wf - acq - pace) & GPU-aware 9-rung farCap ladder ending at 5000.0f with 3s Tier 4 gate
+  assert.match(lsMm, /estCpuMs = std::max\(0\.0, avgFrameMs - avgWfMs - avgAcqMs - avgPaceMs\);/);
+  assert.match(
+    lsMm,
+    /static constexpr float kModDynamicFarLadder\[9\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f\s*\};/
+  );
+  assert.match(lsMm, /static std::atomic<int> g_modFarEmergency5kSec\{0\};/);
+  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(5000\.0f, cap\) : 0\.0f;/);
+  assert.match(lsMm, /const bool gpuTighten = \(curTier >= 2\) && \(avgPlumeGpuMs > 14\.5\) && \(baseFps < 57\.5\);/);
+  assert.match(
+    lsMm,
+    /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(\(avgPlumeGpuMs > 16\.0\) \|\| \(estCpuMs > 16\.0\)\);/
+  );
+  assert.match(lsMm, /const int emSec = g_modFarEmergency5kSec\.fetch_add\(1, std::memory_order_relaxed\) \+ 1;\s*emergency5kReady = \(emSec >= 3\);/);
+  assert.match(
+    lsMm,
+    /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(estCpuMs < 13\.0\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/
+  );
+
+  // Ironclad Vanilla freeze & 100% 23-file byte-for-byte parity
+  assert.match(lsMm, /if \(!modActiveNow\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);/);
+  assert.match(infoPlist, /<key>LSSupportsGameMode<\/key>\s*<true\/>/);
+  assert.doesNotMatch(infoPlist, /<key>LSApplicationCategoryType<\/key>/);
+  assert.doesNotMatch(infoPlist, /<key>GCSupportsGameMode<\/key>/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+

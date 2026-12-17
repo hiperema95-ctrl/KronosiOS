@@ -13000,15 +13000,17 @@ static std::atomic<float> g_modOutScaleCap{1.00f};
 static std::atomic<float> g_modRenderScaleCap{1.00f};
 static std::atomic<float> g_modRenderScaleFloor{0.50f};
 static std::atomic<int> g_modOverloadSec{0};
+static std::atomic<int> g_modAntiCookSec{0};
 static std::atomic<int> g_modHeadroomSec{0};
 
-// Step E2 + F3: Universal Dynamic Mod Draw-Distance Controller state (strictly Mod-only; 0.0f = unlimited)
-static constexpr float kModDynamicFarLadder[8] = {
-    0.0f, 45000.0f, 30000.0f, 22000.0f, 16000.0f, 12000.0f, 9000.0f, 7000.0f
+// Step E2 + F3 + I3: Universal Dynamic Mod Draw-Distance Controller state (strictly Mod-only; 0.0f = unlimited)
+static constexpr float kModDynamicFarLadder[9] = {
+    0.0f, 45000.0f, 30000.0f, 22000.0f, 16000.0f, 12000.0f, 9000.0f, 7000.0f, 5000.0f
 };
 static std::atomic<int> g_modFarLadderIdx{0};
 static std::atomic<float> g_modDynamicFarCap{0.0f};
 static std::atomic<int> g_modFarHeadroomSec{0};
+static std::atomic<int> g_modFarEmergency5kSec{0};
 static std::atomic<float> g_modCamAppliedFar{0.0f};
 static std::atomic<float> g_modCamOrigFar{0.0f};
 static std::atomic<uint32_t> g_modCamOverwriteCount{0u};
@@ -14584,6 +14586,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
         g_modRenderScaleCap.store(resCap, std::memory_order_release);
         g_modRenderScaleFloor.store(resFloor, std::memory_order_release);
         g_modOverloadSec.store(0, std::memory_order_relaxed);
+        g_modAntiCookSec.store(0, std::memory_order_relaxed);
         g_modHeadroomSec.store(0, std::memory_order_relaxed);
         g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
         char msg[208];
@@ -14595,11 +14598,20 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
     } else {
         const double lastChangeSec = g_modLastTierChangeSec.load(std::memory_order_relaxed);
         const bool inSettleGrace = (lastChangeSec > 0.0) && ((nowSec - lastChangeSec) < 2.0);
+        const uint32_t totalSubmittedDraws = avgDraws + avgShdwSkip;
+        const bool lightModHeadroom = (avgPlumeGpuMs < 11.5) && (baseFps >= 58.8) && (thermal <= 1);
         const bool gpuOverload = (avgPlumeGpuMs > 15.6) && (baseFps < 57.5);
         const bool cpuDrawOverload = (avgDraws > 7500u) && (baseFps < 54.0);
         const bool tier4Overload = (curTier == 3) && ((baseFps < 56.0) || (avgPlumeGpuMs > 16.0));
+        // Step I2: Proactive anti-cook escalation prevents burning Apple Silicon's ~50s GPU power envelope
+        // at Tier 2/3 while preserving full fidelity on light mods & fast devices (lightModHeadroom never escalates).
+        const bool proactiveTier3 = !lightModHeadroom && (curTier < 3) &&
+            (totalSubmittedDraws > 8500u) && ((avgPlumeGpuMs > 14.0) || (baseFps < 57.5));
+        const bool proactiveTier4 = !lightModHeadroom && (curTier == 3) &&
+            ((avgPlumeGpuMs > 14.8) || (baseFps < 57.0));
         if (!inSettleGrace && validSample && curTier == 3 && tier4Overload) {
             g_modHeadroomSec.store(0, std::memory_order_relaxed);
+            g_modAntiCookSec.store(0, std::memory_order_relaxed);
             const int sec = g_modOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
             if (sec >= 2) {
                 const int prevTier = curTier;
@@ -14611,6 +14623,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                 g_modRenderScaleCap.store(resCap, std::memory_order_release);
                 g_modRenderScaleFloor.store(resFloor, std::memory_order_release);
                 g_modOverloadSec.store(0, std::memory_order_relaxed);
+                g_modAntiCookSec.store(0, std::memory_order_relaxed);
                 g_modHeadroomSec.store(0, std::memory_order_relaxed);
                 g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
                 char msg[208];
@@ -14623,6 +14636,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
             }
         } else if (!inSettleGrace && validSample && curTier < 3 && (gpuOverload || cpuDrawOverload)) {
             g_modHeadroomSec.store(0, std::memory_order_relaxed);
+            g_modAntiCookSec.store(0, std::memory_order_relaxed);
             const bool severeLoad = (avgPlumeGpuMs > 22.0) || (avgDraws > 11000u && baseFps < 45.0);
             const int sec = g_modOverloadSec.fetch_add(1, std::memory_order_relaxed) + 1;
             const int neededSec = severeLoad ? 1 : 2;
@@ -14644,6 +14658,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                 g_modRenderScaleCap.store(resCap, std::memory_order_release);
                 g_modRenderScaleFloor.store(resFloor, std::memory_order_release);
                 g_modOverloadSec.store(0, std::memory_order_relaxed);
+                g_modAntiCookSec.store(0, std::memory_order_relaxed);
                 g_modHeadroomSec.store(0, std::memory_order_relaxed);
                 g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
                 char msg[208];
@@ -14654,8 +14669,34 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("MODPERF", msg);
             }
+        } else if (!inSettleGrace && validSample && (proactiveTier3 || proactiveTier4)) {
+            g_modOverloadSec.store(0, std::memory_order_relaxed);
+            g_modHeadroomSec.store(0, std::memory_order_relaxed);
+            const int antiCookSec = g_modAntiCookSec.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (antiCookSec >= 3) {
+                const int prevTier = curTier;
+                curTier = proactiveTier4 ? 4 : 3;
+                float outCap = 1.00f, resCap = 1.00f, resFloor = 0.50f;
+                ComputeModTierScaleCaps(curTier, gpuFreeNow, outCap, resCap, resFloor);
+                g_modPerfTier.store(curTier, std::memory_order_release);
+                g_modOutScaleCap.store(outCap, std::memory_order_release);
+                g_modRenderScaleCap.store(resCap, std::memory_order_release);
+                g_modRenderScaleFloor.store(resFloor, std::memory_order_release);
+                g_modOverloadSec.store(0, std::memory_order_relaxed);
+                g_modAntiCookSec.store(0, std::memory_order_relaxed);
+                g_modHeadroomSec.store(0, std::memory_order_relaxed);
+                g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
+                char msg[208];
+                std::snprintf(msg, sizeof(msg),
+                              "ModPerf: proactive anti-cook Tier %d->%d (gpu=%.1fms baseFPS=%.1f drw=%u skipS=%u total=%u outCap=%.2f resCap=%.2f)",
+                              prevTier, curTier, avgPlumeGpuMs, baseFps, avgDraws, avgShdwSkip, totalSubmittedDraws,
+                              outCap, resCap);
+                MarathonIOS_LogLine("THERMAL", msg);
+                MarathonIOS_PerfLogEvent("MODPERF", msg);
+            }
         } else {
             g_modOverloadSec.store(0, std::memory_order_relaxed);
+            g_modAntiCookSec.store(0, std::memory_order_relaxed);
             const bool hasStepUpHeadroom = (curTier >= 4)
                 ? ((avgPlumeGpuMs < 10.5) && (baseFps >= 58.8))
                 : ((avgPlumeGpuMs < 8.5) && (avgDraws < 6500u) && (baseFps >= 58.8));
@@ -14676,6 +14717,7 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                     g_modRenderScaleCap.store(resCap, std::memory_order_release);
                     g_modRenderScaleFloor.store(resFloor, std::memory_order_release);
                     g_modHeadroomSec.store(0, std::memory_order_relaxed);
+                    g_modAntiCookSec.store(0, std::memory_order_relaxed);
                     g_modLastTierChangeSec.store(nowSec, std::memory_order_relaxed);
                     char msg[208];
                     std::snprintf(msg, sizeof(msg),
@@ -14768,65 +14810,76 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
         }
     }
 
-    // 3. Universal Dynamic Mod Draw-Distance Budget Controller (Step E2 + F3 — strictly Mod-only; 0.0f = unlimited)
+    // 3. Universal Dynamic Mod Draw-Distance Budget Controller (Step E2 + F3 + I3 — strictly Mod-only; 0.0f = unlimited)
     const bool activeGameplay = MarathonIOS_IsModActiveGameplay();
     if (isLoading || !activeGameplay) {
         const int prevIdx = g_modFarLadderIdx.exchange(0, std::memory_order_acq_rel);
         g_modDynamicFarCap.store(0.0f, std::memory_order_release);
         g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+        g_modFarEmergency5kSec.store(0, std::memory_order_relaxed);
         if (prevIdx != 0) {
             MarathonIOS_LogLine("MODCAM", "ModFar: reset to unlimited (loading/menu)");
             MarathonIOS_PerfLogEvent("MODCAM", "ModFar: reset to unlimited (loading/menu)");
         }
     } else if (validSample) {
-        static constexpr int kNormalMaxFarIdx = 6; // kModDynamicFarLadder[6] = 9000.0f (~90m)
-        static constexpr int kEmergencyFarIdx = 7; // kModDynamicFarLadder[7] = 7000.0f (~70m emergency rung)
-        const int curFarIdx = std::clamp(g_modFarLadderIdx.load(std::memory_order_acquire), 0, kEmergencyFarIdx);
+        static constexpr int kNormalMaxFarIdx = 7;     // kModDynamicFarLadder[7] = 7000.0f (~70m)
+        static constexpr int kEmergency5kFarIdx = 8;   // kModDynamicFarLadder[8] = 5000.0f (~50m emergency rung, 3s Tier 4 gate)
+        const int curFarIdx = std::clamp(g_modFarLadderIdx.load(std::memory_order_acquire), 0, kEmergency5kFarIdx);
         const uint32_t totalSceneDraws = avgDraws + avgShdwSkip;
-        const bool perfTighten =
-            ((estCpuMs > 15.0) || ((baseFps < 57.0) && (avgDraws > 2500u))) &&
-            ((estCpuMs > 14.0) || (baseFps < 58.0));
-        const bool thermalTighten = (thermal >= 2) && (estCpuMs > 13.5);
-        const bool emergencyTighten =
-            (curTier >= 4) && ((estCpuMs > 15.8) || (baseFps < 55.0));
+        const bool cpuTighten = (estCpuMs > 15.0);
+        const bool gpuTighten = (curTier >= 2) && (avgPlumeGpuMs > 14.5) && (baseFps < 57.5);
+        const bool thermalTighten = (thermal >= 2) && ((estCpuMs > 13.5) || (avgPlumeGpuMs > 14.0));
+        const bool normalTighten = cpuTighten || gpuTighten || thermalTighten;
+        const bool emergency5kCond = (curFarIdx >= kNormalMaxFarIdx) && (curTier >= 4) && ((avgPlumeGpuMs > 16.0) || (estCpuMs > 16.0));
+        bool emergency5kReady = false;
+        if (emergency5kCond) {
+            const int emSec = g_modFarEmergency5kSec.fetch_add(1, std::memory_order_relaxed) + 1;
+            emergency5kReady = (emSec >= 3);
+        } else {
+            g_modFarEmergency5kSec.store(0, std::memory_order_relaxed);
+        }
+
         const bool allowStepDown =
-            ((perfTighten || thermalTighten) && curFarIdx < kNormalMaxFarIdx) ||
-            (emergencyTighten && curFarIdx < kEmergencyFarIdx);
+            (normalTighten && curFarIdx < kNormalMaxFarIdx) ||
+            (emergency5kReady && curFarIdx < kEmergency5kFarIdx);
         if (allowStepDown) {
             g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
-            const int targetMaxIdx = emergencyTighten ? kEmergencyFarIdx : kNormalMaxFarIdx;
-            const int dropSteps = ((estCpuMs > 19.0) || (totalSceneDraws > 10000u)) ? 2 : 1;
-            const int nextFarIdx = std::min(targetMaxIdx, curFarIdx + dropSteps);
+            const int dropSteps = ((estCpuMs > 19.0) || (avgPlumeGpuMs > 18.0) || (totalSceneDraws > 10000u)) ? 2 : 1;
+            const int nextFarIdx = (curFarIdx < kNormalMaxFarIdx)
+                ? std::min(kNormalMaxFarIdx, curFarIdx + dropSteps)
+                : kEmergency5kFarIdx;
             if (nextFarIdx != curFarIdx) {
                 const float prevCap = kModDynamicFarLadder[curFarIdx];
                 const float nextCap = kModDynamicFarLadder[nextFarIdx];
                 g_modFarLadderIdx.store(nextFarIdx, std::memory_order_release);
                 g_modDynamicFarCap.store(nextCap, std::memory_order_release);
-                char msg[208];
+                if (nextFarIdx >= kEmergency5kFarIdx) {
+                    g_modFarEmergency5kSec.store(0, std::memory_order_relaxed);
+                }
+                char msg[224];
                 std::snprintf(msg, sizeof(msg),
-                              "ModFar: tighten %.0f->%.0f (rung %d->%d estCpu=%.1fms baseFPS=%.1f drw=%u skipS=%u th=%d tier=%d)",
-                              prevCap, nextCap, curFarIdx, nextFarIdx, estCpuMs, baseFps, avgDraws, avgShdwSkip, thermal, curTier);
+                              "ModFar: tighten %.0f->%.0f (rung %d->%d gpu=%.1fms realCpu=%.1fms baseFPS=%.1f drw=%u skipS=%u th=%d tier=%d)",
+                              prevCap, nextCap, curFarIdx, nextFarIdx, avgPlumeGpuMs, estCpuMs, baseFps, avgDraws, avgShdwSkip, thermal, curTier);
                 MarathonIOS_LogLine("MODCAM", msg);
                 MarathonIOS_PerfLogEvent("MODCAM", msg);
             }
         } else {
-            const bool canStepUpFromEmergency =
-                (curFarIdx == kEmergencyFarIdx) && (estCpuMs < 12.8) && (baseFps >= 58.5) && (thermal <= 1);
-            const bool canStepUpNormal =
-                (curFarIdx > 0 && curFarIdx < kEmergencyFarIdx) && (estCpuMs < 12.2) && (baseFps >= 58.8) && (thermal <= 1);
-            if (canStepUpFromEmergency || canStepUpNormal) {
+            const bool canStepUp =
+                (curFarIdx > 0) && (avgPlumeGpuMs < 12.5) && (estCpuMs < 13.0) && (baseFps >= 58.5) && (thermal <= 1);
+            if (canStepUp) {
                 const int sec = g_modFarHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (sec >= 6) {
                     g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+                    g_modFarEmergency5kSec.store(0, std::memory_order_relaxed);
                     const int nextFarIdx = std::max(0, curFarIdx - 1);
                     const float prevCap = kModDynamicFarLadder[curFarIdx];
                     const float nextCap = kModDynamicFarLadder[nextFarIdx];
                     g_modFarLadderIdx.store(nextFarIdx, std::memory_order_release);
                     g_modDynamicFarCap.store(nextCap, std::memory_order_release);
-                    char msg[208];
+                    char msg[224];
                     std::snprintf(msg, sizeof(msg),
-                                  "ModFar: 6s headroom -> restore %.0f->%.0f (rung %d->%d estCpu=%.1fms baseFPS=%.1f th=%d)",
-                                  prevCap, nextCap, curFarIdx, nextFarIdx, estCpuMs, baseFps, thermal);
+                                  "ModFar: 6s headroom -> restore %.0f->%.0f (rung %d->%d gpu=%.1fms realCpu=%.1fms baseFPS=%.1f th=%d)",
+                                  prevCap, nextCap, curFarIdx, nextFarIdx, avgPlumeGpuMs, estCpuMs, baseFps, thermal);
                     MarathonIOS_LogLine("MODCAM", msg);
                     MarathonIOS_PerfLogEvent("MODCAM", msg);
                 }
@@ -14944,7 +14997,7 @@ float MarathonIOS_GetModDynamicFarDistanceCap(void) {
         return 0.0f;
     }
     const float cap = g_modDynamicFarCap.load(std::memory_order_acquire);
-    return (cap > 0.0f) ? std::max(7000.0f, cap) : 0.0f;
+    return (cap > 0.0f) ? std::max(5000.0f, cap) : 0.0f;
 }
 
 void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount) {
@@ -15107,6 +15160,7 @@ void MarathonIOS_NotifyModStageTransition(void) {
     g_modRenderScaleCap.store(1.00f, std::memory_order_release);
     g_modRenderScaleFloor.store(0.50f, std::memory_order_release);
     g_modOverloadSec.store(0, std::memory_order_relaxed);
+    g_modAntiCookSec.store(0, std::memory_order_relaxed);
     g_modHeadroomSec.store(0, std::memory_order_relaxed);
     g_modFgOverloadSec.store(0, std::memory_order_relaxed);
     g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
@@ -15121,6 +15175,7 @@ void MarathonIOS_NotifyModStageTransition(void) {
     g_modFarLadderIdx.store(0, std::memory_order_release);
     g_modDynamicFarCap.store(0.0f, std::memory_order_release);
     g_modFarHeadroomSec.store(0, std::memory_order_relaxed);
+    g_modFarEmergency5kSec.store(0, std::memory_order_relaxed);
     g_modCamAppliedFar.store(0.0f, std::memory_order_relaxed);
     g_modCamOrigFar.store(0.0f, std::memory_order_relaxed);
     g_modCamOverwriteCount.store(0u, std::memory_order_relaxed);
@@ -15717,9 +15772,8 @@ void MarathonIOS_PerfLogTick1Hz(void) {
         avgShdwSkip = (sSkipCnt > 0) ? static_cast<uint32_t>(sSkipSum / sSkipCnt) : 0u;
         avgShdwCull = (sCullCnt > 0) ? static_cast<uint32_t>(sCullSum / sCullCnt) : 0u;
 
-        estCpuMs = (avgWfMs > 0.5 && avgPlumeGpuMs > avgWfMs)
-            ? std::max(0.0, avgPlumeGpuMs - avgWfMs)
-            : std::max(0.0, avgFrameMs - avgWfMs - avgPaceMs);
+        // Step I3: True CPU work subtracts GPU waits (wf + acq) and frame-pacer sleep (pace) from wall frame time!
+        estCpuMs = std::max(0.0, avgFrameMs - avgWfMs - avgAcqMs - avgPaceMs);
 
         UpdateModRuntimePerfController(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF, estCpuMs, avgShdwSkip);
         // Mod-ONLY reactive <52 baseFPS Backend=NATIVE fallback (NEVER runs on Vanilla mod=0!)

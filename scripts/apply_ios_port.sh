@@ -8579,7 +8579,8 @@ if metal_cpp.exists():
             g_iosModCurrentShadowPassDraws = 0u;
         }
         const int tier = MarathonIOS_GetModPerfTier();
-        const uint32_t maxCascades = (tier >= 4) ? 0u : ((tier == 3) ? 1u : ((tier == 2) ? 2u : ((tier == 1) ? 3u : 4u)));
+        // Step I1: Tier 0=4 cascades, Tier 1=3 cascades, Tier 2-3=1 cascade (skip cascades 1..3), Tier 4=0 cascades (skip all)
+        const uint32_t maxCascades = (tier >= 4) ? 0u : ((tier >= 2) ? 1u : ((tier == 1) ? 3u : 4u));
         const uint32_t shadowSkipThreshold = (tier >= 4) ? 1500u : 3000u;
         g_iosModSkipShadowDraws = (g_iosModPrevFrameShadowDraws > shadowSkipThreshold) && (g_iosModShadowPassIndex >= maxCascades);
     }
@@ -10275,11 +10276,11 @@ static inline bool MarathonIOS_ShouldSkipModShadowDrawEarly()
 
 static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 {
-    SetPrimitiveType(args.primitiveType);
 #if defined(MARATHON_IOS_PORT)
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
         return;
 #endif
+    SetPrimitiveType(args.primitiveType);
 
     FlushRenderStateForRenderThread();
 
@@ -10289,11 +10290,11 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 
 static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
 {
-    SetPrimitiveType(args.primitiveType);
 #if defined(MARATHON_IOS_PORT)
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
         return;
 #endif
+    SetPrimitiveType(args.primitiveType);
     FlushRenderStateForRenderThread();
 
     g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
@@ -10301,12 +10302,12 @@ static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
 
 static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
 {
-    SetPrimitiveType(args.primitiveType);
-    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], static_cast<uint8_t>(args.vertexStreamZeroStride));
 #if defined(MARATHON_IOS_PORT)
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
         return;
 #endif
+    SetPrimitiveType(args.primitiveType);
+    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], static_cast<uint8_t>(args.vertexStreamZeroStride));
 
     auto allocation = g_uploadAllocators[g_frame].allocate<true>(reinterpret_cast<const uint32_t*>(args.vertexStreamZeroData), args.vertexStreamZeroSize, 0x4);'''
         assert old_draw_cmds in vsrc, "Failed to locate DrawPrimitive/DrawIndexedPrimitive/DrawPrimitiveUP in gpu/video.cpp"
