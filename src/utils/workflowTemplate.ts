@@ -5369,9 +5369,6 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
 
     char summaryBuf[384] = {};
     size_t summaryLen = 0u;
-    std::string fullCamDump;
-    if (shouldRefreshDiscovery)
-        fullCamDump.reserve(1024);
 
     for (size_t v = 0; v < outerCount; ++v)
     {
@@ -5408,17 +5405,6 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
                               nearVal, currentFar);
                 MarathonIOS_LogLine("MODCAM", discBuf);
                 MarathonIOS_PerfLogEvent("MODCAM", discBuf);
-                if (!fullCamDump.empty())
-                    fullCamDump.push_back(' ');
-                char fullItem[128];
-                std::snprintf(fullItem, sizeof(fullItem),
-                              "v%zu[%zu:%.*s near=%.1f far=%.1f]",
-                              v, camIdx,
-                              static_cast<int>(std::min<size_t>(camName.size(), 48u)),
-                              camName.data() ? camName.data() : "?",
-                              std::isfinite(nearVal) ? nearVal : 0.0f,
-                              std::isfinite(currentFar) ? currentFar : 0.0f);
-                fullCamDump += fullItem;
                 if (summaryLen + 8u < sizeof(summaryBuf))
                 {
                     const int wrote = std::snprintf(
@@ -5565,6 +5551,29 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
             if (v == 0u || !hasPrimaryReport)
             {
                 const bool isMain = (camName == "Main" || camName == "MainCamera");
+                if (v == 0u && isMain)
+                {
+                    // Step J1 (Mod-only): Publish active Main camera matrices & clip parameters for pre-Metal frustum culling.
+                    MarathonIOSModMainCameraSnapshot camSnap{};
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            camSnap.view[r * 4 + c] = pCam->m_ViewMatrix.M[r][c].get();
+                            camSnap.field90[r * 4 + c] = pCam->m_Field90.M[r][c].get();
+                            camSnap.fieldD0[r * 4 + c] = pCam->m_FieldD0.M[r][c].get();
+                        }
+                    }
+                    camSnap.fov = pCam->m_FOV.get();
+                    const float ax = pCam->m_AspectRatio.X.get();
+                    const float ay = pCam->m_AspectRatio.Y.get();
+                    camSnap.aspect = (std::isfinite(ax) && std::isfinite(ay) && ay > 0.001f) ? (ax / ay) : (16.0f / 9.0f);
+                    camSnap.nearPlane = nearVal;
+                    camSnap.farPlane = appliedFar;
+                    camSnap.origFarPlane = entry->origFar;
+                    camSnap.valid = 1u;
+                    MarathonIOS_PublishModMainCamera(&camSnap);
+                }
                 if (!hasPrimaryReport || (isMain && !primaryIsMain))
                 {
                     hasPrimaryReport = true;
@@ -5581,8 +5590,6 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
         s_modCamDiscoveredCount = validCamTotal;
         ++s_modCamDiscoveryUpdates;
         MarathonIOS_SetModCameraDiscoverySummary(summaryBuf);
-        if (!fullCamDump.empty())
-            MarathonIOS_SetFullModCameraDiscovery(fullCamDump.c_str());
     }
 
     if (hasPrimaryReport || shadowClampedCount > 0u)
@@ -5630,7 +5637,6 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             idleSnap.isInGameplay = false;
             MarathonIOS_UpdatePlayerHapticsSnapshot(0, &idleSnap);
             MarathonIOS_UpdatePlayerHapticsSnapshot(1, &idleSnap);
-            MarathonIOS_PerfRecordGameSnapshot(App::s_isLoading, false, -1, 0u, 0.0f, 0.0f, 0);
         }
         if (pIOSGame == nullptr && !App::s_isLoading)
         {
@@ -5815,13 +5821,6 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                     }
 
                     MarathonIOS_UpdatePlayerHapticsSnapshot(playerIdx, &snap);
-                    if (playerIdx == 0u)
-                    {
-                        MarathonIOS_PerfRecordGameSnapshot(
-                            App::s_isLoading, true, snap.stateId, snap.animId,
-                            snap.forwardSpeed, snap.verticalSpeed,
-                            static_cast<int32_t>(snap.ringCount));
-                    }
                 }
                 if (!is2PMode)
                 {
@@ -6656,7 +6655,8 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/gpu/video.cpp" \\
   "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitvideo.m" \\
   "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitmetalview.m" \\
-  "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitwindow.m" << 'PY_PLUME'
+  "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitwindow.m" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/resources.cpp" << 'PY_PLUME'
 import sys, pathlib
 
 mm = pathlib.Path(sys.argv[1])
@@ -6667,6 +6667,7 @@ vid_cpp = pathlib.Path(sys.argv[5])
 sdl_uikit = pathlib.Path(sys.argv[6])
 sdl_metalview = pathlib.Path(sys.argv[7])
 sdl_window = pathlib.Path(sys.argv[8])
+res_cpp = pathlib.Path(sys.argv[9])
 
 # 1. plume_apple.mm: UIKit + CAMetalLayer real bounds*contentsScale (fixes LiveContainer portrait-squished half-screen!)
 if mm.exists():
@@ -6716,15 +6717,6 @@ double getIOSCommandBufferGpuMs(void *cmdBufPtr) {
     const double gs = cb.GPUStartTime;
     const double ge = cb.GPUEndTime;
     return (ge > gs) ? ((ge - gs) * 1000.0) : 0.0;
-}
-
-void getIOSCommandBufferGpuWindow(void *cmdBufPtr, double *outStartSec, double *outEndSec) {
-    if (outStartSec) *outStartSec = 0.0;
-    if (outEndSec) *outEndSec = 0.0;
-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmdBufPtr;
-    if (!cb) return;
-    if (outStartSec) *outStartSec = cb.GPUStartTime;
-    if (outEndSec) *outEndSec = cb.GPUEndTime;
 }
 
 bool getIOSDeviceSupportsBC(void *devicePtr) {
@@ -7094,19 +7086,9 @@ if metal_cpp.exists():
             "#include <chrono>\\n"
             "#include <cstdio>\\n"
             "#include <cstring>\\n"
-            "#include <mach/mach_time.h>\\n"
             "#include <unordered_map>\\n"
             "#include <vector>\\n"
             "#include \\"ios_bc_decode.h\\"\\n"
-            'struct MarathonIOSPassRecord {\\n'
-            '    uint16_t w;\\n'
-            '    uint16_t h;\\n'
-            '    uint8_t type;\\n'
-            '    uint8_t loadStore;\\n'
-            '    uint32_t draws;\\n'
-            '    uint32_t tris;\\n'
-            '    uint64_t encodeNs;\\n'
-            '};\\n'
             'extern "C" void MarathonIOS_LogLine(const char* tag, const char* msg);\\n'
             'extern "C" bool MarathonIOS_IsAppSuspended(void);\\n'
             'extern "C" int MarathonIOS_GetTargetFPS(void);\\n'
@@ -7119,9 +7101,6 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost, uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);\\n'
             'extern "C" void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws);\\n'
             'extern "C" void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);\\n'
-            'extern "C" void MarathonIOS_PerfRecordMetalStateThrash(uint32_t psoSwitches, uint32_t rtSwitches);\\n'
-            'extern "C" void MarathonIOS_PerfRecordCmdBufGpuWindow(double startSec, double endSec, bool isFrameEnd);\\n'
-            'extern "C" void MarathonIOS_PerfRecordPassTable(const MarathonIOSPassRecord* passes, uint32_t passCount);\\n'
             'extern "C" bool MarathonIOS_IsModRuntimeActive(void);\\n'
             'extern "C" int MarathonIOS_GetModPerfTier(void);\\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
@@ -7133,7 +7112,6 @@ if metal_cpp.exists():
             "    void presentIOSDrawable(void *drawablePtr, int targetFps);\\n"
             "    void presentIOSDrawableOnCommandBuffer(void *cmdBufPtr, void *drawablePtr);\\n"
             "    double getIOSCommandBufferGpuMs(void *cmdBufPtr);\\n"
-            "    void getIOSCommandBufferGpuWindow(void *cmdBufPtr, double *outStartSec, double *outEndSec);\\n"
             "    bool getIOSDeviceSupportsBC(void *devicePtr);\\n"
             "    MTL::ResourceUsage mapResourceUsage(RenderDescriptorRangeType type);\\n"
             "    MTL::PixelFormat mapPixelFormat(RenderFormat format);\\n"
@@ -7289,31 +7267,6 @@ if metal_cpp.exists():
             "    static uint32_t g_iosModActivePassKind = 0;\\n"
             "    static uint32_t g_iosModDrawsByPass[5] = {};\\n"
             "    static uint32_t g_iosModPassesByPass[5] = {};\\n"
-            "    // Diagnostic-only full-session flight recorder per-frame Metal state & pass table (zero heap, zero locks)\\n"
-            "    static uint32_t g_iosDiagPassKind = 4;\\n"
-            "    static uint32_t g_iosDiagDrawsByPass[5] = {};\\n"
-            "    static uint32_t g_iosDiagPassesByPass[5] = {};\\n"
-            "    static uint32_t g_iosFramePsoSwitches = 0;\\n"
-            "    static uint32_t g_iosFrameRtSwitches = 0;\\n"
-            "    static constexpr uint32_t kIOSDiagMaxPasses = 48u;\\n"
-            "    static MarathonIOSPassRecord g_iosFramePassTable[kIOSDiagMaxPasses]{};\\n"
-            "    static uint32_t g_iosFramePassCount = 0;\\n"
-            "    static int g_iosActivePassIdx = -1;\\n"
-            "    static uint64_t g_iosActivePassStartTicks = 0;\\n"
-            "    static inline uint64_t iosMachTicksToNs(uint64_t ticks) {\\n"
-            "        static mach_timebase_info_data_t s_tb = {0, 0};\\n"
-            "        if (s_tb.denom == 0) mach_timebase_info(&s_tb);\\n"
-            "        return (s_tb.denom > 0) ? ((ticks * static_cast<uint64_t>(s_tb.numer)) / static_cast<uint64_t>(s_tb.denom)) : ticks;\\n"
-            "    }\\n"
-            "    static inline uint32_t calcIOSMetalTris(MTL::PrimitiveType primType, uint32_t count, uint32_t instanceCount) {\\n"
-            "        uint32_t perInst = 0u;\\n"
-            "        if (primType == MTL::PrimitiveTypeTriangle) {\\n"
-            "            perInst = count / 3u;\\n"
-            "        } else if (primType == MTL::PrimitiveTypeTriangleStrip) {\\n"
-            "            perInst = (count >= 3u) ? (count - 2u) : 0u;\\n"
-            "        }\\n"
-            "        return perInst * ((instanceCount > 0u) ? instanceCount : 1u);\\n"
-            "    }\\n"
             "    // Phase 2/Step A Mod Shadow Cascade Budget + Micro-Caster Culling (strictly inactive in vanilla)\\n"
             "    static uint32_t g_iosModPrevFrameShadowDraws = 0;\\n"
             "    static uint32_t g_iosModShadowDrawsAttempted = 0;\\n"
@@ -7520,7 +7473,6 @@ if metal_cpp.exists():
             "            if (g_iosLastPSO == pso) return;\\n"
             "            g_iosLastPSO = pso;\\n"
             "        }\\n"
-            "        ++g_iosFramePsoSwitches;\\n"
             "        enc->setRenderPipelineState(pso);\\n"
             "    }\\n"
             "    static inline void iosDedupSetDepthStencilState(MTL::RenderCommandEncoder* enc, const MTL::DepthStencilState* dss) {\\n"
@@ -8469,13 +8421,6 @@ if metal_cpp.exists():
         g_iosFramePasses = 0;
         g_iosFrameKeptBarriers = 0;
         g_iosFrameSplitBarriers = 0;
-        g_iosFramePsoSwitches = 0;
-        g_iosFrameRtSwitches = 0;
-        g_iosFramePassCount = 0;
-        g_iosActivePassIdx = -1;
-        g_iosActivePassStartTicks = 0;
-        std::memset(g_iosDiagDrawsByPass, 0, sizeof(g_iosDiagDrawsByPass));
-        std::memset(g_iosDiagPassesByPass, 0, sizeof(g_iosDiagPassesByPass));
         if (MarathonIOS_IsModRuntimeActive()) {
             const int modTier = MarathonIOS_GetModPerfTier();
             if (modTier < g_iosModLastShadowClearTier) {
@@ -8517,8 +8462,6 @@ if metal_cpp.exists():
 #if !PLUME_MACOS
         if (g_iosFrameDraws > 0 || g_iosFramePasses > 0) {
             MarathonIOS_PerfRecordMetalStats(g_iosFrameDraws, g_iosFramePasses, g_iosFrameKeptBarriers, g_iosFrameSplitBarriers);
-            MarathonIOS_PerfRecordMetalStateThrash(g_iosFramePsoSwitches, g_iosFrameRtSwitches);
-            MarathonIOS_PerfRecordPassTable(g_iosFramePassTable, g_iosFramePassCount);
             if (MarathonIOS_IsModRuntimeActive()) {
                 g_iosModPrevFrameShadowDraws = g_iosModShadowDrawsAttempted;
                 MarathonIOS_PerfRecordModShadowSkip(g_iosModShadowDrawsSkipped);
@@ -8528,35 +8471,14 @@ if metal_cpp.exists():
                     g_iosModDrawsByPass[3], g_iosModDrawsByPass[4],
                     g_iosModPassesByPass[0], g_iosModPassesByPass[1], g_iosModPassesByPass[2],
                     g_iosModPassesByPass[3], g_iosModPassesByPass[4]);
-            } else {
-                MarathonIOS_PerfRecordModPassStats(
-                    g_iosDiagDrawsByPass[0], g_iosDiagDrawsByPass[1], g_iosDiagDrawsByPass[2],
-                    g_iosDiagDrawsByPass[3], g_iosDiagDrawsByPass[4],
-                    g_iosDiagPassesByPass[0], g_iosDiagPassesByPass[1], g_iosDiagPassesByPass[2],
-                    g_iosDiagPassesByPass[3], g_iosDiagPassesByPass[4]);
             }
         }
-        g_iosActivePassIdx = -1;
         g_iosModSkipShadowDraws = false;
         resetIOSRenderEncoderStateCache();
 #endif
     }'''
         assert old_cl_end in msrc, "Failed to locate MetalCommandList::end tail in plume_metal.cpp"
         msrc = msrc.replace(old_cl_end, new_cl_end, 1)
-
-        old_set_fb_plume = '''        if (framebuffer != nullptr) {
-            const MetalFramebuffer *interfaceFramebuffer = static_cast<const MetalFramebuffer*>(framebuffer);
-            targetFramebuffer = interfaceFramebuffer;'''
-        new_set_fb_plume = '''        if (framebuffer != nullptr) {
-            const MetalFramebuffer *interfaceFramebuffer = static_cast<const MetalFramebuffer*>(framebuffer);
-#if !PLUME_MACOS
-            if (targetFramebuffer != interfaceFramebuffer) {
-                ++g_iosFrameRtSwitches;
-            }
-#endif
-            targetFramebuffer = interfaceFramebuffer;'''
-        assert old_set_fb_plume in msrc, "Failed to locate MetalCommandList::setFramebuffer in plume_metal.cpp"
-        msrc = msrc.replace(old_set_fb_plume, new_set_fb_plume, 1)
 
         # 2f1. Step A4 / Step B3 Mod-only TBDR non-attachment barrier pass keeper (strictly inactive on Vanilla!)
         #      gpu/video.cpp FlushBarriers() emits RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY;
@@ -8861,15 +8783,6 @@ if metal_cpp.exists():
 #endif
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
-#if !PLUME_MACOS
-        ++g_iosDiagDrawsByPass[g_iosDiagPassKind];
-        if (g_iosActivePassIdx >= 0 && g_iosActivePassIdx < static_cast<int>(kIOSDiagMaxPasses)) {
-            g_iosFramePassTable[g_iosActivePassIdx].draws++;
-            g_iosFramePassTable[g_iosActivePassIdx].tris += calcIOSMetalTris(
-                activeRenderState ? activeRenderState->primitiveType : MTL::PrimitiveTypeTriangle,
-                vertexCountPerInstance, instanceCount);
-        }
-#endif
 
         activeRenderEncoder->drawPrimitives(activeRenderState->primitiveType, startVertexLocation, vertexCountPerInstance, instanceCount, startInstanceLocation);
     }
@@ -8906,14 +8819,6 @@ if metal_cpp.exists():
 #endif
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
-#if !PLUME_MACOS
-        ++g_iosDiagDrawsByPass[g_iosDiagPassKind];
-        if (g_iosActivePassIdx >= 0 && g_iosActivePassIdx < static_cast<int>(kIOSDiagMaxPasses)) {
-            g_iosFramePassTable[g_iosActivePassIdx].draws++;
-            g_iosFramePassTable[g_iosActivePassIdx].tris += calcIOSMetalTris(
-                currentPrimitiveType, indexCountPerInstance, instanceCount);
-        }
-#endif
 
         activeRenderEncoder->drawIndexedPrimitives(currentPrimitiveType, indexCountPerInstance, currentIndexType, indexBuffer, indexBufferOffset + (startIndexLocation * indexTypeSize), instanceCount, baseVertexLocation, startInstanceLocation);'''
         assert old_draw_pair in msrc, "Failed to locate drawInstanced/drawIndexedInstanced in plume_metal.cpp"
@@ -8927,35 +8832,8 @@ if metal_cpp.exists():
             MetalAutoreleasePool passPool;
             resetIOSRenderEncoderStateCache();
             ++g_iosFramePasses;
-            ++g_iosDiagPassesByPass[g_iosDiagPassKind];
             if (MarathonIOS_IsModRuntimeActive()) {
                 ++g_iosModPassesByPass[g_iosModActivePassKind];
-            }
-            if (g_iosFramePassCount < kIOSDiagMaxPasses && targetFramebuffer != nullptr) {
-                g_iosActivePassIdx = static_cast<int>(g_iosFramePassCount++);
-                auto& pr = g_iosFramePassTable[g_iosActivePassIdx];
-                pr.w = static_cast<uint16_t>(std::min<uint32_t>(targetFramebuffer->width, 65535u));
-                pr.h = static_cast<uint16_t>(std::min<uint32_t>(targetFramebuffer->height, 65535u));
-                pr.type = static_cast<uint8_t>(g_iosDiagPassKind);
-                uint8_t ls = 0u;
-                const size_t nColor = targetFramebuffer->colorAttachments.size();
-                if (nColor > 0) {
-                    ls |= (1u << 4) | (1u << 2);
-                    if (!pendingClears.initialAction.empty() && pendingClears.initialAction[0] == MTL::LoadActionClear)
-                        ls |= (1u << 0);
-                }
-                if (targetFramebuffer->depthAttachment.format != RenderFormat::UNKNOWN) {
-                    ls |= (1u << 5) | (1u << 3);
-                    if (pendingClears.initialAction.size() > nColor && pendingClears.initialAction[nColor] == MTL::LoadActionClear)
-                        ls |= (1u << 1);
-                }
-                pr.loadStore = ls;
-                pr.draws = 0u;
-                pr.tris = 0u;
-                pr.encodeNs = 0u;
-                g_iosActivePassStartTicks = mach_absolute_time();
-            } else {
-                g_iosActivePassIdx = -1;
             }
 #endif
             // target frame buffer & sample positions affect the descriptor
@@ -9090,13 +8968,6 @@ if metal_cpp.exists():
 #if PLUME_MACOS
             bindEncoderResources(activeRenderEncoder, false);
 #else
-            if (g_iosActivePassIdx >= 0 && g_iosActivePassIdx < static_cast<int>(kIOSDiagMaxPasses)) {
-                const uint64_t endTicks = mach_absolute_time();
-                if (endTicks > g_iosActivePassStartTicks) {
-                    g_iosFramePassTable[g_iosActivePassIdx].encodeNs += iosMachTicksToNs(endTicks - g_iosActivePassStartTicks);
-                }
-            }
-            g_iosActivePassIdx = -1;
             g_iosLastRenderEncoder = nullptr;
             resetIOSRenderEncoderStateCache();
 #endif'''
@@ -9211,33 +9082,7 @@ if metal_cpp.exists():
         assert old_bind_ds_track in msrc, "Failed to locate MetalPipelineLayout::bindDescriptorSets tracking in plume_metal.cpp"
         msrc = msrc.replace(old_bind_ds_track, new_bind_ds_track, 1)
 
-        # 2h. Log Metal command buffer errors & multi-CB GPU window timing (gpuSumMs / gpuSpanMs / cmdBufs)
-        old_exec_mid = '''        for (uint32_t i = 0; i < commandListCount - 1; i++) {
-            assert(commandLists[i] != nullptr);
-
-            const MetalCommandList *interfaceCommandList = static_cast<const MetalCommandList *>(commandLists[i]);
-            MetalCommandList *mutableCommandList = const_cast<MetalCommandList*>(interfaceCommandList);
-            mutableCommandList->mtl->enqueue();
-            mutableCommandList->commit();
-        }'''
-        new_exec_mid = '''        for (uint32_t i = 0; i < commandListCount - 1; i++) {
-            assert(commandLists[i] != nullptr);
-
-            const MetalCommandList *interfaceCommandList = static_cast<const MetalCommandList *>(commandLists[i]);
-            MetalCommandList *mutableCommandList = const_cast<MetalCommandList*>(interfaceCommandList);
-            mutableCommandList->mtl->enqueue();
-#if !PLUME_MACOS
-            mutableCommandList->mtl->addCompletedHandler([](MTL::CommandBuffer* cmdBuffer) {
-                double gs = 0.0, ge = 0.0;
-                getIOSCommandBufferGpuWindow(cmdBuffer, &gs, &ge);
-                MarathonIOS_PerfRecordCmdBufGpuWindow(gs, ge, false);
-            });
-#endif
-            mutableCommandList->commit();
-        }'''
-        assert old_exec_mid in msrc, "Failed to locate executeCommandLists intermediate loop in plume_metal.cpp"
-        msrc = msrc.replace(old_exec_mid, new_exec_mid, 1)
-
+        # 2h. Log Metal command buffer errors & GPU time on fence completion
         old_exec_done = '''        if (signalFence != nullptr) {
             interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
                 dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
@@ -9247,9 +9092,6 @@ if metal_cpp.exists():
 #if !PLUME_MACOS
             interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
                 logIOSMetalCmdBufferError("exec", cmdBuffer);
-                double gs = 0.0, ge = 0.0;
-                getIOSCommandBufferGpuWindow(cmdBuffer, &gs, &ge);
-                MarathonIOS_PerfRecordCmdBufGpuWindow(gs, ge, true);
                 MarathonIOS_PerfRecordPlumeGpuMs(getIOSCommandBufferGpuMs(cmdBuffer));
                 dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
             });
@@ -9258,16 +9100,7 @@ if metal_cpp.exists():
                 dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
             });
 #endif
-        }
-#if !PLUME_MACOS
-        else {
-            interfaceCommandList->mtl->addCompletedHandler([](MTL::CommandBuffer* cmdBuffer) {
-                double gs = 0.0, ge = 0.0;
-                getIOSCommandBufferGpuWindow(cmdBuffer, &gs, &ge);
-                MarathonIOS_PerfRecordCmdBufGpuWindow(gs, ge, false);
-            });
-        }
-#endif'''
+        }'''
         assert old_exec_done in msrc, "Failed to locate executeCommandLists completed handler in plume_metal.cpp"
         msrc = msrc.replace(old_exec_done, new_exec_done, 1)
 
@@ -9581,10 +9414,6 @@ if metal_cpp.exists():
         mcl->endActiveResolveTextureComputeEncoder();
     }
 
-    void setIOSDiagPassKind(uint32_t kind) {
-        g_iosDiagPassKind = (kind < 5u) ? kind : 4u;
-    }
-
     void setIOSModActivePassKind(uint32_t kind) {
         g_iosModActivePassKind = (kind < 5u) ? kind : 4u;
     }
@@ -9733,8 +9562,8 @@ if vid_cpp.exists():
             "#include <atomic>\\n"
             "#include <chrono>\\n"
             "#include <cmath>\\n"
+            "#include <cstdio>\\n"
             "#include <cstring>\\n"
-            "#include <mach/mach_time.h>\\n"
             "#if defined(__aarch64__)\\n"
             "#include <arm_neon.h>\\n"
             "#endif\\n"
@@ -9758,7 +9587,6 @@ if vid_cpp.exists():
             "    void* getIOSMetalLayerPtr(const RenderSwapChain* sc);\\n"
             "    void* getIOSMetalDrawableTexturePtr(const RenderSwapChain* sc, uint32_t index);\\n"
             "    void flushIOSMetalCommandListEncoders(RenderCommandList* cl);\\n"
-            "    void setIOSDiagPassKind(uint32_t kind);\\n"
             "    void setIOSModActivePassKind(uint32_t kind);\\n"
             "    void setIOSModShadowCascadeState(uint32_t passKind, bool isNewShadowPass);\\n"
             "    bool isIOSModSkippingShadowPass();\\n"
@@ -10326,23 +10154,7 @@ static uint32_t g_iosConstCacheGen = 1;
 static uint32_t g_iosConstCacheHits = 0;
 static uint32_t g_iosConstCacheMisses = 0;
 static uint64_t g_iosConstUploadBytes = 0;
-static uint32_t g_iosDiagPassKind = 4u;
-static uint64_t g_iosFrameSkipCpuTicks = 0;
-static uint64_t g_iosFrameMainSubTicks = 0;
-static uint64_t g_iosFramePostSubTicks = 0;
-static uint32_t g_iosFrameMainTris = 0;
-static uint32_t g_iosFramePostTris = 0;
-static uint32_t g_iosFrameSkipTris = 0;
-static uint32_t g_iosFrameCbUploads = 0;
 static std::unique_ptr<RenderBuffer> g_iosZeroSurveyBuffer;
-
-static inline uint64_t MarathonIOS_MachTicksToNs(uint64_t ticks)
-{
-    static mach_timebase_info_data_t s_tb = {0, 0};
-    if (s_tb.denom == 0)
-        mach_timebase_info(&s_tb);
-    return (s_tb.denom > 0) ? ((ticks * static_cast<uint64_t>(s_tb.numer)) / static_cast<uint64_t>(s_tb.denom)) : ticks;
-}
 
 static inline uint32_t MarathonIOS_CalcD3DTris(uint32_t primType, uint32_t count)
 {
@@ -10354,6 +10166,1093 @@ static inline uint32_t MarathonIOS_CalcD3DTris(uint32_t primType, uint32_t count
     case D3DPT_QUADLIST:      return (count / 4u) * 2u;
     default:                  return 0u;
     }
+}
+
+// =================================================================================================
+// STEP J (MOD-ONLY): Universal Pre-Metal Frustum & Distance Culling (Zero Guesswork / Fail-Open)
+// Strictly inactive on Vanilla (!MarathonIOS_IsModRuntimeActive()). Zero heap allocations per draw.
+// =================================================================================================
+static GuestBuffer* g_iosModCurVB0 = nullptr;
+static uint32_t g_iosModCurVB0Offset = 0u;
+static uint32_t g_iosModCurVB0Stride = 0u;
+static GuestBuffer* g_iosModCurIB = nullptr;
+static uint32_t g_iosModCullStageEpoch = 0u;
+static uint32_t g_iosModCullDraws = 0u;
+static uint32_t g_iosModCullTris = 0u;
+static uint32_t g_iosModKeptTris = 0u;
+static uint32_t g_iosModCullStatusFrameCounter = 0u;
+
+enum IOSModCullMode : uint8_t
+{
+    IOS_MOD_CULL_CALIBRATING = 0,
+    IOS_MOD_CULL_WVP = 1,
+    IOS_MOD_CULL_VP_W = 2,
+    IOS_MOD_CULL_V_P_W = 3,
+    IOS_MOD_CULL_UNSUPPORTED = 4
+};
+
+struct IOSModShaderCalibEntry
+{
+    const GuestShader* shader = nullptr;
+    uint8_t mode = IOS_MOD_CULL_CALIBRATING;
+    uint8_t drawsSeen = 0u;
+    uint8_t vpTransposed = 0u;
+    uint8_t vTransposed = 0u;
+    uint8_t pTransposed = 0u;
+    uint8_t wTransposed = 0u;
+    uint8_t wvpTransposed = 0u;
+    uint8_t pad = 0u;
+    int16_t vSlot = -1;
+    int16_t pSlot = -1;
+    int16_t vpSlot = -1;
+    int16_t wSlot = -1;
+    int16_t wvpSlot = -1;
+};
+
+static constexpr uint32_t kIOSModShaderCalibCap = 64u;
+static IOSModShaderCalibEntry g_iosModShaderCalib[kIOSModShaderCalibCap]{};
+static uint32_t g_iosModCalibratedCount = 0u;
+static uint32_t g_iosModUnsupportedCount = 0u;
+static int16_t g_iosModRepVSlot = -1;
+static int16_t g_iosModRepPSlot = -1;
+static int16_t g_iosModRepVPSlot = -1;
+static int16_t g_iosModRepWSlot = -1;
+static uint8_t g_iosModRepMode = IOS_MOD_CULL_UNSUPPORTED;
+
+struct IOSModAabbCacheEntry
+{
+    uint64_t keyHash = 0u;
+    const GuestBuffer* vb = nullptr;
+    const GuestBuffer* ib = nullptr;
+    const GuestVertexDeclaration* decl = nullptr;
+    uint32_t vbOffset = 0u;
+    uint32_t vbStride = 0u;
+    uint32_t startIndex = 0u;
+    uint32_t primCount = 0u;
+    int32_t baseVertexIndex = 0;
+    uint32_t vbGen = 0u;
+    uint32_t ibGen = 0u;
+    float minX = 0.0f, minY = 0.0f, minZ = 0.0f;
+    float maxX = 0.0f, maxY = 0.0f, maxZ = 0.0f;
+    uint8_t occupied = 0u;
+    uint8_t uncullable = 0u;
+};
+
+static constexpr uint32_t kIOSModAabbCacheCap = 8192u; // power of 2
+static IOSModAabbCacheEntry g_iosModAabbCache[kIOSModAabbCacheCap]{};
+static uint32_t g_iosModCachedMeshCount = 0u;
+
+struct IOSModFrameCamState
+{
+    bool valid = false;
+    bool hasVP = false;
+    bool hasInvVP = false;
+    bool hasV = false;
+    bool hasP = false;
+    bool wIsWorldUnits = false;
+    float farCap = 0.0f;
+    float V[16]{};       // row-vector View (p * V)
+    float P[16]{};       // row-vector Proj (p * P)
+    float VP[16]{};      // row-vector ViewProj (p * VP)
+    float invVP[16]{};   // inverse of VP (M_wvp_row * invVP == W_row)
+    float VT[16]{};
+    float PT[16]{};
+    float VPT[16]{};
+    float invVPT[16]{};  // transpose of invVP (invVPT * M_wvp_col == W_col)
+    float rawF90[16]{};
+    float rawFD0[16]{};
+};
+
+static IOSModFrameCamState g_iosModFrameCam{};
+
+static inline void MarathonIOS_MatTranspose(const float a[16], float out[16])
+{
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            out[r * 4 + c] = a[c * 4 + r];
+}
+
+static inline void MarathonIOS_MatMul(const float a[16], const float b[16], float out[16])
+{
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            out[r * 4 + c] =
+                a[r * 4 + 0] * b[0 * 4 + c] +
+                a[r * 4 + 1] * b[1 * 4 + c] +
+                a[r * 4 + 2] * b[2 * 4 + c] +
+                a[r * 4 + 3] * b[3 * 4 + c];
+        }
+    }
+}
+
+static inline bool MarathonIOS_MatIsFinite(const float m[16])
+{
+    for (int i = 0; i < 16; ++i)
+        if (!std::isfinite(m[i])) return false;
+    return true;
+}
+
+static inline bool MarathonIOS_MatInvert4x4(const float m[16], float invOut[16])
+{
+    double a[4][8];
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            a[r][c] = static_cast<double>(m[r * 4 + c]);
+            a[r][c + 4] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 4; ++col)
+    {
+        int pivot = col;
+        double maxAbs = std::fabs(a[col][col]);
+        for (int r = col + 1; r < 4; ++r)
+        {
+            const double v = std::fabs(a[r][col]);
+            if (v > maxAbs) { maxAbs = v; pivot = r; }
+        }
+        if (maxAbs < 1e-10)
+            return false;
+        if (pivot != col)
+        {
+            for (int c = 0; c < 8; ++c)
+                std::swap(a[col][c], a[pivot][c]);
+        }
+        const double invP = 1.0 / a[col][col];
+        for (int c = 0; c < 8; ++c)
+            a[col][c] *= invP;
+        for (int r = 0; r < 4; ++r)
+        {
+            if (r == col) continue;
+            const double f = a[r][col];
+            if (f == 0.0) continue;
+            for (int c = 0; c < 8; ++c)
+                a[r][c] -= f * a[col][c];
+        }
+    }
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            const float val = static_cast<float>(a[r][c + 4]);
+            if (!std::isfinite(val)) return false;
+            invOut[r * 4 + c] = val;
+        }
+    }
+    return true;
+}
+
+static inline bool MarathonIOS_MatNearlyEqual(const float a[16], const float b[16], float baseTol)
+{
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+            return false;
+        const float tol = baseTol + 0.002f * std::fabs(b[i]);
+        if (std::fabs(a[i] - b[i]) > tol)
+            return false;
+    }
+    return true;
+}
+
+static inline bool MarathonIOS_IsPerspectiveProjRow(const float p[16])
+{
+    if (!MarathonIOS_MatIsFinite(p)) return false;
+    // Row-vector D3D perspective matrix has non-zero p[0], p[5], |p[11]| (~1), p[15]==0, off-diagonals ~0
+    return std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f &&
+           std::fabs(p[11]) > 0.5f && std::fabs(p[11]) < 2.0f &&
+           std::fabs(p[15]) < 0.01f &&
+           std::fabs(p[1]) < 0.01f && std::fabs(p[2]) < 0.01f && std::fabs(p[3]) < 0.01f &&
+           std::fabs(p[4]) < 0.01f && std::fabs(p[6]) < 0.01f && std::fabs(p[7]) < 0.01f &&
+           std::fabs(p[12]) < 0.01f && std::fabs(p[13]) < 0.01f;
+}
+
+static inline bool MarathonIOS_IsAffineRow(const float w[16], float tol)
+{
+    if (!MarathonIOS_MatIsFinite(w)) return false;
+    if (std::fabs(w[3]) > tol || std::fabs(w[7]) > tol ||
+        std::fabs(w[11]) > tol || std::fabs(w[15] - 1.0f) > tol)
+        return false;
+    for (int r = 0; r < 3; ++r)
+    {
+        const float len2 = w[r * 4 + 0] * w[r * 4 + 0] + w[r * 4 + 1] * w[r * 4 + 1] + w[r * 4 + 2] * w[r * 4 + 2];
+        if (len2 < 1e-6f || len2 > 1e8f) return false;
+    }
+    return true;
+}
+
+static inline bool MarathonIOS_IsPerspectiveClipRow(const float m[16])
+{
+    if (!MarathonIOS_MatIsFinite(m)) return false;
+    // Perspective WVP cannot have [0,0,0,1] in the 4th column (that would be orthographic / 2D UI)
+    const float wVecMag = std::fabs(m[3]) + std::fabs(m[7]) + std::fabs(m[11]);
+    return wVecMag > 1e-4f;
+}
+
+static inline void MarathonIOS_ReadVSConstMat4(uint32_t slot, float out[16])
+{
+    const uint32_t* src = &g_vertexShaderConstants[slot * 4u];
+    for (uint32_t i = 0; i < 16u; ++i)
+    {
+        const uint32_t w = __builtin_bswap32(src[i]);
+        std::memcpy(&out[i], &w, 4u);
+    }
+}
+
+static inline float MarathonIOS_ReadBEFloat(const uint8_t* p)
+{
+    uint32_t raw = 0u;
+    std::memcpy(&raw, p, 4u);
+    raw = __builtin_bswap32(raw);
+    float out = 0.0f;
+    std::memcpy(&out, &raw, 4u);
+    return out;
+}
+
+static inline uint16_t MarathonIOS_ReadBEU16(const uint8_t* p)
+{
+    uint16_t raw = 0u;
+    std::memcpy(&raw, p, 2u);
+    return __builtin_bswap16(raw);
+}
+
+static inline uint32_t MarathonIOS_ReadBEU32(const uint8_t* p)
+{
+    uint32_t raw = 0u;
+    std::memcpy(&raw, p, 4u);
+    return __builtin_bswap32(raw);
+}
+
+static inline float MarathonIOS_HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t fBits = 0u;
+    if (exp == 0u)
+    {
+        if (mant == 0u)
+        {
+            fBits = sign;
+        }
+        else
+        {
+            uint32_t m = mant;
+            uint32_t e = 127u - 14u;
+            while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            fBits = sign | (e << 23) | (m << 13);
+        }
+    }
+    else if (exp == 31u)
+    {
+        fBits = sign | 0x7F800000u | (mant << 13);
+    }
+    else
+    {
+        fBits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &fBits, 4u);
+    return out;
+}
+
+static void MarathonIOS_PublishModCullSummary()
+{
+    const char* modeStr = "UNSUPPORTED";
+    if (g_iosModRepMode == IOS_MOD_CULL_WVP) modeStr = "WVP";
+    else if (g_iosModRepMode == IOS_MOD_CULL_VP_W) modeStr = "VP+W";
+    else if (g_iosModRepMode == IOS_MOD_CULL_V_P_W) modeStr = "V+P+W";
+    char buf[224];
+    std::snprintf(buf, sizeof(buf),
+                  "endian=BE mode=%s slots=[v=%d p=%d vp=%d w=%d] calibrated=%u unsupported=%u cachedMeshes=%u",
+                  modeStr,
+                  static_cast<int>(g_iosModRepVSlot),
+                  static_cast<int>(g_iosModRepPSlot),
+                  static_cast<int>(g_iosModRepVPSlot),
+                  static_cast<int>(g_iosModRepWSlot),
+                  g_iosModCalibratedCount,
+                  g_iosModUnsupportedCount,
+                  g_iosModCachedMeshCount);
+    MarathonIOS_SetModCullStatusSummary(buf);
+}
+
+static void MarathonIOS_ResetModCullCaches()
+{
+    for (auto& e : g_iosModShaderCalib) e = {};
+    for (auto& e : g_iosModAabbCache) e = {};
+    g_iosModCalibratedCount = 0u;
+    g_iosModUnsupportedCount = 0u;
+    g_iosModCachedMeshCount = 0u;
+    g_iosModRepVSlot = -1;
+    g_iosModRepPSlot = -1;
+    g_iosModRepVPSlot = -1;
+    g_iosModRepWSlot = -1;
+    g_iosModRepMode = IOS_MOD_CULL_UNSUPPORTED;
+    g_iosModCurVB0 = nullptr;
+    g_iosModCurVB0Offset = 0u;
+    g_iosModCurVB0Stride = 0u;
+    g_iosModCurIB = nullptr;
+    MarathonIOS_PublishModCullSummary();
+}
+
+static void MarathonIOS_PrepareModFrameCamera()
+{
+    g_iosModFrameCam.valid = false;
+    g_iosModFrameCam.hasVP = false;
+    g_iosModFrameCam.hasInvVP = false;
+    g_iosModFrameCam.hasV = false;
+    g_iosModFrameCam.hasP = false;
+    g_iosModFrameCam.wIsWorldUnits = false;
+    g_iosModFrameCam.farCap = MarathonIOS_GetModDynamicFarDistanceCap();
+
+    MarathonIOSModMainCameraSnapshot snap{};
+    if (!MarathonIOS_ReadModMainCamera(&snap) || !snap.valid)
+        return;
+
+    // Identify V (row-vector affine View matrix) from snap.view (handling either row- or col-major storage)
+    float candV[16];
+    float candVT[16];
+    std::memcpy(candV, snap.view, sizeof(candV));
+    MarathonIOS_MatTranspose(candV, candVT);
+    if (MarathonIOS_IsAffineRow(candV, 0.05f))
+    {
+        std::memcpy(g_iosModFrameCam.V, candV, sizeof(candV));
+        std::memcpy(g_iosModFrameCam.VT, candVT, sizeof(candVT));
+        g_iosModFrameCam.hasV = true;
+    }
+    else if (MarathonIOS_IsAffineRow(candVT, 0.05f))
+    {
+        std::memcpy(g_iosModFrameCam.V, candVT, sizeof(candVT));
+        std::memcpy(g_iosModFrameCam.VT, candV, sizeof(candV));
+        g_iosModFrameCam.hasV = true;
+    }
+
+    std::memcpy(g_iosModFrameCam.rawF90, snap.field90, sizeof(snap.field90));
+    std::memcpy(g_iosModFrameCam.rawFD0, snap.fieldD0, sizeof(snap.fieldD0));
+
+    // Identify P (row-vector perspective Proj) from field90, fieldD0, inv(V)*fieldD0, or derived from fov/aspect/near/far
+    float f90T[16], fd0T[16];
+    MarathonIOS_MatTranspose(snap.field90, f90T);
+    MarathonIOS_MatTranspose(snap.fieldD0, fd0T);
+
+    if (MarathonIOS_IsPerspectiveProjRow(snap.field90))
+    {
+        std::memcpy(g_iosModFrameCam.P, snap.field90, sizeof(snap.field90));
+        g_iosModFrameCam.hasP = true;
+    }
+    else if (MarathonIOS_IsPerspectiveProjRow(f90T))
+    {
+        std::memcpy(g_iosModFrameCam.P, f90T, sizeof(f90T));
+        g_iosModFrameCam.hasP = true;
+    }
+    else if (MarathonIOS_IsPerspectiveProjRow(snap.fieldD0))
+    {
+        std::memcpy(g_iosModFrameCam.P, snap.fieldD0, sizeof(snap.fieldD0));
+        g_iosModFrameCam.hasP = true;
+    }
+    else if (MarathonIOS_IsPerspectiveProjRow(fd0T))
+    {
+        std::memcpy(g_iosModFrameCam.P, fd0T, sizeof(fd0T));
+        g_iosModFrameCam.hasP = true;
+    }
+
+    // If fieldD0 (or transpose) is already VP = V * P, recover exact P via inv(V) * fieldD0 (LH/RH & FOV-unit agnostic!)
+    if (!g_iosModFrameCam.hasP && g_iosModFrameCam.hasV)
+    {
+        float invV[16], candP[16];
+        if (MarathonIOS_MatInvert4x4(g_iosModFrameCam.V, invV))
+        {
+            MarathonIOS_MatMul(invV, snap.fieldD0, candP);
+            if (MarathonIOS_IsPerspectiveProjRow(candP))
+            {
+                std::memcpy(g_iosModFrameCam.P, candP, sizeof(candP));
+                std::memcpy(g_iosModFrameCam.VP, snap.fieldD0, sizeof(snap.fieldD0));
+                g_iosModFrameCam.hasP = true;
+                g_iosModFrameCam.hasVP = true;
+            }
+            else
+            {
+                MarathonIOS_MatMul(invV, fd0T, candP);
+                if (MarathonIOS_IsPerspectiveProjRow(candP))
+                {
+                    std::memcpy(g_iosModFrameCam.P, candP, sizeof(candP));
+                    std::memcpy(g_iosModFrameCam.VP, fd0T, sizeof(fd0T));
+                    g_iosModFrameCam.hasP = true;
+                    g_iosModFrameCam.hasVP = true;
+                }
+            }
+        }
+    }
+
+    if (!g_iosModFrameCam.hasP &&
+        std::isfinite(snap.fov) && snap.fov > 0.05f && snap.fov < 179.0f &&
+        std::isfinite(snap.aspect) && snap.aspect > 0.2f && snap.aspect < 5.0f &&
+        std::isfinite(snap.nearPlane) && snap.nearPlane > 0.001f &&
+        std::isfinite(snap.farPlane) && snap.farPlane > snap.nearPlane + 1.0f)
+    {
+        const float fovRad = (snap.fov > 3.15f) ? (snap.fov * (3.14159265f / 180.0f)) : snap.fov;
+        const float yScale = 1.0f / std::tan(fovRad * 0.5f);
+        const float xScale = yScale / snap.aspect;
+        const float zf = snap.farPlane;
+        const float zn = snap.nearPlane;
+        std::memset(g_iosModFrameCam.P, 0, sizeof(g_iosModFrameCam.P));
+        g_iosModFrameCam.P[0] = xScale;
+        g_iosModFrameCam.P[5] = yScale;
+        g_iosModFrameCam.P[10] = zf / (zn - zf);
+        g_iosModFrameCam.P[11] = -1.0f;
+        g_iosModFrameCam.P[14] = (zn * zf) / (zn - zf);
+        g_iosModFrameCam.hasP = true;
+    }
+
+    if (g_iosModFrameCam.hasP)
+    {
+        MarathonIOS_MatTranspose(g_iosModFrameCam.P, g_iosModFrameCam.PT);
+        g_iosModFrameCam.wIsWorldUnits = (std::fabs(std::fabs(g_iosModFrameCam.P[11]) - 1.0f) < 0.05f);
+    }
+
+    if (!g_iosModFrameCam.hasVP && g_iosModFrameCam.hasV && g_iosModFrameCam.hasP)
+    {
+        MarathonIOS_MatMul(g_iosModFrameCam.V, g_iosModFrameCam.P, g_iosModFrameCam.VP);
+        if (MarathonIOS_IsPerspectiveClipRow(g_iosModFrameCam.VP))
+        {
+            g_iosModFrameCam.hasVP = true;
+        }
+    }
+    else if (!g_iosModFrameCam.hasVP && MarathonIOS_IsPerspectiveClipRow(snap.fieldD0))
+    {
+        std::memcpy(g_iosModFrameCam.VP, snap.fieldD0, sizeof(snap.fieldD0));
+        g_iosModFrameCam.hasVP = true;
+    }
+    else if (!g_iosModFrameCam.hasVP && MarathonIOS_IsPerspectiveClipRow(fd0T))
+    {
+        std::memcpy(g_iosModFrameCam.VP, fd0T, sizeof(fd0T));
+        g_iosModFrameCam.hasVP = true;
+    }
+
+    if (g_iosModFrameCam.hasVP)
+    {
+        MarathonIOS_MatTranspose(g_iosModFrameCam.VP, g_iosModFrameCam.VPT);
+        if (MarathonIOS_MatInvert4x4(g_iosModFrameCam.VP, g_iosModFrameCam.invVP))
+        {
+            MarathonIOS_MatTranspose(g_iosModFrameCam.invVP, g_iosModFrameCam.invVPT);
+            g_iosModFrameCam.hasInvVP = true;
+        }
+    }
+    g_iosModFrameCam.valid = g_iosModFrameCam.hasVP && g_iosModFrameCam.hasInvVP;
+}
+
+static inline bool MarathonIOS_SpotCheckWvpRow(const float mRow[16], const float invVP[16], float tol)
+{
+    // If mRow = W_row * VP_row, then (mRow * invVP) has [0, 0, 0, 1] in its 4th column (just 4 dot products!).
+    for (int r = 0; r < 4; ++r)
+    {
+        const float col3 =
+            mRow[r * 4 + 0] * invVP[0 * 4 + 3] +
+            mRow[r * 4 + 1] * invVP[1 * 4 + 3] +
+            mRow[r * 4 + 2] * invVP[2 * 4 + 3] +
+            mRow[r * 4 + 3] * invVP[3 * 4 + 3];
+        const float expected = (r == 3) ? 1.0f : 0.0f;
+        if (!std::isfinite(col3) || std::fabs(col3 - expected) > tol)
+            return false;
+    }
+    return true;
+}
+
+static IOSModShaderCalibEntry* MarathonIOS_FindOrCreateShaderCalib(const GuestShader* sh)
+{
+    if (sh == nullptr) return nullptr;
+    IOSModShaderCalibEntry* freeEntry = nullptr;
+    for (uint32_t i = 0; i < kIOSModShaderCalibCap; ++i)
+    {
+        if (g_iosModShaderCalib[i].shader == sh)
+            return &g_iosModShaderCalib[i];
+        if (freeEntry == nullptr && g_iosModShaderCalib[i].shader == nullptr)
+            freeEntry = &g_iosModShaderCalib[i];
+    }
+    if (freeEntry != nullptr)
+    {
+        *freeEntry = {};
+        freeEntry->shader = sh;
+    }
+    return freeEntry;
+}
+
+static void MarathonIOS_CalibrateShaderStep(IOSModShaderCalibEntry* entry)
+{
+    if (!entry || !g_iosModFrameCam.valid) return;
+    ++entry->drawsSeen;
+
+    int16_t foundV = -1, foundP = -1, foundVP = -1, foundWVP = -1, foundW = -1;
+    uint8_t vT = 0u, pT = 0u, vpT = 0u, wvpT = 0u, wT = 0u;
+    bool wvpIsNonIdentity = false;
+
+    float m[16], mT[16], wCand[16];
+    for (uint32_t slot = 0u; slot <= 252u; ++slot)
+    {
+        MarathonIOS_ReadVSConstMat4(slot, m);
+        if (!MarathonIOS_MatIsFinite(m))
+            continue;
+
+        if (foundVP < 0)
+        {
+            if (MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.VP, 0.02f))
+            {
+                foundVP = static_cast<int16_t>(slot);
+                vpT = 0u;
+            }
+            else if (MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.VPT, 0.02f))
+            {
+                foundVP = static_cast<int16_t>(slot);
+                vpT = 1u;
+            }
+        }
+        if (foundV < 0 && g_iosModFrameCam.hasV)
+        {
+            if (MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.V, 0.02f))
+            {
+                foundV = static_cast<int16_t>(slot);
+                vT = 0u;
+            }
+            else if (MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.VT, 0.02f))
+            {
+                foundV = static_cast<int16_t>(slot);
+                vT = 1u;
+            }
+        }
+        if (foundP < 0 && g_iosModFrameCam.hasP)
+        {
+            if (MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.P, 0.02f))
+            {
+                foundP = static_cast<int16_t>(slot);
+                pT = 0u;
+            }
+            else if (MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.PT, 0.02f))
+            {
+                foundP = static_cast<int16_t>(slot);
+                pT = 1u;
+            }
+        }
+        // Check Mode A (WVP) proof: M_row * inv(VP) == valid affine World matrix
+        if (foundWVP < 0 || !wvpIsNonIdentity)
+        {
+            if (MarathonIOS_IsPerspectiveClipRow(m) && MarathonIOS_SpotCheckWvpRow(m, g_iosModFrameCam.invVP, 0.02f))
+            {
+                MarathonIOS_MatMul(m, g_iosModFrameCam.invVP, wCand);
+                if (MarathonIOS_IsAffineRow(wCand, 0.02f))
+                {
+                    const bool nonId = !MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.VP, 0.02f);
+                    if (foundWVP < 0 || (nonId && !wvpIsNonIdentity))
+                    {
+                        foundWVP = static_cast<int16_t>(slot);
+                        wvpT = 0u;
+                        wvpIsNonIdentity = nonId;
+                    }
+                }
+            }
+            else
+            {
+                MarathonIOS_MatTranspose(m, mT);
+                if (MarathonIOS_IsPerspectiveClipRow(mT) && MarathonIOS_SpotCheckWvpRow(mT, g_iosModFrameCam.invVP, 0.02f))
+                {
+                    MarathonIOS_MatMul(mT, g_iosModFrameCam.invVP, wCand);
+                    if (MarathonIOS_IsAffineRow(wCand, 0.02f))
+                    {
+                        const bool nonId = !MarathonIOS_MatNearlyEqual(mT, g_iosModFrameCam.VP, 0.02f);
+                        if (foundWVP < 0 || (nonId && !wvpIsNonIdentity))
+                        {
+                            foundWVP = static_cast<int16_t>(slot);
+                            wvpT = 1u;
+                            wvpIsNonIdentity = nonId;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Search for an independent affine World slot distinct from V/P/VP/WVP
+    if (foundVP >= 0 || (foundV >= 0 && foundP >= 0))
+    {
+        for (uint32_t slot = 0u; slot <= 252u; ++slot)
+        {
+            const int16_t s = static_cast<int16_t>(slot);
+            if ((foundV >= 0 && std::abs(s - foundV) < 4) ||
+                (foundP >= 0 && std::abs(s - foundP) < 4) ||
+                (foundVP >= 0 && std::abs(s - foundVP) < 4) ||
+                (foundWVP >= 0 && std::abs(s - foundWVP) < 4))
+                continue;
+            MarathonIOS_ReadVSConstMat4(slot, m);
+            if (MarathonIOS_IsAffineRow(m, 0.01f))
+            {
+                if (!g_iosModFrameCam.hasV || (!MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.V, 0.02f) && !MarathonIOS_MatNearlyEqual(m, g_iosModFrameCam.VT, 0.02f)))
+                {
+                    foundW = s;
+                    wT = 0u;
+                    break;
+                }
+            }
+            else
+            {
+                MarathonIOS_MatTranspose(m, mT);
+                if (MarathonIOS_IsAffineRow(mT, 0.01f))
+                {
+                    if (!g_iosModFrameCam.hasV || (!MarathonIOS_MatNearlyEqual(mT, g_iosModFrameCam.V, 0.02f) && !MarathonIOS_MatNearlyEqual(mT, g_iosModFrameCam.VT, 0.02f)))
+                    {
+                        foundW = s;
+                        wT = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (entry->drawsSeen == 1u)
+    {
+        entry->vSlot = foundV; entry->vTransposed = vT;
+        entry->pSlot = foundP; entry->pTransposed = pT;
+        entry->vpSlot = foundVP; entry->vpTransposed = vpT;
+        entry->wvpSlot = foundWVP; entry->wvpTransposed = wvpT;
+        entry->wSlot = foundW; entry->wTransposed = wT;
+        return;
+    }
+
+    // Reconcile across draws (draws 2..6): keep only slots that stay valid consistently!
+    if (entry->wvpSlot >= 0)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(entry->wvpSlot), m);
+        const float* mRow = m;
+        if (entry->wvpTransposed) { MarathonIOS_MatTranspose(m, mT); mRow = mT; }
+        if (!MarathonIOS_IsPerspectiveClipRow(mRow) || !MarathonIOS_SpotCheckWvpRow(mRow, g_iosModFrameCam.invVP, 0.03f))
+            entry->wvpSlot = -1;
+    }
+    if (entry->vpSlot >= 0)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(entry->vpSlot), m);
+        const float* ref = entry->vpTransposed ? g_iosModFrameCam.VPT : g_iosModFrameCam.VP;
+        if (!MarathonIOS_MatNearlyEqual(m, ref, 0.02f))
+            entry->vpSlot = -1;
+    }
+    if (entry->vSlot >= 0)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(entry->vSlot), m);
+        const float* ref = entry->vTransposed ? g_iosModFrameCam.VT : g_iosModFrameCam.V;
+        if (!MarathonIOS_MatNearlyEqual(m, ref, 0.02f))
+            entry->vSlot = -1;
+    }
+    if (entry->pSlot >= 0)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(entry->pSlot), m);
+        const float* ref = entry->pTransposed ? g_iosModFrameCam.PT : g_iosModFrameCam.P;
+        if (!MarathonIOS_MatNearlyEqual(m, ref, 0.02f))
+            entry->pSlot = -1;
+    }
+    if (entry->wSlot >= 0)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(entry->wSlot), m);
+        const float* mRow = m;
+        if (entry->wTransposed) { MarathonIOS_MatTranspose(m, mT); mRow = mT; }
+        if (!MarathonIOS_IsAffineRow(mRow, 0.02f))
+            entry->wSlot = -1;
+    }
+
+    if (entry->drawsSeen < 4u)
+        return;
+
+    // Lock calibration once verified across >= 4 draws (or mark UNSUPPORTED fail-open by draw 6)
+    if (entry->wvpSlot >= 0 && (entry->vpSlot != entry->wvpSlot || entry->wSlot < 0))
+    {
+        entry->mode = IOS_MOD_CULL_WVP;
+        ++g_iosModCalibratedCount;
+        g_iosModRepMode = IOS_MOD_CULL_WVP;
+        g_iosModRepVSlot = entry->vSlot;
+        g_iosModRepPSlot = entry->pSlot;
+        g_iosModRepVPSlot = entry->wvpSlot;
+        g_iosModRepWSlot = entry->wSlot;
+        MarathonIOS_PublishModCullSummary();
+    }
+    else if (entry->vpSlot >= 0 && entry->wSlot >= 0)
+    {
+        entry->mode = IOS_MOD_CULL_VP_W;
+        ++g_iosModCalibratedCount;
+        g_iosModRepMode = IOS_MOD_CULL_VP_W;
+        g_iosModRepVSlot = entry->vSlot;
+        g_iosModRepPSlot = entry->pSlot;
+        g_iosModRepVPSlot = entry->vpSlot;
+        g_iosModRepWSlot = entry->wSlot;
+        MarathonIOS_PublishModCullSummary();
+    }
+    else if (entry->vSlot >= 0 && entry->pSlot >= 0 && entry->wSlot >= 0)
+    {
+        entry->mode = IOS_MOD_CULL_V_P_W;
+        ++g_iosModCalibratedCount;
+        g_iosModRepMode = IOS_MOD_CULL_V_P_W;
+        g_iosModRepVSlot = entry->vSlot;
+        g_iosModRepPSlot = entry->pSlot;
+        g_iosModRepVPSlot = -1;
+        g_iosModRepWSlot = entry->wSlot;
+        MarathonIOS_PublishModCullSummary();
+    }
+    else if (entry->drawsSeen >= 6u)
+    {
+        entry->mode = IOS_MOD_CULL_UNSUPPORTED;
+        ++g_iosModUnsupportedCount;
+        MarathonIOS_PublishModCullSummary();
+    }
+}
+
+static inline uint64_t MarathonIOS_HashAabbKey(
+    const GuestBuffer* vb, const GuestBuffer* ib, const GuestVertexDeclaration* decl,
+    uint32_t vbOffset, uint32_t vbStride, uint32_t startIndex, uint32_t primCount, int32_t baseVertexIndex)
+{
+    uint64_t h = reinterpret_cast<uintptr_t>(vb) ^ (reinterpret_cast<uintptr_t>(ib) * 0x9E3779B97F4A7C15ULL);
+    h ^= (reinterpret_cast<uintptr_t>(decl) * 0xBF58476D1CE4E5B9ULL);
+    h ^= (static_cast<uint64_t>(vbOffset) << 32) ^ static_cast<uint64_t>(vbStride);
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= (static_cast<uint64_t>(startIndex) << 32) ^ static_cast<uint64_t>(primCount);
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(baseVertexIndex)) * 0x94D049BB133111EBULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= (h >> 31);
+    return h ? h : 1ULL;
+}
+
+static const IOSModAabbCacheEntry* MarathonIOS_GetOrBuildStaticAabb(
+    const GuestBuffer* vb, const GuestBuffer* ib, const GuestVertexDeclaration* decl,
+    uint32_t vbOffset, uint32_t vbStride, uint32_t startIndex, uint32_t primCount, int32_t baseVertexIndex,
+    uint32_t vbGen, uint32_t ibGen)
+{
+    if (!vb || !ib || !decl || !vb->mappedMemory || !ib->mappedMemory || vbStride < 6u || primCount == 0u || primCount > 65536u)
+        return nullptr;
+
+    const uint64_t keyHash = MarathonIOS_HashAabbKey(vb, ib, decl, vbOffset, vbStride, startIndex, primCount, baseVertexIndex);
+    const uint32_t mask = kIOSModAabbCacheCap - 1u;
+    const uint32_t startSlot = static_cast<uint32_t>(keyHash) & mask;
+    uint32_t targetSlot = startSlot;
+    for (uint32_t probe = 0u; probe < 8u; ++probe)
+    {
+        const uint32_t idx = (startSlot + probe) & mask;
+        auto& e = g_iosModAabbCache[idx];
+        if (e.occupied && e.keyHash == keyHash &&
+            e.vb == vb && e.ib == ib && e.decl == decl &&
+            e.vbOffset == vbOffset && e.vbStride == vbStride &&
+            e.startIndex == startIndex && e.primCount == primCount &&
+            e.baseVertexIndex == baseVertexIndex)
+        {
+            if (e.vbGen == vbGen && e.ibGen == ibGen)
+                return &e;
+            targetSlot = idx;
+            break;
+        }
+        if (!e.occupied)
+        {
+            targetSlot = idx;
+            break;
+        }
+    }
+
+    // Inspect vertex declaration: strictly exclude skinned meshes (BLENDINDICES / BLENDWEIGHT) and locate stream-0 POSITION
+    if (!decl->vertexElements || decl->vertexElementCount == 0u || decl->vertexElementCount > 64u)
+        return nullptr;
+    int32_t posOffset = -1;
+    uint32_t posType = 0u;
+    for (uint32_t i = 0u; i < decl->vertexElementCount; ++i)
+    {
+        const auto& el = decl->vertexElements[i];
+        const uint16_t stream = el.stream.get();
+        const uint32_t elType = el.type.get();
+        if (stream == 255u || elType == D3DDECLTYPE_UNUSED)
+            break;
+        if (el.usage == D3DDECLUSAGE_BLENDINDICES || el.usage == D3DDECLUSAGE_BLENDWEIGHT)
+            return nullptr; // NEVER cull skinned characters/bones!
+        if (stream == 0u && el.usage == D3DDECLUSAGE_POSITION && el.usageIndex == 0u && posOffset < 0)
+        {
+            if (elType == D3DDECLTYPE_FLOAT3 || elType == D3DDECLTYPE_FLOAT4 || elType == D3DDECLTYPE_FLOAT16_4)
+            {
+                posOffset = static_cast<int32_t>(el.offset.get());
+                posType = elType;
+            }
+        }
+    }
+    if (posOffset < 0)
+        return nullptr;
+
+    const uint32_t posBytes = (posType == D3DDECLTYPE_FLOAT16_4) ? 8u : 12u;
+    if (static_cast<uint32_t>(posOffset) + posBytes > vbStride)
+        return nullptr;
+
+    auto& dst = g_iosModAabbCache[targetSlot];
+    const bool wasOccupied = (dst.occupied != 0u);
+    dst.keyHash = keyHash;
+    dst.vb = vb;
+    dst.ib = ib;
+    dst.decl = decl;
+    dst.vbOffset = vbOffset;
+    dst.vbStride = vbStride;
+    dst.startIndex = startIndex;
+    dst.primCount = primCount;
+    dst.baseVertexIndex = baseVertexIndex;
+    dst.vbGen = vbGen;
+    dst.ibGen = ibGen;
+    dst.occupied = 1u;
+    dst.uncullable = 1u; // Fail-open until scan completes cleanly!
+    if (!wasOccupied)
+        ++g_iosModCachedMeshCount;
+
+    const bool isIdx32 = (ib->guestFormat == D3DFMT_INDEX32);
+    const uint64_t idxElemSize = isIdx32 ? 4ULL : 2ULL;
+    const uint64_t ibEndByte = (static_cast<uint64_t>(startIndex) + static_cast<uint64_t>(primCount)) * idxElemSize;
+    if (ibEndByte > static_cast<uint64_t>(ib->dataSize))
+        return &dst;
+
+    const uint8_t* ibPtr = static_cast<const uint8_t*>(ib->mappedMemory) + static_cast<uint64_t>(startIndex) * idxElemSize;
+    const uint8_t* vbBase = static_cast<const uint8_t*>(vb->mappedMemory);
+    const uint64_t vbSize = static_cast<uint64_t>(vb->dataSize);
+
+    float minX = 1e30f, minY = 1e30f, minZ = 1e30f;
+    float maxX = -1e30f, maxY = -1e30f, maxZ = -1e30f;
+    uint32_t validVerts = 0u;
+
+    for (uint32_t i = 0u; i < primCount; ++i)
+    {
+        const uint32_t rawIdx = isIdx32
+            ? MarathonIOS_ReadBEU32(ibPtr + static_cast<size_t>(i) * 4u)
+            : static_cast<uint32_t>(MarathonIOS_ReadBEU16(ibPtr + static_cast<size_t>(i) * 2u));
+        // Ignore primitive restart sentinel (0xFFFF for INDEX16 / 0xFFFFFFFF for INDEX32)
+        if ((!isIdx32 && rawIdx == 0xFFFFu) || (isIdx32 && rawIdx == 0xFFFFFFFFu))
+            continue;
+        const int64_t vIdx = static_cast<int64_t>(rawIdx) + static_cast<int64_t>(baseVertexIndex);
+        if (vIdx < 0)
+            return &dst;
+        const uint64_t byteOff = static_cast<uint64_t>(vbOffset) + static_cast<uint64_t>(vIdx) * static_cast<uint64_t>(vbStride) + static_cast<uint64_t>(posOffset);
+        if (byteOff + posBytes > vbSize)
+            return &dst;
+
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        const uint8_t* vp = vbBase + byteOff;
+        if (posType == D3DDECLTYPE_FLOAT16_4)
+        {
+            x = MarathonIOS_HalfToFloat(MarathonIOS_ReadBEU16(vp + 0u));
+            y = MarathonIOS_HalfToFloat(MarathonIOS_ReadBEU16(vp + 2u));
+            z = MarathonIOS_HalfToFloat(MarathonIOS_ReadBEU16(vp + 4u));
+        }
+        else
+        {
+            x = MarathonIOS_ReadBEFloat(vp + 0u);
+            y = MarathonIOS_ReadBEFloat(vp + 4u);
+            z = MarathonIOS_ReadBEFloat(vp + 8u);
+        }
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+            return &dst;
+
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        if (z > maxZ) maxZ = z;
+        ++validVerts;
+    }
+
+    if (validVerts == 0u)
+        return &dst;
+
+    const float dx = (maxX - minX) * 0.5f;
+    const float dy = (maxY - minY) * 0.5f;
+    const float dz = (maxZ - minZ) * 0.5f;
+    const float radiusSq = dx * dx + dy * dy + dz * dz;
+    // Never cull skyboxes / massive stage envelopes (radius > 120,000 world units)
+    if (!std::isfinite(radiusSq) || radiusSq > (120000.0f * 120000.0f))
+        return &dst;
+
+    dst.minX = minX; dst.minY = minY; dst.minZ = minZ;
+    dst.maxX = maxX; dst.maxY = maxY; dst.maxZ = maxZ;
+    dst.uncullable = 0u;
+    return &dst;
+}
+
+static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawIndexedPrimitive& args, uint32_t& outDrawTris)
+{
+    outDrawTris = 0u;
+    if (!MarathonIOS_IsModRuntimeActive())
+        return false;
+
+    // Strict Main 3D world pass filter (directly from current render target & depth stencil state, BEFORE FlushRenderStateForRenderThread!)
+    auto renderTarget = g_pipelineState.colorWriteEnable ? g_renderTarget : nullptr;
+    auto depthStencil = (g_pipelineState.zEnable || g_pipelineState.stencilEnable) ? g_depthStencil : nullptr;
+    if (renderTarget == nullptr || depthStencil == nullptr || !g_pipelineState.zEnable)
+        return false;
+    if (!g_pendingResolves.empty() || g_pipelineState.enableConditionalSurvey)
+        return false;
+    const auto internalSize = RenderResolution::GetInternalSize();
+    if (internalSize.Width >= 2 && internalSize.Height >= 2 &&
+        renderTarget->width <= internalSize.Width / 2 &&
+        renderTarget->height <= internalSize.Height / 2)
+        return false; // Reflection pass -> never cull!
+    if (g_viewport.width < 400.0f || g_viewport.height < 200.0f)
+        return false; // Small viewport / UI -> never cull!
+
+    const uint32_t drawTris = MarathonIOS_CalcD3DTris(args.primitiveType, args.primCount);
+    outDrawTris = drawTris;
+    if (args.primitiveType != D3DPT_TRIANGLELIST && args.primitiveType != D3DPT_TRIANGLESTRIP)
+        return false;
+    if (drawTris < 24u || args.primCount > 65536u)
+        return false;
+    if (!g_iosModFrameCam.valid)
+        return false;
+
+    const GuestShader* vs = g_pipelineState.vertexShader;
+    const GuestVertexDeclaration* decl = g_pipelineState.vertexDeclaration;
+    if (!vs || !decl || !g_iosModCurVB0 || !g_iosModCurIB)
+        return false;
+
+    uint32_t vbGen = 0u, ibGen = 0u;
+    if (MarathonIOS_ModCullIsBufferDynamic(g_iosModCurVB0, &vbGen) ||
+        MarathonIOS_ModCullIsBufferDynamic(g_iosModCurIB, &ibGen))
+        return false; // Dynamic VB/IB -> never cull!
+
+    IOSModShaderCalibEntry* calib = MarathonIOS_FindOrCreateShaderCalib(vs);
+    if (!calib)
+        return false;
+    if (calib->mode == IOS_MOD_CULL_CALIBRATING)
+    {
+        MarathonIOS_CalibrateShaderStep(calib);
+        return false; // Never cull while calibrating!
+    }
+    if (calib->mode == IOS_MOD_CULL_UNSUPPORTED)
+        return false;
+
+    // Build row-vector clip matrix M (clip = localPos_row * M) + per-draw runtime verification (strict fail-open!)
+    float M[16];
+    float tmpA[16], tmpB[16], wMat[16];
+    bool hasWMat = false;
+    if (calib->mode == IOS_MOD_CULL_WVP)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->wvpSlot), tmpA);
+        if (calib->wvpTransposed)
+            MarathonIOS_MatTranspose(tmpA, M);
+        else
+            std::memcpy(M, tmpA, sizeof(M));
+        if (!MarathonIOS_IsPerspectiveClipRow(M) || !MarathonIOS_SpotCheckWvpRow(M, g_iosModFrameCam.invVP, 0.05f))
+            return false;
+    }
+    else if (calib->mode == IOS_MOD_CULL_VP_W)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->vpSlot), tmpA);
+        const float* vpRef = calib->vpTransposed ? g_iosModFrameCam.VPT : g_iosModFrameCam.VP;
+        if (!MarathonIOS_MatNearlyEqual(tmpA, vpRef, 0.03f))
+            return false;
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->wSlot), tmpB);
+        if (calib->wTransposed)
+            MarathonIOS_MatTranspose(tmpB, wMat);
+        else
+            std::memcpy(wMat, tmpB, sizeof(wMat));
+        if (!MarathonIOS_IsAffineRow(wMat, 0.03f))
+            return false;
+        hasWMat = true;
+        MarathonIOS_MatMul(wMat, g_iosModFrameCam.VP, M);
+        if (!MarathonIOS_IsPerspectiveClipRow(M))
+            return false;
+    }
+    else if (calib->mode == IOS_MOD_CULL_V_P_W)
+    {
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->vSlot), tmpA);
+        const float* vRef = calib->vTransposed ? g_iosModFrameCam.VT : g_iosModFrameCam.V;
+        if (!MarathonIOS_MatNearlyEqual(tmpA, vRef, 0.03f))
+            return false;
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->pSlot), tmpA);
+        const float* pRef = calib->pTransposed ? g_iosModFrameCam.PT : g_iosModFrameCam.P;
+        if (!MarathonIOS_MatNearlyEqual(tmpA, pRef, 0.03f))
+            return false;
+        MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->wSlot), tmpB);
+        if (calib->wTransposed)
+            MarathonIOS_MatTranspose(tmpB, wMat);
+        else
+            std::memcpy(wMat, tmpB, sizeof(wMat));
+        if (!MarathonIOS_IsAffineRow(wMat, 0.03f))
+            return false;
+        hasWMat = true;
+        MarathonIOS_MatMul(wMat, g_iosModFrameCam.VP, M);
+        if (!MarathonIOS_IsPerspectiveClipRow(M))
+            return false;
+    }
+    else
+    {
+        return false;
+    }
+
+    const IOSModAabbCacheEntry* aabb = MarathonIOS_GetOrBuildStaticAabb(
+        g_iosModCurVB0, g_iosModCurIB, decl,
+        g_iosModCurVB0Offset, g_iosModCurVB0Stride,
+        args.startIndex, args.primCount, args.baseVertexIndex,
+        vbGen, ibGen);
+    if (!aabb || aabb->uncullable)
+        return false;
+
+    // Pad local AABB half-extents by +15% + 250.0 world units (strict anti-pop-in safety margin)
+    const float cx0 = (aabb->minX + aabb->maxX) * 0.5f;
+    const float cy0 = (aabb->minY + aabb->maxY) * 0.5f;
+    const float cz0 = (aabb->minZ + aabb->maxZ) * 0.5f;
+    float padX = 250.0f, padY = 250.0f, padZ = 250.0f;
+    if (hasWMat)
+    {
+        const float sx = std::sqrt(wMat[0] * wMat[0] + wMat[1] * wMat[1] + wMat[2] * wMat[2]);
+        const float sy = std::sqrt(wMat[4] * wMat[4] + wMat[5] * wMat[5] + wMat[6] * wMat[6]);
+        const float sz = std::sqrt(wMat[8] * wMat[8] + wMat[9] * wMat[9] + wMat[10] * wMat[10]);
+        padX = 250.0f / std::clamp(sx, 0.1f, 10.0f);
+        padY = 250.0f / std::clamp(sy, 0.1f, 10.0f);
+        padZ = 250.0f / std::clamp(sz, 0.1f, 10.0f);
+    }
+    const float ex = (aabb->maxX - aabb->minX) * 0.575f + padX;
+    const float ey = (aabb->maxY - aabb->minY) * 0.575f + padY;
+    const float ez = (aabb->maxZ - aabb->minZ) * 0.575f + padZ;
+
+    const float xs[2] = { cx0 - ex, cx0 + ex };
+    const float ys[2] = { cy0 - ey, cy0 + ey };
+    const float zs[2] = { cz0 - ez, cz0 + ez };
+
+    // 6-plane clip-space frustum + behind-camera + farCap distance test across all 8 corners
+    const bool useFarCap = g_iosModFrameCam.wIsWorldUnits && (g_iosModFrameCam.farCap > 0.0f);
+    const float farLimit = g_iosModFrameCam.farCap + 250.0f;
+    uint32_t outMask = 0xFFu; // bits: 0=left, 1=right, 2=bottom, 3=top, 4=near, 5=far, 6=behind, 7=farCap
+
+    for (int ix = 0; ix < 2; ++ix)
+    {
+        const float px = xs[ix];
+        for (int iy = 0; iy < 2; ++iy)
+        {
+            const float py = ys[iy];
+            for (int iz = 0; iz < 2; ++iz)
+            {
+                const float pz = zs[iz];
+                const float cx = px * M[0] + py * M[4] + pz * M[8] + M[12];
+                const float cy = px * M[1] + py * M[5] + pz * M[9] + M[13];
+                const float cz = px * M[2] + py * M[6] + pz * M[10] + M[14];
+                const float cw = px * M[3] + py * M[7] + pz * M[11] + M[15];
+                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(cw))
+                    return false;
+
+                uint32_t cornerOut = 0u;
+                if (cx < -cw) cornerOut |= (1u << 0);
+                if (cx > cw)  cornerOut |= (1u << 1);
+                if (cy < -cw) cornerOut |= (1u << 2);
+                if (cy > cw)  cornerOut |= (1u << 3);
+                if (cz < 0.0f) cornerOut |= (1u << 4);
+                if (cz > cw)   cornerOut |= (1u << 5);
+                if (cw <= 0.0f) cornerOut |= (1u << 6);
+                if (useFarCap && cw > farLimit) cornerOut |= (1u << 7);
+
+                outMask &= cornerOut;
+                if (outMask == 0u)
+                    return false; // At least one corner is inside/straddling every plane -> keep!
+            }
+        }
+    }
+
+    return (outMask != 0u);
 }
 
 static inline void MarathonIOS_ByteSwapCopy32(uint8_t* dst8, const uint8_t* src8, size_t size)
@@ -10400,7 +11299,6 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstants(
         }
     }
     ++g_iosConstCacheMisses;
-    ++g_iosFrameCbUploads;
     g_iosConstUploadBytes += (size + alignment - 1) & ~(alignment - 1);
     auto alloc = g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), size, alignment);
     const size_t victim = (cache[base].gen != gen) ? 0u : ((cache[base + 1].gen != gen) ? 1u : (static_cast<size_t>(hash >> 16) & 1u));
@@ -10427,7 +11325,6 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
     {
         ++g_iosModVsConstMisses;
         ++g_iosConstCacheMisses;
-        ++g_iosFrameCbUploads;
         g_iosConstUploadBytes += (fullSize + alignment - 1) & ~(alignment - 1);
         return g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), fullSize, alignment);
     }
@@ -10460,7 +11357,6 @@ static inline UploadAllocation MarathonIOS_UploadCachedConstantsMod(
     if (allowBypass)
         ++g_iosModVsConstMisses;
     ++g_iosConstCacheMisses;
-    ++g_iosFrameCbUploads;
     g_iosConstUploadBytes += (fullSize + alignment - 1) & ~(alignment - 1);
     auto alloc = g_uploadAllocators[g_frame].allocate<false>(static_cast<const uint8_t*>(data), fullSize, alignment);
     const size_t victim = (freeSlot < kMarathonIOSModConstCacheWays)
@@ -10515,6 +11411,25 @@ static void BeginCommandList()
                 g_iosModConstCacheProbeCountdown = 120u;
             }
         }
+        // Step J (Mod-only): Flush previous frame's Main cull metrics, check stage epoch reset, prepare frame Main camera
+        if (g_iosModCullDraws > 0u || g_iosModCullTris > 0u || g_iosModKeptTris > 0u)
+        {
+            MarathonIOS_PerfRecordModMainCull(g_iosModCullDraws, g_iosModCullTris, g_iosModKeptTris);
+        }
+        g_iosModCullDraws = 0u;
+        g_iosModCullTris = 0u;
+        g_iosModKeptTris = 0u;
+        const uint32_t epoch = MarathonIOS_GetModCullStageEpoch();
+        if (epoch != g_iosModCullStageEpoch)
+        {
+            g_iosModCullStageEpoch = epoch;
+            MarathonIOS_ResetModCullCaches();
+        }
+        if ((++g_iosModCullStatusFrameCounter % 60u) == 0u)
+        {
+            MarathonIOS_PublishModCullSummary();
+        }
+        MarathonIOS_PrepareModFrameCamera();
     }
     else
     {
@@ -10540,27 +11455,6 @@ static void BeginCommandList()
             std::memset(g_iosModConstCacheShared.data(), 0, g_iosModConstCacheShared.size() * sizeof(MarathonIOSConstCacheEntry));
         g_iosConstCacheGen = 1;
     }
-    if (g_iosFrameSkipCpuTicks + g_iosFrameMainSubTicks + g_iosFramePostSubTicks > 0 ||
-        g_iosFrameMainTris + g_iosFramePostTris + g_iosFrameSkipTris > 0 ||
-        g_iosFrameCbUploads > 0)
-    {
-        MarathonIOS_PerfRecordDrawCpuSplitNs(
-            MarathonIOS_MachTicksToNs(g_iosFrameSkipCpuTicks),
-            MarathonIOS_MachTicksToNs(g_iosFrameMainSubTicks),
-            MarathonIOS_MachTicksToNs(g_iosFramePostSubTicks),
-            g_iosFrameMainTris,
-            g_iosFramePostTris,
-            g_iosFrameSkipTris,
-            g_iosFrameCbUploads);
-    }
-    g_iosFrameSkipCpuTicks = 0;
-    g_iosFrameMainSubTicks = 0;
-    g_iosFramePostSubTicks = 0;
-    g_iosFrameMainTris = 0;
-    g_iosFramePostTris = 0;
-    g_iosFrameSkipTris = 0;
-    g_iosFrameCbUploads = 0;
-    g_iosDiagPassKind = 4u;
     g_iosModLastPassKind = 4u;
     g_iosModLastShadowDepth = nullptr;
     g_iosUiOverlayHasContent = false;
@@ -10627,6 +11521,7 @@ static void BeginCommandList()
     {
         g_iosFrameDepthTexture = depthStencil->texture;
     }
+    if (MarathonIOS_IsModRuntimeActive())
     {
         const auto internalSize = RenderResolution::GetInternalSize();
         uint32_t passKind = 4u;
@@ -10660,19 +11555,14 @@ static void BeginCommandList()
         {
             passKind = 4u; // PostOrUI
         }
-        g_iosDiagPassKind = passKind;
-        plume::setIOSDiagPassKind(passKind);
-        if (MarathonIOS_IsModRuntimeActive())
+        plume::setIOSModActivePassKind(passKind);
+        const bool isNewShadowPass = (passKind == 2u) &&
+            (settingForClear || g_iosModLastPassKind != 2u || depthStencil != g_iosModLastShadowDepth);
+        plume::setIOSModShadowCascadeState(passKind, isNewShadowPass);
+        g_iosModLastPassKind = passKind;
+        if (passKind == 2u)
         {
-            plume::setIOSModActivePassKind(passKind);
-            const bool isNewShadowPass = (passKind == 2u) &&
-                (settingForClear || g_iosModLastPassKind != 2u || depthStencil != g_iosModLastShadowDepth);
-            plume::setIOSModShadowCascadeState(passKind, isNewShadowPass);
-            g_iosModLastPassKind = passKind;
-            if (passKind == 2u)
-            {
-                g_iosModLastShadowDepth = depthStencil;
-            }
+            g_iosModLastShadowDepth = depthStencil;
         }
     }
 #endif
@@ -11377,14 +12267,8 @@ static inline bool MarathonIOS_ShouldSkipModShadowDrawEarly()
 static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 {
 #if defined(MARATHON_IOS_PORT)
-    const uint64_t tDraw0 = mach_absolute_time();
-    const uint32_t drawTris = MarathonIOS_CalcD3DTris(args.primitiveType, args.primitiveCount);
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
-    {
-        g_iosFrameSkipCpuTicks += (mach_absolute_time() - tDraw0);
-        g_iosFrameSkipTris += drawTris;
         return;
-    }
 #endif
     SetPrimitiveType(args.primitiveType);
 
@@ -11392,63 +12276,37 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 
     auto& commandList = g_commandLists[g_frame];
     commandList->drawInstanced(args.primitiveCount, 1, args.startVertex, 0);
-#if defined(MARATHON_IOS_PORT)
-    const uint64_t dt = mach_absolute_time() - tDraw0;
-    if (g_iosDiagPassKind == 4u)
-    {
-        g_iosFramePostSubTicks += dt;
-        g_iosFramePostTris += drawTris;
-    }
-    else
-    {
-        g_iosFrameMainSubTicks += dt;
-        g_iosFrameMainTris += drawTris;
-    }
-#endif
 }
 
 static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
 {
 #if defined(MARATHON_IOS_PORT)
-    const uint64_t tDraw0 = mach_absolute_time();
-    const uint32_t drawTris = MarathonIOS_CalcD3DTris(args.primitiveType, args.primCount);
-    if (MarathonIOS_ShouldSkipModShadowDrawEarly())
+    if (MarathonIOS_IsModRuntimeActive())
     {
-        g_iosFrameSkipCpuTicks += (mach_absolute_time() - tDraw0);
-        g_iosFrameSkipTris += drawTris;
-        return;
+        if (MarathonIOS_ShouldSkipModShadowDrawEarly())
+            return;
+        uint32_t modMainTris = 0u;
+        if (MarathonIOS_ShouldCullModMainDraw(args, modMainTris))
+        {
+            ++g_iosModCullDraws;
+            g_iosModCullTris += modMainTris;
+            return;
+        }
+        if (modMainTris > 0u)
+            g_iosModKeptTris += modMainTris;
     }
 #endif
     SetPrimitiveType(args.primitiveType);
     FlushRenderStateForRenderThread();
 
     g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
-#if defined(MARATHON_IOS_PORT)
-    const uint64_t dt = mach_absolute_time() - tDraw0;
-    if (g_iosDiagPassKind == 4u)
-    {
-        g_iosFramePostSubTicks += dt;
-        g_iosFramePostTris += drawTris;
-    }
-    else
-    {
-        g_iosFrameMainSubTicks += dt;
-        g_iosFrameMainTris += drawTris;
-    }
-#endif
 }
 
 static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
 {
 #if defined(MARATHON_IOS_PORT)
-    const uint64_t tDraw0 = mach_absolute_time();
-    const uint32_t drawTris = MarathonIOS_CalcD3DTris(args.primitiveType, args.primitiveCount);
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
-    {
-        g_iosFrameSkipCpuTicks += (mach_absolute_time() - tDraw0);
-        g_iosFrameSkipTris += drawTris;
         return;
-    }
 #endif
     SetPrimitiveType(args.primitiveType);
     SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], static_cast<uint8_t>(args.vertexStreamZeroStride));
@@ -11474,22 +12332,76 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
         g_commandLists[g_frame]->drawIndexedInstanced(indexCount, 1, 0, 0, 0);
     else
         g_commandLists[g_frame]->drawInstanced(args.primitiveCount, 1, 0, 0);
-#if defined(MARATHON_IOS_PORT)
-    const uint64_t dt = mach_absolute_time() - tDraw0;
-    if (g_iosDiagPassKind == 4u)
-    {
-        g_iosFramePostSubTicks += dt;
-        g_iosFramePostTris += drawTris;
-    }
-    else
-    {
-        g_iosFrameMainSubTicks += dt;
-        g_iosFrameMainTris += drawTris;
-    }
-#endif
 }'''
         assert old_draw_cmds in vsrc, "Failed to locate DrawPrimitive/DrawIndexedPrimitive/DrawPrimitiveUP in gpu/video.cpp"
         vsrc = vsrc.replace(old_draw_cmds, new_draw_cmds, 1)
+
+        # Step J3 (Mod-only): Track stream-0 VB & IB bindings + invalidate destroyed buffers/shaders in Mod cull caches (Vanilla untouched!)
+        old_destruct_res = '''static void ProcRenderCommand(const RenderCommands::DestructResource& args)
+{
+    g_tempResources[g_renderFrame].push_back(args.resource);
+}'''
+        new_destruct_res = '''static void ProcRenderCommand(const RenderCommands::DestructResource& args)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_IsModRuntimeActive() && args.resource != nullptr)
+    {
+        if (static_cast<const GuestResource*>(g_iosModCurVB0) == args.resource)
+        {
+            g_iosModCurVB0 = nullptr;
+            g_iosModCurVB0Offset = 0u;
+            g_iosModCurVB0Stride = 0u;
+        }
+        if (static_cast<const GuestResource*>(g_iosModCurIB) == args.resource)
+        {
+            g_iosModCurIB = nullptr;
+        }
+        MarathonIOS_ModCullNotifyBufferDestroy(args.resource);
+        for (uint32_t i = 0; i < kIOSModShaderCalibCap; ++i)
+        {
+            if (static_cast<const GuestResource*>(g_iosModShaderCalib[i].shader) == args.resource)
+            {
+                g_iosModShaderCalib[i] = {};
+            }
+        }
+    }
+#endif
+    g_tempResources[g_renderFrame].push_back(args.resource);
+}'''
+        assert old_destruct_res in vsrc, "Failed to locate ProcRenderCommand(DestructResource) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_destruct_res, new_destruct_res, 1)
+
+        old_set_stream_src = '''static void ProcRenderCommand(const RenderCommands::SetStreamSource& args)
+{
+    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[args.index], static_cast<uint8_t>(args.buffer != nullptr ? args.stride : 0));'''
+        new_set_stream_src = '''static void ProcRenderCommand(const RenderCommands::SetStreamSource& args)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_IsModRuntimeActive() && args.index == 0u)
+    {
+        g_iosModCurVB0 = args.buffer;
+        g_iosModCurVB0Offset = (args.buffer != nullptr) ? args.offset : 0u;
+        g_iosModCurVB0Stride = (args.buffer != nullptr) ? args.stride : 0u;
+    }
+#endif
+    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[args.index], static_cast<uint8_t>(args.buffer != nullptr ? args.stride : 0));'''
+        assert old_set_stream_src in vsrc, "Failed to locate ProcRenderCommand(SetStreamSource) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_set_stream_src, new_set_stream_src, 1)
+
+        old_set_indices = '''static void ProcRenderCommand(const RenderCommands::SetIndices& args)
+{
+    SetDirtyValue(g_dirtyStates.indices, g_indexBufferView.buffer, args.buffer != nullptr ? args.buffer->buffer->at(0) : RenderBufferReference{});'''
+        new_set_indices = '''static void ProcRenderCommand(const RenderCommands::SetIndices& args)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (MarathonIOS_IsModRuntimeActive())
+    {
+        g_iosModCurIB = args.buffer;
+    }
+#endif
+    SetDirtyValue(g_dirtyStates.indices, g_indexBufferView.buffer, args.buffer != nullptr ? args.buffer->buffer->at(0) : RenderBufferReference{});'''
+        assert old_set_indices in vsrc, "Failed to locate ProcRenderCommand(SetIndices) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_set_indices, new_set_indices, 1)
 
         old_cond_survey = '''static void ProcRenderCommand(const RenderCommands::SetConditionalSurvey& args)
 {
@@ -11575,7 +12487,55 @@ extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float*
 #endif
 '''
         vid_cpp.write_text(vsrc, encoding="utf-8")
-        print("Patched MarathonRecomp/gpu/video.cpp for pure Metal 3 + watchdog heartbeats + live iOS touch coordinate mapping.")
+        print("Patched MarathonRecomp/gpu/video.cpp for pure Metal 3 + watchdog heartbeats + live iOS touch coordinate mapping + Mod pre-Metal culling.")
+
+# 5b. MarathonRecomp/gpu/resources.cpp: Step J3 Mod-only VB/IB Unlock invalidation hook (strictly inactive in Vanilla!)
+if res_cpp.exists():
+    rsrc = res_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_MOD_CULL_UNLOCK_HOOK" not in rsrc:
+        rsrc = (
+            "#if defined(MARATHON_IOS_PORT)\\n"
+            "// MARATHON_IOS_MOD_CULL_UNLOCK_HOOK\\n"
+            "#include <ios_lossless_scaler.h>\\n"
+            "#include <ios_mod_manager.h>\\n"
+            "#endif\\n" + rsrc
+        )
+        old_unlock_pair = '''static void UnlockVertexBuffer(GuestBuffer* buffer)
+{
+    UnlockBuffer<uint32_t>(buffer);
+}
+
+static void UnlockIndexBuffer(GuestBuffer* buffer)
+{
+    if (buffer->guestFormat == D3DFMT_INDEX32)
+        UnlockBuffer<uint32_t>(buffer);
+    else
+        UnlockBuffer<uint16_t>(buffer);
+}'''
+        new_unlock_pair = '''static void UnlockVertexBuffer(GuestBuffer* buffer)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (buffer != nullptr && !buffer->lockedReadOnly && MarathonIOS_IsModRuntimeActive())
+        MarathonIOS_ModCullNotifyBufferUnlock(buffer);
+#endif
+    UnlockBuffer<uint32_t>(buffer);
+}
+
+static void UnlockIndexBuffer(GuestBuffer* buffer)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (buffer != nullptr && !buffer->lockedReadOnly && MarathonIOS_IsModRuntimeActive())
+        MarathonIOS_ModCullNotifyBufferUnlock(buffer);
+#endif
+    if (buffer->guestFormat == D3DFMT_INDEX32)
+        UnlockBuffer<uint32_t>(buffer);
+    else
+        UnlockBuffer<uint16_t>(buffer);
+}'''
+        assert old_unlock_pair in rsrc, "Failed to locate UnlockVertexBuffer/UnlockIndexBuffer in gpu/resources.cpp"
+        rsrc = rsrc.replace(old_unlock_pair, new_unlock_pair, 1)
+        res_cpp.write_text(rsrc, encoding="utf-8")
+        print("Patched MarathonRecomp/gpu/resources.cpp: Mod-only VB/IB Unlock invalidation hooks.")
 
 # 6. SDL3 AirPlay/HDMI External Display Scene & Screen Guards (zero crash on connect/disconnect/lock/unlock!)
 if sdl_uikit.exists():
@@ -13649,17 +14609,9 @@ if loading_cpp.exists():
     // Phase 3 Mod Stage-Transition Reset: restore Tier 0 full scale & clear emergency render-skip between stages (vanilla untouched).
     if (MarathonIOS_IsModRuntimeActive())
         MarathonIOS_NotifyModStageTransition();
-    MarathonIOS_FullSessionLogStageLoad(true);
 #endif'''
         assert old_load_start in lsrc, "Failed to locate App::s_isLoading = true in patches/loading_patches.cpp"
         lsrc = lsrc.replace(old_load_start, new_load_start, 1)
-        old_load_end = '    App::s_isLoading = false;'
-        new_load_end = '''    App::s_isLoading = false;
-#if defined(MARATHON_IOS_PORT)
-    MarathonIOS_FullSessionLogStageLoad(false);
-#endif'''
-        assert old_load_end in lsrc, "Failed to locate App::s_isLoading = false in patches/loading_patches.cpp"
-        lsrc = lsrc.replace(old_load_end, new_load_end, 1)
         loading_cpp.write_text(lsrc, encoding="utf-8")
         print("Patched patches/loading_patches.cpp: hid stale black bars on loading start in ultrawide.")
 

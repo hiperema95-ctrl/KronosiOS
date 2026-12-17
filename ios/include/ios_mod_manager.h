@@ -20,7 +20,6 @@ void MarathonIOS_SetModRuntimeState(bool active, uint32_t activeModCount, uint32
 bool MarathonIOS_IsModRuntimeActive(void);
 uint32_t MarathonIOS_GetActiveModCount(void);
 uint32_t MarathonIOS_GetModIndexedFileCount(void);
-void MarathonIOS_GetActiveModNames(char* outBuf, size_t outBufSize);
 void MarathonIOS_SetModActiveGameplay(bool inGameplay);
 bool MarathonIOS_IsModActiveGameplay(void);
 

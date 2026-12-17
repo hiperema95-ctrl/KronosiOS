@@ -208,8 +208,6 @@ static std::atomic<uint32_t> g_diagAudioRouteChanges{0};
 static std::atomic<uint32_t> g_diagAudioInterruptions{0};
 static std::atomic<uint32_t> g_diagThermalChanges{0};
 static std::atomic<uint32_t> g_diagSwapchainResyncs{0};
-static std::atomic<uint32_t> g_totalWatchdogStalls{0};
-static std::atomic<uint32_t> g_totalSwapResyncs{0};
 
 static std::deque<DiagCollapsedEntry>  g_diagPreWindowRing;
 static std::vector<DiagCollapsedEntry> g_diagLiveLogs;
@@ -1008,7 +1006,6 @@ static void StartFreezeWatchdogThread() {
             int stage = g_stallDumpStage.load(std::memory_order_relaxed);
             if (stage < 3 && stallMs >= kThresholdsMs[stage]) {
                 g_stallDumpStage.store(stage + 1, std::memory_order_relaxed);
-                g_totalWatchdogStalls.fetch_add(1, std::memory_order_relaxed);
                 if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                     g_diagWatchdogStalls.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1140,7 +1137,6 @@ static void EnsureDiagnosticsInitialized() {
     });
 
     RegisterIOSLifecycleObservers();
-    MarathonIOS_FullSessionLogStart();
     StartFreezeWatchdogThread();
 }
 
@@ -1270,7 +1266,6 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
 }
 
 void MarathonIOS_RequestSwapChainResync(void) {
-    g_totalSwapResyncs.fetch_add(1, std::memory_order_relaxed);
     if (g_diagSessionActive.load(std::memory_order_relaxed)) {
         g_diagSwapchainResyncs.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1278,18 +1273,6 @@ void MarathonIOS_RequestSwapChainResync(void) {
     if (MarathonIOS_ResetMetalLayerCache != nullptr) {
         MarathonIOS_ResetMetalLayerCache();
     }
-}
-
-uint32_t MarathonIOS_GetProcessMemoryMiB(void) {
-    return static_cast<uint32_t>(QueryProcessFootprintMiB());
-}
-
-uint32_t MarathonIOS_GetTotalStallCount(void) {
-    return g_totalWatchdogStalls.load(std::memory_order_relaxed);
-}
-
-uint32_t MarathonIOS_GetTotalSwapResyncCount(void) {
-    return g_totalSwapResyncs.load(std::memory_order_relaxed);
 }
 
 bool MarathonIOS_ConsumeSwapChainResync(void) {
@@ -2063,6 +2046,11 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
         MarathonIOS_GetModFboDiscoverySummary(modFboSummary, sizeof(modFboSummary));
         if (modFboSummary[0] != '\0') {
             DiagAppendFmt(report, "ModFBOs: %s\n", modFboSummary);
+        }
+        char modCullSummary[384] = {};
+        MarathonIOS_GetModCullStatusSummary(modCullSummary, sizeof(modCullSummary));
+        if (modCullSummary[0] != '\0') {
+            DiagAppendFmt(report, "ModCull: %s\n", modCullSummary);
         }
     }
     if (!perfRowsCopy.empty()) {

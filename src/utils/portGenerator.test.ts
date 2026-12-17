@@ -2903,7 +2903,7 @@ test('Step E: Universal Dynamic Mod Draw-Distance Controller (CameraImp::SetFar)
   assert.match(lsMm, /const bool cpuTighten = \(estCpuMs > 15\.0\);/);
   assert.match(lsMm, /const bool thermalTighten = \(thermal >= 2\) && \(\(estCpuMs > 13\.5\) \|\| \(avgPlumeGpuMs > 14\.0\)\);/);
   assert.match(lsMm, /const int dropSteps = \(\(estCpuMs > 19\.0\) \|\| \(avgPlumeGpuMs > 18\.0\) \|\| \(totalSceneDraws > 10000u\)\) \? 2 : 1;/);
-  assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(estCpuMs < 13\.0\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/);
+  assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(baseFps >= 58\.8\) && \(thermal <= 1\);/);
   assert.match(lsMm, /MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u/);
 
   // E3: Safe Guest-Thread CameraImp::SetFar hook inside PPC_FUNC(sub_825EA610) (DocMarathonState::Update)
@@ -2963,12 +2963,12 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
   assert.match(lsMm, /static char g_modCamDiscoverySummary\[384\] = \{\};/);
   assert.match(lsMm, /void MarathonIOS_SetModCameraDiscoverySummary\(const char\* summary\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
   assert.match(lsMm, /void MarathonIOS_GetModCameraDiscoverySummary\(char\* outBuf, size_t outBufSize\) \{\s*if \(!outBuf \|\| outBufSize == 0\) return;\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) \{\s*outBuf\[0\] = '\\0';\s*return;\s*\}/);
-  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u"/);
+  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u cullM=%u mTri=%uk\/%uk"/);
 
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxLineChars\s*=\s*190;/);
   assert.match(platformMm, /const bool modActive = MarathonIOS_IsModRuntimeActive\(\);\s*const size_t maxLineChars = modActive \? 320 : kDiagMaxLineChars;\s*const size_t maxPerfRows = modActive \? 36 : kDiagMaxPerfRows;/);
-  assert.match(platformMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*char modCamSummary\[384\] = \{\};\s*MarathonIOS_GetModCameraDiscoverySummary\(modCamSummary, sizeof\(modCamSummary\)\);\s*if \(modCamSummary\[0\] != '\\0'\) \{\s*DiagAppendFmt\(report, "ModCameras: %s\\n", modCamSummary\);\s*\}\s*char modFboSummary\[384\] = \{\};\s*MarathonIOS_GetModFboDiscoverySummary\(modFboSummary, sizeof\(modFboSummary\)\);\s*if \(modFboSummary\[0\] != '\\0'\) \{\s*DiagAppendFmt\(report, "ModFBOs: %s\\n", modFboSummary\);\s*\}\s*\}/);
+  assert.match(platformMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*char modCamSummary\[384\] = \{\};\s*MarathonIOS_GetModCameraDiscoverySummary\(modCamSummary, sizeof\(modCamSummary\)\);\s*if \(modCamSummary\[0\] != '\\0'\) \{\s*DiagAppendFmt\(report, "ModCameras: %s\\n", modCamSummary\);\s*\}\s*char modFboSummary\[384\] = \{\};\s*MarathonIOS_GetModFboDiscoverySummary\(modFboSummary, sizeof\(modFboSummary\)\);\s*if \(modFboSummary\[0\] != '\\0'\) \{\s*DiagAppendFmt\(report, "ModFBOs: %s\\n", modFboSummary\);\s*\}\s*char modCullSummary\[384\] = \{\};\s*MarathonIOS_GetModCullStatusSummary\(modCullSummary, sizeof\(modCullSummary\)\);\s*if \(modCullSummary\[0\] != '\\0'\) \{\s*DiagAppendFmt\(report, "ModCull: %s\\n", modCullSummary\);\s*\}\s*\}/);
 
   // F2: Multi-vector GameImp::m_Screens scan & shadow camera dynamic tier clamping (extended in Step G for Light0..Light3 + Reflection0)
   assert.match(patcher, /static bool IsIOSModShadowCameraName\(std::string_view name\)\s*\{\s*return IOSModCamNameStartsWithCI\(name, "light"\) \|\|\s*IOSModCamNameContainsCI\(name, "shadow"\);\s*\}/);
@@ -2990,8 +2990,8 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
   // F3 (extended in Step I3): 9-rung ladder with 7000.0f normal cap & 3s Tier 4 gated 5000.0f emergency rung + smooth 6s step-up
   assert.match(lsMm, /static constexpr int kNormalMaxFarIdx = 7;/);
   assert.match(lsMm, /static constexpr int kEmergency5kFarIdx = 8;/);
-  assert.match(lsMm, /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(\(avgPlumeGpuMs > 16\.0\) \|\| \(estCpuMs > 16\.0\)\);/);
-  assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(estCpuMs < 13\.0\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/);
+  assert.match(lsMm, /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(avgPlumeGpuMs > 16\.0\);/);
+  assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(baseFps >= 58\.8\) && \(thermal <= 1\);/);
   assert.match(patcher, /if \(std::fabs\(currentFar - targetFar\) > 50\.0f\)\s*\{\s*pCam->SetFar\(static_cast<double>\(targetFar\)\);/);
 
   // Vanilla freeze & 100% 23-file byte-for-byte parity
@@ -3033,7 +3033,7 @@ test('Step G: Universal Shadow CPU Cut (video_patches.cpp FurtherObjectShadows +
   assert.match(lsMm, /void MarathonIOS_RecordModRenderWorldFBO\(const char\* fboName\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
   assert.match(lsMm, /void MarathonIOS_RecordModFurtherShadowHook\(bool isShadowMap, uint32_t origScope\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
   assert.match(lsMm, /void\* MarathonIOS_GetModActiveGamePtr\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return nullptr;/);
-  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u"/);
+  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u cullM=%u mTri=%uk\/%uk"/);
 
   // G1b: Light0..Light3 classified as shadow cameras (not inflating camOver) + non-sky Reflection0 clamp at Tier >= 3 (ReflectionSky exempt via "sky")
   assert.match(patcher, /static bool IsIOSModShadowCameraName\(std::string_view name\)\s*\{\s*return IOSModCamNameStartsWithCI\(name, "light"\) \|\|\s*IOSModCamNameContainsCI\(name, "shadow"\);\s*\}/);
@@ -3126,7 +3126,7 @@ test('Step H: Fix stage-load timing of FurtherObjectShadows (unconditional Mod e
   assert.match(lsMm, /static char g_modFboUniqueNames\[12\]\[32\] = \{\};/);
   assert.match(lsMm, /const uint32_t shLoadSkip = g_modShadowLoadSkip\.load\(std::memory_order_relaxed\);/);
   assert.doesNotMatch(lsMm, /g_modShadowLoadSkip\.exchange\(/, 'shLoad counter must persist across 1Hz ticks (never zeroed at 1Hz)');
-  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u"/);
+  assert.match(lsMm, /"MODCAM1Hz: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u shCam=%u tbdr=%u shLoad=%u shOrig=%u cullM=%u mTri=%uk\/%uk"/);
   assert.match(lsMm, /void MarathonIOS_GetModFboDiscoverySummary\(char\* outBuf, size_t outBufSize\) \{\s*if \(!outBuf \|\| outBufSize == 0\) return;\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) \{\s*outBuf\[0\] = '\\0';\s*return;\s*\}/);
 
   assert.match(platformMm, /DiagAppendFmt\(report, "ModCameras: %s\\n", modCamSummary\);[\s\S]*?DiagAppendFmt\(report, "ModFBOs: %s\\n", modFboSummary\);/);
@@ -3206,12 +3206,12 @@ test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypas
   assert.match(lsMm, /const bool gpuTighten = \(curTier >= 2\) && \(avgPlumeGpuMs > 14\.5\) && \(baseFps < 57\.5\);/);
   assert.match(
     lsMm,
-    /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(\(avgPlumeGpuMs > 16\.0\) \|\| \(estCpuMs > 16\.0\)\);/
+    /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(avgPlumeGpuMs > 16\.0\);/
   );
   assert.match(lsMm, /const int emSec = g_modFarEmergency5kSec\.fetch_add\(1, std::memory_order_relaxed\) \+ 1;\s*emergency5kReady = \(emSec >= 3\);/);
   assert.match(
     lsMm,
-    /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(estCpuMs < 13\.0\) && \(baseFps >= 58\.5\) && \(thermal <= 1\);/
+    /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5\) && \(baseFps >= 58\.8\) && \(thermal <= 1\);/
   );
 
   // Ironclad Vanilla freeze & 100% 23-file byte-for-byte parity
@@ -3237,7 +3237,7 @@ test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypas
   }
 });
 
-test('Diagnostic-Only Full-Session Flight Recorder: auto-file in Documents/MarathonRecomp, zero-loss fsync lifecycle, untruncated headers/PASS_DUMP, 4-line 1Hz telemetry, and zero Vanilla/Mod behavior changes', () => {
+test('Step J: Remove temporary build-137 flight recorder (100% clean Vanilla) + Universal Mod-only Pre-Metal Frustum & Distance Culling', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
 
@@ -3249,68 +3249,89 @@ test('Diagnostic-Only Full-Session Flight Recorder: auto-file in Documents/Marat
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Auto-opened file directly under <Documents>/MarathonRecomp/kronos_full_session_YYYYMMDD_HHMMSS.log
-  //    with crash/swipe-kill safety (WillResignActive, DidEnterBackground, WillTerminate, atexit + fflush + fsync)
-  assert.match(lsHeader, /typedef struct MarathonIOSPassRecord \{/);
-  assert.match(lsHeader, /void MarathonIOS_FullSessionLogStart\(void\);/);
-  assert.match(lsHeader, /void MarathonIOS_FullSessionLogStageLoad\(bool started\);/);
-  assert.match(lsHeader, /void MarathonIOS_SetFullModCameraDiscovery\(const char\* fullDump\);/);
-  assert.match(lsHeader, /void MarathonIOS_PerfRecordDrawCpuSplitNs\(/);
-  assert.match(lsHeader, /void MarathonIOS_PerfRecordMetalStateThrash\(uint32_t psoSwitches, uint32_t rtSwitches\);/);
-  assert.match(lsHeader, /void MarathonIOS_PerfRecordCmdBufGpuWindow\(double startSec, double endSec, bool isFrameEnd\);/);
-  assert.match(lsHeader, /void MarathonIOS_PerfRecordPassTable\(const MarathonIOSPassRecord\* passes, uint32_t passCount\);/);
-  assert.match(lsHeader, /void MarathonIOS_PerfRecordGameSnapshot\(/);
+  // 1. Ironclad Vanilla restoration: ZERO temporary build-137 flight recorder symbols or per-draw mach_time hooks anywhere!
+  const removedFlightRecorderSymbols = [
+    /kronos_full_session/,
+    /MarathonIOS_FullSessionLogStart/,
+    /MarathonIOS_FullSessionLogStageLoad/,
+    /MarathonIOS_SetFullModCameraDiscovery/,
+    /MarathonIOS_PerfRecordDrawCpuSplitNs/,
+    /MarathonIOS_PerfRecordMetalStateThrash/,
+    /MarathonIOS_PerfRecordCmdBufGpuWindow/,
+    /MarathonIOS_PerfRecordPassTable/,
+    /MarathonIOS_PerfRecordGameSnapshot/,
+    /MarathonIOS_GetActiveModNames/,
+    /MarathonIOS_GetProcessMemoryMiB/,
+    /MarathonIOS_GetTotalStallCount/,
+    /MarathonIOS_GetTotalSwapResyncCount/,
+    /getIOSCommandBufferGpuWindow/,
+    /setIOSDiagPassKind/,
+    /g_iosDiagPassKind/,
+    /g_iosFramePassTable/,
+    /g_iosFramePsoSwitches/,
+    /g_iosFrameRtSwitches/,
+    /PASS_DUMP/,
+    /#include <mach\/mach_time\.h>/,
+  ];
+  for (const sym of removedFlightRecorderSymbols) {
+    assert.doesNotMatch(modMgrH, sym);
+    assert.doesNotMatch(modMgrMm, sym);
+    assert.doesNotMatch(vcH, sym);
+    assert.doesNotMatch(platformMm, sym);
+    assert.doesNotMatch(lsHeader, sym);
+    assert.doesNotMatch(lsMm, sym);
+    assert.doesNotMatch(patcher, sym);
+  }
+  // Vanilla SetFramebuffer & executeCommandLists are restored 100% clean (passKind strictly gated behind MarathonIOS_IsModRuntimeActive)
+  assert.match(patcher, /if \(MarathonIOS_IsModRuntimeActive\(\)\)\s*\{\s*const auto internalSize = RenderResolution::GetInternalSize\(\);/);
 
-  assert.match(lsMm, /kronos_full_session_%04d%02d%02d_%02d%02d%02d\.log/);
-  assert.match(lsMm, /stringByAppendingPathComponent:@"MarathonRecomp"/);
-  assert.match(lsMm, /UIApplicationWillResignActiveNotification/);
-  assert.match(lsMm, /UIApplicationDidEnterBackgroundNotification/);
-  assert.match(lsMm, /UIApplicationWillTerminateNotification/);
-  assert.match(lsMm, /std::atexit\(FullSessionAtExitHandler\)/);
-  assert.match(lsMm, /fileno\(g_fullLogFile\)/);
-  assert.match(lsMm, /fsync\(fd\);/);
-  assert.match(lsMm, /UIDeviceBatteryLevelDidChangeNotification/);
-  assert.match(lsMm, /UIDeviceBatteryStateDidChangeNotification/);
-  assert.match(platformMm, /MarathonIOS_FullSessionLogStart\(\);/);
+  // 2. Step J C API & Lock-Free Runtime (ios_lossless_scaler.h / ios_lossless_scaler.mm)
+  assert.match(lsHeader, /typedef struct MarathonIOSModMainCameraSnapshot \{/);
+  assert.match(lsHeader, /void MarathonIOS_PublishModMainCamera\(const MarathonIOSModMainCameraSnapshot\* snap\);/);
+  assert.match(lsHeader, /bool MarathonIOS_ReadModMainCamera\(MarathonIOSModMainCameraSnapshot\* outSnap\);/);
+  assert.match(lsHeader, /void MarathonIOS_ModCullNotifyBufferUnlock\(const void\* bufferPtr\);/);
+  assert.match(lsHeader, /void MarathonIOS_ModCullNotifyBufferDestroy\(const void\* bufferPtr\);/);
+  assert.match(lsHeader, /bool MarathonIOS_ModCullIsBufferDynamic\(const void\* bufferPtr, uint32_t\* outGen\);/);
+  assert.match(lsHeader, /uint32_t MarathonIOS_GetModCullStageEpoch\(void\);/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordModMainCull\(uint32_t culledDraws, uint32_t culledTris, uint32_t keptTris\);/);
+  assert.match(lsHeader, /void MarathonIOS_SetModCullStatusSummary\(const char\* summary\);/);
+  assert.match(lsHeader, /void MarathonIOS_GetModCullStatusSummary\(char\* outBuf, size_t outBufSize\);/);
 
-  // 2. Supporting telemetry getters (active mod names, RSS MiB, total stalls/swap resyncs)
-  assert.match(modMgrH, /void MarathonIOS_GetActiveModNames\(char\* outBuf, size_t outBufSize\);/);
-  assert.match(modMgrMm, /void MarathonIOS_GetActiveModNames\(char\* outBuf, size_t outBufSize\)/);
-  assert.match(vcH, /uint32_t MarathonIOS_GetProcessMemoryMiB\(void\);/);
-  assert.match(vcH, /uint32_t MarathonIOS_GetTotalStallCount\(void\);/);
-  assert.match(vcH, /uint32_t MarathonIOS_GetTotalSwapResyncCount\(void\);/);
-  assert.match(platformMm, /uint32_t MarathonIOS_GetProcessMemoryMiB\(void\)/);
-  assert.match(platformMm, /uint32_t MarathonIOS_GetTotalStallCount\(void\)/);
-  assert.match(platformMm, /uint32_t MarathonIOS_GetTotalSwapResyncCount\(void\)/);
+  assert.match(lsMm, /static constexpr uint32_t kModCullBufSetMask = 4095u;/);
+  assert.match(lsMm, /static std::atomic<uint32_t> g_modCullStageEpoch\{1u\};/);
+  assert.match(lsMm, /g_modCullStageEpoch\.fetch_add\(1u, std::memory_order_acq_rel\);/);
 
-  // 3. Untruncated headers, PASS_DUMP (top 15 sorted), discrete stage-load/tier/reactive-native hooks, and 4-line 1Hz block
-  assert.match(lsMm, /ModGpuMetric: gpu=avg\(cb\.GPUEndTime-cb\.GPUStartTime\)\*1000ms/);
-  assert.match(lsMm, /PASS_DUMP \(%s, total=%u, top=%u\):/);
-  assert.match(lsMm, /\[STAGE_LOAD\] %s \(bat=%\.0f%% chg=%d th=%d\)/);
-  assert.match(lsMm, /T\+\[\+%5\.1fs\] FPS: base=%\.1f out=%\.1f raw=%u fgF=%u tgt=%d vsync=%\.1f stalls=%u resync=%u \| SYS: th=%d mem=%uMB bat=%\.0f%% chg=%d lpm=%d/);
-  assert.match(lsMm, /T\+\[\+%5\.1fs\] GPU: gpu=%\.2fms sum=%\.2fms span=%\.2fms cbuf=%u wf=%\.2f acq=%\.2f enc=%\.2f pace=%\.2f pacerGpu=%\.2f/);
-  assert.match(lsMm, /T\+\[\+%5\.1fs\] CPU: tot=%\.2f real=%\.2f skip=%\.2f main=%\.2f post=%\.2f other=%\.2f \| DRW: tot=%u/);
-  assert.match(lsMm, /T\+\[\+%5\.1fs\] GEO: mTri=%u pTri=%u sTri=%u usKTri=%\.2f pso=%u cb=%u rt=%u \| MOD: on=%d tier=%d/);
-  assert.match(lsMm, /GAME: load=%d inG=%d st=%d anim=%d v=\(%\.0f,%\.0f\) rings=%d/);
+  // 3. J1 (app.cpp): Mod-only Main camera matrix snapshot publishing
+  assert.match(patcher, /MarathonIOSModMainCameraSnapshot camSnap\{\};/);
+  assert.match(patcher, /pCam->m_ViewMatrix\.M\[r\]\[c\]\.get\(\)/);
+  assert.match(patcher, /pCam->m_Field90\.M\[r\]\[c\]\.get\(\)/);
+  assert.match(patcher, /pCam->m_FieldD0\.M\[r\]\[c\]\.get\(\)/);
+  assert.match(patcher, /MarathonIOS_PublishModMainCamera\(&camSnap\);/);
 
-  // 4. Lightweight zero-heap, zero-hot-lock instrumentation in scripts/apply_ios_port.sh
-  assert.match(patcher, /void getIOSCommandBufferGpuWindow\(void \*cmdBufPtr, double \*outStartSec, double \*outEndSec\)/);
-  assert.match(patcher, /MarathonIOS_PerfRecordMetalStateThrash\(g_iosFramePsoSwitches, g_iosFrameRtSwitches\);/);
-  assert.match(patcher, /MarathonIOS_PerfRecordPassTable\(g_iosFramePassTable, g_iosFramePassCount\);/);
-  assert.match(patcher, /MarathonIOS_PerfRecordCmdBufGpuWindow\(gs, ge, true\);/);
-  assert.match(patcher, /MarathonIOS_PerfRecordCmdBufGpuWindow\(gs, ge, false\);/);
-  assert.match(patcher, /MarathonIOS_PerfRecordDrawCpuSplitNs\(/);
-  assert.match(patcher, /MarathonIOS_SetFullModCameraDiscovery\(fullCamDump\.c_str\(\)\);/);
-  assert.match(patcher, /MarathonIOS_PerfRecordGameSnapshot\(/);
-  assert.match(patcher, /MarathonIOS_FullSessionLogStageLoad\(true\);/);
-  assert.match(patcher, /MarathonIOS_FullSessionLogStageLoad\(false\);/);
+  // 4. J2 + J3 + J4 (gpu/video.cpp + gpu/resources.cpp): Zero-guesswork shader auto-calibration, BE static AABB cache, skinned/skybox exclusions, pre-Metal frustum + farCap cull
+  assert.match(patcher, /"\$\{UPSTREAM_DIR\}\/MarathonRecomp\/gpu\/resources\.cpp"/);
+  assert.match(patcher, /MARATHON_IOS_MOD_CULL_UNLOCK_HOOK/);
+  assert.match(patcher, /if \(buffer != nullptr && !buffer->lockedReadOnly && MarathonIOS_IsModRuntimeActive\(\)\)\s*MarathonIOS_ModCullNotifyBufferUnlock\(buffer\);/);
+  assert.match(patcher, /static constexpr uint32_t kIOSModShaderCalibCap = 64u;/);
+  assert.match(patcher, /static constexpr uint32_t kIOSModAabbCacheCap = 8192u;/);
+  assert.match(patcher, /IOS_MOD_CULL_WVP/);
+  assert.match(patcher, /IOS_MOD_CULL_VP_W/);
+  assert.match(patcher, /IOS_MOD_CULL_V_P_W/);
+  assert.match(patcher, /IOS_MOD_CULL_UNSUPPORTED/);
+  assert.match(patcher, /D3DDECLUSAGE_BLENDINDICES \|\| el\.usage == D3DDECLUSAGE_BLENDWEIGHT/);
+  assert.match(patcher, /120000\.0f \* 120000\.0f/);
+  assert.match(patcher, /D3DDECLTYPE_FLOAT16_4/);
+  assert.match(patcher, /MarathonIOS_ShouldCullModMainDraw\(args, modMainTris\)/);
+  assert.match(patcher, /MarathonIOS_ModCullNotifyBufferDestroy\(args\.resource\);/);
+  assert.match(patcher, /MarathonIOS_PerfRecordModMainCull\(g_iosModCullDraws, g_iosModCullTris, g_iosModKeptTris\);/);
 
-  // 5. Compile-safety guards + Hygiene bans & 100% 23-file byte-for-byte parity
+  // 5. J5 (Compact Mod-only diagnostics in existing 10s log ONLY)
+  assert.match(lsMm, /cullM=%u mTri=%uk\/%uk/);
+  assert.match(platformMm, /MarathonIOS_GetModCullStatusSummary\(modCullSummary, sizeof\(modCullSummary\)\);/);
+  assert.match(platformMm, /ModCull: %s\\n/);
+
+  // 6. Hygiene bans & 100% 23-file byte-for-byte parity
   assert.doesNotMatch(patcher, /extern "C"\s+struct\b/);
-  const nsBoundary = lsMm.indexOf('} // anonymous namespace');
-  assert.ok(nsBoundary > 0);
-  assert.doesNotMatch(lsMm.slice(0, nsBoundary), /static void FullSession(?:DumpPasses|WriteHeader|FlushAndSync)Locked/);
-  assert.match(lsMm.slice(nsBoundary), /static void FullSessionDumpPassesLocked\(const char\* reason\);/);
   for (const file of files) {
     assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
     assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
@@ -3328,5 +3349,6 @@ test('Diagnostic-Only Full-Session Flight Recorder: auto-file in Documents/Marat
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
 
 
