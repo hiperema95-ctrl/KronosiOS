@@ -6,11 +6,24 @@
 #include <ios_mod_manager.h>
 #include <atomic>
 #include <cstdio>
+#include <mutex>
+#include <string>
 
 static std::atomic<bool> g_modRuntimeActive{false};
 static std::atomic<uint32_t> g_activeModCount{0};
 static std::atomic<uint32_t> g_modIndexedFileCount{0};
 static std::atomic<bool> g_modActiveGameplay{false};
+static std::mutex g_activeModNamesMutex;
+static std::string g_activeModNamesSummary;
+
+static void AppendActiveModName(const char* name) {
+    if (!name || name[0] == '\0') return;
+    std::lock_guard<std::mutex> lk(g_activeModNamesMutex);
+    if (!g_activeModNamesSummary.empty()) {
+        g_activeModNamesSummary += ", ";
+    }
+    g_activeModNamesSummary += name;
+}
 
 static void SetSourceLabel(char* outSourceBuf, size_t outSourceBufSize, const char* label) {
     if (outSourceBuf && outSourceBufSize > 0) {
@@ -39,6 +52,7 @@ static BOOL ParseChaosProfileJsonAtURL(NSURL *profileURL,
             if ([item isKindOfClass:[NSString class]]) {
                 NSString *s = [(NSString *)item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (s.length > 0) {
+                    AppendActiveModName(s.UTF8String);
                     onEnabledMod(s.UTF8String, userData);
                 }
             }
@@ -95,6 +109,7 @@ static BOOL ParseModsConfigTomlAtURL(NSURL *tomlURL,
                 NSString *folder = [listBody substringWithRange:[m rangeAtIndex:1]];
                 folder = [folder stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (folder.length > 0) {
+                    AppendActiveModName(folder.UTF8String);
                     onEnabledMod(folder.UTF8String, userData);
                 }
             }
@@ -134,6 +149,12 @@ uint32_t MarathonIOS_GetModIndexedFileCount(void) {
     return g_modIndexedFileCount.load(std::memory_order_acquire);
 }
 
+void MarathonIOS_GetActiveModNames(char* outBuf, size_t outBufSize) {
+    if (!outBuf || outBufSize == 0) return;
+    std::lock_guard<std::mutex> lk(g_activeModNamesMutex);
+    std::snprintf(outBuf, outBufSize, "%s", g_activeModNamesSummary.c_str());
+}
+
 void MarathonIOS_SetModActiveGameplay(bool inGameplay) {
     g_modActiveGameplay.store(inGameplay, std::memory_order_release);
 }
@@ -149,6 +170,10 @@ bool MarathonIOS_LoadChaosLoaderProfile(const char* userRootUtf8,
                                         char* outSourceBuf,
                                         size_t outSourceBufSize) {
     SetSourceLabel(outSourceBuf, outSourceBufSize, "");
+    {
+        std::lock_guard<std::mutex> lk(g_activeModNamesMutex);
+        g_activeModNamesSummary.clear();
+    }
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSURL *rootURL = nil;

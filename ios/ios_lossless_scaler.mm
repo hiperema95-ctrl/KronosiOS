@@ -18,12 +18,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #if __has_include(<MetalFX/MetalFX.h>)
 #define MARATHON_HAS_METALFX_SDK 1
@@ -42,9 +45,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <ios_lossless_scaler.h>
 #include <ios_mod_manager.h>
@@ -764,8 +770,59 @@ struct PerfTelemetryCounters {
     std::atomic<int> vsync{1};
     std::atomic<uint32_t> diagEventBudget{0};
     std::atomic<double> lastTickSec{0.0};
+    // Diagnostic-only full-session flight recorder counters (zero hot-path locks, zero behavior changes)
+    std::atomic<uint64_t> drawSkipNsSum{0};
+    std::atomic<uint64_t> drawMainSubNsSum{0};
+    std::atomic<uint64_t> drawPostSubNsSum{0};
+    std::atomic<uint64_t> drawMainTrisSum{0};
+    std::atomic<uint64_t> drawPostTrisSum{0};
+    std::atomic<uint64_t> drawSkipTrisSum{0};
+    std::atomic<uint64_t> drawCbUpSum{0};
+    std::atomic<uint32_t> drawSplitCount{0};
+    std::atomic<uint64_t> metalPsoSwSum{0};
+    std::atomic<uint64_t> metalRtSwSum{0};
+    std::atomic<uint32_t> metalThrashCount{0};
+    std::atomic<uint64_t> cmdBufGpuSumUs{0};
+    std::atomic<uint64_t> cmdBufGpuSpanUs{0};
+    std::atomic<uint64_t> cmdBufCountSum{0};
+    std::atomic<uint32_t> cmdBufFrameCount{0};
+    std::atomic<int> gameLoad{0};
+    std::atomic<int> gameInG{0};
+    std::atomic<int> gameStateId{-1};
+    std::atomic<uint32_t> gameAnimId{0};
+    std::atomic<float> gameVelF{0.0f};
+    std::atomic<float> gameVelV{0.0f};
+    std::atomic<int> gameRings{0};
 };
 static PerfTelemetryCounters g_perf;
+
+// Diagnostic-only Full-Session Flight Recorder state (mutex ONLY locked at 1Hz, discrete events, and lifecycle hooks)
+static std::mutex g_fullLogMutex;
+static FILE* g_fullLogFile = nullptr;
+static std::atomic<bool> g_fullLogInitAttempted{false};
+static std::atomic<bool> g_fullLogObserversRegistered{false};
+static std::atomic<double> g_fullLogStartSec{0.0};
+static std::atomic<uint32_t> g_fullLogTickCount{0};
+static std::atomic<float> g_fullBatteryPct{-1.0f};
+static std::atomic<int> g_fullBatteryCharging{0};
+static std::string g_fullModCamerasDump;
+static std::vector<std::string> g_fullModFboNames;
+
+// Per-frame command buffer GPU window aggregator (protected by unfair lock ONLY in GPU completion handler, never per-draw)
+static os_unfair_lock g_cmdBufWinLock = OS_UNFAIR_LOCK_INIT;
+static double g_cmdBufWinMinStart = 0.0;
+static double g_cmdBufWinMaxEnd = 0.0;
+static double g_cmdBufWinSumSec = 0.0;
+static uint32_t g_cmdBufWinCount = 0u;
+
+// Latest frame per-pass table snapshot (trylock at frame-end so render thread NEVER blocks!)
+static os_unfair_lock g_passTableLock = OS_UNFAIR_LOCK_INIT;
+static MarathonIOSPassRecord g_latestPassTable[48] = {};
+static uint32_t g_latestPassCount = 0u;
+
+static void FullSessionDumpPassesLocked(const char* reason);
+static void FullSessionWriteHeaderLocked(const char* headerReason);
+static void FullSessionFlushAndSyncLocked(const char* reason, bool closeFile);
 
 static double MonotonicNowSec() {
     struct timespec ts{};
@@ -2279,6 +2336,10 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                               outCap, resCap, gpuFreeNow ? 1 : 0);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("MODPERF", msg);
+                {
+                    std::lock_guard<std::mutex> flk(g_fullLogMutex);
+                    FullSessionDumpPassesLocked("TIER_CHANGE");
+                }
             }
         } else if (!inSettleGrace && validSample && curTier < 3 && (gpuOverload || cpuDrawOverload)) {
             g_modHeadroomSec.store(0, std::memory_order_relaxed);
@@ -2314,6 +2375,10 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                               outCap, resCap);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("MODPERF", msg);
+                {
+                    std::lock_guard<std::mutex> flk(g_fullLogMutex);
+                    FullSessionDumpPassesLocked("TIER_CHANGE");
+                }
             }
         } else if (!inSettleGrace && validSample && (proactiveTier3 || proactiveTier4)) {
             g_modOverloadSec.store(0, std::memory_order_relaxed);
@@ -2339,6 +2404,10 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                               outCap, resCap);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("MODPERF", msg);
+                {
+                    std::lock_guard<std::mutex> flk(g_fullLogMutex);
+                    FullSessionDumpPassesLocked("TIER_CHANGE");
+                }
             }
         } else {
             g_modOverloadSec.store(0, std::memory_order_relaxed);
@@ -2372,6 +2441,10 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                                   outCap, resCap);
                     MarathonIOS_LogLine("THERMAL", msg);
                     MarathonIOS_PerfLogEvent("MODPERF", msg);
+                    {
+                        std::lock_guard<std::mutex> flk(g_fullLogMutex);
+                        FullSessionDumpPassesLocked("TIER_CHANGE");
+                    }
                 }
             } else if (!validSample || (avgPlumeGpuMs > resetGpuMs) || (baseFps < 57.5)) {
                 g_modHeadroomSec.store(0, std::memory_order_relaxed);
@@ -2574,6 +2647,10 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
                               baseFps, avgPlumeGpuMs, avgDraws, MarathonIOS_IsLowPowerModeEnabled() ? 1 : 0);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("NATIVE", msg);
+                {
+                    std::lock_guard<std::mutex> flk(g_fullLogMutex);
+                    FullSessionDumpPassesLocked("REACTIVE_NATIVE");
+                }
             }
         } else {
             g_reactiveNativeOverloadSec.store(0, std::memory_order_relaxed);
@@ -2605,6 +2682,10 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
                               baseFps, avgPlumeGpuMs);
                 MarathonIOS_LogLine("THERMAL", msg);
                 MarathonIOS_PerfLogEvent("NATIVE", msg);
+                {
+                    std::lock_guard<std::mutex> flk(g_fullLogMutex);
+                    FullSessionDumpPassesLocked("REACTIVE_NATIVE");
+                }
             }
         } else if (!validSample || (baseFps < 56.5) || (avgPlumeGpuMs > 15.5)) {
             g_reactiveNativeHeadroomSec.store(0, std::memory_order_relaxed);
@@ -2693,6 +2774,20 @@ void MarathonIOS_RecordModRenderWorldFBO(const char* fboName) {
         ++g_modFboUniqueCount;
     }
     os_unfair_lock_unlock(&g_modFboSummaryLock);
+    // Diagnostic-only untruncated FBO list for full-session flight recorder (called only at stage load)
+    {
+        std::lock_guard<std::mutex> flk(g_fullLogMutex);
+        bool fullExists = false;
+        for (const auto& s : g_fullModFboNames) {
+            if (s == fboName) {
+                fullExists = true;
+                break;
+            }
+        }
+        if (!fullExists) {
+            g_fullModFboNames.emplace_back(fboName);
+        }
+    }
 }
 
 void MarathonIOS_RecordModFurtherShadowHook(bool isShadowMap, uint32_t origScope) {
@@ -3119,10 +3214,415 @@ double MarathonIOS_GetMeasuredOutputFPS(void) {
     return g_measuredOutFps.load(std::memory_order_relaxed);
 }
 
+static double FullSessionElapsedSec() {
+    const double start = g_fullLogStartSec.load(std::memory_order_acquire);
+    const double now = MonotonicNowSec();
+    return (start > 0.0 && now >= start) ? (now - start) : 0.0;
+}
+
+static void RefreshBatteryAtomicsOnMainThread() {
+    UIDevice *dev = [UIDevice currentDevice];
+    if (!dev) return;
+    if (!dev.batteryMonitoringEnabled) {
+        dev.batteryMonitoringEnabled = YES;
+    }
+    const float lvl = dev.batteryLevel;
+    g_fullBatteryPct.store((lvl >= 0.0f) ? (lvl * 100.0f) : -1.0f, std::memory_order_relaxed);
+    const UIDeviceBatteryState st = dev.batteryState;
+    const int chg = (st == UIDeviceBatteryStateCharging || st == UIDeviceBatteryStateFull) ? 1 : 0;
+    g_fullBatteryCharging.store(chg, std::memory_order_relaxed);
+}
+
+static void FullSessionDumpPassesLocked(const char* reason) {
+    if (!g_fullLogFile) return;
+    MarathonIOSPassRecord copy[48] = {};
+    uint32_t count = 0u;
+    os_unfair_lock_lock(&g_passTableLock);
+    count = std::min<uint32_t>(g_latestPassCount, 48u);
+    if (count > 0u) {
+        std::memcpy(copy, g_latestPassTable, count * sizeof(MarathonIOSPassRecord));
+    }
+    os_unfair_lock_unlock(&g_passTableLock);
+
+    const double elapsed = FullSessionElapsedSec();
+    if (count == 0u) {
+        std::fprintf(g_fullLogFile, "[+%6.1fs] PASS_DUMP (%s): 0 passes recorded\n", elapsed, reason ? reason : "periodic");
+        std::fflush(g_fullLogFile);
+        return;
+    }
+
+    uint32_t order[48];
+    for (uint32_t i = 0u; i < count; ++i) order[i] = i;
+    std::sort(order, order + count, [&](uint32_t a, uint32_t b) {
+        if (copy[a].encodeNs != copy[b].encodeNs) return copy[a].encodeNs > copy[b].encodeNs;
+        if (copy[a].draws != copy[b].draws) return copy[a].draws > copy[b].draws;
+        return copy[a].tris > copy[b].tris;
+    });
+
+    static const char* kPassTypeTag[5] = { "Main", "ZPre", "Shdw", "Refl", "Post" };
+    const uint32_t show = std::min<uint32_t>(count, 15u);
+    std::fprintf(g_fullLogFile, "[+%6.1fs] PASS_DUMP (%s, total=%u, top=%u):\n",
+                 elapsed, reason ? reason : "periodic", count, show);
+    for (uint32_t rank = 0u; rank < show; ++rank) {
+        const MarathonIOSPassRecord& p = copy[order[rank]];
+        const uint8_t pt = (p.type < 5u) ? p.type : 4u;
+        const char* cLoad = (p.loadStore & 0x10u) ? ((p.loadStore & 0x01u) ? "Clr" : "Ld") : "-";
+        const char* dLoad = (p.loadStore & 0x20u) ? ((p.loadStore & 0x02u) ? "Clr" : "Ld") : "-";
+        const char* cStore = (p.loadStore & 0x04u) ? "St" : "-";
+        const char* dStore = (p.loadStore & 0x08u) ? "St" : "-";
+        std::fprintf(g_fullLogFile,
+                     "  #%02u [pass=%02u] %ux%u type=%s ls=C(%s/%s)D(%s/%s) drw=%u tris=%u enc=%.3fms\n",
+                     rank + 1u, order[rank],
+                     static_cast<unsigned>(p.w), static_cast<unsigned>(p.h),
+                     kPassTypeTag[pt], cLoad, cStore, dLoad, dStore,
+                     p.draws, p.tris, static_cast<double>(p.encodeNs) / 1000000.0);
+    }
+    std::fflush(g_fullLogFile);
+}
+
+static void FullSessionWriteHeaderLocked(const char* headerReason) {
+    if (!g_fullLogFile) return;
+    char hwModel[64] = "unknown";
+    size_t hwLen = sizeof(hwModel) - 1;
+    sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0);
+
+    NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
+    NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
+
+    MarathonIOSHardwareProfile hp{};
+    MarathonIOS_GetHardwareProfile(&hp);
+    MarathonIOSMetalFXConfig mfxCfg{};
+    MarathonIOS_MetalFXGetConfig(&mfxCfg);
+    const int perfMode = MarathonIOS_GetPerformanceMode();
+    const int effTarget = MarathonIOS_GetEffectiveTargetFPS();
+    const bool lpm = MarathonIOS_IsLowPowerModeEnabled();
+    const bool tvMode = MarathonIOS_IsTVModeActive();
+    const bool modsActive = MarathonIOS_IsModRuntimeActive();
+    const uint32_t activeModCount = MarathonIOS_GetActiveModCount();
+    char modNamesBuf[2048] = {};
+    MarathonIOS_GetActiveModNames(modNamesBuf, sizeof(modNamesBuf));
+
+    static const char* kPerfModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
+    static const char* kUpNames[3] = { "Off", "Temporal", "Spatial" };
+
+    const double elapsed = FullSessionElapsedSec();
+    const float batPct = g_fullBatteryPct.load(std::memory_order_relaxed);
+    const int batChg = g_fullBatteryCharging.load(std::memory_order_relaxed);
+
+    std::fprintf(g_fullLogFile,
+                 "\n=== KRONOSIOS FULL-SESSION FLIGHT RECORDER HEADER (%s, t=+%.1fs) ===\n"
+                 "Device: App=v%s(%s) Model=%s iOS=%ld.%ld.%ld HWTier=%d GPU=Apple%d RAM=%uMiB MaxHz=%d 120HzOK=%d Scale=%.2fx Bat=%.0f%% Chg=%d LPM=%d TVMode=%d\n"
+                 "Config: PerfMode=%s Up=%s FG2x=%d(rt=%d) RenderScale=%.2f OutScale=%.2f BaseCap=%d EffTarget=%d Backend=%s modsActive=%d modCount=%u mods=[%s]\n"
+                 "ModGpuMetric: gpu=avg(cb.GPUEndTime-cb.GPUStartTime)*1000ms on signaled frame cmdBuf | sum=sum((cb.GPUEndTime-cb.GPUStartTime)*1000ms across all frame cmdBufs) | span=(maxEnd-minStart)*1000ms across frame cmdBufs | cbuf=cmdBufs/frame\n",
+                 headerReason ? headerReason : "STARTUP", elapsed,
+                 appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                 static_cast<long>(osVer.majorVersion),
+                 static_cast<long>(osVer.minorVersion),
+                 static_cast<long>(osVer.patchVersion),
+                 hp.tier, hp.gpuFamily, hp.ramMiB, hp.maxRefreshHz,
+                 hp.supports120Hz ? 1 : 0, hp.screenScale,
+                 batPct, batChg, lpm ? 1 : 0, tvMode ? 1 : 0,
+                 kPerfModeNames[(perfMode >= 0 && perfMode < 5) ? perfMode : 0],
+                 kUpNames[(mfxCfg.upscaleMode >= 0 && mfxCfg.upscaleMode < 3) ? mfxCfg.upscaleMode : 0],
+                 mfxCfg.frameGenEnabled ? 1 : 0,
+                 MarathonIOS_IsFrameGenRuntimeActive() ? 1 : 0,
+                 mfxCfg.renderScale, mfxCfg.outputResolutionScale,
+                 mfxCfg.baseFpsLimit, effTarget,
+                 MarathonIOS_GetActiveBackendTag() ?: "Metal3",
+                 modsActive ? 1 : 0, activeModCount,
+                 modNamesBuf[0] ? modNamesBuf : "none");
+
+    if (!g_fullModCamerasDump.empty()) {
+        std::fprintf(g_fullLogFile, "ModCameras: %s\n", g_fullModCamerasDump.c_str());
+    } else {
+        std::fprintf(g_fullLogFile, "ModCameras: (none discovered yet)\n");
+    }
+
+    const uint32_t fboLoads = g_modFboLoadCount.load(std::memory_order_relaxed);
+    const uint32_t hookCalls = g_modShadowHookCalls.load(std::memory_order_relaxed);
+    const uint32_t shLoadSkip = g_modShadowLoadSkip.load(std::memory_order_relaxed);
+    const uint32_t shOrig = g_modShadowOrigScope.load(std::memory_order_relaxed);
+    std::fprintf(g_fullLogFile, "ModFBOs: loads=%u hooks=%u shLoad=%u shOrig=%u unique=%zu names=[",
+                 fboLoads, hookCalls, shLoadSkip, shOrig, g_fullModFboNames.size());
+    for (size_t i = 0; i < g_fullModFboNames.size(); ++i) {
+        std::fprintf(g_fullLogFile, "%s%s", (i > 0) ? "," : "", g_fullModFboNames[i].c_str());
+    }
+    std::fprintf(g_fullLogFile, "]\n======================================================================\n");
+    std::fflush(g_fullLogFile);
+}
+
+static void FullSessionFlushAndSyncLocked(const char* reason, bool closeFile) {
+    if (!g_fullLogFile) return;
+    FullSessionDumpPassesLocked(reason ? reason : "lifecycle");
+    const uint32_t fboLoads = g_modFboLoadCount.load(std::memory_order_relaxed);
+    const uint32_t hookCalls = g_modShadowHookCalls.load(std::memory_order_relaxed);
+    const uint32_t shLoadSkip = g_modShadowLoadSkip.load(std::memory_order_relaxed);
+    const uint32_t shOrig = g_modShadowOrigScope.load(std::memory_order_relaxed);
+    if (!g_fullModCamerasDump.empty()) {
+        std::fprintf(g_fullLogFile, "ModCameras: %s\n", g_fullModCamerasDump.c_str());
+    }
+    std::fprintf(g_fullLogFile, "ModFBOs: loads=%u hooks=%u shLoad=%u shOrig=%u unique=%zu names=[",
+                 fboLoads, hookCalls, shLoadSkip, shOrig, g_fullModFboNames.size());
+    for (size_t i = 0; i < g_fullModFboNames.size(); ++i) {
+        std::fprintf(g_fullLogFile, "%s%s", (i > 0) ? "," : "", g_fullModFboNames[i].c_str());
+    }
+    std::fprintf(g_fullLogFile, "]\n");
+    std::fprintf(g_fullLogFile, "=== SESSION %s (reason=%s, t=+%.1fs) ===\n",
+                 closeFile ? "CLOSED" : "CHECKPOINT",
+                 reason ? reason : "unknown",
+                 FullSessionElapsedSec());
+    std::fflush(g_fullLogFile);
+    const int fd = fileno(g_fullLogFile);
+    if (fd >= 0) {
+        fsync(fd);
+    }
+    if (closeFile) {
+        std::fclose(g_fullLogFile);
+        g_fullLogFile = nullptr;
+    }
+}
+
+static void FullSessionAtExitHandler() {
+    std::lock_guard<std::mutex> lk(g_fullLogMutex);
+    if (g_fullLogFile) {
+        FullSessionFlushAndSyncLocked("atexit", true);
+    }
+}
+
+static void RegisterFullSessionLifecycleObservers() {
+    bool expected = false;
+    if (!g_fullLogObserversRegistered.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    std::atexit(FullSessionAtExitHandler);
+    dispatch_block_t registerBlock = ^{
+        RefreshBatteryAtomicsOnMainThread();
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIDeviceBatteryLevelDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshBatteryAtomicsOnMainThread();
+        }];
+        [nc addObserverForName:UIDeviceBatteryStateDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshBatteryAtomicsOnMainThread();
+        }];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshBatteryAtomicsOnMainThread();
+            std::lock_guard<std::mutex> lk(g_fullLogMutex);
+            FullSessionFlushAndSyncLocked("WillResignActive", false);
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshBatteryAtomicsOnMainThread();
+            std::lock_guard<std::mutex> lk(g_fullLogMutex);
+            FullSessionFlushAndSyncLocked("DidEnterBackground", false);
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshBatteryAtomicsOnMainThread();
+            std::lock_guard<std::mutex> lk(g_fullLogMutex);
+            if (g_fullLogFile) {
+                std::fprintf(g_fullLogFile, "[+%6.1fs] [LIFECYCLE] DidBecomeActive (bat=%.0f%% chg=%d)\n",
+                             FullSessionElapsedSec(),
+                             g_fullBatteryPct.load(std::memory_order_relaxed),
+                             g_fullBatteryCharging.load(std::memory_order_relaxed));
+                std::fflush(g_fullLogFile);
+            }
+        }];
+        [nc addObserverForName:UIApplicationWillTerminateNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            RefreshBatteryAtomicsOnMainThread();
+            std::lock_guard<std::mutex> lk(g_fullLogMutex);
+            FullSessionFlushAndSyncLocked("WillTerminate", true);
+        }];
+    };
+    if ([NSThread isMainThread]) {
+        registerBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), registerBlock);
+    }
+}
+
+static void EnsureFullSessionLogOpened() {
+    if (g_fullLogInitAttempted.load(std::memory_order_acquire)) {
+        return;
+    }
+    bool expected = false;
+    if (!g_fullLogInitAttempted.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    g_fullLogStartSec.store(MonotonicNowSec(), std::memory_order_release);
+    @autoreleasepool {
+        NSArray<NSString *> *docsPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *docsDir = (docsPaths.count > 0) ? docsPaths.firstObject : NSTemporaryDirectory();
+        NSString *marathonDir = [docsDir stringByAppendingPathComponent:@"MarathonRecomp"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:marathonDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        time_t nowT = time(nullptr);
+        struct tm tmNow{};
+        localtime_r(&nowT, &tmNow);
+        char fname[96];
+        std::snprintf(fname, sizeof(fname),
+                      "kronos_full_session_%04d%02d%02d_%02d%02d%02d.log",
+                      tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
+                      tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
+        NSString *fullPath = [marathonDir stringByAppendingPathComponent:[NSString stringWithUTF8String:fname]];
+        {
+            std::lock_guard<std::mutex> lk(g_fullLogMutex);
+            g_fullLogFile = std::fopen(fullPath.UTF8String, "wb");
+            if (g_fullLogFile) {
+                std::fprintf(g_fullLogFile, "LogPath: %s\n", fullPath.UTF8String);
+                FullSessionWriteHeaderLocked("STARTUP");
+            }
+        }
+    }
+    RegisterFullSessionLifecycleObservers();
+}
+
+void MarathonIOS_FullSessionLogStart(void) {
+    EnsureFullSessionLogOpened();
+}
+
+void MarathonIOS_FullSessionLogStageLoad(bool started) {
+    EnsureFullSessionLogOpened();
+    std::lock_guard<std::mutex> lk(g_fullLogMutex);
+    if (!g_fullLogFile) return;
+    std::fprintf(g_fullLogFile, "[+%6.1fs] [STAGE_LOAD] %s (bat=%.0f%% chg=%d th=%d)\n",
+                 FullSessionElapsedSec(),
+                 started ? "Stage load STARTED (App::s_isLoading=1)" : "Stage load FINISHED (App::s_isLoading=0)",
+                 g_fullBatteryPct.load(std::memory_order_relaxed),
+                 g_fullBatteryCharging.load(std::memory_order_relaxed),
+                 MarathonIOS_GetThermalState());
+    if (!started) {
+        FullSessionWriteHeaderLocked("STAGE_LOAD_COMPLETE");
+    } else {
+        std::fflush(g_fullLogFile);
+    }
+}
+
+void MarathonIOS_SetFullModCameraDiscovery(const char* fullDump) {
+    EnsureFullSessionLogOpened();
+    std::lock_guard<std::mutex> lk(g_fullLogMutex);
+    g_fullModCamerasDump = (fullDump && fullDump[0] != '\0') ? std::string(fullDump) : std::string();
+    if (g_fullLogFile && !g_fullModCamerasDump.empty()) {
+        std::fprintf(g_fullLogFile, "[+%6.1fs] ModCameras: %s\n",
+                     FullSessionElapsedSec(), g_fullModCamerasDump.c_str());
+        std::fflush(g_fullLogFile);
+    }
+}
+
+void MarathonIOS_PerfRecordDrawCpuSplitNs(uint64_t skipNs, uint64_t mainSubNs, uint64_t postSubNs,
+                                          uint32_t mainTris, uint32_t postTris, uint32_t skipTris,
+                                          uint32_t cbUploads) {
+    g_perf.drawSkipNsSum.fetch_add(skipNs, std::memory_order_relaxed);
+    g_perf.drawMainSubNsSum.fetch_add(mainSubNs, std::memory_order_relaxed);
+    g_perf.drawPostSubNsSum.fetch_add(postSubNs, std::memory_order_relaxed);
+    g_perf.drawMainTrisSum.fetch_add(mainTris, std::memory_order_relaxed);
+    g_perf.drawPostTrisSum.fetch_add(postTris, std::memory_order_relaxed);
+    g_perf.drawSkipTrisSum.fetch_add(skipTris, std::memory_order_relaxed);
+    g_perf.drawCbUpSum.fetch_add(cbUploads, std::memory_order_relaxed);
+    g_perf.drawSplitCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void MarathonIOS_PerfRecordMetalStateThrash(uint32_t psoSwitches, uint32_t rtSwitches) {
+    g_perf.metalPsoSwSum.fetch_add(psoSwitches, std::memory_order_relaxed);
+    g_perf.metalRtSwSum.fetch_add(rtSwitches, std::memory_order_relaxed);
+    g_perf.metalThrashCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void MarathonIOS_PerfRecordCmdBufGpuWindow(double startSec, double endSec, bool isFrameEnd) {
+    os_unfair_lock_lock(&g_cmdBufWinLock);
+    if (endSec > startSec && (endSec - startSec) < 2.0) {
+        if (g_cmdBufWinCount == 0u || startSec < g_cmdBufWinMinStart) {
+            g_cmdBufWinMinStart = startSec;
+        }
+        if (g_cmdBufWinCount == 0u || endSec > g_cmdBufWinMaxEnd) {
+            g_cmdBufWinMaxEnd = endSec;
+        }
+        g_cmdBufWinSumSec += (endSec - startSec);
+        ++g_cmdBufWinCount;
+    }
+    if (isFrameEnd) {
+        const uint64_t sumUs = static_cast<uint64_t>(g_cmdBufWinSumSec * 1000000.0);
+        const double spanSec = (g_cmdBufWinCount > 0u && g_cmdBufWinMaxEnd > g_cmdBufWinMinStart)
+            ? (g_cmdBufWinMaxEnd - g_cmdBufWinMinStart)
+            : 0.0;
+        const uint64_t spanUs = static_cast<uint64_t>(spanSec * 1000000.0);
+        const uint32_t cbufs = (g_cmdBufWinCount > 0u) ? g_cmdBufWinCount : 1u;
+        g_cmdBufWinMinStart = 0.0;
+        g_cmdBufWinMaxEnd = 0.0;
+        g_cmdBufWinSumSec = 0.0;
+        g_cmdBufWinCount = 0u;
+        os_unfair_lock_unlock(&g_cmdBufWinLock);
+        g_perf.cmdBufGpuSumUs.fetch_add(sumUs, std::memory_order_relaxed);
+        g_perf.cmdBufGpuSpanUs.fetch_add(spanUs, std::memory_order_relaxed);
+        g_perf.cmdBufCountSum.fetch_add(cbufs, std::memory_order_relaxed);
+        g_perf.cmdBufFrameCount.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    os_unfair_lock_unlock(&g_cmdBufWinLock);
+}
+
+void MarathonIOS_PerfRecordPassTable(const MarathonIOSPassRecord* passes, uint32_t passCount) {
+    if (!passes) return;
+    if (os_unfair_lock_trylock(&g_passTableLock)) {
+        const uint32_t clamped = std::min<uint32_t>(passCount, 48u);
+        if (clamped > 0u) {
+            std::memcpy(g_latestPassTable, passes, clamped * sizeof(MarathonIOSPassRecord));
+        }
+        g_latestPassCount = clamped;
+        os_unfair_lock_unlock(&g_passTableLock);
+    }
+}
+
+void MarathonIOS_PerfRecordGameSnapshot(bool isLoading, bool inGameplay, int32_t stateId, uint32_t animId,
+                                        float velF, float velV, int32_t rings) {
+    g_perf.gameLoad.store(isLoading ? 1 : 0, std::memory_order_relaxed);
+    g_perf.gameInG.store(inGameplay ? 1 : 0, std::memory_order_relaxed);
+    g_perf.gameStateId.store(stateId, std::memory_order_relaxed);
+    g_perf.gameAnimId.store(animId, std::memory_order_relaxed);
+    g_perf.gameVelF.store(velF, std::memory_order_relaxed);
+    g_perf.gameVelV.store(velV, std::memory_order_relaxed);
+    g_perf.gameRings.store(rings, std::memory_order_relaxed);
+}
+
 void MarathonIOS_PerfLogEvent(const char* tag, const char* msg) {
+    EnsureFullSessionLogOpened();
     char line[384];
     std::snprintf(line, sizeof(line), "EVENT [%s] %s", tag ? tag : "INFO", msg ? msg : "");
     MarathonIOS_PerfLogWriteRaw(line);
+    {
+        std::lock_guard<std::mutex> lk(g_fullLogMutex);
+        if (g_fullLogFile) {
+            const bool isThermal = (tag && std::strcmp(tag, "THERMAL") == 0);
+            if (isThermal) {
+                std::fprintf(g_fullLogFile, "[+%6.1fs] [%s] %s | bat=%.0f%% chg=%d\n",
+                             FullSessionElapsedSec(), tag, msg ? msg : "",
+                             g_fullBatteryPct.load(std::memory_order_relaxed),
+                             g_fullBatteryCharging.load(std::memory_order_relaxed));
+            } else {
+                std::fprintf(g_fullLogFile, "[+%6.1fs] [%s] %s\n",
+                             FullSessionElapsedSec(), tag ? tag : "INFO", msg ? msg : "");
+            }
+            std::fflush(g_fullLogFile);
+        }
+    }
 }
 
 void MarathonIOS_PerfRecordBaseFrame(double frameMs, double paceSleepMs, double acquireMs, double encodeMs,
@@ -3489,10 +3989,130 @@ void MarathonIOS_PerfLogTick1Hz(void) {
                       shOrigScope);
         MarathonIOS_PerfLogWriteRaw(modCamLine);
     }
+
+    // Diagnostic-only 4-line UNTRUNCATED 1Hz Full-Session Flight Recorder block (ZERO behavior changes to Vanilla or Mod!)
+    {
+        EnsureFullSessionLogOpened();
+        const uint64_t skipNsSum = g_perf.drawSkipNsSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t mainSubNsSum = g_perf.drawMainSubNsSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t postSubNsSum = g_perf.drawPostSubNsSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t mainTrisSum = g_perf.drawMainTrisSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t postTrisSum = g_perf.drawPostTrisSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t skipTrisSum = g_perf.drawSkipTrisSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t cbUpSum = g_perf.drawCbUpSum.exchange(0, std::memory_order_relaxed);
+        const uint32_t dsCnt = g_perf.drawSplitCount.exchange(0, std::memory_order_relaxed);
+
+        const uint64_t psoSum = g_perf.metalPsoSwSum.exchange(0, std::memory_order_relaxed);
+        const uint64_t rtSum = g_perf.metalRtSwSum.exchange(0, std::memory_order_relaxed);
+        const uint32_t mtCnt = g_perf.metalThrashCount.exchange(0, std::memory_order_relaxed);
+
+        const uint64_t cbGpuSumUs = g_perf.cmdBufGpuSumUs.exchange(0, std::memory_order_relaxed);
+        const uint64_t cbGpuSpanUs = g_perf.cmdBufGpuSpanUs.exchange(0, std::memory_order_relaxed);
+        const uint64_t cbCntSum = g_perf.cmdBufCountSum.exchange(0, std::memory_order_relaxed);
+        const uint32_t cbFrameCnt = g_perf.cmdBufFrameCount.exchange(0, std::memory_order_relaxed);
+
+        // If Vanilla (!modActiveNow), drain pass breakdown counters here for the full-session log (already drained in Mod branch)
+        if (!modActiveNow) {
+            const uint64_t dMain = g_perf.modDrwMainSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t dZPre = g_perf.modDrwZPreSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t dShdw = g_perf.modDrwShdwSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t dRefl = g_perf.modDrwReflSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t dPost = g_perf.modDrwPostSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t pMain = g_perf.modPassMainSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t pZPre = g_perf.modPassZPreSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t pShdw = g_perf.modPassShdwSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t pRefl = g_perf.modPassReflSum.exchange(0, std::memory_order_relaxed);
+            const uint64_t pPost = g_perf.modPassPostSum.exchange(0, std::memory_order_relaxed);
+            const uint32_t mpCnt = g_perf.modPassStatsCount.exchange(0, std::memory_order_relaxed);
+            avgDMain = (mpCnt > 0) ? static_cast<uint32_t>(dMain / mpCnt) : 0u;
+            avgDZPre = (mpCnt > 0) ? static_cast<uint32_t>(dZPre / mpCnt) : 0u;
+            avgDShdw = (mpCnt > 0) ? static_cast<uint32_t>(dShdw / mpCnt) : 0u;
+            avgDRefl = (mpCnt > 0) ? static_cast<uint32_t>(dRefl / mpCnt) : 0u;
+            avgDPost = (mpCnt > 0) ? static_cast<uint32_t>(dPost / mpCnt) : 0u;
+            avgPMain = (mpCnt > 0) ? static_cast<uint32_t>(pMain / mpCnt) : 0u;
+            avgPZPre = (mpCnt > 0) ? static_cast<uint32_t>(pZPre / mpCnt) : 0u;
+            avgPShdw = (mpCnt > 0) ? static_cast<uint32_t>(pShdw / mpCnt) : 0u;
+            avgPRefl = (mpCnt > 0) ? static_cast<uint32_t>(pRefl / mpCnt) : 0u;
+            avgPPost = (mpCnt > 0) ? static_cast<uint32_t>(pPost / mpCnt) : 0u;
+        }
+
+        const double avgSkipMs = (dsCnt > 0u) ? (static_cast<double>(skipNsSum) / (dsCnt * 1000000.0)) : 0.0;
+        const double avgMainSubMs = (dsCnt > 0u) ? (static_cast<double>(mainSubNsSum) / (dsCnt * 1000000.0)) : 0.0;
+        const double avgPostSubMs = (dsCnt > 0u) ? (static_cast<double>(postSubNsSum) / (dsCnt * 1000000.0)) : 0.0;
+        const uint32_t avgMainTris = (dsCnt > 0u) ? static_cast<uint32_t>(mainTrisSum / dsCnt) : 0u;
+        const uint32_t avgPostTris = (dsCnt > 0u) ? static_cast<uint32_t>(postTrisSum / dsCnt) : 0u;
+        const uint32_t avgSkipTris = (dsCnt > 0u) ? static_cast<uint32_t>(skipTrisSum / dsCnt) : 0u;
+        const uint32_t avgCbUp = (dsCnt > 0u) ? static_cast<uint32_t>(cbUpSum / dsCnt) : 0u;
+        const uint32_t avgPsoSw = (mtCnt > 0u) ? static_cast<uint32_t>(psoSum / mtCnt) : 0u;
+        const uint32_t avgRtSw = (mtCnt > 0u) ? static_cast<uint32_t>(rtSum / mtCnt) : 0u;
+        const double avgGpuSumMs = (cbFrameCnt > 0u) ? (static_cast<double>(cbGpuSumUs) / (cbFrameCnt * 1000.0)) : avgPlumeGpuMs;
+        const double avgGpuSpanMs = (cbFrameCnt > 0u) ? (static_cast<double>(cbGpuSpanUs) / (cbFrameCnt * 1000.0)) : avgPlumeGpuMs;
+        const uint32_t avgCmdBufs = (cbFrameCnt > 0u) ? static_cast<uint32_t>((cbCntSum + (cbFrameCnt / 2u)) / cbFrameCnt) : 1u;
+
+        const double realCpuMs = std::max(0.0, avgFrameMs - avgWfMs - avgAcqMs - avgPaceMs);
+        const double otherCpuMs = std::max(0.0, avgFrameMs - avgAcqMs - avgWfMs - avgPaceMs - avgSkipMs - avgMainSubMs - avgPostSubMs);
+        const double usPerKTri = (avgPlumeGpuMs * 1000.0) / std::max(1.0, static_cast<double>(avgMainTris) / 1000.0);
+
+        const uint32_t memMiB = MarathonIOS_GetProcessMemoryMiB();
+        const uint32_t stalls = MarathonIOS_GetTotalStallCount();
+        const uint32_t resyncs = MarathonIOS_GetTotalSwapResyncCount();
+        const float batPct = g_fullBatteryPct.load(std::memory_order_relaxed);
+        const int batChg = g_fullBatteryCharging.load(std::memory_order_relaxed);
+        const double elapsed = FullSessionElapsedSec();
+        const uint32_t tickNum = g_fullLogTickCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+
+        std::lock_guard<std::mutex> flk(g_fullLogMutex);
+        if (g_fullLogFile) {
+            std::fprintf(g_fullLogFile,
+                         "T+[+%5.1fs] FPS: base=%.1f out=%.1f raw=%u fgF=%u tgt=%d vsync=%.1f stalls=%u resync=%u | SYS: th=%d mem=%uMB bat=%.0f%% chg=%d lpm=%d\n"
+                         "T+[+%5.1fs] GPU: gpu=%.2fms sum=%.2fms span=%.2fms cbuf=%u wf=%.2f acq=%.2f enc=%.2f pace=%.2f pacerGpu=%.2f | MODE: %s up=%d fg=%d fgP=%d rNat=%d | RES: int=%ux%u swap=%ux%u vp=%ux%u res=%.2f out=%.2f mRes=%.2f mOut=%.2f cc=%.0f%%(%.2fMB)\n"
+                         "T+[+%5.1fs] CPU: tot=%.2f real=%.2f skip=%.2f main=%.2f post=%.2f other=%.2f | DRW: tot=%u [m=%u z=%u s=%u r=%u p=%u] PASS: tot=%u [m=%u z=%u s=%u r=%u p=%u] skipS=%u cullS=%u tbdr=%u\n"
+                         "T+[+%5.1fs] GEO: mTri=%u pTri=%u sTri=%u usKTri=%.2f pso=%u cb=%u rt=%u | MOD: on=%d tier=%d gpuFree=%d farCap=%.0f camFar=%.0f/%.0f camOver=%u shCam=%u shLoad=%u shOrig=%u | GAME: load=%d inG=%d st=%d anim=%d v=(%.0f,%.0f) rings=%d\n",
+                         elapsed, baseFps, outFps, plumeP, pacerP, MarathonIOS_GetEffectiveTargetFPS(), vsyncHz, stalls, resyncs,
+                         curThermal, memMiB, batPct, batChg, lpm,
+                         elapsed, avgPlumeGpuMs, avgGpuSumMs, avgGpuSpanMs, avgCmdBufs, avgWfMs, avgAcqMs, avgEncMs, avgPaceMs, avgPacerGpuMs,
+                         MarathonIOS_GetActiveBackendTag(), g_upscaleMode.load(std::memory_order_relaxed),
+                         g_frameGenMode.load(std::memory_order_relaxed), g_fgAutoPaused.load(std::memory_order_acquire) ? 1 : 0,
+                         g_reactiveNativeActive.load(std::memory_order_acquire) ? 1 : 0,
+                         g_perf.intW.load(std::memory_order_relaxed), g_perf.intH.load(std::memory_order_relaxed),
+                         g_perf.swapW.load(std::memory_order_relaxed), g_perf.swapH.load(std::memory_order_relaxed),
+                         g_perf.vpW.load(std::memory_order_relaxed), g_perf.vpH.load(std::memory_order_relaxed),
+                         g_perf.resScale.load(std::memory_order_relaxed), MarathonIOS_GetOutputResolutionScale(),
+                         MarathonIOS_GetModRenderScaleCap(), MarathonIOS_GetModOutScaleCap(),
+                         static_cast<double>(ccHitPct), avgUploadMB,
+                         elapsed, avgFrameMs, realCpuMs, avgSkipMs, avgMainSubMs, avgPostSubMs, otherCpuMs,
+                         avgDraws, avgDMain, avgDZPre, avgDShdw, avgDRefl, avgDPost,
+                         avgPasses, avgPMain, avgPZPre, avgPShdw, avgPRefl, avgPPost,
+                         avgShdwSkip, avgShdwCull, avgTbdrKeep,
+                         elapsed, avgMainTris, avgPostTris, avgSkipTris, usPerKTri, avgPsoSw, avgCbUp, avgRtSw,
+                         modActiveNow ? 1 : 0, MarathonIOS_GetModPerfTier(),
+                         g_modGpuFreeMode.load(std::memory_order_acquire) ? 1 : 0,
+                         MarathonIOS_GetModDynamicFarDistanceCap(),
+                         g_modCamAppliedFar.load(std::memory_order_relaxed), g_modCamOrigFar.load(std::memory_order_relaxed),
+                         g_modCamOverwriteCount.load(std::memory_order_relaxed), g_modCamShadowClampedCount.load(std::memory_order_relaxed),
+                         g_modShadowLoadSkip.load(std::memory_order_relaxed), g_modShadowOrigScope.load(std::memory_order_relaxed),
+                         g_perf.gameLoad.load(std::memory_order_relaxed), g_perf.gameInG.load(std::memory_order_relaxed),
+                         g_perf.gameStateId.load(std::memory_order_relaxed), static_cast<int>(g_perf.gameAnimId.load(std::memory_order_relaxed)),
+                         g_perf.gameVelF.load(std::memory_order_relaxed), g_perf.gameVelV.load(std::memory_order_relaxed),
+                         g_perf.gameRings.load(std::memory_order_relaxed));
+            if ((tickNum % 10u) == 0u) {
+                FullSessionDumpPassesLocked("10s_periodic");
+            }
+            std::fflush(g_fullLogFile);
+        }
+    }
 }
 
 void MarathonIOS_LosslessOnSuspendChanged(bool suspended) {
     g_mfxSuspended.store(suspended, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> flk(g_fullLogMutex);
+        if (g_fullLogFile) {
+            std::fprintf(g_fullLogFile, "[+%6.1fs] [LIFECYCLE] SuspendChanged suspended=%d\n",
+                         FullSessionElapsedSec(), suspended ? 1 : 0);
+            std::fflush(g_fullLogFile);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
         FlushPacerQueueLocked();

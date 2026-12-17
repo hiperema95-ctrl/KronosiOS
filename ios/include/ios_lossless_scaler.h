@@ -174,6 +174,29 @@ void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB);
 void MarathonIOS_PerfLogTick1Hz(void);
 
+// Diagnostic-only full-session flight recorder (saved in <Documents>/MarathonRecomp/kronos_full_session_*.log)
+typedef struct MarathonIOSPassRecord {
+    uint16_t w;
+    uint16_t h;
+    uint8_t type;      // 0=Main, 1=ZPre, 2=Shdw, 3=Refl, 4=Post
+    uint8_t loadStore; // bit0=colorClear, bit1=depthClear, bit2=colorStore, bit3=depthStore, bit4=hasColor, bit5=hasDepth
+    uint32_t draws;
+    uint32_t tris;
+    uint64_t encodeNs;
+} MarathonIOSPassRecord;
+
+void MarathonIOS_FullSessionLogStart(void);
+void MarathonIOS_FullSessionLogStageLoad(bool started);
+void MarathonIOS_SetFullModCameraDiscovery(const char* fullDump);
+void MarathonIOS_PerfRecordDrawCpuSplitNs(uint64_t skipNs, uint64_t mainSubNs, uint64_t postSubNs,
+                                          uint32_t mainTris, uint32_t postTris, uint32_t skipTris,
+                                          uint32_t cbUploads);
+void MarathonIOS_PerfRecordMetalStateThrash(uint32_t psoSwitches, uint32_t rtSwitches);
+void MarathonIOS_PerfRecordCmdBufGpuWindow(double startSec, double endSec, bool isFrameEnd);
+void MarathonIOS_PerfRecordPassTable(const MarathonIOSPassRecord* passes, uint32_t passCount);
+void MarathonIOS_PerfRecordGameSnapshot(bool isLoading, bool inGameplay, int32_t stateId, uint32_t animId,
+                                        float velF, float velV, int32_t rings);
+
 // Lifecycle & config notifications
 void MarathonIOS_LosslessOnSuspendChanged(bool suspended);
 void MarathonIOS_NotifyFrameGenChanged(void);

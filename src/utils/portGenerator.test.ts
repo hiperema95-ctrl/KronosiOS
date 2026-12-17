@@ -3165,15 +3165,15 @@ test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypas
   );
   assert.match(
     patcher,
-    /static void ProcRenderCommand\(const RenderCommands::DrawPrimitive& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)\s*return;\s*#endif\s*SetPrimitiveType\(args\.primitiveType\);/
+    /static void ProcRenderCommand\(const RenderCommands::DrawPrimitive& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)[\s\S]*?if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)[\s\S]*?return;[\s\S]*?#endif\s*SetPrimitiveType\(args\.primitiveType\);/
   );
   assert.match(
     patcher,
-    /static void ProcRenderCommand\(const RenderCommands::DrawIndexedPrimitive& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)\s*return;\s*#endif\s*SetPrimitiveType\(args\.primitiveType\);/
+    /static void ProcRenderCommand\(const RenderCommands::DrawIndexedPrimitive& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)[\s\S]*?if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)[\s\S]*?return;[\s\S]*?#endif\s*SetPrimitiveType\(args\.primitiveType\);/
   );
   assert.match(
     patcher,
-    /static void ProcRenderCommand\(const RenderCommands::DrawPrimitiveUP& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)\s*if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)\s*return;\s*#endif\s*SetPrimitiveType\(args\.primitiveType\);/
+    /static void ProcRenderCommand\(const RenderCommands::DrawPrimitiveUP& args\)\s*\{\s*#if defined\(MARATHON_IOS_PORT\)[\s\S]*?if \(MarathonIOS_ShouldSkipModShadowDrawEarly\(\)\)[\s\S]*?return;[\s\S]*?#endif\s*SetPrimitiveType\(args\.primitiveType\);/
   );
   // State safety: D3D9 state setters (SetVertexShaderConstants / SetPixelShaderConstants) still copy into g_*ShaderConstants
   assert.match(patcher, /memcpy\(&g_vertexShaderConstants\[args\.index\], args\.memory, args\.size\);/);
@@ -3236,4 +3236,92 @@ test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypas
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Diagnostic-Only Full-Session Flight Recorder: auto-file in Documents/MarathonRecomp, zero-loss fsync lifecycle, untruncated headers/PASS_DUMP, 4-line 1Hz telemetry, and zero Vanilla/Mod behavior changes', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const modMgrH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
+  const modMgrMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
+  const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Auto-opened file directly under <Documents>/MarathonRecomp/kronos_full_session_YYYYMMDD_HHMMSS.log
+  //    with crash/swipe-kill safety (WillResignActive, DidEnterBackground, WillTerminate, atexit + fflush + fsync)
+  assert.match(lsHeader, /typedef struct MarathonIOSPassRecord \{/);
+  assert.match(lsHeader, /void MarathonIOS_FullSessionLogStart\(void\);/);
+  assert.match(lsHeader, /void MarathonIOS_FullSessionLogStageLoad\(bool started\);/);
+  assert.match(lsHeader, /void MarathonIOS_SetFullModCameraDiscovery\(const char\* fullDump\);/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordDrawCpuSplitNs\(/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordMetalStateThrash\(uint32_t psoSwitches, uint32_t rtSwitches\);/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordCmdBufGpuWindow\(double startSec, double endSec, bool isFrameEnd\);/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordPassTable\(const MarathonIOSPassRecord\* passes, uint32_t passCount\);/);
+  assert.match(lsHeader, /void MarathonIOS_PerfRecordGameSnapshot\(/);
+
+  assert.match(lsMm, /kronos_full_session_%04d%02d%02d_%02d%02d%02d\.log/);
+  assert.match(lsMm, /stringByAppendingPathComponent:@"MarathonRecomp"/);
+  assert.match(lsMm, /UIApplicationWillResignActiveNotification/);
+  assert.match(lsMm, /UIApplicationDidEnterBackgroundNotification/);
+  assert.match(lsMm, /UIApplicationWillTerminateNotification/);
+  assert.match(lsMm, /std::atexit\(FullSessionAtExitHandler\)/);
+  assert.match(lsMm, /fileno\(g_fullLogFile\)/);
+  assert.match(lsMm, /fsync\(fd\);/);
+  assert.match(lsMm, /UIDeviceBatteryLevelDidChangeNotification/);
+  assert.match(lsMm, /UIDeviceBatteryStateDidChangeNotification/);
+  assert.match(platformMm, /MarathonIOS_FullSessionLogStart\(\);/);
+
+  // 2. Supporting telemetry getters (active mod names, RSS MiB, total stalls/swap resyncs)
+  assert.match(modMgrH, /void MarathonIOS_GetActiveModNames\(char\* outBuf, size_t outBufSize\);/);
+  assert.match(modMgrMm, /void MarathonIOS_GetActiveModNames\(char\* outBuf, size_t outBufSize\)/);
+  assert.match(vcH, /uint32_t MarathonIOS_GetProcessMemoryMiB\(void\);/);
+  assert.match(vcH, /uint32_t MarathonIOS_GetTotalStallCount\(void\);/);
+  assert.match(vcH, /uint32_t MarathonIOS_GetTotalSwapResyncCount\(void\);/);
+  assert.match(platformMm, /uint32_t MarathonIOS_GetProcessMemoryMiB\(void\)/);
+  assert.match(platformMm, /uint32_t MarathonIOS_GetTotalStallCount\(void\)/);
+  assert.match(platformMm, /uint32_t MarathonIOS_GetTotalSwapResyncCount\(void\)/);
+
+  // 3. Untruncated headers, PASS_DUMP (top 15 sorted), discrete stage-load/tier/reactive-native hooks, and 4-line 1Hz block
+  assert.match(lsMm, /ModGpuMetric: gpu=avg\(cb\.GPUEndTime-cb\.GPUStartTime\)\*1000ms/);
+  assert.match(lsMm, /PASS_DUMP \(%s, total=%u, top=%u\):/);
+  assert.match(lsMm, /\[STAGE_LOAD\] %s \(bat=%\.0f%% chg=%d th=%d\)/);
+  assert.match(lsMm, /T\+\[\+%5\.1fs\] FPS: base=%\.1f out=%\.1f raw=%u fgF=%u tgt=%d vsync=%\.1f stalls=%u resync=%u \| SYS: th=%d mem=%uMB bat=%\.0f%% chg=%d lpm=%d/);
+  assert.match(lsMm, /T\+\[\+%5\.1fs\] GPU: gpu=%\.2fms sum=%\.2fms span=%\.2fms cbuf=%u wf=%\.2f acq=%\.2f enc=%\.2f pace=%\.2f pacerGpu=%\.2f/);
+  assert.match(lsMm, /T\+\[\+%5\.1fs\] CPU: tot=%\.2f real=%\.2f skip=%\.2f main=%\.2f post=%\.2f other=%\.2f \| DRW: tot=%u/);
+  assert.match(lsMm, /T\+\[\+%5\.1fs\] GEO: mTri=%u pTri=%u sTri=%u usKTri=%\.2f pso=%u cb=%u rt=%u \| MOD: on=%d tier=%d/);
+  assert.match(lsMm, /GAME: load=%d inG=%d st=%d anim=%d v=\(%\.0f,%\.0f\) rings=%d/);
+
+  // 4. Lightweight zero-heap, zero-hot-lock instrumentation in scripts/apply_ios_port.sh
+  assert.match(patcher, /void getIOSCommandBufferGpuWindow\(void \*cmdBufPtr, double \*outStartSec, double \*outEndSec\)/);
+  assert.match(patcher, /MarathonIOS_PerfRecordMetalStateThrash\(g_iosFramePsoSwitches, g_iosFrameRtSwitches\);/);
+  assert.match(patcher, /MarathonIOS_PerfRecordPassTable\(g_iosFramePassTable, g_iosFramePassCount\);/);
+  assert.match(patcher, /MarathonIOS_PerfRecordCmdBufGpuWindow\(gs, ge, true\);/);
+  assert.match(patcher, /MarathonIOS_PerfRecordCmdBufGpuWindow\(gs, ge, false\);/);
+  assert.match(patcher, /MarathonIOS_PerfRecordDrawCpuSplitNs\(/);
+  assert.match(patcher, /MarathonIOS_SetFullModCameraDiscovery\(fullCamDump\.c_str\(\)\);/);
+  assert.match(patcher, /MarathonIOS_PerfRecordGameSnapshot\(/);
+  assert.match(patcher, /MarathonIOS_FullSessionLogStageLoad\(true\);/);
+  assert.match(patcher, /MarathonIOS_FullSessionLogStageLoad\(false\);/);
+
+  // 5. Hygiene bans & 100% 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
+    assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
+    assert.doesNotMatch(file.content, /needsIOSPixelFormatView/, `Forbidden needsIOSPixelFormatView in ${file.path}`);
+    assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
+    assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
+    assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
