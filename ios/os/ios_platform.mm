@@ -60,6 +60,11 @@
 // NOTE: Never acquires drawables or submits Metal work on the UIKit main thread!
 @interface MarathonProMotionDriver : NSObject
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, assign) BOOL hasAppliedRange;
+@property (nonatomic, assign) float lastMinHz;
+@property (nonatomic, assign) float lastMaxHz;
+@property (nonatomic, assign) float lastPreferredHz;
+@property (nonatomic, assign) BOOL lastPaused;
 - (void)applyTargetFps:(int)fps suspended:(BOOL)suspended;
 @end
 
@@ -80,14 +85,22 @@
             [self.displayLink invalidate];
             self.displayLink = nil;
         }
+        self.hasAppliedRange = NO;
+        self.lastPaused = NO;
         return;
     }
     if (!self.displayLink) {
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        self.hasAppliedRange = NO;
+        self.lastPaused = NO;
     }
-    if (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) {
-        self.displayLink.paused = YES;
+    const BOOL wantPaused = (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) ? YES : NO;
+    if (wantPaused) {
+        if (!self.lastPaused || !self.displayLink.paused) {
+            self.displayLink.paused = YES;
+            self.lastPaused = YES;
+        }
         return;
     }
     if (@available(iOS 15.0, *)) {
@@ -102,9 +115,21 @@
         CAFrameRateRange range = (fps >= 100)
             ? CAFrameRateRangeMake(120.0f, 120.0f, 120.0f)
             : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f);
-        self.displayLink.preferredFrameRateRange = range;
+        if (!self.hasAppliedRange ||
+            self.lastMinHz != range.minimum ||
+            self.lastMaxHz != range.maximum ||
+            self.lastPreferredHz != range.preferred) {
+            self.displayLink.preferredFrameRateRange = range;
+            self.lastMinHz = range.minimum;
+            self.lastMaxHz = range.maximum;
+            self.lastPreferredHz = range.preferred;
+            self.hasAppliedRange = YES;
+        }
     }
-    self.displayLink.paused = NO;
+    if (self.lastPaused || self.displayLink.paused) {
+        self.displayLink.paused = NO;
+        self.lastPaused = NO;
+    }
 }
 @end
 
@@ -141,6 +166,13 @@ static std::mutex g_renderIdleMutex;
 static std::condition_variable g_renderIdleCv;
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
+extern "C" void MarathonIOS_AudioSuspendOutput(void) __attribute__((weak));
+extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen) __attribute__((weak));
+extern "C" bool MarathonIOS_AudioIsOutputRunning(void) __attribute__((weak));
+
+static std::atomic<bool> g_audioSessionInterrupted{false};
+static std::atomic<uint32_t> g_audioRecoveryGen{0u};
+static std::atomic<bool> g_spatial3dDspNeedsReset{false};
 
 // ProMotion LTPO target FPS & event-driven Thermal Guardian state
 // Guest simulation is strictly 60Hz (Sonic '06 speed breaks at != 60Hz); ProMotion pins 120Hz when 2x FrameGen is active!
@@ -705,6 +737,105 @@ static void RefreshSpatialAudioRouteProfile(bool logChange) {
     }
 }
 
+static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int attempt, uint32_t gen) {
+    if (gen != g_audioRecoveryGen.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (g_appSuspended.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    bool actOk = false;
+    long catErrCode = 0;
+    long actErrCode = 0;
+    @autoreleasepool {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        NSError *catErr = nil;
+        [session setCategory:AVAudioSessionCategoryPlayback
+                        mode:AVAudioSessionModeDefault
+                     options:0
+                       error:&catErr];
+        if (catErr) {
+            catErrCode = static_cast<long>(catErr.code);
+        }
+        NSError *actErr = nil;
+        actOk = [session setActive:YES error:&actErr] ? true : false;
+        if (actErr) {
+            actErrCode = static_cast<long>(actErr.code);
+            actOk = false;
+        }
+    }
+
+    const bool outputOk = actOk && ((MarathonIOS_AudioRestartOutput != nullptr)
+        ? MarathonIOS_AudioRestartOutput(forceReopen)
+        : true);
+
+    if (actOk && outputOk) {
+        g_audioSessionInterrupted.store(false, std::memory_order_release);
+        g_spatial3dDspNeedsReset.store(true, std::memory_order_release);
+        RefreshSpatialAudioRouteProfile(true);
+        char msg[192];
+        if (attempt > 0) {
+            std::snprintf(msg, sizeof(msg), "%s -> recovered (retry #%d)", reason ? reason : "Audio", attempt);
+        } else {
+            std::snprintf(msg, sizeof(msg), "%s -> recovered", reason ? reason : "Audio");
+        }
+        MarathonIOS_LogLine("AUDIO", msg);
+        MarathonIOS_PerfLogEvent("AUDIO", msg);
+        return;
+    }
+
+    static constexpr int kMaxRetries = 4;
+    static constexpr uint32_t kRetryDelaysMs[kMaxRetries] = { 250u, 750u, 1500u, 2500u };
+    if (attempt < kMaxRetries) {
+        const uint32_t delayMs = kRetryDelaysMs[attempt];
+        const int nextAttempt = attempt + 1;
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "%s -> retry #%d in %ums (catErr=%ld actErr=%ld outOk=%d)",
+                      reason ? reason : "Audio", nextAttempt, delayMs,
+                      catErrCode, actErrCode, outputOk ? 1 : 0);
+        MarathonIOS_LogLine("AUDIO", msg);
+        MarathonIOS_PerfLogEvent("AUDIO", msg);
+        const char* safeReason = reason ? reason : "Audio";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delayMs) * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            ScheduleIOSAudioRecovery(safeReason, true, nextAttempt, gen);
+        });
+    } else {
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "%s -> recovery failed after %d retries (catErr=%ld actErr=%ld outOk=%d)",
+                      reason ? reason : "Audio", kMaxRetries,
+                      catErrCode, actErrCode, outputOk ? 1 : 0);
+        MarathonIOS_LogLine("AUDIO", msg);
+        MarathonIOS_PerfLogEvent("AUDIO", msg);
+    }
+}
+
+static void TriggerIOSAudioRecovery(const char* reason, bool forceReopen) {
+    const uint32_t gen = g_audioRecoveryGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const char* safeReason = reason ? reason : "Audio";
+    if ([NSThread isMainThread]) {
+        ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
+        });
+    }
+}
+
+static void CheckIOSAudioHealthOnForeground(const char* reason) {
+    if (g_appSuspended.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
+    const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
+    if (interrupted || outputStopped) {
+        TriggerIOSAudioRecovery(reason ? reason : "DidBecomeActive", true);
+    }
+}
+
 static void WriteRawLogLocked(const char* tag, const char* msg) {
     uint64_t now = MonotonicNowMs();
     uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
@@ -919,6 +1050,7 @@ static void RegisterIOSLifecycleObservers() {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
             MarathonIOS_SetAppSuspended(false);
+            CheckIOSAudioHealthOnForeground("DidBecomeActive");
         }];
         [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification
                         object:nil
@@ -950,18 +1082,57 @@ static void RegisterIOSLifecycleObservers() {
                 g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
             }
             NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
-            if (typeNum && typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
-                RefreshSpatialAudioRouteProfile(true);
+            if (!typeNum) return;
+            const NSUInteger typeVal = typeNum.unsignedIntegerValue;
+            if (typeVal == AVAudioSessionInterruptionTypeBegan) {
+                g_audioSessionInterrupted.store(true, std::memory_order_release);
+                g_audioRecoveryGen.fetch_add(1u, std::memory_order_acq_rel);
+                if (MarathonIOS_AudioSuspendOutput != nullptr) {
+                    MarathonIOS_AudioSuspendOutput();
+                }
+                MarathonIOS_LogLine("AUDIO", "InterruptionBegan -> suspended output cleanly");
+                MarathonIOS_PerfLogEvent("AUDIO", "InterruptionBegan -> suspended output cleanly");
+            } else if (typeVal == AVAudioSessionInterruptionTypeEnded) {
+                // CRITICAL iOS FIX: Recover UNCONDITIONALLY on InterruptionEnded — do NOT gate on
+                // AVAudioSessionInterruptionOptionShouldResume (iOS cellular/VoIP calls frequently omit it).
+                TriggerIOSAudioRecovery("InterruptionEnded", true);
             }
         }];
         [nc addObserverForName:AVAudioSessionRouteChangeNotification
                         object:[AVAudioSession sharedInstance]
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification *note) {
+                    usingBlock:^(NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioRouteChanges.fetch_add(1, std::memory_order_relaxed);
             }
             RefreshSpatialAudioRouteProfile(true);
+            NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+            const NSUInteger reasonVal = reasonNum ? reasonNum.unsignedIntegerValue : AVAudioSessionRouteChangeReasonUnknown;
+            const bool relevantRouteShift =
+                (reasonVal == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonCategoryChange) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonOverride) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonNewDeviceAvailable) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonRouteConfigurationChange);
+            if (relevantRouteShift && !g_appSuspended.load(std::memory_order_acquire)) {
+                const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
+                const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
+                if (interrupted || outputStopped) {
+                    TriggerIOSAudioRecovery("RouteChange", true);
+                }
+            }
+        }];
+        [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+                g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_audioSessionInterrupted.store(true, std::memory_order_release);
+            MarathonIOS_LogLine("AUDIO", "MediaServicesWereReset -> rebuilding session & output");
+            MarathonIOS_PerfLogEvent("AUDIO", "MediaServicesWereReset -> rebuilding session & output");
+            TriggerIOSAudioRecovery("MediaServicesWereReset", true);
         }];
         RefreshSpatialAudioRouteProfile(false);
         RefreshThermalAndProMotion(false);
@@ -1325,6 +1496,9 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved) {
     if (!in6chPlanar || !outStereoInterleaved || frameCount == 0) return false;
+    if (g_spatial3dDspNeedsReset.exchange(false, std::memory_order_acq_rel)) {
+        g_spatial3dDsp = MarathonSpatial3DDSP{};
+    }
     const int profile = MarathonIOS_GetActiveSpatialAudioProfile();
     if (profile == MARATHON_AUDIO_3D_OFF) return false;
 
@@ -1658,6 +1832,7 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             RefreshSpatialAudioRouteProfile(false);
+            CheckIOSAudioHealthOnForeground("AppResume");
         }
         MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
     }

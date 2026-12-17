@@ -2405,14 +2405,14 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
   assert.match(lsMm, /if \(!modActiveNow\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);/);
   assert.match(lsMm, /UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF, estCpuMs, avgShdwSkip\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);\s*\}/);
 
-  // 3. Smart FG2x Guardrail + Proportional Single-Jump Dual DRS + Lean Ring-Pool Release + Separate UI Pass Release
-  assert.match(lsMm, /static constexpr float kModTierOutCaps\[4\] = \{ 1\.00f, 0\.70f, 0\.58f, 0\.50f \};/);
-  assert.match(lsMm, /static constexpr float kModTierResCaps\[4\] = \{ 1\.00f, 0\.75f, 0\.62f, 0\.52f \};/);
+  // 3. Smart FG2x Guardrail + Zero-Flash Stable Swapchain Mod DRS + Lean Ring-Pool Release + Separate UI Pass Release
+  assert.match(lsMm, /static constexpr float kModTierResCaps\[5\] = \{ 1\.00f, 0\.72f, 0\.60f, 0\.52f, 0\.46f \};/);
+  assert.match(lsMm, /outCap = 1\.00f;/);
   assert.match(lsMm, /const double gpuOverloadRatio = avgPlumeGpuMs \/ 13\.2;/);
   assert.match(lsMm, /ModPerf: auto-paused FG2x to protect 60 baseFPS/);
   assert.match(lsMm, /ModPerf: single-jump Tier %d->%d/);
   assert.match(lsMm, /const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive\(\)/);
-  assert.match(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*cap = std::min\(cap, g_modOutScaleCap\.load\(std::memory_order_acquire\)\);\s*\}/);
+  assert.match(lsMm, /Keep CAMetalLayer\.drawableSize strictly stable during ModPerf Tier shifts/);
   assert.match(lsMm, /if \(MarathonIOS_IsReactiveNativeActive\(\)\) return false;/);
 
   // 4. Isolated Mod RAM Video Caps + RAII Config::Save() Protection + App::Update Single-Transition Trigger
@@ -2662,7 +2662,7 @@ test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 6
   // B1: Mod Tier 4 ("Thermal/Overload 60-FPS Lock") — 480p floor, 2s escalation from Tier 3, 30s step-up hysteresis,
   //     maxCascades=0 (shadowSkipThreshold=1500) + empty shadow pass skip on already-cleared skipped shadow maps
   assert.match(lsMm, /const int clampedTier = std::clamp\(tier, 0, 4\);/);
-  assert.match(lsMm, /const float minHeightPx = \(gpuIsFree && clampedTier >= 2\)\s*\?\s*600\.0f\s*:\s*\(\(clampedTier >= 4\) \? 480\.0f : 540\.0f\);/);
+  assert.match(lsMm, /else if \(clampedTier >= 4\) \{\s*targetHeightPx = 480\.0f;\s*minHeightPx = 480\.0f;\s*\}/);
   assert.match(lsMm, /const bool tier4Overload = \(curTier == 3\) && \(\(baseFps < 56\.0\) \|\| \(avgPlumeGpuMs > 16\.0\)\);/);
   assert.match(lsMm, /ModPerf: thermal\/overload lock Tier %d->%d/);
   assert.match(lsMm, /\(curTier >= 4\)\s*\?\s*\(\(avgPlumeGpuMs < 10\.5\) && \(baseFps >= 58\.8\)\)/);
@@ -2674,7 +2674,7 @@ test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 6
 
   // B2: CPU P-Core Relief — explicit -O3 on MarathonRecompLib iOS Release + CADisplayLink paused in Mod 60Hz mode
   assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden \$<\$<CONFIG:Release>:-O3>\)/);
-  assert.match(platformMm, /if \(suspended \|\| \(MarathonIOS_IsModRuntimeActive\(\) && fps < 100\)\) \{\s*self\.displayLink\.paused = YES;\s*return;\s*\}/);
+  assert.match(platformMm, /const BOOL wantPaused = \(suspended \|\| \(MarathonIOS_IsModRuntimeActive\(\) && fps < 100\)\) \? YES : NO;/);
   assert.match(platformMm, /const BOOL modActive = MarathonIOS_IsModRuntimeActive\(\) \? YES : NO;/);
   assert.match(lsMm, /if \(!g_reactiveDirectProMotionSynced\.exchange\(true, std::memory_order_acq_rel\)\) \{\s*MarathonIOS_NotifyFrameGenChanged\(\);\s*\}/);
 
@@ -2736,7 +2736,7 @@ test('Step C: Clean LPM->Eco routing, strictly reactive <60 FPS Backend=NATIVE f
   assert.match(lsMm, /static std::atomic<bool> g_modGpuFreeMode\{false\};/);
   assert.match(lsMm, /if \(avgPlumeGpuMs < 11\.5 && avgWfMs < 1\.0\)/);
   assert.match(lsMm, /if \(avgPlumeGpuMs > 14\.0 \|\| avgWfMs > 2\.0\)/);
-  assert.match(lsMm, /if \(gpuIsFree && clampedTier >= 2\) \{\s*outCap = std::max\(outCap, 0\.58f\);\s*resCap = std::max\(resCap, 0\.86f\);\s*\}/);
+  assert.match(lsMm, /if \(gpuIsFree && clampedTier >= 2\) \{\s*targetHeightPx = std::max\(targetHeightPx, 600\.0f\);\s*minHeightPx = 600\.0f;\s*\}/);
   assert.match(lsMm, /gpuFree=%d rNat=%d/);
 
   // C2.3: Real Host render-thread CPU timing in e= + early skipped-shadow CPU short-circuit + deferred NEON byteswap
@@ -3339,6 +3339,61 @@ test('Step J: Remove temporary build-137 flight recorder (100% clean Vanilla) + 
     assert.doesNotMatch(file.content, /g_iosLastWaitedRenderFence/, `Forbidden g_iosLastWaitedRenderFence in ${file.path}`);
     assert.doesNotMatch(file.content, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/, `Forbidden MARATHON_IOS_TBDR_BARRIER_KEEP_PASS in ${file.path}`);
     assert.doesNotMatch(file.content, /\bisIOSFramebufferAttachment\b/, `Forbidden isIOSFramebufferAttachment in ${file.path}`);
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Build 1: Post-call iOS audio recovery (AVAudioSession + SDL3 CoreAudio reopen) and zero-flash stable swapchain + ProMotion dedup', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Post-call iOS Audio Recovery (ios_platform.mm + sdl3_driver.cpp patch)
+  assert.match(platformMm, /extern "C" void MarathonIOS_AudioSuspendOutput\(void\) __attribute__\(\(weak\)\);/);
+  assert.match(platformMm, /extern "C" bool MarathonIOS_AudioRestartOutput\(bool forceReopen\) __attribute__\(\(weak\)\);/);
+  assert.match(platformMm, /extern "C" bool MarathonIOS_AudioIsOutputRunning\(void\) __attribute__\(\(weak\)\);/);
+  assert.match(platformMm, /static void ScheduleIOSAudioRecovery\(const char\* reason, bool forceReopen, int attempt, uint32_t gen\)/);
+  assert.match(platformMm, /static constexpr int kMaxRetries = 4;\s*static constexpr uint32_t kRetryDelaysMs\[kMaxRetries\] = \{ 250u, 750u, 1500u, 2500u \};/);
+  assert.match(platformMm, /AVAudioSessionInterruptionNotification/);
+  assert.match(platformMm, /AVAudioSessionInterruptionTypeBegan/);
+  assert.match(platformMm, /AVAudioSessionInterruptionTypeEnded/);
+  assert.match(platformMm, /TriggerIOSAudioRecovery\("InterruptionEnded", true\);/);
+  assert.match(platformMm, /AVAudioSessionRouteChangeNotification/);
+  assert.match(platformMm, /AVAudioSessionMediaServicesWereResetNotification/);
+  assert.match(platformMm, /UIApplicationDidBecomeActiveNotification/);
+  assert.match(platformMm, /CheckIOSAudioHealthOnForeground\("DidBecomeActive"\);/);
+  assert.match(platformMm, /g_spatial3dDspNeedsReset\.exchange\(false, std::memory_order_acq_rel\)/);
+
+  assert.match(patcher, /extern "C" void MarathonIOS_AudioSuspendOutput\(void\)/);
+  assert.match(patcher, /extern "C" bool MarathonIOS_AudioIsOutputRunning\(void\)/);
+  assert.match(patcher, /extern "C" bool MarathonIOS_AudioRestartOutput\(bool forceReopen\)/);
+  assert.match(patcher, /SDL_DestroyAudioStream\(stream\);/);
+  assert.match(patcher, /SDL_OpenAudioDeviceStream\(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired, nullptr, nullptr\);/);
+  assert.match(patcher, /SDL_ResumeAudioStreamDevice\(stream\)/);
+
+  // 2. Zero-flash stable CAMetalLayer.drawableSize + lean in-place scale update + transition retry + ProMotion dedup
+  assert.match(lsMm, /outCap = 1\.00f;/);
+  assert.doesNotMatch(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*cap = std::min\(cap, g_modOutScaleCap\.load\(std::memory_order_acquire\)\);\s*\}/);
+  assert.match(lsMm, /if \(!needRingResources && !needTemporalResources && !g_mfx\.ringResourcesReady && !g_mfx\.temporalResourcesReady\) \{\s*g_mfx\.inW = inW;\s*g_mfx\.inH = inH;\s*\}/);
+  assert.match(lsMm, /if \(!encodeLateDirectPresent\(sceneTex, uiTex\)\) \{\s*std::this_thread::sleep_for\(std::chrono::milliseconds\(2\)\);\s*encodeLateDirectPresent\(sceneTex, uiTex\);\s*\}/);
+  assert.match(platformMm, /@property \(nonatomic, assign\) BOOL hasAppliedRange;/);
+  assert.match(platformMm, /if \(!self\.hasAppliedRange \|\|\s*self\.lastMinHz != range\.minimum \|\|\s*self\.lastMaxHz != range\.maximum \|\|\s*self\.lastPreferredHz != range\.preferred\)/);
+
+  // 3. Vanilla Freeze intact & 100% 23-file byte-for-byte parity
+  assert.match(lsMm, /const float minScale = MarathonIOS_IsModRuntimeActive\(\) \? 0\.45f : 0\.50f;/);
+  assert.match(lsMm, /const float minCfgScale = MarathonIOS_IsModRuntimeActive\(\) \? 0\.45f : 0\.50f;/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
     assert.doesNotMatch(
       file.content,

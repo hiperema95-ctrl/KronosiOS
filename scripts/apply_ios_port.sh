@@ -3012,7 +3012,7 @@ if cfg_p.exists():
             '    ~IOSModConfigSaveScope()\n'
             '    {\n'
             '        if (!active || !g_iosModVideoOverrideActive || tier <= 0) return;\n'
-            '        const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.50f, 1.00f);\n'
+            '        const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.45f, 1.00f);\n'
             '        const uint32_t maxAniso = (tier >= 2) ? 1u : 2u;\n'
             '        const uint32_t targetAniso = std::min(g_iosModSavedAniso, maxAniso);\n'
             '        Config::ResolutionScale.Value = targetRes;\n'
@@ -3094,7 +3094,7 @@ if cfg_p.exists():
             '        if (Config::AnisotropicFiltering.Value != g_iosModAppliedAniso)\n'
             '            g_iosModSavedAniso = Config::AnisotropicFiltering.Value;\n'
             '    }\n'
-            '    const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.50f, 1.00f);\n'
+            '    const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.45f, 1.00f);\n'
             '    const EShadowResolution targetShadow = EShadowResolution::x512;\n'
             '    const EReflectionResolution targetRefl = EReflectionResolution::Eighth;\n'
             '    const uint32_t maxAniso = (tier >= 2) ? 1u : 2u;\n'
@@ -5176,7 +5176,7 @@ public:
         sa.write_text(sa_src + polyfill, encoding="utf-8")
         print("Patched stdafx.h with deadlock-free C++20 Apple libc++ std::atomic_ref polyfill (256 buckets, notify_all).")
 
-# 8. apu/driver/sdl3_driver.cpp + apu/audio.cpp: 512-frame CoreAudio buffer (2x XAudio2 frame), USER_INTERACTIVE QoS + 400us early-wake precision pacing (fixes title screen music glitches), suspend pause & guard macOS AVFoundationDriver on iOS
+# 8. apu/driver/sdl3_driver.cpp + apu/audio.cpp: 512-frame CoreAudio buffer (2x XAudio2 frame), post-call audio interruption suspend/restart/health hooks, USER_INTERACTIVE QoS + 400us early-wake precision pacing & guard macOS AVFoundationDriver on iOS
 aud_p = pathlib.Path(sys.argv[8])
 if aud_p.exists():
     asrc = aud_p.read_text(encoding="utf-8")
@@ -5192,6 +5192,165 @@ if aud_p.exists():
         )
         assert old_audio_init in asrc, "Failed to locate SDL_HINT_AUDIO_CATEGORY in apu/driver/sdl3_driver.cpp"
         asrc = asrc.replace(old_audio_init, new_audio_init, 1)
+
+        # Post-call iOS Audio Recovery hooks (suspend on InterruptionBegan, clean reopen/resume on InterruptionEnded / RouteChange / MediaServicesWereReset / DidBecomeActive)
+        if "SDL3AudioDriver::SDL3AudioDriver(" in asrc:
+            old_sdl_hdr = '#include <ui/game_window.h>'
+            new_sdl_hdr = (
+                '#include <ui/game_window.h>\n'
+                '#if defined(MARATHON_IOS_PORT)\n'
+                '#include <atomic>\n'
+                '#include <mutex>\n'
+                '\n'
+                'namespace\n'
+                '{\n'
+                'static std::mutex g_iosSdlAudioMutex;\n'
+                'static SDL_AudioStream** g_iosActiveAudioStreamSlot = nullptr;\n'
+                'static size_t g_iosActiveAudioChannels = 2;\n'
+                'static std::atomic<bool> g_iosAudioSuspendedByInterruption{ false };\n'
+                '}\n'
+                '\n'
+                'extern "C" void MarathonIOS_AudioSuspendOutput(void)\n'
+                '{\n'
+                '    g_iosAudioSuspendedByInterruption.store(true, std::memory_order_release);\n'
+                '    std::lock_guard<std::mutex> lock(g_iosSdlAudioMutex);\n'
+                '    if (g_iosActiveAudioStreamSlot && *g_iosActiveAudioStreamSlot)\n'
+                '    {\n'
+                '        SDL_PauseAudioStreamDevice(*g_iosActiveAudioStreamSlot);\n'
+                '        SDL_ClearAudioStream(*g_iosActiveAudioStreamSlot);\n'
+                '    }\n'
+                '}\n'
+                '\n'
+                'extern "C" bool MarathonIOS_AudioIsOutputRunning(void)\n'
+                '{\n'
+                '    if (g_iosAudioSuspendedByInterruption.load(std::memory_order_acquire))\n'
+                '        return false;\n'
+                '    std::lock_guard<std::mutex> lock(g_iosSdlAudioMutex);\n'
+                '    if (!g_iosActiveAudioStreamSlot)\n'
+                '        return true;\n'
+                '    SDL_AudioStream* stream = *g_iosActiveAudioStreamSlot;\n'
+                '    if (!stream)\n'
+                '        return false;\n'
+                '    const SDL_AudioDeviceID devId = SDL_GetAudioStreamDevice(stream);\n'
+                '    return (devId != 0) && !SDL_AudioDevicePaused(devId);\n'
+                '}\n'
+                '\n'
+                'extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen)\n'
+                '{\n'
+                '    std::lock_guard<std::mutex> lock(g_iosSdlAudioMutex);\n'
+                '    if (!g_iosActiveAudioStreamSlot)\n'
+                '    {\n'
+                '        g_iosAudioSuspendedByInterruption.store(false, std::memory_order_release);\n'
+                '        return true;\n'
+                '    }\n'
+                '    SDL_AudioStream* stream = *g_iosActiveAudioStreamSlot;\n'
+                '    const bool needReopen = forceReopen || (stream == nullptr) || (SDL_GetAudioStreamDevice(stream) == 0);\n'
+                '    if (needReopen)\n'
+                '    {\n'
+                '        if (stream)\n'
+                '        {\n'
+                '            SDL_DestroyAudioStream(stream);\n'
+                '            *g_iosActiveAudioStreamSlot = nullptr;\n'
+                '            stream = nullptr;\n'
+                '        }\n'
+                '        SDL_AudioSpec desired{};\n'
+                '        desired.freq = XAUDIO_SAMPLES_HZ;\n'
+                '        desired.format = SDL_AUDIO_F32;\n'
+                '        desired.channels = static_cast<int>(g_iosActiveAudioChannels > 0 ? g_iosActiveAudioChannels : 2);\n'
+                '        stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired, nullptr, nullptr);\n'
+                '        if (!stream)\n'
+                '        {\n'
+                '            LOGFN_ERROR("iOS audio recovery: SDL_OpenAudioDeviceStream failed: {}", SDL_GetError());\n'
+                '            return false;\n'
+                '        }\n'
+                '        *g_iosActiveAudioStreamSlot = stream;\n'
+                '    }\n'
+                '    SDL_ClearAudioStream(stream);\n'
+                '    if (!SDL_ResumeAudioStreamDevice(stream))\n'
+                '    {\n'
+                '        LOGFN_ERROR("iOS audio recovery: SDL_ResumeAudioStreamDevice failed: {}", SDL_GetError());\n'
+                '        return false;\n'
+                '    }\n'
+                '    const SDL_AudioDeviceID devId = SDL_GetAudioStreamDevice(stream);\n'
+                '    if (devId == 0 || SDL_AudioDevicePaused(devId))\n'
+                '        return false;\n'
+                '    g_iosAudioSuspendedByInterruption.store(false, std::memory_order_release);\n'
+                '    return true;\n'
+                '}\n'
+                '#endif'
+            )
+            assert old_sdl_hdr in asrc, "Failed to locate #include <ui/game_window.h> in apu/driver/sdl3_driver.cpp"
+            asrc = asrc.replace(old_sdl_hdr, new_sdl_hdr, 1)
+
+            old_sdl_open = '    m_pAudioStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired, nullptr, nullptr);'
+            new_sdl_open = (
+                '#if defined(MARATHON_IOS_PORT)\n'
+                '    std::lock_guard<std::mutex> iosAudioLock(g_iosSdlAudioMutex);\n'
+                '    g_iosActiveAudioStreamSlot = &m_pAudioStream;\n'
+                '    g_iosActiveAudioChannels = m_channels;\n'
+                '#endif\n'
+                '    m_pAudioStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired, nullptr, nullptr);'
+            )
+            assert old_sdl_open in asrc, "Failed to locate SDL_OpenAudioDeviceStream in apu/driver/sdl3_driver.cpp"
+            asrc = asrc.replace(old_sdl_open, new_sdl_open, 1)
+
+            old_sdl_dtor = '''SDL3AudioDriver::~SDL3AudioDriver()
+{
+    if (m_pAudioStream)
+        SDL_DestroyAudioStream(m_pAudioStream);
+}'''
+            new_sdl_dtor = '''SDL3AudioDriver::~SDL3AudioDriver()
+{
+#if defined(MARATHON_IOS_PORT)
+    std::lock_guard<std::mutex> lock(g_iosSdlAudioMutex);
+    if (g_iosActiveAudioStreamSlot == &m_pAudioStream)
+        g_iosActiveAudioStreamSlot = nullptr;
+#endif
+    if (m_pAudioStream)
+        SDL_DestroyAudioStream(m_pAudioStream);
+}'''
+            assert old_sdl_dtor in asrc, "Failed to locate ~SDL3AudioDriver in apu/driver/sdl3_driver.cpp"
+            asrc = asrc.replace(old_sdl_dtor, new_sdl_dtor, 1)
+
+            old_sdl_queued = '''int SDL3AudioDriver::GetQueuedBytes() {
+    if (!m_pAudioStream)
+        return -1;
+
+    return SDL_GetAudioStreamQueued(m_pAudioStream);
+}'''
+            new_sdl_queued = '''int SDL3AudioDriver::GetQueuedBytes() {
+#if defined(MARATHON_IOS_PORT)
+    if (g_iosAudioSuspendedByInterruption.load(std::memory_order_acquire))
+        return -1;
+    std::lock_guard<std::mutex> lock(g_iosSdlAudioMutex);
+#endif
+    if (!m_pAudioStream)
+        return -1;
+
+    return SDL_GetAudioStreamQueued(m_pAudioStream);
+}'''
+            assert old_sdl_queued in asrc, "Failed to locate SDL3AudioDriver::GetQueuedBytes in apu/driver/sdl3_driver.cpp"
+            asrc = asrc.replace(old_sdl_queued, new_sdl_queued, 1)
+
+            old_sdl_put = '''void SDL3AudioDriver::Put(const float *pSamples, uint32_t frameCount) {
+    if (!m_pAudioStream)
+        return;
+
+    SDL_PutAudioStreamData(m_pAudioStream, pSamples, static_cast<int>(frameCount * m_channels * sizeof(float)));
+}'''
+            new_sdl_put = '''void SDL3AudioDriver::Put(const float *pSamples, uint32_t frameCount) {
+#if defined(MARATHON_IOS_PORT)
+    if (g_iosAudioSuspendedByInterruption.load(std::memory_order_acquire))
+        return;
+    std::lock_guard<std::mutex> lock(g_iosSdlAudioMutex);
+#endif
+    if (!m_pAudioStream)
+        return;
+
+    SDL_PutAudioStreamData(m_pAudioStream, pSamples, static_cast<int>(frameCount * m_channels * sizeof(float)));
+}'''
+            assert old_sdl_put in asrc, "Failed to locate SDL3AudioDriver::Put in apu/driver/sdl3_driver.cpp"
+            asrc = asrc.replace(old_sdl_put, new_sdl_put, 1)
 
         # Legacy pre-PR#504 layout where AudioThread lived inside sdl3_driver.cpp
         if "AudioThread(" in asrc:
@@ -5253,7 +5412,7 @@ if aud_p.exists():
             asrc = asrc.replace(old_audio_spin, new_audio_spin, 1)
 
         aud_p.write_text(asrc, encoding="utf-8")
-        print("Patched apu/driver/sdl3_driver.cpp: 512-frame CoreAudio buffer + low-jitter pacing.")
+        print("Patched apu/driver/sdl3_driver.cpp: 512-frame CoreAudio buffer + post-call audio interruption recovery.")
 
 # 8b. apu/audio.cpp (upstream PR #504+): USER_INTERACTIVE QoS + 400us early-wake precision pacing, suspend pause & keep iOS on SDL3 CoreAudio (skip macOS AVFoundationDriver)
 aud_main_p = pathlib.Path(sys.argv[11]) if len(sys.argv) > 11 else pathlib.Path()

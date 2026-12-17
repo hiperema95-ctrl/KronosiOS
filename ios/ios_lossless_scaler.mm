@@ -1616,6 +1616,15 @@ static bool NeedsMetalFXResourceRebuildLocked(uint32_t reqInW, uint32_t reqInH, 
     const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive() && !isLoading &&
         !needRingResources && !needTemporalResources &&
         (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady);
+    // Lean direct Spatial/Native path holds ZERO size-dependent textures (compositePSO samples sceneTex directly
+    // at any internal resolution) -> internal resolution shifts (e.g. ModPerf 600p <-> 540p <-> 480p) require
+    // ZERO pool teardown, ZERO DrainPacerInFlight stalls, and ZERO swapchain resyncs!
+    const bool leanDirectInPlace = !needRingResources && !needTemporalResources &&
+        !g_mfx.ringResourcesReady && !g_mfx.temporalResourcesReady &&
+        (g_mfx.outW == reqOutW) && (g_mfx.outH == reqOutH);
+    if (leanDirectInPlace) {
+        return false;
+    }
     if (!modShouldReleaseUnusedPool &&
         g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == reqOutW && g_mfx.outH == reqOutH &&
         (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
@@ -1636,6 +1645,10 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     const uint32_t outH = reqOutH;
 
     if (!NeedsMetalFXResourceRebuildLocked(reqInW, reqInH, reqOutW, reqOutH, needTemporalResources, needRingResources, isLoading)) {
+        if (!needRingResources && !needTemporalResources && !g_mfx.ringResourcesReady && !g_mfx.temporalResourcesReady) {
+            g_mfx.inW = inW;
+            g_mfx.inH = inH;
+        }
         return true;
     }
 
@@ -1898,7 +1911,8 @@ int MarathonIOS_GetUpscaleMode(void) {
 }
 
 void MarathonIOS_SetRenderScale(float scale) {
-    const float clamped = std::clamp(scale, 0.50f, 1.00f);
+    const float minScale = MarathonIOS_IsModRuntimeActive() ? 0.45f : 0.50f;
+    const float clamped = std::clamp(scale, minScale, 1.00f);
     g_renderScale.store(clamped, std::memory_order_release);
 }
 
@@ -2138,45 +2152,51 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
 }
 
 static void ComputeModTierScaleCaps(int tier, bool gpuIsFree, float& outCap, float& resCap, float& outMinResFloor) {
-    static constexpr float kModTierOutCaps[4] = { 1.00f, 0.70f, 0.58f, 0.50f };
-    static constexpr float kModTierResCaps[4] = { 1.00f, 0.75f, 0.62f, 0.52f };
+    // ZERO-FLASH STABLE SWAPCHAIN POLICY:
+    // NEVER dynamically resize CAMetalLayer.drawableSize during ModPerf Tier shifts (0 <-> 1..4 or stage exit)!
+    // Keep outCap strictly locked at 1.00f so CoreAnimation never discards in-flight drawables or flashes black;
+    // express all ModPerf resolution scaling strictly on the internal render resolution (resCap), upscaled
+    // seamlessly by MetalFX Spatial into the stable output drawable.
+    static constexpr float kModTierResCaps[5] = { 1.00f, 0.72f, 0.60f, 0.52f, 0.46f };
     const int clampedTier = std::clamp(tier, 0, 4);
-    if (clampedTier >= 4) {
-        outCap = 0.50f;
-        resCap = 0.45f;
-    } else {
-        outCap = kModTierOutCaps[clampedTier];
-        resCap = kModTierResCaps[clampedTier];
-    }
+    outCap = 1.00f;
+    resCap = kModTierResCaps[clampedTier];
     outMinResFloor = 0.50f;
     if (clampedTier <= 0) {
         return;
     }
-    // Step C2.2: When purely CPU-bound with ample GPU headroom (gpu < 11.5ms && wf < 1.0ms),
-    // preserve crisp 600p internal resolution instead of crushing down to 480p while keeping shadow skip active!
-    if (gpuIsFree && clampedTier >= 2) {
-        outCap = std::max(outCap, 0.58f);
-        resCap = std::max(resCap, 0.86f);
-    }
-    const float userOut = std::clamp(g_outputResScale.load(std::memory_order_acquire), 0.45f, 1.00f);
+
+    const float userOut = std::clamp(MarathonIOS_GetOutputResolutionScale(), 0.45f, 1.00f);
     const uint32_t curSwapH = g_perf.swapH.load(std::memory_order_relaxed);
-    const float curEffOut = std::max(0.45f, MarathonIOS_GetOutputResolutionScale());
-    const float nativeSwapH = (curSwapH >= 240u)
-        ? std::clamp(static_cast<float>(curSwapH) / curEffOut, 640.0f, 3200.0f)
-        : 1206.0f;
-    // Prevent Eco (or user OutputResolutionScale) * ModPerf double-compounding internal height below floor
-    // (600p when GPU is free, 540p for Tiers 1..3, 480p for GPU-bound Tier 4 Thermal/Overload 60-FPS Lock).
-    if (userOut <= outCap + 0.005f) {
-        outCap = 1.00f;
+    const float stableSwapH = (curSwapH >= 240u)
+        ? std::clamp(static_cast<float>(curSwapH), 360.0f, 3200.0f)
+        : (1206.0f * userOut);
+
+    // Target internal height per tier (600p when CPU-bound with GPU headroom, 540p for Tiers 1..3,
+    // 480p for GPU-bound Tier 4 Thermal/Overload Lock) mapped cleanly against the stable output drawable.
+    float targetHeightPx = stableSwapH * resCap;
+    float minHeightPx = 540.0f;
+    if (gpuIsFree && clampedTier >= 2) {
+        targetHeightPx = std::max(targetHeightPx, 600.0f);
+        minHeightPx = 600.0f;
+    } else if (clampedTier >= 4) {
+        targetHeightPx = 480.0f;
+        minHeightPx = 480.0f;
+    } else if (clampedTier == 3) {
+        targetHeightPx = 540.0f;
+        minHeightPx = 540.0f;
+    } else if (clampedTier == 2) {
+        targetHeightPx = std::max(540.0f, std::min(stableSwapH * 0.62f, 600.0f));
+        minHeightPx = 540.0f;
+    } else {
+        targetHeightPx = std::max(540.0f, stableSwapH * 0.72f);
+        minHeightPx = 540.0f;
     }
-    const float effOut = std::clamp(std::min(userOut, outCap), 0.45f, 1.00f);
-    const float targetSwapH = nativeSwapH * effOut;
-    const float minHeightPx = (gpuIsFree && clampedTier >= 2)
-        ? 600.0f
-        : ((clampedTier >= 4) ? 480.0f : 540.0f);
-    const float minResForFloor = (targetSwapH > 1.0f) ? std::clamp(minHeightPx / targetSwapH, 0.50f, 1.00f) : 0.90f;
+
+    const float minResForFloor = (stableSwapH > 1.0f) ? std::clamp(minHeightPx / stableSwapH, 0.45f, 1.00f) : 0.85f;
+    const float targetRes = (stableSwapH > 1.0f) ? std::clamp(targetHeightPx / stableSwapH, 0.45f, 1.00f) : resCap;
     outMinResFloor = minResForFloor;
-    resCap = std::clamp(std::max(resCap, minResForFloor), 0.50f, 1.00f);
+    resCap = std::clamp(std::max(targetRes, minResForFloor), 0.45f, 1.00f);
 }
 
 // Isolated Mod Runtime Performance Controller (Phase 1 / Step A / Step B / Step C):
@@ -2901,9 +2921,8 @@ float MarathonIOS_GetOutputResolutionScale(void) {
     if (MarathonIOS_IsLowPowerModeEnabled() && !g_unrestrictedThermal.load(std::memory_order_acquire)) {
         cap = std::min(cap, 0.50f);
     }
-    if (MarathonIOS_IsModRuntimeActive()) {
-        cap = std::min(cap, g_modOutScaleCap.load(std::memory_order_acquire));
-    }
+    // Keep CAMetalLayer.drawableSize strictly stable during ModPerf Tier shifts (ZERO mid-gameplay
+    // SwapResyncs / 1-frame black flashes — ModPerf scales internal ResolutionScale via MetalFX instead!).
     return std::clamp(std::min(userScale, cap), 0.45f, 1.00f);
 }
 
@@ -3785,7 +3804,8 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 
     const uint32_t outW = (in->viewportWidth > 0) ? in->viewportWidth : drwW;
     const uint32_t outH = (in->viewportHeight > 0) ? in->viewportHeight : drwH;
-    const float cfgScale = std::clamp(g_renderScale.load(std::memory_order_acquire), 0.50f, 1.00f);
+    const float minCfgScale = MarathonIOS_IsModRuntimeActive() ? 0.45f : 0.50f;
+    const float cfgScale = std::clamp(g_renderScale.load(std::memory_order_acquire), minCfgScale, 1.00f);
     const uint32_t reqInW = (in->internalWidth >= 64) ? in->internalWidth : static_cast<uint32_t>(std::lround(outW * cfgScale));
     const uint32_t reqInH = (in->internalHeight >= 64) ? in->internalHeight : static_cast<uint32_t>(std::lround(outH * cfgScale));
 
@@ -4114,9 +4134,16 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         if (!deferredPresent && drawableTex) {
             EncodeCompositeToDrawable(cmdBuf, drawableTex, compositePSO, sceneTex, uiTex, cp);
         } else if (layer) {
-            // Late-Acquire Single-CB Direct Present: acquires CAMetalDrawable right before final composite
-            // (<0.5ms drawable hold time vs full frame), eliminates separate presentBuffer hop & keeps 0MB ring pool!
-            encodeLateDirectPresent(sceneTex, uiTex);
+            // Transition frame safety: if FG2x just handed back ownership to direct presentation mid-frame,
+            // drain any remaining pacer presentation BEFORE acquiring lateDrawable so we NEVER present
+            // an unrendered/black drawable or drop the transition frame!
+            if (prevFgRuntime) {
+                DrainPacerInFlight(/*waitGpu=*/true);
+            }
+            if (!encodeLateDirectPresent(sceneTex, uiTex)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                encodeLateDirectPresent(sceneTex, uiTex);
+            }
         }
         (void)frameIdx;
         return true;

@@ -889,6 +889,11 @@ export function generateIosPlatformMm(): string {
 // NOTE: Never acquires drawables or submits Metal work on the UIKit main thread!
 @interface MarathonProMotionDriver : NSObject
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, assign) BOOL hasAppliedRange;
+@property (nonatomic, assign) float lastMinHz;
+@property (nonatomic, assign) float lastMaxHz;
+@property (nonatomic, assign) float lastPreferredHz;
+@property (nonatomic, assign) BOOL lastPaused;
 - (void)applyTargetFps:(int)fps suspended:(BOOL)suspended;
 @end
 
@@ -909,14 +914,22 @@ export function generateIosPlatformMm(): string {
             [self.displayLink invalidate];
             self.displayLink = nil;
         }
+        self.hasAppliedRange = NO;
+        self.lastPaused = NO;
         return;
     }
     if (!self.displayLink) {
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        self.hasAppliedRange = NO;
+        self.lastPaused = NO;
     }
-    if (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) {
-        self.displayLink.paused = YES;
+    const BOOL wantPaused = (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) ? YES : NO;
+    if (wantPaused) {
+        if (!self.lastPaused || !self.displayLink.paused) {
+            self.displayLink.paused = YES;
+            self.lastPaused = YES;
+        }
         return;
     }
     if (@available(iOS 15.0, *)) {
@@ -931,9 +944,21 @@ export function generateIosPlatformMm(): string {
         CAFrameRateRange range = (fps >= 100)
             ? CAFrameRateRangeMake(120.0f, 120.0f, 120.0f)
             : CAFrameRateRangeMake(60.0f, 120.0f, 60.0f);
-        self.displayLink.preferredFrameRateRange = range;
+        if (!self.hasAppliedRange ||
+            self.lastMinHz != range.minimum ||
+            self.lastMaxHz != range.maximum ||
+            self.lastPreferredHz != range.preferred) {
+            self.displayLink.preferredFrameRateRange = range;
+            self.lastMinHz = range.minimum;
+            self.lastMaxHz = range.maximum;
+            self.lastPreferredHz = range.preferred;
+            self.hasAppliedRange = YES;
+        }
     }
-    self.displayLink.paused = NO;
+    if (self.lastPaused || self.displayLink.paused) {
+        self.displayLink.paused = NO;
+        self.lastPaused = NO;
+    }
 }
 @end
 
@@ -970,6 +995,13 @@ static std::mutex g_renderIdleMutex;
 static std::condition_variable g_renderIdleCv;
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
+extern "C" void MarathonIOS_AudioSuspendOutput(void) __attribute__((weak));
+extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen) __attribute__((weak));
+extern "C" bool MarathonIOS_AudioIsOutputRunning(void) __attribute__((weak));
+
+static std::atomic<bool> g_audioSessionInterrupted{false};
+static std::atomic<uint32_t> g_audioRecoveryGen{0u};
+static std::atomic<bool> g_spatial3dDspNeedsReset{false};
 
 // ProMotion LTPO target FPS & event-driven Thermal Guardian state
 // Guest simulation is strictly 60Hz (Sonic '06 speed breaks at != 60Hz); ProMotion pins 120Hz when 2x FrameGen is active!
@@ -1534,6 +1566,105 @@ static void RefreshSpatialAudioRouteProfile(bool logChange) {
     }
 }
 
+static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int attempt, uint32_t gen) {
+    if (gen != g_audioRecoveryGen.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (g_appSuspended.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    bool actOk = false;
+    long catErrCode = 0;
+    long actErrCode = 0;
+    @autoreleasepool {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        NSError *catErr = nil;
+        [session setCategory:AVAudioSessionCategoryPlayback
+                        mode:AVAudioSessionModeDefault
+                     options:0
+                       error:&catErr];
+        if (catErr) {
+            catErrCode = static_cast<long>(catErr.code);
+        }
+        NSError *actErr = nil;
+        actOk = [session setActive:YES error:&actErr] ? true : false;
+        if (actErr) {
+            actErrCode = static_cast<long>(actErr.code);
+            actOk = false;
+        }
+    }
+
+    const bool outputOk = actOk && ((MarathonIOS_AudioRestartOutput != nullptr)
+        ? MarathonIOS_AudioRestartOutput(forceReopen)
+        : true);
+
+    if (actOk && outputOk) {
+        g_audioSessionInterrupted.store(false, std::memory_order_release);
+        g_spatial3dDspNeedsReset.store(true, std::memory_order_release);
+        RefreshSpatialAudioRouteProfile(true);
+        char msg[192];
+        if (attempt > 0) {
+            std::snprintf(msg, sizeof(msg), "%s -> recovered (retry #%d)", reason ? reason : "Audio", attempt);
+        } else {
+            std::snprintf(msg, sizeof(msg), "%s -> recovered", reason ? reason : "Audio");
+        }
+        MarathonIOS_LogLine("AUDIO", msg);
+        MarathonIOS_PerfLogEvent("AUDIO", msg);
+        return;
+    }
+
+    static constexpr int kMaxRetries = 4;
+    static constexpr uint32_t kRetryDelaysMs[kMaxRetries] = { 250u, 750u, 1500u, 2500u };
+    if (attempt < kMaxRetries) {
+        const uint32_t delayMs = kRetryDelaysMs[attempt];
+        const int nextAttempt = attempt + 1;
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "%s -> retry #%d in %ums (catErr=%ld actErr=%ld outOk=%d)",
+                      reason ? reason : "Audio", nextAttempt, delayMs,
+                      catErrCode, actErrCode, outputOk ? 1 : 0);
+        MarathonIOS_LogLine("AUDIO", msg);
+        MarathonIOS_PerfLogEvent("AUDIO", msg);
+        const char* safeReason = reason ? reason : "Audio";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delayMs) * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            ScheduleIOSAudioRecovery(safeReason, true, nextAttempt, gen);
+        });
+    } else {
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "%s -> recovery failed after %d retries (catErr=%ld actErr=%ld outOk=%d)",
+                      reason ? reason : "Audio", kMaxRetries,
+                      catErrCode, actErrCode, outputOk ? 1 : 0);
+        MarathonIOS_LogLine("AUDIO", msg);
+        MarathonIOS_PerfLogEvent("AUDIO", msg);
+    }
+}
+
+static void TriggerIOSAudioRecovery(const char* reason, bool forceReopen) {
+    const uint32_t gen = g_audioRecoveryGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const char* safeReason = reason ? reason : "Audio";
+    if ([NSThread isMainThread]) {
+        ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
+        });
+    }
+}
+
+static void CheckIOSAudioHealthOnForeground(const char* reason) {
+    if (g_appSuspended.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
+    const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
+    if (interrupted || outputStopped) {
+        TriggerIOSAudioRecovery(reason ? reason : "DidBecomeActive", true);
+    }
+}
+
 static void WriteRawLogLocked(const char* tag, const char* msg) {
     uint64_t now = MonotonicNowMs();
     uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
@@ -1748,6 +1879,7 @@ static void RegisterIOSLifecycleObservers() {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
             MarathonIOS_SetAppSuspended(false);
+            CheckIOSAudioHealthOnForeground("DidBecomeActive");
         }];
         [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification
                         object:nil
@@ -1779,18 +1911,57 @@ static void RegisterIOSLifecycleObservers() {
                 g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
             }
             NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
-            if (typeNum && typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
-                RefreshSpatialAudioRouteProfile(true);
+            if (!typeNum) return;
+            const NSUInteger typeVal = typeNum.unsignedIntegerValue;
+            if (typeVal == AVAudioSessionInterruptionTypeBegan) {
+                g_audioSessionInterrupted.store(true, std::memory_order_release);
+                g_audioRecoveryGen.fetch_add(1u, std::memory_order_acq_rel);
+                if (MarathonIOS_AudioSuspendOutput != nullptr) {
+                    MarathonIOS_AudioSuspendOutput();
+                }
+                MarathonIOS_LogLine("AUDIO", "InterruptionBegan -> suspended output cleanly");
+                MarathonIOS_PerfLogEvent("AUDIO", "InterruptionBegan -> suspended output cleanly");
+            } else if (typeVal == AVAudioSessionInterruptionTypeEnded) {
+                // CRITICAL iOS FIX: Recover UNCONDITIONALLY on InterruptionEnded — do NOT gate on
+                // AVAudioSessionInterruptionOptionShouldResume (iOS cellular/VoIP calls frequently omit it).
+                TriggerIOSAudioRecovery("InterruptionEnded", true);
             }
         }];
         [nc addObserverForName:AVAudioSessionRouteChangeNotification
                         object:[AVAudioSession sharedInstance]
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification *note) {
+                    usingBlock:^(NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioRouteChanges.fetch_add(1, std::memory_order_relaxed);
             }
             RefreshSpatialAudioRouteProfile(true);
+            NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+            const NSUInteger reasonVal = reasonNum ? reasonNum.unsignedIntegerValue : AVAudioSessionRouteChangeReasonUnknown;
+            const bool relevantRouteShift =
+                (reasonVal == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonCategoryChange) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonOverride) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonNewDeviceAvailable) ||
+                (reasonVal == AVAudioSessionRouteChangeReasonRouteConfigurationChange);
+            if (relevantRouteShift && !g_appSuspended.load(std::memory_order_acquire)) {
+                const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
+                const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
+                if (interrupted || outputStopped) {
+                    TriggerIOSAudioRecovery("RouteChange", true);
+                }
+            }
+        }];
+        [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            if (g_diagSessionActive.load(std::memory_order_relaxed)) {
+                g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_audioSessionInterrupted.store(true, std::memory_order_release);
+            MarathonIOS_LogLine("AUDIO", "MediaServicesWereReset -> rebuilding session & output");
+            MarathonIOS_PerfLogEvent("AUDIO", "MediaServicesWereReset -> rebuilding session & output");
+            TriggerIOSAudioRecovery("MediaServicesWereReset", true);
         }];
         RefreshSpatialAudioRouteProfile(false);
         RefreshThermalAndProMotion(false);
@@ -2154,6 +2325,9 @@ bool MarathonIOS_ProcessXAudioFrame(const float* in6chPlanar,
                                     uint32_t frameCount,
                                     float* outStereoInterleaved) {
     if (!in6chPlanar || !outStereoInterleaved || frameCount == 0) return false;
+    if (g_spatial3dDspNeedsReset.exchange(false, std::memory_order_acq_rel)) {
+        g_spatial3dDsp = MarathonSpatial3DDSP{};
+    }
     const int profile = MarathonIOS_GetActiveSpatialAudioProfile();
     if (profile == MARATHON_AUDIO_3D_OFF) return false;
 
@@ -2487,6 +2661,7 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             RefreshSpatialAudioRouteProfile(false);
+            CheckIOSAudioHealthOnForeground("AppResume");
         }
         MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
     }
@@ -13998,6 +14173,15 @@ static bool NeedsMetalFXResourceRebuildLocked(uint32_t reqInW, uint32_t reqInH, 
     const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive() && !isLoading &&
         !needRingResources && !needTemporalResources &&
         (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady);
+    // Lean direct Spatial/Native path holds ZERO size-dependent textures (compositePSO samples sceneTex directly
+    // at any internal resolution) -> internal resolution shifts (e.g. ModPerf 600p <-> 540p <-> 480p) require
+    // ZERO pool teardown, ZERO DrainPacerInFlight stalls, and ZERO swapchain resyncs!
+    const bool leanDirectInPlace = !needRingResources && !needTemporalResources &&
+        !g_mfx.ringResourcesReady && !g_mfx.temporalResourcesReady &&
+        (g_mfx.outW == reqOutW) && (g_mfx.outH == reqOutH);
+    if (leanDirectInPlace) {
+        return false;
+    }
     if (!modShouldReleaseUnusedPool &&
         g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == reqOutW && g_mfx.outH == reqOutH &&
         (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
@@ -14018,6 +14202,10 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
     const uint32_t outH = reqOutH;
 
     if (!NeedsMetalFXResourceRebuildLocked(reqInW, reqInH, reqOutW, reqOutH, needTemporalResources, needRingResources, isLoading)) {
+        if (!needRingResources && !needTemporalResources && !g_mfx.ringResourcesReady && !g_mfx.temporalResourcesReady) {
+            g_mfx.inW = inW;
+            g_mfx.inH = inH;
+        }
         return true;
     }
 
@@ -14280,7 +14468,8 @@ int MarathonIOS_GetUpscaleMode(void) {
 }
 
 void MarathonIOS_SetRenderScale(float scale) {
-    const float clamped = std::clamp(scale, 0.50f, 1.00f);
+    const float minScale = MarathonIOS_IsModRuntimeActive() ? 0.45f : 0.50f;
+    const float clamped = std::clamp(scale, minScale, 1.00f);
     g_renderScale.store(clamped, std::memory_order_release);
 }
 
@@ -14520,45 +14709,51 @@ static void UpdateThermalResolutionGuardian(int thermal, double nowSec, double a
 }
 
 static void ComputeModTierScaleCaps(int tier, bool gpuIsFree, float& outCap, float& resCap, float& outMinResFloor) {
-    static constexpr float kModTierOutCaps[4] = { 1.00f, 0.70f, 0.58f, 0.50f };
-    static constexpr float kModTierResCaps[4] = { 1.00f, 0.75f, 0.62f, 0.52f };
+    // ZERO-FLASH STABLE SWAPCHAIN POLICY:
+    // NEVER dynamically resize CAMetalLayer.drawableSize during ModPerf Tier shifts (0 <-> 1..4 or stage exit)!
+    // Keep outCap strictly locked at 1.00f so CoreAnimation never discards in-flight drawables or flashes black;
+    // express all ModPerf resolution scaling strictly on the internal render resolution (resCap), upscaled
+    // seamlessly by MetalFX Spatial into the stable output drawable.
+    static constexpr float kModTierResCaps[5] = { 1.00f, 0.72f, 0.60f, 0.52f, 0.46f };
     const int clampedTier = std::clamp(tier, 0, 4);
-    if (clampedTier >= 4) {
-        outCap = 0.50f;
-        resCap = 0.45f;
-    } else {
-        outCap = kModTierOutCaps[clampedTier];
-        resCap = kModTierResCaps[clampedTier];
-    }
+    outCap = 1.00f;
+    resCap = kModTierResCaps[clampedTier];
     outMinResFloor = 0.50f;
     if (clampedTier <= 0) {
         return;
     }
-    // Step C2.2: When purely CPU-bound with ample GPU headroom (gpu < 11.5ms && wf < 1.0ms),
-    // preserve crisp 600p internal resolution instead of crushing down to 480p while keeping shadow skip active!
-    if (gpuIsFree && clampedTier >= 2) {
-        outCap = std::max(outCap, 0.58f);
-        resCap = std::max(resCap, 0.86f);
-    }
-    const float userOut = std::clamp(g_outputResScale.load(std::memory_order_acquire), 0.45f, 1.00f);
+
+    const float userOut = std::clamp(MarathonIOS_GetOutputResolutionScale(), 0.45f, 1.00f);
     const uint32_t curSwapH = g_perf.swapH.load(std::memory_order_relaxed);
-    const float curEffOut = std::max(0.45f, MarathonIOS_GetOutputResolutionScale());
-    const float nativeSwapH = (curSwapH >= 240u)
-        ? std::clamp(static_cast<float>(curSwapH) / curEffOut, 640.0f, 3200.0f)
-        : 1206.0f;
-    // Prevent Eco (or user OutputResolutionScale) * ModPerf double-compounding internal height below floor
-    // (600p when GPU is free, 540p for Tiers 1..3, 480p for GPU-bound Tier 4 Thermal/Overload 60-FPS Lock).
-    if (userOut <= outCap + 0.005f) {
-        outCap = 1.00f;
+    const float stableSwapH = (curSwapH >= 240u)
+        ? std::clamp(static_cast<float>(curSwapH), 360.0f, 3200.0f)
+        : (1206.0f * userOut);
+
+    // Target internal height per tier (600p when CPU-bound with GPU headroom, 540p for Tiers 1..3,
+    // 480p for GPU-bound Tier 4 Thermal/Overload Lock) mapped cleanly against the stable output drawable.
+    float targetHeightPx = stableSwapH * resCap;
+    float minHeightPx = 540.0f;
+    if (gpuIsFree && clampedTier >= 2) {
+        targetHeightPx = std::max(targetHeightPx, 600.0f);
+        minHeightPx = 600.0f;
+    } else if (clampedTier >= 4) {
+        targetHeightPx = 480.0f;
+        minHeightPx = 480.0f;
+    } else if (clampedTier == 3) {
+        targetHeightPx = 540.0f;
+        minHeightPx = 540.0f;
+    } else if (clampedTier == 2) {
+        targetHeightPx = std::max(540.0f, std::min(stableSwapH * 0.62f, 600.0f));
+        minHeightPx = 540.0f;
+    } else {
+        targetHeightPx = std::max(540.0f, stableSwapH * 0.72f);
+        minHeightPx = 540.0f;
     }
-    const float effOut = std::clamp(std::min(userOut, outCap), 0.45f, 1.00f);
-    const float targetSwapH = nativeSwapH * effOut;
-    const float minHeightPx = (gpuIsFree && clampedTier >= 2)
-        ? 600.0f
-        : ((clampedTier >= 4) ? 480.0f : 540.0f);
-    const float minResForFloor = (targetSwapH > 1.0f) ? std::clamp(minHeightPx / targetSwapH, 0.50f, 1.00f) : 0.90f;
+
+    const float minResForFloor = (stableSwapH > 1.0f) ? std::clamp(minHeightPx / stableSwapH, 0.45f, 1.00f) : 0.85f;
+    const float targetRes = (stableSwapH > 1.0f) ? std::clamp(targetHeightPx / stableSwapH, 0.45f, 1.00f) : resCap;
     outMinResFloor = minResForFloor;
-    resCap = std::clamp(std::max(resCap, minResForFloor), 0.50f, 1.00f);
+    resCap = std::clamp(std::max(targetRes, minResForFloor), 0.45f, 1.00f);
 }
 
 // Isolated Mod Runtime Performance Controller (Phase 1 / Step A / Step B / Step C):
@@ -15283,9 +15478,8 @@ float MarathonIOS_GetOutputResolutionScale(void) {
     if (MarathonIOS_IsLowPowerModeEnabled() && !g_unrestrictedThermal.load(std::memory_order_acquire)) {
         cap = std::min(cap, 0.50f);
     }
-    if (MarathonIOS_IsModRuntimeActive()) {
-        cap = std::min(cap, g_modOutScaleCap.load(std::memory_order_acquire));
-    }
+    // Keep CAMetalLayer.drawableSize strictly stable during ModPerf Tier shifts (ZERO mid-gameplay
+    // SwapResyncs / 1-frame black flashes — ModPerf scales internal ResolutionScale via MetalFX instead!).
     return std::clamp(std::min(userScale, cap), 0.45f, 1.00f);
 }
 
@@ -16167,7 +16361,8 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 
     const uint32_t outW = (in->viewportWidth > 0) ? in->viewportWidth : drwW;
     const uint32_t outH = (in->viewportHeight > 0) ? in->viewportHeight : drwH;
-    const float cfgScale = std::clamp(g_renderScale.load(std::memory_order_acquire), 0.50f, 1.00f);
+    const float minCfgScale = MarathonIOS_IsModRuntimeActive() ? 0.45f : 0.50f;
+    const float cfgScale = std::clamp(g_renderScale.load(std::memory_order_acquire), minCfgScale, 1.00f);
     const uint32_t reqInW = (in->internalWidth >= 64) ? in->internalWidth : static_cast<uint32_t>(std::lround(outW * cfgScale));
     const uint32_t reqInH = (in->internalHeight >= 64) ? in->internalHeight : static_cast<uint32_t>(std::lround(outH * cfgScale));
 
@@ -16496,9 +16691,16 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         if (!deferredPresent && drawableTex) {
             EncodeCompositeToDrawable(cmdBuf, drawableTex, compositePSO, sceneTex, uiTex, cp);
         } else if (layer) {
-            // Late-Acquire Single-CB Direct Present: acquires CAMetalDrawable right before final composite
-            // (<0.5ms drawable hold time vs full frame), eliminates separate presentBuffer hop & keeps 0MB ring pool!
-            encodeLateDirectPresent(sceneTex, uiTex);
+            // Transition frame safety: if FG2x just handed back ownership to direct presentation mid-frame,
+            // drain any remaining pacer presentation BEFORE acquiring lateDrawable so we NEVER present
+            // an unrendered/black drawable or drop the transition frame!
+            if (prevFgRuntime) {
+                DrainPacerInFlight(/*waitGpu=*/true);
+            }
+            if (!encodeLateDirectPresent(sceneTex, uiTex)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                encodeLateDirectPresent(sceneTex, uiTex);
+            }
         }
         (void)frameIdx;
         return true;
