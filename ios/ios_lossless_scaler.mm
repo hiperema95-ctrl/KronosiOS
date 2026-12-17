@@ -820,10 +820,6 @@ static os_unfair_lock g_passTableLock = OS_UNFAIR_LOCK_INIT;
 static MarathonIOSPassRecord g_latestPassTable[48] = {};
 static uint32_t g_latestPassCount = 0u;
 
-static void FullSessionDumpPassesLocked(const char* reason);
-static void FullSessionWriteHeaderLocked(const char* headerReason);
-static void FullSessionFlushAndSyncLocked(const char* reason, bool closeFile);
-
 static double MonotonicNowSec() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1884,6 +1880,10 @@ static void EncodeCompositeToDrawable(
 } // anonymous namespace
 
 extern "C" {
+
+static void FullSessionDumpPassesLocked(const char* reason);
+static void FullSessionWriteHeaderLocked(const char* headerReason);
+static void FullSessionFlushAndSyncLocked(const char* reason, bool closeFile);
 
 void MarathonIOS_MetalFXGetConfig(MarathonIOSMetalFXConfig* outConfig) {
     if (!outConfig) return;

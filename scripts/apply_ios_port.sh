@@ -6273,7 +6273,7 @@ if metal_cpp.exists():
             "#include <unordered_map>\n"
             "#include <vector>\n"
             "#include \"ios_bc_decode.h\"\n"
-            'extern "C" struct MarathonIOSPassRecord {\n'
+            'struct MarathonIOSPassRecord {\n'
             '    uint16_t w;\n'
             '    uint16_t h;\n'
             '    uint8_t type;\n'

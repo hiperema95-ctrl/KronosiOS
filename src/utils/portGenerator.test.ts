@@ -3305,7 +3305,12 @@ test('Diagnostic-Only Full-Session Flight Recorder: auto-file in Documents/Marat
   assert.match(patcher, /MarathonIOS_FullSessionLogStageLoad\(true\);/);
   assert.match(patcher, /MarathonIOS_FullSessionLogStageLoad\(false\);/);
 
-  // 5. Hygiene bans & 100% 23-file byte-for-byte parity
+  // 5. Compile-safety guards + Hygiene bans & 100% 23-file byte-for-byte parity
+  assert.doesNotMatch(patcher, /extern "C"\s+struct\b/);
+  const nsBoundary = lsMm.indexOf('} // anonymous namespace');
+  assert.ok(nsBoundary > 0);
+  assert.doesNotMatch(lsMm.slice(0, nsBoundary), /static void FullSession(?:DumpPasses|WriteHeader|FlushAndSync)Locked/);
+  assert.match(lsMm.slice(nsBoundary), /static void FullSessionDumpPassesLocked\(const char\* reason\);/);
   for (const file of files) {
     assert.doesNotMatch(file.content, /HazardTrackingModeUntracked/, `Forbidden HazardTrackingModeUntracked in ${file.path}`);
     assert.doesNotMatch(file.content, /R8G8B8A8_UNORM_SRGB/, `Forbidden R8G8B8A8_UNORM_SRGB in ${file.path}`);
