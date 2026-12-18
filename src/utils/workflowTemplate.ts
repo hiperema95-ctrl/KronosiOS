@@ -3906,8 +3906,493 @@ CONFIG_DEFINE_LOCALE(Brightness)'''
                     ci_block = ci_block[:close_pos] + ",\\n" + extra_lines + ci_block[close_pos:]
             clsrc = clsrc[:ci_loc_start] + ci_block + clsrc[ci_loc_end:]
 
+        # Full 6-language localization for all 65 hidden Debug Mode ("Codes") options in locale/config_locale.cpp
+        # Preserves existing ELanguage::English verbatim, maintains exact ELanguage enum order
+        # (English, Japanese, German, French, Spanish, Italian), and keeps format tags (\${picture(button_back)}) intact.
+        if "MARATHON_IOS_DEBUG_LOCALE" not in clsrc:
+            debug_locales = {
+                "AlwaysUnlockedDebugSettings": [
+                    ("Japanese", "デバッグ設定を常時解放", "タイトル画面のコマンド入力なしでデバッグ設定を常に解放します。"),
+                    ("German",   "Debug-Einstellungen immer frei", "Schaltet Debug-Einstellungen ohne Titelbildschirm-Code frei."),
+                    ("French",   "Paramètres de débogage débloqués", "Débloque toujours les paramètres de débogage sans code sur l'écran titre."),
+                    ("Spanish",  "Ajustes de depuración desbloqueados", "Desbloquea siempre los ajustes de depuración sin el código del título."),
+                    ("Italian",  "Impostazioni debug sempre attive", "Sblocca sempre le impostazioni debug senza inserire il codice nel titolo."),
+                ],
+                "AlwaysExitVehicles": [
+                    ("Japanese", "乗り物から常時降車可能", "シャドウがいつでも乗り物から降りられるようにします。"),
+                    ("German",   "Fahrzeuge immer verlassen", "Ermöglicht es Shadow, Fahrzeuge jederzeit zu verlassen."),
+                    ("French",   "Quitter les véhicules à tout moment", "Permet à Shadow de descendre des véhicules à tout moment."),
+                    ("Spanish",  "Salir de vehículos siempre", "Permite a Shadow bajarse de los vehículos en cualquier momento."),
+                    ("Italian",  "Scendi sempre dai veicoli", "Permette a Shadow di scendere dai veicoli in qualsiasi momento."),
+                ],
+                "AlwaysHaveHighSpeed": [
+                    ("Japanese", "ハイスピード常時発動", "ハイスピードのパワーアップを常に有効にします。"),
+                    ("German",   "Immer High Speed", "Aktiviert das High-Speed-Power-up dauerhaft."),
+                    ("French",   "Vitesse maximale permanente", "Active en permanence le bonus Haute Vitesse."),
+                    ("Spanish",  "Alta Velocidad permanente", "Mantiene siempre activo el potenciador de Alta Velocidad."),
+                    ("Italian",  "Alta Velocità sempre attiva", "Mantiene sempre attivo il potenziamento Alta Velocità."),
+                ],
+                "AlwaysHaveInvincibility": [
+                    ("Japanese", "無敵常時発動", "無敵のパワーアップを常に有効にします。"),
+                    ("German",   "Immer Unverwundbarkeit", "Aktiviert das Unverwundbarkeits-Power-up dauerhaft."),
+                    ("French",   "Invincibilité permanente", "Active en permanence le bonus d'invincibilité."),
+                    ("Spanish",  "Invencibilidad permanente", "Mantiene siempre activo el potenciador de Invencibilidad."),
+                    ("Italian",  "Invincibilità sempre attiva", "Mantiene sempre attivo il potenziamento Invincibilità."),
+                ],
+                "AlwaysHoldPhysicsObjects": [
+                    ("Japanese", "浮遊中のオブジェクト保持", "シルバーが浮遊しながら物理オブジェクトを掴み続けられます。"),
+                    ("German",   "Objekte beim Schweben halten", "Ermöglicht es Silver, Physikobjekte beim Schweben festzuhalten."),
+                    ("French",   "Tenir les objets en lévitation", "Permet à Silver de tenir des objets physiques tout en lévitant."),
+                    ("Spanish",  "Sostener objetos al levitar", "Permite a Silver sostener objetos físicos mientras levita."),
+                    ("Italian",  "Tieni oggetti in levitazione", "Permette a Silver di trattenere oggetti fisici mentre levita."),
+                ],
+                "BootDirectlyToTitle": [
+                    ("Japanese", "タイトル画面へ直接起動", "ゲーム起動時に直接タイトル画面へ進みます。"),
+                    ("German",   "Direkt zum Titelbildschirm", "Startet das Spiel direkt im Titelbildschirm."),
+                    ("French",   "Démarrer sur l'écran titre", "Lance le jeu directement sur l'écran titre."),
+                    ("Spanish",  "Iniciar en la pantalla de título", "Inicia el juego directamente en la pantalla de título."),
+                    ("Italian",  "Avvio diretto al titolo", "Avvia il gioco direttamente nella schermata del titolo."),
+                ],
+                "BootDirectlyToDevTitle": [
+                    ("Japanese", "開発用タイトルへ直接起動", "ゲーム起動時に直接開発用タイトル画面へ進みます。"),
+                    ("German",   "Direkt zum Dev-Titelbildschirm", "Startet das Spiel direkt im Entwickler-Titelbildschirm."),
+                    ("French",   "Démarrer sur le titre développeur", "Lance le jeu directement sur l'écran titre développeur."),
+                    ("Spanish",  "Iniciar en el título de desarrollo", "Inicia el juego directamente en la pantalla de título de desarrollo."),
+                    ("Italian",  "Avvio diretto al titolo Dev", "Avvia il gioco direttamente nella schermata titolo sviluppatori."),
+                ],
+                "ControllableBoundAttack": [
+                    ("Japanese", "バウンドアタック中の移動", "ソニックがバウンドアタック中に移動できるようにします。"),
+                    ("German",   "Steuerbarer Bound Attack", "Ermöglicht es Sonic, sich beim Bound Attack zu bewegen."),
+                    ("French",   "Attaque Rebond contrôlable", "Permet à Sonic de se déplacer pendant l'Attaque Rebond."),
+                    ("Spanish",  "Ataque Rebote controlable", "Permite a Sonic moverse durante el Ataque Rebote."),
+                    ("Italian",  "Attacco Rimbalzo controllabile", "Permette a Sonic di muoversi durante l'Attacco Rimbalzo."),
+                ],
+                "ControllableHammerAttack": [
+                    ("Japanese", "ハンマーアタック中の移動", "エミーがハンマーアタック中に移動できるようにします。"),
+                    ("German",   "Steuerbarer Hammerangriff", "Ermöglicht es Amy, sich beim Hammerangriff zu bewegen."),
+                    ("French",   "Attaque Marteau contrôlable", "Permet à Amy de se déplacer pendant l'Attaque Marteau."),
+                    ("Spanish",  "Ataque Martillo controlable", "Permite a Amy moverse durante el Ataque Martillo."),
+                    ("Italian",  "Attacco Martello controllabile", "Permette ad Amy di muoversi durante l'Attacco Martello."),
+                ],
+                "ControllableHomingRecovery": [
+                    ("Japanese", "ホーミング後の移動制御", "ホーミングアタック直後にプレイヤーが移動できるようにします。"),
+                    ("German",   "Steuerbare Homing-Erholung", "Ermöglicht Bewegung direkt nach dem Homing Attack."),
+                    ("French",   "Récupération Homing contrôlable", "Permet au joueur de se déplacer après une Attaque Téléguidée."),
+                    ("Spanish",  "Recuperación de Homing controlable", "Permite moverse inmediatamente tras el Homing Attack."),
+                    ("Italian",  "Recupero Homing controllabile", "Permette al giocatore di muoversi dopo l'Homing Attack."),
+                ],
+                "ControllableOmegaLauncher": [
+                    ("Japanese", "オメガランチャー中の移動", "オメガが空中で射撃しながら移動できるようにします。"),
+                    ("German",   "Steuerbarer Omega-Launcher", "Ermöglicht es Omega, sich beim Schießen in der Luft zu bewegen."),
+                    ("French",   "Lanceur d'Omega contrôlable", "Permet à Omega de se déplacer tout en tirant en plein air."),
+                    ("Spanish",  "Lanzador de Omega controlable", "Permite a Omega moverse mientras dispara en el aire."),
+                    ("Italian",  "Lanciatore di Omega controllabile", "Permette a Omega di muoversi mentre spara a mezz'aria."),
+                ],
+                "ControllableOmegaLockOnShot": [
+                    ("Japanese", "オメガロックオン射撃中の移動", "オメガが追尾レーザー発射中に移動できるようにします。"),
+                    ("German",   "Steuerbarer Omega-Lock-On-Schuss", "Ermöglicht es Omega, sich beim Abfeuern von Ziellasern zu bewegen."),
+                    ("French",   "Tir verrouillé d'Omega contrôlable", "Permet à Omega de se déplacer en tirant ses lasers guidés."),
+                    ("Spanish",  "Disparo fijado de Omega controlable", "Permite a Omega moverse mientras dispara láseres guiados."),
+                    ("Italian",  "Sparo guidato di Omega controllabile", "Permette a Omega di muoversi mentre spara laser guidati."),
+                ],
+                "ControllablePsychoShock": [
+                    ("Japanese", "サイコショック中の移動", "シルバーがサイコショック中に移動できるようにします。"),
+                    ("German",   "Steuerbarer Psycho Shock", "Ermöglicht es Silver, sich beim Psycho Shock zu bewegen."),
+                    ("French",   "Choc Psycho contrôlable", "Permet à Silver de se déplacer pendant le Choc Psycho."),
+                    ("Spanish",  "Choque Psíquico controlable", "Permite a Silver moverse durante el Choque Psíquico."),
+                    ("Italian",  "Psycho Shock controllabile", "Permette a Silver di muoversi durante lo Psycho Shock."),
+                ],
+                "ControllableSpinKick": [
+                    ("Japanese", "スピンキック中の移動", "スピンキック中にプレイヤーが移動できるようにします。"),
+                    ("German",   "Steuerbarer Spin Kick", "Ermöglicht es dem Spieler, sich beim Spin Kick zu bewegen."),
+                    ("French",   "Coup de pied tournoyant contrôlable", "Permet au joueur de se déplacer pendant le Spin Kick."),
+                    ("Spanish",  "Patada giratoria controlable", "Permite al jugador moverse durante la Patada Giratoria."),
+                    ("Italian",  "Spin Kick controllabile", "Permette al giocatore di muoversi durante lo Spin Kick."),
+                ],
+                "ControllableTeleportDash": [
+                    ("Japanese", "テレポートダッシュ中の移動", "シルバーがテレポートダッシュ中に移動できるようにします。"),
+                    ("German",   "Steuerbarer Teleport Dash", "Ermöglicht es Silver, sich beim Teleport Dash zu bewegen."),
+                    ("French",   "Téléportation Dash contrôlable", "Permet à Silver de se déplacer pendant le Teleport Dash."),
+                    ("Spanish",  "Impulso Teletransporte controlable", "Permite a Silver moverse durante el Impulso Teletransporte."),
+                    ("Italian",  "Teleport Dash controllabile", "Permette a Silver di muoversi durante il Teleport Dash."),
+                ],
+                "ControllableTornadoAttack": [
+                    ("Japanese", "トルネードアタック中の移動", "ソニックがトルネードアタック中に移動できるようにします。"),
+                    ("German",   "Steuerbarer Tornado-Angriff", "Ermöglicht es Sonic, sich beim Tornado-Angriff zu bewegen."),
+                    ("French",   "Attaque Tornade contrôlable", "Permet à Sonic de se déplacer pendant l'Attaque Tornade."),
+                    ("Spanish",  "Ataque Tornado controlable", "Permite a Sonic moverse durante el Ataque Tornado."),
+                    ("Italian",  "Attacco Tornado controllabile", "Permette a Sonic di muoversi durante l'Attacco Tornado."),
+                ],
+                "DisableAmigoChangeCutscenes": [
+                    ("Japanese", "キャラ切替演出を無効化", "アミーゴキャラクター切り替え時のカットシーンを無効にします。"),
+                    ("German",   "Amigo-Wechselszenen deaktivieren", "Deaktiviert die Zwischensequenzen beim Charakterwechsel."),
+                    ("French",   "Désactiver les scènes d'échange", "Désactive les cinématiques lors du changement de personnage."),
+                    ("Spanish",  "Desactivar escenas de cambio Amigo", "Desactiva las cinemáticas al cambiar de personaje."),
+                    ("Italian",  "Disattiva scene cambio Amigo", "Disattiva i filmati quando si cambia personaggio."),
+                ],
+                "DisableChaosAttack": [
+                    ("Japanese", "カオスアタックを無効化", "シャドウのカオスアタックを無効にし通常のホーミングに近づけます。"),
+                    ("German",   "Chaos Attack deaktivieren", "Deaktiviert Shadows Chaos Attack für klassisches Homing-Verhalten."),
+                    ("French",   "Désactiver l'Attaque Chaos", "Désactive l'Attaque Chaos de Shadow pour un Homing Attack classique."),
+                    ("Spanish",  "Desactivar Ataque Caos", "Desactiva el Ataque Caos de Shadow para un Homing Attack estándar."),
+                    ("Italian",  "Disattiva Chaos Attack", "Disattiva il Chaos Attack di Shadow rendendolo un Homing Attack standard."),
+                ],
+                "DisableCheckpoints": [
+                    ("Japanese", "チェックポイントを無効化", "ステージ内のチェックポイントを無効にします。"),
+                    ("German",   "Checkpoints deaktivieren", "Deaktiviert Checkpoints in den Leveln."),
+                    ("French",   "Désactiver les points de contrôle", "Désactive les points de contrôle dans les niveaux."),
+                    ("Spanish",  "Desactivar puntos de control", "Desactiva los puntos de control en las fases."),
+                    ("Italian",  "Disattiva i checkpoint", "Disattiva i checkpoint nei livelli."),
+                ],
+                "DisableClimbFromJump": [
+                    ("Japanese", "ジャンプからの壁張り付き無効", "壁へのジャンプによる張り付きを無効化しスタックを防ぎます。"),
+                    ("German",   "Wandklettern aus Sprung aus", "Verhindert das Klettern nach Wandsprüngen gegen Feststecken."),
+                    ("French",   "Désactiver l'escalade en saut", "Empêche de s'accrocher aux murs en sautant pour éviter les blocages."),
+                    ("Spanish",  "Desactivar escalada al saltar", "Desactiva trepar muros al saltar para evitar quedar atascado."),
+                    ("Italian",  "Disattiva arrampicata da salto", "Disattiva l'arrampicata sui muri in salto per evitare blocchi."),
+                ],
+                "DisableKingdomValleyMist": [
+                    ("Japanese", "キングダムバレーの霧を無効化", "キングダムバレーの高速エリアの画面上の霧効果を無効にします。"),
+                    ("German",   "Kingdom-Valley-Nebel deaktivieren", "Deaktiviert den Nebeleffekt im Hochgeschwindigkeitsabschnitt von Kingdom Valley."),
+                    ("French",   "Désactiver la brume de Kingdom Valley", "Désactive l'effet de brume de la section haute vitesse de Kingdom Valley."),
+                    ("Spanish",  "Desactivar niebla de Kingdom Valley", "Desactiva la niebla en la sección de alta velocidad de Kingdom Valley."),
+                    ("Italian",  "Disattiva nebbia di Kingdom Valley", "Disattiva l'effetto nebbia nella sezione ad alta velocità di Kingdom Valley."),
+                ],
+                "DisableLives": [
+                    ("Japanese", "残機システムを無効化", "残機カウントを無効にし表示を非表示にします。"),
+                    ("German",   "Leben deaktivieren", "Deaktiviert den Lebenszähler und blendet die Anzeige aus."),
+                    ("French",   "Désactiver les vies", "Désactive le compteur de vies et masque son affichage."),
+                    ("Spanish",  "Desactivar vidas", "Desactiva el contador de vidas y oculta el indicador."),
+                    ("Italian",  "Disattiva le vite", "Disattiva il contatore delle vite e nasconde l'indicatore."),
+                ],
+                "DisableLowResolutionFont": [
+                    ("Japanese", "低解像度フォントを無効化", "一部のカスタムUIテキストでの低解像度フォント描画を無効にします。"),
+                    ("German",   "Niedrigauflösende Schrift aus", "Deaktiviert niedrig aufgelöste Schriftarten bei einigen UI-Texten."),
+                    ("French",   "Désactiver police basse résolution", "Désactive le rendu basse résolution de certains textes d'interface."),
+                    ("Spanish",  "Desactivar fuente de baja resolución", "Desactiva el renderizado de fuente en baja resolución en ciertos textos."),
+                    ("Italian",  "Disattiva font a bassa risoluzione", "Disattiva il rendering a bassa risoluzione dei font per alcuni testi UI."),
+                ],
+                "DisableMidairSpinningClaw": [
+                    ("Japanese", "空中スピニングクローを無効化", "ブレイズの空中スピニングクローによるホーミング中断を防ぎます。"),
+                    ("German",   "Spinning Claw in der Luft aus", "Deaktiviert Blazes Spinning Claw in der Luft gegen Homing-Abbruch."),
+                    ("French",   "Désactiver Spinning Claw aérien", "Désactive le Spinning Claw aérien de Blaze pour ne pas annuler le Homing."),
+                    ("Spanish",  "Desactivar Spinning Claw aéreo", "Desactiva el Spinning Claw aéreo de Blaze para no cancelar el Homing."),
+                    ("Italian",  "Disattiva Spinning Claw aereo", "Disattiva lo Spinning Claw aereo di Blaze per non annullare l'Homing."),
+                ],
+                "DisablePedestrianAnimationLOD": [
+                    ("Japanese", "NPC遠距離アニメLODを無効化", "遠方の町NPCのフレームレート低下を無効にします（負荷増大注意）。"),
+                    ("German",   "NPC-Animations-LOD deaktivieren", "Deaktiviert niedrige Animationsraten ferner NPCs. Hohe Leistungslast."),
+                    ("French",   "Désactiver LOD d'animation PNJ", "Désactive la baisse d'images des PNJ distants. Impacte fort les performances."),
+                    ("Spanish",  "Desactivar LOD de animación NPC", "Desactiva la baja tasa de animación en NPCs lejanos. Afecta el rendimiento."),
+                    ("Italian",  "Disattiva LOD animazioni NPC", "Disattiva il calo di FPS degli NPC lontani. Può pesare sulle prestazioni."),
+                ],
+                "DisablePushState": [
+                    ("Japanese", "壁押し状態を無効化", "壁に引っ掛かる不具合のある押し込み状態を無効にします。"),
+                    ("German",   "Schiebezustand deaktivieren", "Deaktiviert den fehlerhaften Schiebezustand an Wänden."),
+                    ("French",   "Désactiver l'état de poussée", "Désactive l'état de poussée buggé qui bloque contre les murs."),
+                    ("Spanish",  "Desactivar estado de empuje", "Desactiva el estado de empuje defectuoso al deslizarse contra muros."),
+                    ("Italian",  "Disattiva stato di spinta", "Disattiva lo stato di spinta difettoso che blocca contro i muri."),
+                ],
+                "DisableRoundedCorners": [
+                    ("Japanese", "ウィンドウの角丸を無効化", "ゲームウィンドウの角丸表示を無効にします。"),
+                    ("German",   "Abgerundete Ecken deaktivieren", "Deaktiviert abgerundete Ecken am Spielfenster."),
+                    ("French",   "Désactiver les coins arrondis", "Désactive les coins arrondis sur la fenêtre du jeu."),
+                    ("Spanish",  "Desactivar esquinas redondeadas", "Desactiva las esquinas redondeadas de la ventana del juego."),
+                    ("Italian",  "Disattiva angoli arrotondati", "Disattiva gli angoli arrotondati della finestra di gioco."),
+                ],
+                "DisableSandJump": [
+                    ("Japanese", "砂・水面の低ジャンプを無効化", "砂や水面に触れた際の低いジャンプ高度制限を無効にします。"),
+                    ("German",   "Sandsprung deaktivieren", "Deaktiviert die geringere Sprunghöhe auf Sand oder Wasser."),
+                    ("French",   "Désactiver le saut sur sable", "Désactive la hauteur de saut réduite sur le sable ou l'eau."),
+                    ("Spanish",  "Desactivar salto en arena", "Desactiva la altura de salto reducida sobre arena o agua."),
+                    ("Italian",  "Disattiva salto su sabbia", "Disattiva l'altezza di salto ridotta su sabbia o acqua."),
+                ],
+                "DisableSuperSwitchDelay": [
+                    ("Japanese", "スーパーキャラ交代遅延を無効化", "ソラリス戦でのスーパーキャラクター切り替え時の遅延を無効にします。"),
+                    ("German",   "Super-Wechselverzögerung aus", "Deaktiviert die Verzögerung beim Super-Wechsel im Solaris-Kampf."),
+                    ("French",   "Désactiver délai d'échange Super", "Désactive le délai de changement de personnage Super face à Solaris."),
+                    ("Spanish",  "Desactivar retardo cambio Súper", "Desactiva el retardo al cambiar de personaje Súper ante Solaris."),
+                    ("Italian",  "Disattiva ritardo cambio Super", "Disattiva il ritardo nel cambio dei personaggi Super contro Solaris."),
+                ],
+                "DisableTitleInputDelay": [
+                    ("Japanese", "タイトル入力遅延を無効化", "タイトル画面のプロンプト表示後の入力遅延を無効にします。"),
+                    ("German",   "Titel-Eingabeverzögerung aus", "Deaktiviert die Eingabeverzögerung auf dem Titelbildschirm."),
+                    ("French",   "Désactiver le délai du titre", "Désactive le délai d'entrée pour les invites de l'écran titre."),
+                    ("Spanish",  "Desactivar retardo en el título", "Desactiva el retardo de entrada en la pantalla de título."),
+                    ("Italian",  "Disattiva ritardo input titolo", "Disattiva il ritardo di risposta ai comandi nella schermata titolo."),
+                ],
+                "E3ChainJumpSpeed": [
+                    ("Japanese", "E3版チェーンジャンプ速度", "チェーンジャンプの遅延をなくしE3体験版に近い速度へ引き上げます。"),
+                    ("German",   "E3-Chain-Jump-Tempo", "Entfernt die Chain-Jump-Verzögerung und erhöht das Tempo wie in der E3-Demo."),
+                    ("French",   "Vitesse Chain Jump E3", "Supprime le délai du Chain Jump et augmente sa vitesse comme la démo E3."),
+                    ("Spanish",  "Velocidad Chain Jump del E3", "Elimina el retardo del Chain Jump y aumenta su velocidad como la demo E3."),
+                    ("Italian",  "Velocità Chain Jump E3", "Rimuove il ritardo del Chain Jump e aumenta la velocità come nella demo E3."),
+                ],
+                "E3CheckpointBehavior": [
+                    ("Japanese", "E3版チェックポイント挙動", "リスポーン時にチェックポイント状態をリセットします（再読込推奨）。"),
+                    ("German",   "E3-Checkpoint-Verhalten", "Setzt den Checkpoint-Status beim Respawn zurück. Neuladen evtl. nötig."),
+                    ("French",   "Comportement checkpoint E3", "Réinitialise les checkpoints à la réapparition. Rechargement requis."),
+                    ("Spanish",  "Comportamiento checkpoint E3", "Reinicia el estado del checkpoint al reaparecer. Puede requerir recarga."),
+                    ("Italian",  "Comportamento checkpoint E3", "Reimposta lo stato del checkpoint al rientro. Potrebbe servire ricaricare."),
+                ],
+                "E3RespawnTime": [
+                    ("Japanese", "E3版リスポーン時間", "E3体験版のようにリスポーンまでの待機時間を短縮します。"),
+                    ("German",   "E3-Respawn-Zeit", "Verkürzt die Respawn-Zeit wie in der E3-Demo."),
+                    ("French",   "Temps de réapparition E3", "Réduit le temps de réapparition comme dans la démo E3."),
+                    ("Spanish",  "Tiempo de reaparición E3", "Reduce el tiempo de reaparición para igualar la demo del E3."),
+                    ("Italian",  "Tempo di rientro E3", "Riduce il tempo di rientro rendendolo simile alla demo E3."),
+                ],
+                "EnableDebugMode": [
+                    ("Japanese", "デバッグモードを有効化", "\${picture(button_back)}ボタンでデバッグモードの切替を可能にします。"),
+                    ("German",   "Debug-Modus aktivieren", "Ermöglicht das Umschalten des Debug-Modus mit der Taste \${picture(button_back)}."),
+                    ("French",   "Activer le mode débogage", "Permet d'activer le mode débogage en appuyant sur \${picture(button_back)}."),
+                    ("Spanish",  "Activar modo depuración", "Permite alternar el modo depuración pulsando el botón \${picture(button_back)}."),
+                    ("Italian",  "Abilita modalità debug", "Permette di attivare la modalità debug premendo il tasto \${picture(button_back)}."),
+                ],
+                "FixEnvironmentMaps": [
+                    ("Japanese", "環境マップの修正", "環境マップの読み込み不具合を修正し反射の不一致を防ぎます。"),
+                    ("German",   "Umgebungskarten korrigieren", "Behebt fehlerhaft geladene Umgebungskarten und falsche Spiegelungen."),
+                    ("French",   "Corriger les cartes d'environnement", "Corrige le chargement des cartes d'environnement et les reflets incorrects."),
+                    ("Spanish",  "Corregir mapas de entorno", "Corrige errores al cargar mapas de entorno y reflejos desajustados."),
+                    ("Italian",  "Correggi mappe ambientali", "Corregge il caricamento delle mappe ambientali e i riflessi errati."),
+                ],
+                "FixOmegaShotCollision": [
+                    ("Japanese", "オメガショット判定の修正", "オメガショットの当たり判定を修正しホーミング誤爆を防ぎます（再読込推奨）。"),
+                    ("German",   "Omega-Schuss-Kollision korrigieren", "Korrigiert fehlerhafte Kollisionen von Omega-Schüssen. Neuladen evtl. nötig."),
+                    ("French",   "Corriger collision tir d'Omega", "Corrige la collision erronée du tir d'Omega avec le Homing. Rechargement requis."),
+                    ("Spanish",  "Corregir colisión tiro de Omega", "Corrige la colisión del tiro de Omega con el Homing. Puede requerir recarga."),
+                    ("Italian",  "Correggi collisione sparo Omega", "Corregge la collisione dello sparo di Omega con l'Homing. Potrebbe servire ricaricare."),
+                ],
+                "FixPowerUpJingleDuration": [
+                    ("Japanese", "パワーアップBGM時間の修正", "効果終了前にパワーアップのジングルが途切れる問題を修正します。"),
+                    ("German",   "Power-up-Jingle-Dauer korrigieren", "Behebt das vorzeitige Ende des Power-up-Jingles."),
+                    ("French",   "Corriger durée jingle Power-Up", "Empêche le jingle de bonus de s'arrêter avant la fin de l'effet."),
+                    ("Spanish",  "Corregir duración jingle Power-Up", "Corrige que el tema del potenciador termine antes que el efecto."),
+                    ("Italian",  "Correggi durata jingle Power-Up", "Corregge il jingle potenziamento che termina prima della fine dell'effetto."),
+                ],
+                "FixWaterSliderSound": [
+                    ("Japanese", "ウォータースライダーSEの修正", "ウォータースライダー中に効果音が鳴らない不具合を修正します。"),
+                    ("German",   "Wasserrutschen-Sound korrigieren", "Behebt fehlende Soundeffekte auf der Wasserrutsche."),
+                    ("French",   "Corriger son glissade sur l'eau", "Corrige l'absence de son lors de la glissade sur l'eau."),
+                    ("Spanish",  "Corregir sonido deslizador de agua", "Corrige la falta de sonido al deslizarse por el agua."),
+                    ("Italian",  "Correggi audio scivolo d'acqua", "Corregge la mancanza di effetti sonori sullo scivolo d'acqua."),
+                ],
+                "IncreasedChaosBlastRange": [
+                    ("Japanese", "カオスブラスト範囲拡大", "シャドウのカオスブラストの効果範囲を拡大します。"),
+                    ("German",   "Erhöhte Chaos-Blast-Reichweite", "Erhöht die Reichweite von Shadows Chaos Blast."),
+                    ("French",   "Portée Chaos Blast augmentée", "Augmente la portée du Chaos Blast de Shadow."),
+                    ("Spanish",  "Mayor alcance de Chaos Blast", "Aumenta el alcance del Chaos Blast de Shadow."),
+                    ("Italian",  "Portata Chaos Blast aumentata", "Aumenta il raggio d'azione del Chaos Blast di Shadow."),
+                ],
+                "IncreasedHeatKnuckleRange": [
+                    ("Japanese", "ヒートナックル範囲拡大", "ナックルズの3段目コンボ攻撃の範囲を拡大します。"),
+                    ("German",   "Erhöhte Heat-Knuckle-Reichweite", "Erhöht die Reichweite von Knuckles' drittem Komboangriff."),
+                    ("French",   "Portée Heat Knuckle augmentée", "Augmente la portée du troisième coup du combo de Knuckles."),
+                    ("Spanish",  "Mayor alcance de Heat Knuckle", "Aumenta el alcance del tercer ataque de combo de Knuckles."),
+                    ("Italian",  "Portata Heat Knuckle aumentata", "Aumenta la portata del terzo attacco combo di Knuckles."),
+                ],
+                "MidairControlForMachSpeed": [
+                    ("Japanese", "マッハスピード空中制御", "マッハスピード中の空中で自由に移動できるようにします。"),
+                    ("German",   "Luftsteuerung bei Mach Speed", "Ermöglicht freie Luftsteuerung im Mach-Speed-Abschnitt."),
+                    ("French",   "Contrôle aérien Mach Speed", "Permet un contrôle libre dans les airs en phase Mach Speed."),
+                    ("Spanish",  "Control aéreo en Mach Speed", "Permite moverse libremente en el aire durante Mach Speed."),
+                    ("Italian",  "Controllo aereo in Mach Speed", "Permette il movimento libero in aria durante le fasi Mach Speed."),
+                ],
+                "MidairControlForSnowboards": [
+                    ("Japanese", "スノーボード空中制御", "スノーボード滑走中の空中で自由に移動できるようにします。"),
+                    ("German",   "Luftsteuerung für Snowboards", "Ermöglicht freie Bewegung in der Luft auf dem Snowboard."),
+                    ("French",   "Contrôle aérien en snowboard", "Permet un contrôle libre dans les airs en snowboard."),
+                    ("Spanish",  "Control aéreo en snowboard", "Permite moverse libremente en el aire sobre el snowboard."),
+                    ("Italian",  "Controllo aereo sullo snowboard", "Permette il movimento libero in aria sullo snowboard."),
+                ],
+                "RestoreChainJumpFlips": [
+                    ("Japanese", "チェーンジャンプ宙返りを復元", "チェーンジャンプ間の宙返りアニメーションを復元します。"),
+                    ("German",   "Chain-Jump-Saltos wiederherstellen", "Stellt die Salto-Animationen zwischen Chain Jumps wieder her."),
+                    ("French",   "Restaurer saltos Chain Jump", "Restaure les animations de salto entre les Chain Jumps."),
+                    ("Spanish",  "Restaurar giros de Chain Jump", "Restaura las animaciones de voltereta entre Chain Jumps."),
+                    ("Italian",  "Ripristina capriole Chain Jump", "Ripristina le animazioni di capriola tra un Chain Jump e l'altro."),
+                ],
+                "RestoreChaosBoostJump": [
+                    ("Japanese", "カオスブーストジャンプを復元", "カオスブースト発動時のシャドウのジャンプ動作を復元します。"),
+                    ("German",   "Chaos-Boost-Sprung wiederherstellen", "Stellt Shadows Sprunganimation beim Aktivieren von Chaos Boost wieder her."),
+                    ("French",   "Restaurer saut Chaos Boost", "Restaure l'animation de saut de Shadow en activant Chaos Boost."),
+                    ("Spanish",  "Restaurar salto Chaos Boost", "Restaura la animación de salto de Shadow al activar Chaos Boost."),
+                    ("Italian",  "Ripristina salto Chaos Boost", "Ripristina l'animazione di salto di Shadow all'attivazione del Chaos Boost."),
+                ],
+                "RestoreChaosSpearFlips": [
+                    ("Japanese", "カオススピア宙返りを復元", "カオススピア発射時のシャドウの宙返り動作を復元します。"),
+                    ("German",   "Chaos-Spear-Saltos wiederherstellen", "Stellt Shadows Salto-Animationen beim Chaos Spear wieder her."),
+                    ("French",   "Restaurer saltos Chaos Spear", "Restaure les animations de salto de Shadow lors du Chaos Spear."),
+                    ("Spanish",  "Restaurar giros Chaos Spear", "Restaura las animaciones de voltereta de Shadow al lanzar Chaos Spear."),
+                    ("Italian",  "Ripristina capriole Chaos Spear", "Ripristina le animazioni di capriola di Shadow durante il Chaos Spear."),
+                ],
+                "RestoreContextualHUDColors": [
+                    ("Japanese", "キャラ別HUDカラーを復元", "現在のエピソードに応じたHUDカラーを復元します（再読込推奨）。"),
+                    ("German",   "Kontextbezogene HUD-Farben", "Stellt charakterabhängige HUD-Farben wieder her. Neuladen evtl. nötig."),
+                    ("French",   "Restaurer couleurs ATH par épisode", "Restaure les couleurs d'ATH selon le personnage. Rechargement requis."),
+                    ("Spanish",  "Restaurar colores HUD por episodio", "Restaura los colores del HUD según el personaje. Puede requerir recarga."),
+                    ("Italian",  "Ripristina colori HUD per episodio", "Ripristina i colori HUD in base al personaggio. Potrebbe servire ricaricare."),
+                ],
+                "RestoreDemoCameraMode": [
+                    ("Japanese", "デモカメラモードを復元", "右スティック押し込みでPV用のデモカメラを切り替えられます。"),
+                    ("German",   "Demo-Kameramodus wiederherstellen", "Aktiviert die Trailer-Demokamera durch Drücken des rechten Sticks."),
+                    ("French",   "Restaurer la caméra démo", "Restaure la caméra des bandes-annonces en cliquant le stick droit."),
+                    ("Spanish",  "Restaurar modo cámara demo", "Restaura la cámara de los tráilers pulsando el stick derecho."),
+                    ("Italian",  "Ripristina modalità telecamera demo", "Ripristina la telecamera dei trailer premendo lo stick destro."),
+                ],
+                "RestoreHomingFlips": [
+                    ("Japanese", "ホーミング後の宙返りを復元", "ホーミング後の追加宙返り動作を復元し着地時にリセットします。"),
+                    ("German",   "Homing-Saltos wiederherstellen", "Stellt Sonics zusätzliche Saltos nach dem Homing wieder her."),
+                    ("French",   "Restaurer saltos après Homing", "Restaure les saltos supplémentaires de Sonic après un Homing Attack."),
+                    ("Spanish",  "Restaurar giros tras Homing", "Restaura las volteretas extra de Sonic tras el Homing Attack."),
+                    ("Italian",  "Ripristina capriole dopo Homing", "Ripristina le capriole extra di Sonic dopo l'Homing Attack."),
+                ],
+                "RestoreHomingGravity": [
+                    ("Japanese", "発売前ホーミング重力を復元", "発売前ビルドのソニックのホーミング重力を復元します。"),
+                    ("German",   "Homing-Schwerkraft wiederherstellen", "Stellt Sonics Homing-Schwerkraft aus Vorabversionen wieder her."),
+                    ("French",   "Restaurer gravité Homing bêta", "Restaure la gravité du Homing Attack de Sonic des versions préliminaires."),
+                    ("Spanish",  "Restaurar gravedad Homing previa", "Restaura la gravedad del Homing Attack de Sonic de versiones previas."),
+                    ("Italian",  "Ripristina gravità Homing pre-lancio", "Ripristina la gravità dell'Homing Attack di Sonic dalle versioni preliminari."),
+                ],
+                "RestoreHomingSpam": [
+                    ("Japanese", "ホーミング連打を復元", "E3体験版のようにホーミングアタックを連続発動できるようにします。"),
+                    ("German",   "Homing-Spam wiederherstellen", "Ermöglicht wiederholte Homing Attacks wie in der E3-Demo."),
+                    ("French",   "Restaurer spam Homing Attack", "Restaure la possibilité d'enchaîner le Homing Attack comme dans la démo E3."),
+                    ("Spanish",  "Restaurar spam de Homing Attack", "Restaura el encadenamiento rápido de Homing Attack de la demo E3."),
+                    ("Italian",  "Ripristina spam Homing Attack", "Ripristina la ripetizione rapida dell'Homing Attack come nella demo E3."),
+                ],
+                "RestoreLoadingTransition": [
+                    ("Japanese", "ロード終了演出を復元", "ロード画面の終了アニメーションを復元します。"),
+                    ("German",   "Ladeübergang wiederherstellen", "Stellt die Abschlussanimation des Ladebildschirms wieder her."),
+                    ("French",   "Restaurer transition chargement", "Restaure l'animation de fin de l'écran de chargement."),
+                    ("Spanish",  "Restaurar transición de carga", "Restaura la animación de salida de la pantalla de carga."),
+                    ("Italian",  "Ripristina transizione caricamento", "Ripristina l'animazione finale della schermata di caricamento."),
+                ],
+                "RestorePauseMissionText": [
+                    ("Japanese", "ポーズ時のミッション文を復元", "ポーズ画面にミッション内容ウィンドウを表示します。"),
+                    ("German",   "Pause-Missionstext wiederherstellen", "Stellt das Missionstext-Fenster im Pausenmenü wieder her."),
+                    ("French",   "Restaurer texte mission en pause", "Restaure la fenêtre de description de mission pendant la pause."),
+                    ("Spanish",  "Restaurar texto misión en pausa", "Restaura la ventana de texto de misión al pausar el juego."),
+                    ("Italian",  "Ripristina testo missione in pausa", "Ripristina la finestra con il testo della missione nel menu di pausa."),
+                ],
+                "RestoreRingExplosionPhysics": [
+                    ("Japanese", "発売前リング飛散物理を復元", "被弾時のリング飛散エフェクトを発売前ビルド仕様に復元します。"),
+                    ("German",   "Ring-Explosionsphysik wiederherstellen", "Stellt die Ring-Verlustphysik aus Vorabversionen wieder her."),
+                    ("French",   "Restaurer physique anneaux bêta", "Restaure la dispersion des anneaux après dégâts des versions préliminaires."),
+                    ("Spanish",  "Restaurar física explosión anillos", "Restaura la dispersión de anillos al recibir daño de versiones previas."),
+                    ("Italian",  "Ripristina fisica esplosione anelli", "Ripristina l'effetto di dispersione anelli delle versioni preliminari."),
+                ],
+                "RestoreRotationInterpolation": [
+                    ("Japanese", "滑らかな旋回補間を復元", "発売前ビルドの滑らかなプレイヤー旋回補間を復元します。"),
+                    ("German",   "Drehinterpolation wiederherstellen", "Stellt die flüssige Spielerdrehung aus Vorabversionen wieder her."),
+                    ("French",   "Restaurer l'interpolation de rotation", "Restaure la rotation fluide du personnage des versions préliminaires."),
+                    ("Spanish",  "Restaurar interpolación de giro", "Restaura la rotación fluida del jugador de versiones previas."),
+                    ("Italian",  "Ripristina interpolazione rotazione", "Ripristina la rotazione fluida del personaggio delle versioni preliminari."),
+                ],
+                "RestoreSilverBossThrow": [
+                    ("Japanese", "シルバーのボス投げを復元", "シルバーがボスを投げてダメージを与えられる仕様を復元します。"),
+                    ("German",   "Silvers Boss-Wurf wiederherstellen", "Stellt Silvers Fähigkeit wieder her, Bosse zu werfen."),
+                    ("French",   "Restaurer lancer de boss (Silver)", "Restaure la capacité de Silver à projeter les boss pour les blesser."),
+                    ("Spanish",  "Restaurar lanzamiento jefes (Silver)", "Restaura la habilidad de Silver para lanzar jefes y dañarlos."),
+                    ("Italian",  "Ripristina lancio boss di Silver", "Ripristina la capacità di Silver di lanciare i boss per danneggiarli."),
+                ],
+                "RestoreSonicActionGauge": [
+                    ("Japanese", "ソニックのアクションゲージ復元", "ソニックのアクションゲージの消費と回復を復元します。"),
+                    ("German",   "Sonics Aktionsleiste wiederherstellen", "Stellt Verbrauch und Auffüllung von Sonics Aktionsleiste wieder her."),
+                    ("French",   "Restaurer jauge d'action de Sonic", "Restaure la consommation et la recharge de la jauge d'action de Sonic."),
+                    ("Spanish",  "Restaurar barra de acción de Sonic", "Restaura el consumo y recarga de la barra de acción de Sonic."),
+                    ("Italian",  "Ripristina barra azione di Sonic", "Ripristina il consumo e la ricarica della barra azione di Sonic."),
+                ],
+                "SlidingAttackRetainsSpeed": [
+                    ("Japanese", "スライディング速度維持", "スライディングアタック発動直前の移動速度を維持します。"),
+                    ("German",   "Sliding Attack behält Tempo", "Behält Sonics Geschwindigkeit vor dem Sliding Attack bei."),
+                    ("French",   "Glissade conserve la vitesse", "Conserve la vitesse de Sonic avant de déclencher l'Attaque Glissée."),
+                    ("Spanish",  "Ataque Deslizante mantiene velocidad", "Conserva la velocidad previa de Sonic al usar el Ataque Deslizante."),
+                    ("Italian",  "Scivolata mantiene la velocità", "Mantiene la velocità precedente di Sonic durante l'Attacco Scivolata."),
+                ],
+                "TailsGauge": [
+                    ("Japanese", "テイルス飛行ゲージ", "テイルスの飛行用アクションゲージを有効にします。"),
+                    ("German",   "Tails-Leiste", "Aktiviert die Aktionsleiste für Tails' Flug."),
+                    ("French",   "Jauge de Tails", "Active la jauge d'action pour le vol de Tails."),
+                    ("Spanish",  "Barra de Tails", "Activa la barra de acción para el vuelo de Tails."),
+                    ("Italian",  "Barra di Tails", "Attiva la barra azione per il volo di Tails."),
+                ],
+                "ToggleUIOnF8": [
+                    ("Japanese", "F8キーでUI表示切替", "F8キーを押してUIの表示・非表示を切り替えます。"),
+                    ("German",   "UI mit F8 umschalten", "Schaltet die Benutzeroberfläche mit der Taste F8 um."),
+                    ("French",   "Afficher/masquer l'IU avec F8", "Affiche ou masque l'interface en appuyant sur la touche F8."),
+                    ("Spanish",  "Alternar interfaz con F8", "Muestra u oculta la interfaz al pulsar la tecla F8."),
+                    ("Italian",  "Mostra/nascondi UI con F8", "Mostra o nasconde l'interfaccia premendo il tasto F8."),
+                ],
+                "UnlimitedSlidingAttack": [
+                    ("Japanese", "無制限スライディングアタック", "ソニックのスライディングアタックが自動終了しないようにします。"),
+                    ("German",   "Unbegrenzter Sliding Attack", "Verhindert das automatische Abbrechen von Sonics Sliding Attack."),
+                    ("French",   "Attaque Glissée illimitée", "Empêche l'Attaque Glissée de Sonic de s'arrêter automatiquement."),
+                    ("Spanish",  "Ataque Deslizante ilimitado", "Evita que el Ataque Deslizante de Sonic se cancele automáticamente."),
+                    ("Italian",  "Attacco Scivolata illimitato", "Impedisce all'Attacco Scivolata di Sonic di interrompersi automaticamente."),
+                ],
+                "UnlimitedSpinningClaw": [
+                    ("Japanese", "無制限スピニングクロー", "ブレイズのスピニングクローが自動終了しないようにします。"),
+                    ("German",   "Unbegrenzter Spinning Claw", "Verhindert das automatische Abbrechen von Blazes Spinning Claw."),
+                    ("French",   "Spinning Claw illimité", "Empêche le Spinning Claw de Blaze de s'arrêter automatiquement."),
+                    ("Spanish",  "Spinning Claw ilimitado", "Evita que el Spinning Claw de Blaze se cancele automáticamente."),
+                    ("Italian",  "Spinning Claw illimitato", "Impedisce allo Spinning Claw di Blaze di interrompersi automaticamente."),
+                ],
+                "UnlockSnowboardControl": [
+                    ("Japanese", "スノーボード操作制限を解除", "ジャンプ溜めなしで360度自由にスノーボード操作ができます。"),
+                    ("German",   "Snowboard-Steuerung entsperren", "Ermöglicht 360-Grad-Steuerung ohne Aufladen eines Sprungs."),
+                    ("French",   "Débloquer contrôle snowboard", "Permet un mouvement à 360 degrés sans charger de saut en snowboard."),
+                    ("Spanish",  "Desbloquear control snowboard", "Permite girar 360 grados sin cargar un salto en snowboard."),
+                    ("Italian",  "Sblocca controllo snowboard", "Permette il movimento a 360 gradi senza caricare un salto sullo snowboard."),
+                ],
+                "UseOfficialTitleOnTitleBar": [
+                    ("Japanese", "タイトルバーに公式タイトル表示", "ウィンドウのタイトルバーに公式ゲームタイトルを表示します。"),
+                    ("German",   "Offizieller Titel in Titelleiste", "Zeigt den offiziellen Spieltitel in der Titelleiste an."),
+                    ("French",   "Titre officiel dans la barre", "Affiche le titre officiel du jeu dans la barre de titre."),
+                    ("Spanish",  "Título oficial en la barra", "Muestra el título oficial del juego en la barra de título."),
+                    ("Italian",  "Titolo ufficiale nella barra", "Usa il titolo ufficiale del gioco nella barra del titolo."),
+                ],
+                "UseOriginalAchievementText": [
+                    ("Japanese", "オリジナル実績テキストを使用", "実績にオリジナル版のローカライズテキストを使用します。"),
+                    ("German",   "Original-Erfolgstexte verwenden", "Verwendet die ursprüngliche Übersetzung der Erfolge."),
+                    ("French",   "Textes de succès d'origine", "Utilise la traduction d'origine pour les succès."),
+                    ("Spanish",  "Usar textos originales de logros", "Usa la localización original para los logros."),
+                    ("Italian",  "Usa testi originali degli obiettivi", "Usa la traduzione originale per gli obiettivi."),
+                ],
+                "UsePS3TypoFixes": [
+                    ("Japanese", "PS3版の誤字修正を使用", "PS3版で適用されたテキストの誤字修正を使用します。"),
+                    ("German",   "PS3-Textkorrekturen verwenden", "Verwendet die Textkorrekturen aus der PS3-Version des Spiels."),
+                    ("French",   "Correctifs de texte PS3", "Utilise les corrections de traduction de la version PS3 du jeu."),
+                    ("Spanish",  "Usar correcciones de texto PS3", "Usa las correcciones de localización de la versión PS3 del juego."),
+                    ("Italian",  "Usa correzioni testo PS3", "Usa le correzioni di traduzione della versione PS3 del gioco."),
+                ],
+            }
+
+            patched_debug_count = 0
+            for dbg_key, lang_entries in debug_locales.items():
+                marker = f"CONFIG_DEFINE_LOCALE({dbg_key})"
+                kstart = clsrc.find(marker)
+                assert kstart != -1, f"Failed to locate {marker} in locale/config_locale.cpp"
+                kend = clsrc.find("\\n};", kstart)
+                assert kend != -1, f"Failed to locate closing }}; for {marker} in locale/config_locale.cpp"
+                kblock = clsrc[kstart:kend]
+                if "ELanguage::Italian" not in kblock:
+                    # Preserve existing ELanguage::English line verbatim and append the 5 remaining languages
+                    # in exact ELanguage enum order (Japanese, German, French, Spanish, Italian).
+                    formatted_extra = ",\\n".join(
+                        f'    {{ ELanguage::{lang}, {{ "{title}", "{desc}" }} }}'
+                        for lang, title, desc in lang_entries
+                    )
+                    if patched_debug_count == 0:
+                        kblock = "// MARATHON_IOS_DEBUG_LOCALE\\n" + kblock
+                    kblock = kblock.rstrip() + ",\\n" + formatted_extra
+                    clsrc = clsrc[:kstart] + kblock + clsrc[kend:]
+                    patched_debug_count += 1
+            assert patched_debug_count == 65, f"Expected to localize 65 Debug Mode options, patched {patched_debug_count}"
+            print(f"Patched locale/config_locale.cpp: localized all {patched_debug_count} Debug Mode ('Codes') options into 6 languages.")
+
         cfg_loc_c.write_text(clsrc, encoding="utf-8")
-        print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, KB+M icons, PerformanceMode, Multiplayer 2P & Audio3DMode.")
+        print("Patched locale/config_locale.cpp: added 6-language InputDevice, GenericButtonMap, KB+M icons, PerformanceMode, Multiplayer 2P, Audio3DMode & full Debug Mode localization.")
 
 # 5m. patches/MainMenuTask_patches.cpp: self-healing GuestThread watchdog on OptionsMenu return
 # Prevents permanent Main Menu command freeze when rapidly returning from Options after switching InputDevice!
@@ -15487,7 +15972,7 @@ if loading_cpp.exists():
         loading_cpp.write_text(lsrc, encoding="utf-8")
         print("Patched patches/loading_patches.cpp: hid stale black bars on loading start in ultrawide.")
 
-# 3b. patches/csd_modifier_manager.{h,cpp} (upstream PR #509/#511+): track ultrawide CSD category per project node
+# 3b. patches/csd_modifier_manager.{h,cpp} (upstream PR #509/#511+): track ultrawide CSD category & foreground UI cast flags per project node
 if csd_mgr_h.exists() and csd_mgr_cpp.exists():
     mhsrc = csd_mgr_h.read_text(encoding="utf-8")
     if "FindNodeUltrawideCategory" not in mhsrc:
@@ -15495,11 +15980,12 @@ if csd_mgr_h.exists() and csd_mgr_cpp.exists():
         new_decl = '''    static CsdModifier* FindNodeModifier(uint32_t in_data);
 #if defined(MARATHON_IOS_PORT)
     static uint8_t FindNodeUltrawideCategory(uint32_t in_data);
+    static bool IsNodeUltrawideForeground(uint32_t in_data);
 #endif'''
         assert old_decl in mhsrc, "Failed to locate FindNodeModifier declaration in patches/csd_modifier_manager.h"
         mhsrc = mhsrc.replace(old_decl, new_decl, 1)
         csd_mgr_h.write_text(mhsrc, encoding="utf-8")
-        print("Patched patches/csd_modifier_manager.h: exposed FindNodeUltrawideCategory.")
+        print("Patched patches/csd_modifier_manager.h: exposed FindNodeUltrawideCategory & IsNodeUltrawideForeground.")
 
     mcsrc = csd_mgr_cpp.read_text(encoding="utf-8")
     if "FindNodeUltrawideCategory" not in mcsrc:
@@ -15507,6 +15993,7 @@ if csd_mgr_h.exists() and csd_mgr_cpp.exists():
         new_info = '''    std::map<const void*, XXH64_hash_t> Paths{};
 #if defined(MARATHON_IOS_PORT)
     std::map<const void*, uint8_t> UltrawideCategories{};
+    std::map<const void*, bool> UltrawideForegroundNodes{};
 #endif'''
         assert old_info in mcsrc, "Failed to locate CsdProjectInfo::Paths in patches/csd_modifier_manager.cpp"
         mcsrc = mcsrc.replace(old_info, new_info, 1)
@@ -15514,17 +16001,66 @@ if csd_mgr_h.exists() and csd_mgr_cpp.exists():
         old_emp = '    rProject.Paths[in_pKey] = hash;'
         new_emp = '''    rProject.Paths[in_pKey] = hash;
 #if defined(MARATHON_IOS_PORT)
+    // True Ultrawide Loading Screen Classification:
+    //   1 = sprite/loading/ or sprite/nowloading/
+    //   2 = sprite/interlude/map_twn/ (Hub/Soleanna stage loading: backdrop aspect-fill, minimap/title 1:1)
+    //   3 = sprite/interlude/ (non-tips), sprite/stagetitle/, sprite/stage_title/ (Stage loading: backdrop aspect-fill, UI 1:1)
+    //   4 = sprite/background/
+    //   5 = sprite/interlude/tips* (Character loading: Silver/Sonic/Shadow — strict 1:1 centered on OLED black, NEVER stretched or cropped)
+    auto toLowerCopy = [](std::string_view sv) -> std::string {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+            out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+        return out;
+    };
+    const std::string lowerPath = toLowerCopy(in_value);
     uint8_t uwCategory = 0;
-    if (in_value.starts_with("sprite/loading/"))
+    if (lowerPath.starts_with("sprite/interlude/tips") || lowerPath.find("/tips_") != std::string::npos)
+        uwCategory = 5;
+    else if (lowerPath.starts_with("sprite/loading/") || lowerPath.starts_with("sprite/nowloading/"))
         uwCategory = 1;
-    else if (in_value.starts_with("sprite/interlude/map_twn/"))
+    else if (lowerPath.starts_with("sprite/interlude/map_twn/"))
         uwCategory = 2;
-    else if (in_value.starts_with("sprite/interlude/"))
+    else if (lowerPath.starts_with("sprite/interlude/") || lowerPath.starts_with("sprite/stagetitle/") || lowerPath.starts_with("sprite/stage_title/"))
         uwCategory = 3;
-    else if (in_value.starts_with("sprite/background/"))
+    else if (lowerPath.starts_with("sprite/background/"))
         uwCategory = 4;
+
     if (uwCategory != 0)
+    {
         rProject.UltrawideCategories[in_pKey] = uwCategory;
+
+        // Inspect leaf cast/node segment (after last '/') to flag foreground UI elements
+        // (minimap, pins, stage title, mission plates, character sprites, loading text/arrows)
+        // so they are NEVER scaled with CSD_CROP_TO_FIT even if their bounds are large.
+        const size_t lastSlash = lowerPath.rfind('/');
+        if (lastSlash != std::string::npos && lastSlash + 1 < lowerPath.size())
+        {
+            const std::string_view leaf = std::string_view(lowerPath).substr(lastSlash + 1);
+            const bool isExplicitBg =
+                (leaf.find("bg") != std::string_view::npos || leaf.find("back") != std::string_view::npos) &&
+                leaf.find("plate") == std::string_view::npos &&
+                leaf.find("window") == std::string_view::npos &&
+                leaf.find("frame") == std::string_view::npos;
+            if (!isExplicitBg)
+            {
+                static constexpr const char* kFgTokens[] = {
+                    "mini", "radar", "pin", "cursor", "icon", "text", "title", "logo",
+                    "char", "tips", "sonic", "shadow", "silver", "frame", "window",
+                    "plate", "loading", "arrow", "mission", "emblem", "mark", "point", "pos", "map"
+                };
+                for (const char* tok : kFgTokens)
+                {
+                    if (leaf.find(tok) != std::string_view::npos)
+                    {
+                        rProject.UltrawideForegroundNodes[in_pKey] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 #endif'''
         assert old_emp in mcsrc, "Failed to locate rProject.Paths[in_pKey] in patches/csd_modifier_manager.cpp"
         mcsrc = mcsrc.replace(old_emp, new_emp, 1)
@@ -15545,6 +16081,21 @@ uint8_t CsdModifierManager::FindNodeUltrawideCategory(const uint32_t in_data)
 
     return 0;
 }
+
+bool CsdModifierManager::IsNodeUltrawideForeground(const uint32_t in_data)
+{
+    std::lock_guard lock(g_Mutex);
+    const auto* pTranslated = g_memory.Translate(in_data);
+
+    for (const auto& [pProject, rProjectInfo] : g_Projects)
+    {
+        const auto it = rProjectInfo.UltrawideForegroundNodes.find(pTranslated);
+        if (it != rProjectInfo.UltrawideForegroundNodes.end())
+            return it->second;
+    }
+
+    return false;
+}
 #endif
 
 static size_t _GetTotalModifierCount('''
@@ -15552,11 +16103,15 @@ static size_t _GetTotalModifierCount('''
         mcsrc = mcsrc.replace(old_after_find, new_after_find, 1)
 
         csd_mgr_cpp.write_text(mcsrc, encoding="utf-8")
-        print("Patched patches/csd_modifier_manager.cpp: tracked loading/interlude/background CSD categories for ultrawide.")
+        print("Patched patches/csd_modifier_manager.cpp: tracked loading/interlude/tips/stagetitle/background CSD categories & foreground cast flags for true ultrawide.")
 
 # 4. patches/aspect_ratio_patches.cpp:
 #    - Real-time 3D cutscenes (EventEntityTask::Update): disable 16:9 black bars & sync 16:9 EventCamera aspect ratio for true Hor+
-#    - Loading & interlude CSDs (sprite/loading/*, sprite/interlude/*, sprite/background/*): expand full-width backgrounds/bands edge-to-edge while keeping centered UI/map/text undistorted
+#    - True Ultrawide Loading Screens:
+#      * Stage/Hub backdrops (map_twn, interlude, stagetitle, loading): uniform aspect-fill cover (CSD_CROP_TO_FIT — zero stretch, zero black bars)
+#      * Foreground UI (stage title, minimap, mission text, "Loading...") & Character loading screens (tips_so_x/tips_sh_x/tips_si_x): strict 1:1 unstretched proportions (never CSD_STRETCH_H on textured quads, never CSD_CROP_TO_FIT on characters/foreground)
+#      * Untextured full-width fills (stride == 0x0C): edge-to-edge pure black/fade (CSD_STRETCH_H)
+#      * NoSyncThread loading targetScale guard: prevent 1280/vpW distortion when m_spFrameBufferObject is null
 #    - Pre-rendered 1280x720 WMV/SFD movies (MovieObjectWmv::Draw): use clean aspect-fill (MOVIE_CROP_WIDE math) when ultrawide is active
 if aspect_cpp.exists():
     asrc = aspect_cpp.read_text(encoding="utf-8")
@@ -15575,6 +16130,8 @@ if aspect_cpp.exists():
 #if defined(MARATHON_IOS_PORT)
 // MARATHON_IOS_ULTRAWIDE_FIX
 static uint8_t g_currentCsdCategory = 0;
+static bool g_currentCastNodeForeground = false;
+static bool g_currentCastForeground = false;
 
 static inline bool IsIosUltrawideActive()
 {
@@ -15587,7 +16144,11 @@ static inline bool IsIosUltrawideActive()
             new_scene_start = '''    g_pSceneModifier = CsdModifierManager::FindNodeModifier(ctx.r3.u32);
 #if defined(MARATHON_IOS_PORT)
     const auto prevCsdCategory = g_currentCsdCategory;
+    const auto prevCastNodeFg = g_currentCastNodeForeground;
+    const auto prevCastFg = g_currentCastForeground;
     g_currentCsdCategory = CsdModifierManager::FindNodeUltrawideCategory(ctx.r3.u32);
+    g_currentCastNodeForeground = false;
+    g_currentCastForeground = false;
 #endif'''
             assert old_scene_start in asrc, "Failed to locate g_pSceneModifier lookup in sub_828C8F60"
             asrc = asrc.replace(old_scene_start, new_scene_start, 1)
@@ -15596,10 +16157,28 @@ static inline bool IsIosUltrawideActive()
             new_scene_end = '''    __imp__sub_828C8F60(ctx, base);
 #if defined(MARATHON_IOS_PORT)
     g_currentCsdCategory = prevCsdCategory;
+    g_currentCastNodeForeground = prevCastNodeFg;
+    g_currentCastForeground = prevCastFg;
 #endif
 }'''
             assert old_scene_end in asrc, "Failed to locate sub_828C8F60 tail call in patches/aspect_ratio_patches.cpp"
             asrc = asrc.replace(old_scene_end, new_scene_end, 1)
+
+            old_cast_node_hook = '    g_pCastNodeModifier = CsdModifierManager::FindNodeModifier(r10.u32 + r27.u32);'
+            new_cast_node_hook = '''    g_pCastNodeModifier = CsdModifierManager::FindNodeModifier(r10.u32 + r27.u32);
+#if defined(MARATHON_IOS_PORT)
+    g_currentCastNodeForeground = CsdModifierManager::IsNodeUltrawideForeground(r10.u32 + r27.u32);
+#endif'''
+            assert old_cast_node_hook in asrc, "Failed to locate RenderCsdCastNodeMidAsmHook in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_cast_node_hook, new_cast_node_hook, 1)
+
+            old_cast_hook = '    g_pCastModifier = CsdModifierManager::FindNodeModifier(r4.u32);'
+            new_cast_hook = '''    g_pCastModifier = CsdModifierManager::FindNodeModifier(r4.u32);
+#if defined(MARATHON_IOS_PORT)
+    g_currentCastForeground = CsdModifierManager::IsNodeUltrawideForeground(r4.u32);
+#endif'''
+            assert old_cast_hook in asrc, "Failed to locate RenderCsdCastMidAsmHook in patches/aspect_ratio_patches.cpp"
+            asrc = asrc.replace(old_cast_hook, new_cast_hook, 1)
 
             old_flags_const = '    const auto flags = pModifier->GetFlags();'
             assert old_flags_const in asrc, "Failed to locate pModifier->GetFlags() in Draw() of patches/aspect_ratio_patches.cpp"
@@ -15607,9 +16186,14 @@ static inline bool IsIosUltrawideActive()
 
             old_get_transform = '    const auto transform = GetTransform(pModifier, flags);'
             new_get_transform = '''#if defined(MARATHON_IOS_PORT)
-    // Expand full-width loading/interlude/background backdrop & band quads edge-to-edge on ultrawide
-    // while keeping centered UI/map/emblem/text quads completely undistorted.
-    if (IsIosUltrawideActive() && g_currentCsdCategory != 0 && ctx.r5.u32 == 4)
+    // True Ultrawide Loading Screens (Zero Horizontal Stretch, Zero Black Pillarboxes):
+    //   1) Untextured full-width fills (stride == 0x0C): stretch edge-to-edge (CSD_STRETCH_H) for seamless OLED black/fade.
+    //   2) Textured quads: NEVER apply CSD_STRETCH_H!
+    //   3) Full-bleed textured stage/hub backdrops (map_twn, interlude, stagetitle, loading, background, or unknown during App::s_isLoading):
+    //      apply uniform aspect-fill cover (CSD_CROP_TO_FIT -> scale = max(vpW/1280, vpH/720), vertically centered) when NOT a foreground UI cast.
+    //   4) Character loading screens (g_currentCsdCategory == 5: tips_so_x / tips_sh_x / tips_si_x) & all foreground UI (minimap, title, mission, "Loading..."):
+    //      keep exact 1:1 unstretched proportions (never CSD_STRETCH_H, never CSD_CROP_TO_FIT).
+    if (IsIosUltrawideActive() && (g_currentCsdCategory != 0 || App::s_isLoading) && ctx.r5.u32 == 4)
     {
         float minX = FLT_MAX, maxX = -FLT_MAX;
         float minY = FLT_MAX, maxY = -FLT_MAX;
@@ -15623,25 +16207,30 @@ static inline bool IsIosUltrawideActive()
         }
         const float quadW = maxX - minX;
         const float quadH = maxY - minY;
-        const bool isFullWidth = (minX <= 8.0f && maxX >= 1272.0f && quadW >= 1264.0f);
-        const bool isFullHeight = (minY <= 8.0f && maxY >= 712.0f && quadH >= 704.0f);
         const bool isUntexturedFill = (stride == 0x0C);
+        const bool isFullWidth = (minX <= 16.0f && maxX >= 1264.0f && quadW >= 1248.0f);
+        const bool isFullBleedBackdrop =
+            !isUntexturedFill &&
+            minX <= 40.0f && maxX >= 1240.0f && quadW >= 1200.0f &&
+            minY <= 40.0f && maxY >= 680.0f && quadH >= 640.0f;
+        const bool isForegroundCast = (g_currentCastForeground || g_currentCastNodeForeground);
         const bool hasExplicitLayout = (flags & (
             CSD_STRETCH_H | CSD_CROP_TO_FIT | CSD_CROP_TO_WIDESCREEN |
             CSD_EXTEND_LEFT | CSD_EXTEND_RIGHT | CSD_REPEAT_LEFT | CSD_REPEAT_RIGHT |
             CSD_CHEVRON | CSD_OFFSET_SCALE_TOP_LEFT | CSD_OFFSET_SCALE_BOTTOM_RIGHT)) != 0;
 
-        if (isFullWidth && !hasExplicitLayout)
+        if (!hasExplicitLayout)
         {
-            if (isUntexturedFill || !isFullHeight)
+            if (isUntexturedFill && isFullWidth)
             {
-                // Solid/gradient fills and horizontal backdrop bands/bars expand edge-to-edge.
+                // Solid/gradient fills (e.g. OLED black backdrop / screen fade) span edge-to-edge cleanly.
                 flags |= CSD_STRETCH_H;
             }
-            else if (g_currentCsdCategory != 2)
+            else if (isFullBleedBackdrop && !isForegroundCast && g_currentCsdCategory != 5)
             {
-                // Full-screen 1280x720 textured backdrops in loading/stagetitle/tips/background:
-                // uniform aspect-fill (zero horizontal stretching). InterludeMap (2) keeps its centered map pin-aligned.
+                // Stage/Hub full-bleed background artwork (e.g. Soleanna map_twn, action stages):
+                // uniform aspect-fill (CSD_CROP_TO_FIT) — fills full ultrawide width with zero horizontal stretch & zero black bars.
+                // CharacterTips (category 5: Silver/Sonic/Shadow) and foreground UI stay exact 1:1 unstretched.
                 flags |= CSD_CROP_TO_FIT;
             }
         }
@@ -15673,12 +16262,15 @@ static inline bool IsIosUltrawideActive()
             asrc = asrc.replace(old_mp_align, new_mp_align, 1)
 
             # 2) Do NOT double targetScaleX on coframebuffer0/1 when Dedicated 2P already expands X by 2.0x!
+            #    AND during App::s_isLoading, if m_spFrameBufferObject is null/unbound while rendering to the ultrawide
+            #    backbuffer on NoSyncThread, force targetScaleX/Y = 1.0f so loading screens are never squashed/stretched!
             old_cofbo_scale = '''            else if (fboName.starts_with("coframebuffer"))
             {
                 // coframebufferN is stretched 2x wide on the x-axis.
                 // Following plain viewport will squash CSD.
                 targetScaleX *= 2;
-            }'''
+            }
+        }'''
             new_cofbo_scale = '''            else if (fboName.starts_with("coframebuffer"))
             {
                 // coframebufferN is stretched 2x wide on the x-axis.
@@ -15690,7 +16282,16 @@ static inline bool IsIosUltrawideActive()
 #else
                 targetScaleX *= 2;
 #endif
-            }'''
+            }
+        }
+#if defined(MARATHON_IOS_PORT)
+        else if (App::s_isLoading && IsIosUltrawideActive())
+        {
+            // NoSyncThread loading render directly to ultrawide backbuffer: prevent 1280/vpW distortion.
+            targetScaleX = 1.0f;
+            targetScaleY = 1.0f;
+        }
+#endif'''
             assert old_cofbo_scale in asrc, "Failed to locate coframebuffer targetScaleX *= 2 in Draw()"
             asrc = asrc.replace(old_cofbo_scale, new_cofbo_scale, 1)
         else:
@@ -15704,7 +16305,8 @@ enum class UltrawideCsdCategory : uint8_t
     Loading,
     InterludeMap,
     InterludeGeneric,
-    Background
+    Background,
+    CharacterTips
 };
 
 static std::map<const void*, UltrawideCsdCategory> g_ultrawideCsdCategories{};
@@ -15717,11 +16319,13 @@ static inline bool IsIosUltrawideActive()
 
 static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_view& value)
 {
-    if (value.starts_with("sprite/loading/"))
+    if (value.starts_with("sprite/interlude/tips") || value.find("/tips_") != std::string_view::npos)
+        return UltrawideCsdCategory::CharacterTips;
+    if (value.starts_with("sprite/loading/") || value.starts_with("sprite/nowloading/"))
         return UltrawideCsdCategory::Loading;
     if (value.starts_with("sprite/interlude/map_twn/"))
         return UltrawideCsdCategory::InterludeMap;
-    if (value.starts_with("sprite/interlude/"))
+    if (value.starts_with("sprite/interlude/") || value.starts_with("sprite/stagetitle/") || value.starts_with("sprite/stage_title/"))
         return UltrawideCsdCategory::InterludeGeneric;
     if (value.starts_with("sprite/background/"))
         return UltrawideCsdCategory::Background;
@@ -15774,9 +16378,9 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
 
             old_draw_scale = '    auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'
             new_draw_scale = '''#if defined(MARATHON_IOS_PORT)
-    // Expand full-width loading/interlude/background backdrop & band quads edge-to-edge on ultrawide
-    // while keeping centered UI/map/emblem/text quads completely undistorted.
-    if (IsIosUltrawideActive() && g_currentCsdCategory != UltrawideCsdCategory::None && ctx.r5.u32 == 4)
+    // True Ultrawide Loading Screens: untextured fills stretch edge-to-edge; full-bleed stage/hub backdrops
+    // use uniform aspect-fill (CSD_CROP); CharacterTips & foreground UI stay exact 1:1 unstretched.
+    if (IsIosUltrawideActive() && (g_currentCsdCategory != UltrawideCsdCategory::None || App::s_isLoading) && ctx.r5.u32 == 4)
     {
         float minX = FLT_MAX, maxX = -FLT_MAX;
         float minY = FLT_MAX, maxY = -FLT_MAX;
@@ -15790,24 +16394,24 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
         }
         const float quadW = maxX - minX;
         const float quadH = maxY - minY;
-        const bool isFullWidth = (minX <= 8.0f && maxX >= 1272.0f && quadW >= 1264.0f);
-        const bool isFullHeight = (minY <= 8.0f && maxY >= 712.0f && quadH >= 704.0f);
         const bool isUntexturedFill = (stride == 0x0C);
+        const bool isFullWidth = (minX <= 16.0f && maxX >= 1264.0f && quadW >= 1248.0f);
+        const bool isFullBleedBackdrop =
+            !isUntexturedFill &&
+            minX <= 40.0f && maxX >= 1240.0f && quadW >= 1200.0f &&
+            minY <= 40.0f && maxY >= 680.0f && quadH >= 640.0f;
         const bool hasExplicitLayout = (modifier.Flags & (
             CSD_STRETCH_HORIZONTAL | CSD_CROP | CSD_EXTEND_LEFT | CSD_EXTEND_RIGHT |
             CSD_CHEVRON | CSD_OFFSET_SCALE_LEFT | CSD_OFFSET_SCALE_RIGHT)) != 0;
 
-        if (isFullWidth && !hasExplicitLayout)
+        if (!hasExplicitLayout)
         {
-            if (isUntexturedFill || !isFullHeight)
+            if (isUntexturedFill && isFullWidth)
             {
-                // Solid/gradient fills and horizontal backdrop bands/bars expand edge-to-edge.
                 modifier.Flags |= CSD_STRETCH_HORIZONTAL;
             }
-            else if (g_currentCsdCategory != UltrawideCsdCategory::InterludeMap)
+            else if (isFullBleedBackdrop && g_currentCsdCategory != UltrawideCsdCategory::CharacterTips)
             {
-                // Full-screen 1280x720 textured backdrops in loading/stagetitle/tips/background:
-                // uniform aspect-fill (zero horizontal stretching). InterludeMap keeps its centered map pin-aligned.
                 modifier.Flags = (modifier.Flags & ~CSD_SCALE) | CSD_CROP;
             }
         }

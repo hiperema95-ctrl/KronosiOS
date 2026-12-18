@@ -727,7 +727,7 @@ test('ultrawide fix covers real-time 3D cutscenes, loading/interlude CSDs, and p
   assert.match(patcher, /value\.starts_with\("sprite\/loading\/"\)/);
   assert.match(patcher, /value\.starts_with\("sprite\/interlude\/map_twn\/"\)/);
   assert.match(patcher, /value\.starts_with\("sprite\/interlude\/"\)/);
-  assert.match(patcher, /g_currentCsdCategory != UltrawideCsdCategory::InterludeMap/);
+  assert.match(patcher, /g_currentCsdCategory != UltrawideCsdCategory::CharacterTips/);
   assert.match(patcher, /modifier\.Flags = \(modifier\.Flags & ~CSD_SCALE\) \| CSD_CROP;/);
 
   // 3. Pre-rendered WMV/SFD movies (movieYUV420.fx + FFmpeg #486) & CsdModifierManager NFD_SaveDialogU8_With
@@ -3582,6 +3582,128 @@ test('Virtual stick anti-freeze hardening: lock-free atomics, stale UITouch self
 
   // 6. Strict 23-file byte-for-byte parity
   for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('True ultrawide loading screens (aspect-fill backdrops, 1:1 foreground UI & CharacterTips) + full 6-language Debug Mode localization', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const byPath = new Map(files.map((f) => [f.path, f.content]));
+  const patcher = byPath.get('scripts/apply_ios_port.sh') ?? '';
+
+  // 1. True Ultrawide Loading Screens: CsdModifierManager category + foreground cast tracking
+  assert.match(patcher, /static uint8_t FindNodeUltrawideCategory\(uint32_t in_data\);/);
+  assert.match(patcher, /static bool IsNodeUltrawideForeground\(uint32_t in_data\);/);
+  assert.match(patcher, /lowerPath\.starts_with\("sprite\/interlude\/tips"\) \|\| lowerPath\.find\("\/tips_"\) != std::string::npos[\s\S]{0,60}uwCategory = 5;/);
+  assert.match(patcher, /lowerPath\.starts_with\("sprite\/interlude\/map_twn\/"\)[\s\S]{0,60}uwCategory = 2;/);
+  assert.match(patcher, /lowerPath\.starts_with\("sprite\/stagetitle\/"\) \|\| lowerPath\.starts_with\("sprite\/stage_title\/"\)/);
+  assert.match(patcher, /g_currentCastNodeForeground = CsdModifierManager::IsNodeUltrawideForeground\(r10\.u32 \+ r27\.u32\);/);
+  assert.match(patcher, /g_currentCastForeground = CsdModifierManager::IsNodeUltrawideForeground\(r4\.u32\);/);
+
+  // 2. Zero horizontal stretching on textured loading quads; uniform CSD_CROP_TO_FIT for stage/hub backdrops (including map_twn),
+  //    strict 1:1 for CharacterTips (category 5) and foreground UI, plus App::s_isLoading targetScale guard
+  assert.doesNotMatch(patcher, /if \(isUntexturedFill \|\| !isFullHeight\)/);
+  assert.doesNotMatch(patcher, /else if \(g_currentCsdCategory != 2\)/);
+  assert.match(patcher, /if \(isUntexturedFill && isFullWidth\)[\s\S]{0,160}flags \|= CSD_STRETCH_H;/);
+  assert.match(patcher, /else if \(isFullBleedBackdrop && !isForegroundCast && g_currentCsdCategory != 5\)[\s\S]{0,500}flags \|= CSD_CROP_TO_FIT;/);
+  assert.match(patcher, /else if \(App::s_isLoading && IsIosUltrawideActive\(\)\)[\s\S]{0,180}targetScaleX = 1\.0f;\s*targetScaleY = 1\.0f;/);
+
+  // 3. Full 6-language localization for all 65 hidden Debug Mode ("Codes") options in locale/config_locale.cpp
+  assert.match(patcher, /if "MARATHON_IOS_DEBUG_LOCALE" not in clsrc:/);
+  assert.match(patcher, /assert patched_debug_count == 65/);
+
+  const debugKeys = [
+    'AlwaysUnlockedDebugSettings',
+    'AlwaysExitVehicles',
+    'AlwaysHaveHighSpeed',
+    'AlwaysHaveInvincibility',
+    'AlwaysHoldPhysicsObjects',
+    'BootDirectlyToTitle',
+    'BootDirectlyToDevTitle',
+    'ControllableBoundAttack',
+    'ControllableHammerAttack',
+    'ControllableHomingRecovery',
+    'ControllableOmegaLauncher',
+    'ControllableOmegaLockOnShot',
+    'ControllablePsychoShock',
+    'ControllableSpinKick',
+    'ControllableTeleportDash',
+    'ControllableTornadoAttack',
+    'DisableAmigoChangeCutscenes',
+    'DisableChaosAttack',
+    'DisableCheckpoints',
+    'DisableClimbFromJump',
+    'DisableKingdomValleyMist',
+    'DisableLives',
+    'DisableLowResolutionFont',
+    'DisableMidairSpinningClaw',
+    'DisablePedestrianAnimationLOD',
+    'DisablePushState',
+    'DisableRoundedCorners',
+    'DisableSandJump',
+    'DisableSuperSwitchDelay',
+    'DisableTitleInputDelay',
+    'E3ChainJumpSpeed',
+    'E3CheckpointBehavior',
+    'E3RespawnTime',
+    'EnableDebugMode',
+    'FixEnvironmentMaps',
+    'FixOmegaShotCollision',
+    'FixPowerUpJingleDuration',
+    'FixWaterSliderSound',
+    'IncreasedChaosBlastRange',
+    'IncreasedHeatKnuckleRange',
+    'MidairControlForMachSpeed',
+    'MidairControlForSnowboards',
+    'RestoreChainJumpFlips',
+    'RestoreChaosBoostJump',
+    'RestoreChaosSpearFlips',
+    'RestoreContextualHUDColors',
+    'RestoreDemoCameraMode',
+    'RestoreHomingFlips',
+    'RestoreHomingGravity',
+    'RestoreHomingSpam',
+    'RestoreLoadingTransition',
+    'RestorePauseMissionText',
+    'RestoreRingExplosionPhysics',
+    'RestoreRotationInterpolation',
+    'RestoreSilverBossThrow',
+    'RestoreSonicActionGauge',
+    'SlidingAttackRetainsSpeed',
+    'TailsGauge',
+    'ToggleUIOnF8',
+    'UnlimitedSlidingAttack',
+    'UnlimitedSpinningClaw',
+    'UnlockSnowboardControl',
+    'UseOfficialTitleOnTitleBar',
+    'UseOriginalAchievementText',
+    'UsePS3TypoFixes',
+  ];
+  assert.equal(debugKeys.length, 65);
+
+  const debugBlockStart = patcher.indexOf('debug_locales = {');
+  const debugBlockEnd = patcher.indexOf('patched_debug_count = 0', debugBlockStart);
+  assert.ok(debugBlockStart !== -1 && debugBlockEnd !== -1, 'Expected debug_locales map in apply_ios_port.sh');
+  const debugBlock = patcher.slice(debugBlockStart, debugBlockEnd);
+
+  for (const key of debugKeys) {
+    const keyIdx = debugBlock.indexOf(`"${key}": [`);
+    assert.ok(keyIdx !== -1, `Missing Debug Mode localization key ${key}`);
+    const keyEnd = debugBlock.indexOf('],', keyIdx);
+    const entry = debugBlock.slice(keyIdx, keyEnd);
+    for (const lang of ['Japanese', 'German', 'French', 'Spanish', 'Italian']) {
+      assert.ok(entry.includes(`("${lang}",`), `Missing ${lang} localization for Debug Mode key ${key}`);
+    }
+    if (key === 'EnableDebugMode') {
+      const tagMatches = entry.match(/\$\{picture\(button_back\)\}/g) ?? [];
+      assert.equal(tagMatches.length, 5, 'EnableDebugMode must preserve ${picture(button_back)} in all 5 added languages');
+    }
+  }
+
+  // 4. Forbidden trademark guard + strict 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
     const onDisk = fs.readFileSync(file.path, 'utf8');
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
