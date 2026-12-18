@@ -16,6 +16,7 @@
 
 <p>
   <a href="#key-ios-features">iOS Features</a> •
+  <a href="#ios--metal-mod-optimization-playbook-ai-ready-resource">Optimization Playbook</a> •
   <a href="#device-compatibility">Compatible iPhone &amp; iPad</a> •
   <a href="#repositories-open-source-libraries--apple-frameworks">GitHub Resources &amp; Credits</a> •
   <a href="#building-the-ipa-on-github-actions-no-mac-required">No-Mac Cloud Build</a> •
@@ -74,6 +75,24 @@ Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstr
 - **Direct Streaming `.xiso` / `.iso` Loader:** Select your 6+ GB Xbox 360 disc image directly inside the iOS Files launcher — the custom `pread()` streaming reader uses under 4 MB of RAM with zero PC extraction required.
 - **Separate Official DLC & ChaosLoaderiOS Mod Support:** Import all 7 official Xbox 360 DLC packages separately in the launcher. Install and organize mods externally with [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) into `On My iPhone -> KronosiOS -> MarathonRecomp/mods/` — KronosiOS automatically reads ChaosLoaderiOS profiles (`mods/.modloader/profiles/Default.json`, `ModsConfig.toml`), `mod.ini`, and loose mod folders on boot with case-insensitive iOS APFS path resolution (no built-in mod manager UI required).
 - **10-Second Compact Diagnostic `LOG` + Native iOS Share Sheet:** Tap **`LOG`** in the Quick-HUD bar to monitor Video/Metal/FPS, Audio, Controllers/Haptics, and Thermal/RAM anomalies for 10 seconds (or tap again to stop early). KronosiOS saves a deduplicated ultra-compact snapshot (`<= 12 KB`) and automatically opens the native iOS Share Sheet (`Save to Files`, `AirDrop`, `Messages`, etc.) for effortless bug reporting.
+
+---
+
+## iOS & Metal Mod Optimization Playbook (AI-Ready Resource)
+
+The low-level Apple Silicon and Metal optimization techniques engineered while building **KronosiOS** for heavy, high-poly community mods have been documented in a standalone, universal open-source playbook designed for any iOS/iPadOS console static recompilation project:
+
+- **Repository:** [https://github.com/hiperema95-ctrl/ios-metal-recomp-playbook](https://github.com/hiperema95-ctrl/ios-metal-recomp-playbook)
+
+**What the playbook covers:**
+- **Vanilla Freeze architecture:** strict runtime isolation so mod optimizations never affect Vanilla gameplay.
+- **Full-Session Flight Recorder profiling:** crash-safe 1Hz diagnostics, true `realCpu` (`tot - wf - acq - pace`), and `usPerKTri` silent GPU clock-down detection.
+- **Pre-Metal Frustum & Distance Culling:** zero-hardcoded-address shader matrix auto-calibration and tight Index-Buffer AABBs (with skinned-mesh exclusion).
+- **Zero-Flash Dynamic Scaling:** locked gameplay swapchain (`CAMetalLayer.drawableSize`), `MTLFXSpatialScaler` `inputContentWidth`/`inputContentHeight` scaling, and loading-screen-only output caps.
+- **Apple Silicon Thermals, Multi-FPS Budgets & `FG2x` Recovery:** proactive anti-cook scaling and seamless Frame Generation auto-resume.
+- **iOS Platform Fixes & UX:** unconditional post-call `AVAudioSession` recovery and Dynamic vs. Custom Advanced Mod controls.
+
+> **For AI Coding Agents:** Developers can feed the single-file context bundle [`llms-full.txt`](https://raw.githubusercontent.com/hiperema95-ctrl/ios-metal-recomp-playbook/main/llms-full.txt) directly into **Gemini**, **Google AI Studio**, **Claude**, **Cursor**, or **Antigravity** to apply these architectures and avoid known dead-ends on future iOS/Metal ports.
 
 ---
 
