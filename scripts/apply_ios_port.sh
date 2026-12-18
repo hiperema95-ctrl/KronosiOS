@@ -1565,6 +1565,16 @@ if opt_c.exists():
                 DrawOption(rowCount++, &Config::ShadowResolution, true);
                 DrawOption(rowCount++, &Config::ReflectionResolution, true);
                 DrawOption(rowCount++, &Config::RadialBlur, true);
+                DrawOption(rowCount++, &Config::ModPerfControlMode, true);
+                if (Config::ModPerfControlMode == EModPerfControlMode::Custom)
+                {
+                    DrawOption(rowCount++, &Config::ModDrawDistanceOverride, true);
+                    DrawOption(rowCount++, &Config::ModFrustumCullOverride, true);
+                    DrawOption(rowCount++, &Config::ModShadowOverride, true);
+                    DrawOption(rowCount++, &Config::ModResolutionOverride, true);
+                    DrawOption(rowCount++, &Config::ModFgOverride, true);
+                    DrawOption(rowCount++, &Config::ModThermalTierOverride, true);
+                }
             }
             DrawOption(rowCount++, &Config::Brightness, true);
             DrawOption(rowCount++, &Config::AspectRatio, true);
@@ -1925,6 +1935,59 @@ enum class EInputDevice : uint32_t
     Xbox,
     PS,
     Generic
+};
+
+enum class EModPerfControlMode : uint32_t
+{
+    Dynamic,
+    Custom
+};
+
+enum class EModDrawDistanceOverride : uint32_t
+{
+    Auto,
+    Original,
+    Dist450m,
+    Dist300m,
+    Dist220m,
+    Dist160m,
+    Dist120m,
+    Dist90m,
+    Dist70m,
+    Dist50m
+};
+
+enum class EModFrustumCullOverride : uint32_t
+{
+    On,
+    Off
+};
+
+enum class EModShadowOverride : uint32_t
+{
+    Auto,
+    All4Cascades,
+    Near1Cascade,
+    Off
+};
+
+enum class EModResolutionOverride : uint32_t
+{
+    Auto,
+    UserPreset
+};
+
+enum class EModFgOverride : uint32_t
+{
+    Auto,
+    ForceOn,
+    Off
+};
+
+enum class EModThermalTierOverride : uint32_t
+{
+    Auto,
+    Off
 };'''
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
         chsrc = chsrc.replace(old_ui_enum, new_ui_enum, 1)
@@ -1978,7 +2041,14 @@ if cfg_def_h.exists():
         'CONFIG_DEFINE_LOCALISED("Video", bool, UnrestrictedThermal, false, false);\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EMetalFXUpscaling, MetalFXUpscaling, EMetalFXUpscaling::Spatial, false);\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EFrameGeneration, FrameGeneration, EFrameGeneration::Off, false);\n'
-        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EOutputResolutionScale, OutputResolutionScale, EOutputResolutionScale::Scale75, false);'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EOutputResolutionScale, OutputResolutionScale, EOutputResolutionScale::Scale75, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModPerfControlMode, ModPerfControlMode, EModPerfControlMode::Dynamic, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModDrawDistanceOverride, ModDrawDistanceOverride, EModDrawDistanceOverride::Auto, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModFrustumCullOverride, ModFrustumCullOverride, EModFrustumCullOverride::On, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModShadowOverride, ModShadowOverride, EModShadowOverride::Auto, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModResolutionOverride, ModResolutionOverride, EModResolutionOverride::Auto, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModFgOverride, ModFgOverride, EModFgOverride::Auto, false);\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModThermalTierOverride, ModThermalTierOverride, EModThermalTierOverride::Auto, false);'
     )
     if "PerformanceMode" not in dsrc:
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
@@ -2527,6 +2597,428 @@ CONFIG_DEFINE_LOCALE(Vibration)
     { ELanguage::Italian,  { "Vibrazione", "Attiva o disattiva la vibrazione del controller, la resistenza dei grilletti adattivi e il feedback tattile." } }
 };
 
+CONFIG_DEFINE_LOCALE(ModPerfControlMode)
+{
+    { ELanguage::English,  { "Mod Optimization", "Choose automatic Dynamic optimization for active Mods or unlock Custom per-feature overrides. Ignored in Vanilla." } },
+    { ELanguage::Japanese, { "Mod最適化", "Mod実行時の自動最適化（ダイナミック）または手動カスタム設定を選択します。バニラでは無効です。" } },
+    { ELanguage::German,   { "Mod-Optimierung", "Wähle automatische dynamische Mod-Optimierung oder schalte benutzerdefinierte Optionen frei. In Vanilla ignoriert." } },
+    { ELanguage::French,   { "Optimisation Mod", "Choisissez l'optimisation dynamique automatique des Mods ou débloquez les réglages personnalisés. Ignoré en Vanilla." } },
+    { ELanguage::Spanish,  { "Optimización de Mods", "Elige optimización dinámica automática para Mods o desbloquea ajustes personalizados. Ignorado en Vanilla." } },
+    { ELanguage::Italian,  { "Ottimizzazione Mod", "Scegli l'ottimizzazione Dinamica automatica per le Mod attive o sblocca i parametri Personalizzati. Ignorata in Vanilla." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModPerfControlMode)
+{
+    {
+        ELanguage::English,
+        {
+            { EModPerfControlMode::Dynamic, { "Dynamic", "Automatic Mod adaptive scaling, draw distance, shadows, and thermal tiers." } },
+            { EModPerfControlMode::Custom,  { "Custom", "Manually override Mod draw distance, culling, shadows, resolution, FrameGen, and thermal tiers." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EModPerfControlMode::Dynamic, { "ダイナミック", "Mod向けに描画距離・影・解像度・サーマル管理を自動最適化します。" } },
+            { EModPerfControlMode::Custom,  { "カスタム", "Modの描画距離・カリング・影・解像度・FrameGen・サーマル制御を手動設定します。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EModPerfControlMode::Dynamic, { "Dynamisch", "Automatische Mod-Optimierung für Sichtweite, Schatten, Auflösung und Thermik." } },
+            { EModPerfControlMode::Custom,  { "Benutzerdefiniert", "Manuelle Steuerung für Mod-Sichtweite, Culling, Schatten, Auflösung, FrameGen und Thermik." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EModPerfControlMode::Dynamic, { "Dynamique", "Optimisation automatique de la distance, des ombres, de la résolution et des paliers thermiques." } },
+            { EModPerfControlMode::Custom,  { "Personnalisée", "Contrôle manuel de la distance, du culling, des ombres, de la résolution, du FrameGen et de la thermique." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EModPerfControlMode::Dynamic, { "Dinámica", "Optimización automática de distancia, sombras, resolución y niveles térmicos para Mods." } },
+            { EModPerfControlMode::Custom,  { "Personalizada", "Control manual de distancia, culling, sombras, resolución, FrameGen y protección térmica." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EModPerfControlMode::Dynamic, { "Dinamica", "Ottimizzazione automatica per le Mod (distanza, ombre, risoluzione e gestione termica adattive)." } },
+            { EModPerfControlMode::Custom,  { "Personalizzata", "Sblocca il controllo manuale su distanza, culling, ombre, risoluzione, FrameGen e Tier termici delle Mod." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(ModDrawDistanceOverride)
+{
+    { ELanguage::English,  { "Mod Draw Distance", "Override camera draw distance cap when Mods are active (Auto uses dynamic ladder)." } },
+    { ELanguage::Japanese, { "Mod描画距離", "Mod実行時のカメラ描画距離の上限を設定します（自動は動的制御）。" } },
+    { ELanguage::German,   { "Mod-Sichtweite", "Überschreibt das Sichtweiten-Limit für aktive Mods (Auto nutzt dynamische Stufen)." } },
+    { ELanguage::French,   { "Distance d'affichage Mod", "Remplace la distance de rendu maximale sur les Mods (Auto utilise l'échelle dynamique)." } },
+    { ELanguage::Spanish,  { "Distancia de Dibujado Mod", "Anula el límite de distancia de renderizado en Mods (Auto usa ajuste dinámico)." } },
+    { ELanguage::Italian,  { "Distanza Rendering Mod", "Imposta il limite di distanza di rendering della telecamera sulle Mod (Auto usa la scala dinamica)." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModDrawDistanceOverride)
+{
+    {
+        ELanguage::English,
+        {
+            { EModDrawDistanceOverride::Auto,     { "Auto", "Dynamic draw-distance ladder based on live frame budget." } },
+            { EModDrawDistanceOverride::Original, { "Original (100%)", "No draw-distance clamping (full stage original far plane)." } },
+            { EModDrawDistanceOverride::Dist450m, { "450m (45000)", "Cap draw distance at 450m (45000 units)." } },
+            { EModDrawDistanceOverride::Dist300m, { "300m (30000)", "Cap draw distance at 300m (30000 units)." } },
+            { EModDrawDistanceOverride::Dist220m, { "220m (22000)", "Cap draw distance at 220m (22000 units)." } },
+            { EModDrawDistanceOverride::Dist160m, { "160m (16000)", "Cap draw distance at 160m (16000 units)." } },
+            { EModDrawDistanceOverride::Dist120m, { "120m (12000)", "Cap draw distance at 120m (12000 units)." } },
+            { EModDrawDistanceOverride::Dist90m,  { "90m (9000)", "Cap draw distance at 90m (9000 units)." } },
+            { EModDrawDistanceOverride::Dist70m,  { "70m (7000)", "Cap draw distance at 70m (7000 units)." } },
+            { EModDrawDistanceOverride::Dist50m,  { "50m (5000)", "Cap draw distance at 50m (5000 units)." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EModDrawDistanceOverride::Auto,     { "自動", "負荷に応じて描画距離を自動調整します。" } },
+            { EModDrawDistanceOverride::Original, { "オリジナル (100%)", "描画距離を制限しません。" } },
+            { EModDrawDistanceOverride::Dist450m, { "450m (45000)", "描画距離上限 450m (45000)。" } },
+            { EModDrawDistanceOverride::Dist300m, { "300m (30000)", "描画距離上限 300m (30000)。" } },
+            { EModDrawDistanceOverride::Dist220m, { "220m (22000)", "描画距離上限 220m (22000)。" } },
+            { EModDrawDistanceOverride::Dist160m, { "160m (16000)", "描画距離上限 160m (16000)。" } },
+            { EModDrawDistanceOverride::Dist120m, { "120m (12000)", "描画距離上限 120m (12000)。" } },
+            { EModDrawDistanceOverride::Dist90m,  { "90m (9000)", "描画距離上限 90m (9000)。" } },
+            { EModDrawDistanceOverride::Dist70m,  { "70m (7000)", "描画距離上限 70m (7000)。" } },
+            { EModDrawDistanceOverride::Dist50m,  { "50m (5000)", "描画距離上限 50m (5000)。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EModDrawDistanceOverride::Auto,     { "Auto", "Dynamische Sichtweiten-Skalierung je nach Auslastung." } },
+            { EModDrawDistanceOverride::Original, { "Original (100%)", "Kein Sichtweiten-Limit (originale Stage-Distanz)." } },
+            { EModDrawDistanceOverride::Dist450m, { "450m (45000)", "Sichtweite auf 450m (45000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist300m, { "300m (30000)", "Sichtweite auf 300m (30000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist220m, { "220m (22000)", "Sichtweite auf 220m (22000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist160m, { "160m (16000)", "Sichtweite auf 160m (16000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist120m, { "120m (12000)", "Sichtweite auf 120m (12000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist90m,  { "90m (9000)", "Sichtweite auf 90m (9000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist70m,  { "70m (7000)", "Sichtweite auf 70m (7000) begrenzen." } },
+            { EModDrawDistanceOverride::Dist50m,  { "50m (5000)", "Sichtweite auf 50m (5000) begrenzen." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EModDrawDistanceOverride::Auto,     { "Auto", "Échelle dynamique selon la charge GPU/CPU." } },
+            { EModDrawDistanceOverride::Original, { "Originale (100%)", "Aucune limite de distance (distance d'origine du niveau)." } },
+            { EModDrawDistanceOverride::Dist450m, { "450m (45000)", "Limiter à 450m (45000 unités)." } },
+            { EModDrawDistanceOverride::Dist300m, { "300m (30000)", "Limiter à 300m (30000 unités)." } },
+            { EModDrawDistanceOverride::Dist220m, { "220m (22000)", "Limiter à 220m (22000 unités)." } },
+            { EModDrawDistanceOverride::Dist160m, { "160m (16000)", "Limiter à 160m (16000 unités)." } },
+            { EModDrawDistanceOverride::Dist120m, { "120m (12000)", "Limiter à 120m (12000 unités)." } },
+            { EModDrawDistanceOverride::Dist90m,  { "90m (9000)", "Limiter à 90m (9000 unités)." } },
+            { EModDrawDistanceOverride::Dist70m,  { "70m (7000)", "Limiter à 70m (7000 unités)." } },
+            { EModDrawDistanceOverride::Dist50m,  { "50m (5000)", "Limiter à 50m (5000 unités)." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EModDrawDistanceOverride::Auto,     { "Auto", "Escala dinámica según el presupuesto de fotograma." } },
+            { EModDrawDistanceOverride::Original, { "Original (100%)", "Sin límite de distancia (plano lejano original)." } },
+            { EModDrawDistanceOverride::Dist450m, { "450m (45000)", "Limitar a 450m (45000 unidades)." } },
+            { EModDrawDistanceOverride::Dist300m, { "300m (30000)", "Limitar a 300m (30000 unidades)." } },
+            { EModDrawDistanceOverride::Dist220m, { "220m (22000)", "Limitar a 220m (22000 unidades)." } },
+            { EModDrawDistanceOverride::Dist160m, { "160m (16000)", "Limitar a 160m (16000 unidades)." } },
+            { EModDrawDistanceOverride::Dist120m, { "120m (12000)", "Limitar a 120m (12000 unidades)." } },
+            { EModDrawDistanceOverride::Dist90m,  { "90m (9000)", "Limitar a 90m (9000 unidades)." } },
+            { EModDrawDistanceOverride::Dist70m,  { "70m (7000)", "Limitar a 70m (7000 unidades)." } },
+            { EModDrawDistanceOverride::Dist50m,  { "50m (5000)", "Limitar a 50m (5000 unidades)." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EModDrawDistanceOverride::Auto,     { "Auto", "Scala dinamica automatica in base al carico GPU/CPU." } },
+            { EModDrawDistanceOverride::Original, { "Originale (100%)", "Nessun taglio alla distanza di rendering originale del livello." } },
+            { EModDrawDistanceOverride::Dist450m, { "450m (45000)", "Limita la distanza di rendering a 450m (45000)." } },
+            { EModDrawDistanceOverride::Dist300m, { "300m (30000)", "Limita la distanza di rendering a 300m (30000)." } },
+            { EModDrawDistanceOverride::Dist220m, { "220m (22000)", "Limita la distanza di rendering a 220m (22000)." } },
+            { EModDrawDistanceOverride::Dist160m, { "160m (16000)", "Limita la distanza di rendering a 160m (16000)." } },
+            { EModDrawDistanceOverride::Dist120m, { "120m (12000)", "Limita la distanza di rendering a 120m (12000)." } },
+            { EModDrawDistanceOverride::Dist90m,  { "90m (9000)", "Limita la distanza di rendering a 90m (9000)." } },
+            { EModDrawDistanceOverride::Dist70m,  { "70m (7000)", "Limita la distanza di rendering a 70m (7000)." } },
+            { EModDrawDistanceOverride::Dist50m,  { "50m (5000)", "Limita la distanza di rendering a 50m (5000)." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(ModFrustumCullOverride)
+{
+    { ELanguage::English,  { "Pre-Metal Frustum Culling", "Enable or disable CPU-side pre-Metal offscreen mesh culling on Mods (recommended On)." } },
+    { ELanguage::Japanese, { "Pre-Metalフラスタムカリング", "Mod実行時の画面外メッシュ事前カリングを有効/無効にします（オン推奨）。" } },
+    { ELanguage::German,   { "Pre-Metal Frustum-Culling", "Aktiviert oder deaktiviert das CPU-seitige Frustum-Culling auf Mods (Ein empfohlen)." } },
+    { ELanguage::French,   { "Frustum Culling Pré-Metal", "Active ou désactive le culling hors-écran avant Metal sur les Mods (Activé recommandé)." } },
+    { ELanguage::Spanish,  { "Frustum Culling Pre-Metal", "Activa o desactiva el culling fuera de cámara antes de Metal en Mods (Activado recomendado)." } },
+    { ELanguage::Italian,  { "Frustum Culling Pre-Metal", "Attiva o disattiva l'esclusione pre-Metal delle mesh fuori schermo sulle Mod (consigliato Attivo)." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModFrustumCullOverride)
+{
+    { ELanguage::English,  { { EModFrustumCullOverride::On, { "On", "" } }, { EModFrustumCullOverride::Off, { "Off", "" } } } },
+    { ELanguage::Japanese, { { EModFrustumCullOverride::On, { "オン", "" } }, { EModFrustumCullOverride::Off, { "オフ", "" } } } },
+    { ELanguage::German,   { { EModFrustumCullOverride::On, { "Ein", "" } }, { EModFrustumCullOverride::Off, { "Aus", "" } } } },
+    { ELanguage::French,   { { EModFrustumCullOverride::On, { "Activé", "" } }, { EModFrustumCullOverride::Off, { "Désactivé", "" } } } },
+    { ELanguage::Spanish,  { { EModFrustumCullOverride::On, { "Activado", "" } }, { EModFrustumCullOverride::Off, { "Desactivado", "" } } } },
+    { ELanguage::Italian,  { { EModFrustumCullOverride::On, { "Attivo", "" } }, { EModFrustumCullOverride::Off, { "Disattivato", "" } } } }
+};
+
+CONFIG_DEFINE_LOCALE(ModShadowOverride)
+{
+    { ELanguage::English,  { "Mod CSM Shadows", "Control directional shadow map cascades on active Mods." } },
+    { ELanguage::Japanese, { "Mod CSMシャドウ", "Mod実行時のシャドウカスケード数を制御します。" } },
+    { ELanguage::German,   { "Mod CSM-Schatten", "Steuert die Schatten-Kaskaden bei aktiven Mods." } },
+    { ELanguage::French,   { "Ombres Mod CSM", "Contrôle le nombre de cascades d'ombres sur les Mods actifs." } },
+    { ELanguage::Spanish,  { "Sombras Mod CSM", "Controla las cascadas de sombras direccionales en Mods activos." } },
+    { ELanguage::Italian,  { "Ombre Mod CSM", "Controlla le cascate di ombre direzionali sulle Mod attive." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModShadowOverride)
+{
+    {
+        ELanguage::English,
+        {
+            { EModShadowOverride::Auto,         { "Auto", "Adaptive shadow cascades based on Mod performance tier." } },
+            { EModShadowOverride::All4Cascades, { "All (4 cascades)", "Render all 4 shadow cascades with zero Mod shadow skipping." } },
+            { EModShadowOverride::Near1Cascade, { "Near only (1 cascade)", "Render only the nearest shadow cascade around the player." } },
+            { EModShadowOverride::Off,          { "Off", "Disable dynamic shadow map draws on Mods for maximum FPS." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EModShadowOverride::Auto,         { "自動", "負荷に応じて影のカスケード数を自動調整します。" } },
+            { EModShadowOverride::All4Cascades, { "すべて (4カスケード)", "4カスケードすべてを描画します。" } },
+            { EModShadowOverride::Near1Cascade, { "近距離のみ (1カスケード)", "プレイヤー周辺の近距離カスケードのみ描画します。" } },
+            { EModShadowOverride::Off,          { "オフ", "Mod実行時のシャドウマップ描画を無効化します。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EModShadowOverride::Auto,         { "Auto", "Adaptive Schatten-Kaskaden je nach Leistungsstufe." } },
+            { EModShadowOverride::All4Cascades, { "Alle (4 Kaskaden)", "Alle 4 Schatten-Kaskaden ohne Kürzung rendern." } },
+            { EModShadowOverride::Near1Cascade, { "Nur nah (1 Kaskade)", "Nur die nächste Schatten-Kaskade rendern." } },
+            { EModShadowOverride::Off,          { "Aus", "Schatten-Karten auf Mods deaktivieren für maximale FPS." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EModShadowOverride::Auto,         { "Auto", "Cascades d'ombres adaptatives selon la charge." } },
+            { EModShadowOverride::All4Cascades, { "Toutes (4 cascades)", "Afficher les 4 cascades d'ombres sans réduction." } },
+            { EModShadowOverride::Near1Cascade, { "Proche uniquement (1 cascade)", "Afficher uniquement la cascade proche du joueur." } },
+            { EModShadowOverride::Off,          { "Désactivées", "Désactiver les ombres dynamiques sur Mods pour un maximum de FPS." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EModShadowOverride::Auto,         { "Auto", "Cascadas de sombras adaptativas según el nivel térmico." } },
+            { EModShadowOverride::All4Cascades, { "Todas (4 cascadas)", "Renderizar las 4 cascadas completas sin recortes." } },
+            { EModShadowOverride::Near1Cascade, { "Solo cercana (1 cascada)", "Renderizar solo la cascada cercana al personaje." } },
+            { EModShadowOverride::Off,          { "Desactivadas", "Desactivar sombras dinámicas en Mods para máximos FPS." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EModShadowOverride::Auto,         { "Auto", "Cascate di ombre adattive in base al carico della Mod." } },
+            { EModShadowOverride::All4Cascades, { "Tutte (4 cascate)", "Renderizza tutte e 4 le cascate di ombre senza tagli." } },
+            { EModShadowOverride::Near1Cascade, { "Solo vicina (1 cascata)", "Renderizza solo la cascata di ombre più vicina al personaggio." } },
+            { EModShadowOverride::Off,          { "Spente", "Disattiva le ombre dinamiche sulle Mod per massimizzare gli FPS." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(ModResolutionOverride)
+{
+    { ELanguage::English,  { "Mod Resolution Scaling", "Choose automatic Mod resolution optimization or keep your exact user resolution preset untouched." } },
+    { ELanguage::Japanese, { "Mod解像度スケーリング", "Mod実行時の自動解像度最適化を使うか、ユーザーの解像度設定を維持するか選びます。" } },
+    { ELanguage::German,   { "Mod-Auflösungsskalierung", "Automatische Mod-Auflösungsanpassung oder unveränderte Benutzer-Auflösung." } },
+    { ELanguage::French,   { "Échelle Résolution Mod", "Choisissez l'ajustement automatique sur Mods ou conservez votre préréglage utilisateur." } },
+    { ELanguage::Spanish,  { "Escala de Resolución Mod", "Elige el ajuste automático en Mods o conserva tu preajuste de resolución exacto." } },
+    { ELanguage::Italian,  { "Scala Risoluzione Mod", "Scegli se lasciare l'ottimizzazione automatica della risoluzione sulle Mod o mantenere il preset utente." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModResolutionOverride)
+{
+    {
+        ELanguage::English,
+        {
+            { EModResolutionOverride::Auto,       { "Auto", "Adaptive Mod internal/loading resolution scaling." } },
+            { EModResolutionOverride::UserPreset, { "Use user preset (No cut)", "Never reduce your configured Output or Internal resolution on Mods." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EModResolutionOverride::Auto,       { "自動", "Mod向けに内部・出力解像度を自動最適化します。" } },
+            { EModResolutionOverride::UserPreset, { "ユーザー設定を使用 (カットなし)", "設定済みの解像度をMod実行時にも一切下げません。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EModResolutionOverride::Auto,       { "Auto", "Adaptive interne und Lade-Auflösung für Mods." } },
+            { EModResolutionOverride::UserPreset, { "Benutzer-Preset (Kein Schnitt)", "Konfigurierte Auflösung auf Mods niemals reduzieren." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EModResolutionOverride::Auto,       { "Auto", "Échelle interne/chargement adaptative pour Mods." } },
+            { EModResolutionOverride::UserPreset, { "Préréglage utilisateur (Sans coupure)", "Ne jamais réduire la résolution configurée sur Mods." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EModResolutionOverride::Auto,       { "Auto", "Escalado adaptativo interno y de carga para Mods." } },
+            { EModResolutionOverride::UserPreset, { "Usar preajuste usuario (Sin recorte)", "No reducir nunca la resolución configurada en Mods." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EModResolutionOverride::Auto,       { "Auto", "Scaling adattivo automatico della risoluzione interna e di caricamento sulle Mod." } },
+            { EModResolutionOverride::UserPreset, { "Usa preset utente (Nessun taglio)", "Non riduce mai la risoluzione di uscita o interna configurata sulle Mod." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(ModFgOverride)
+{
+    { ELanguage::English,  { "Frame Generator on Mods", "Control how 2x Frame Generation behaves when Mods are active." } },
+    { ELanguage::Japanese, { "Mod時のFrame Generator", "Mod実行時の2倍フレーム生成の動作を制御します。" } },
+    { ELanguage::German,   { "Frame Generator bei Mods", "Steuert das Verhalten von 2x Frame Generation bei aktiven Mods." } },
+    { ELanguage::French,   { "Frame Generator sur Mods", "Contrôle le comportement de la génération d'images 2x sur les Mods." } },
+    { ELanguage::Spanish,  { "Frame Generator en Mods", "Controla el comportamiento de Frame Generation 2x cuando hay Mods activos." } },
+    { ELanguage::Italian,  { "Frame Generator su Mod", "Controlla il comportamento del Frame Generator 2x durante l'esecuzione delle Mod." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModFgOverride)
+{
+    {
+        ELanguage::English,
+        {
+            { EModFgOverride::Auto,    { "Auto", "Auto-pause under sustained overload and seamlessly auto-resume when headroom returns." } },
+            { EModFgOverride::ForceOn, { "Force On", "Keep Frame Generation active on Mods without automatic overload pausing." } },
+            { EModFgOverride::Off,     { "Off", "Disable Frame Generation whenever Mods are active." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EModFgOverride::Auto,    { "自動", "高負荷時に自動一時停止し、余裕が戻ると自動再開します。" } },
+            { EModFgOverride::ForceOn, { "強制オン", "Mod実行時も自動停止せずフレーム生成を維持します。" } },
+            { EModFgOverride::Off,     { "オフ", "Mod実行時はフレーム生成を無効にします。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EModFgOverride::Auto,    { "Auto", "Pausiert bei Überlast automatisch und setzt nahtlos fort." } },
+            { EModFgOverride::ForceOn, { "Erzwingen", "Frame Generation auf Mods ohne Auto-Pause aktiv halten." } },
+            { EModFgOverride::Off,     { "Aus", "Frame Generation bei aktiven Mods deaktivieren." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EModFgOverride::Auto,    { "Auto", "Pause automatique en surcharge et reprise transparente dès que possible." } },
+            { EModFgOverride::ForceOn, { "Forcer Activé", "Maintenir Frame Generation actif sur Mods sans pause automatique." } },
+            { EModFgOverride::Off,     { "Désactivé", "Désactiver Frame Generation lorsque des Mods sont actifs." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EModFgOverride::Auto,    { "Auto", "Pausa automática ante sobrecarga y reanudación fluida al recuperar margen." } },
+            { EModFgOverride::ForceOn, { "Forzar Activado", "Mantener Frame Generation activo en Mods sin pausa automática." } },
+            { EModFgOverride::Off,     { "Desactivado", "Desactivar Frame Generation cuando hay Mods activos." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EModFgOverride::Auto,    { "Auto", "Mette in pausa solo sotto sovraccarico prolungato e riprende automaticamente." } },
+            { EModFgOverride::ForceOn, { "Forza Attivo", "Mantiene il Frame Generator sempre attivo sulle Mod senza pausa automatica." } },
+            { EModFgOverride::Off,     { "Disattivato", "Disattiva il Frame Generator quando sono attive delle Mod." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(ModThermalTierOverride)
+{
+    { ELanguage::English,  { "Mod Thermal / Tier Guard", "Enable or disable automatic Mod thermal & GPU/CPU tier stepping." } },
+    { ELanguage::Japanese, { "Modサーマル/Tier保護", "Mod用の自動サーマルおよび負荷Tier制御を有効/無効にします。" } },
+    { ELanguage::German,   { "Mod Thermik- / Tier-Schutz", "Aktiviert oder deaktiviert automatische Mod-Thermik- und Leistungs-Tiers." } },
+    { ELanguage::French,   { "Protection Thermique / Tier Mod", "Active ou désactive les paliers thermiques automatiques pour les Mods." } },
+    { ELanguage::Spanish,  { "Protección Térmica / Tier Mod", "Activa o desactiva la protección térmica y los niveles automáticos para Mods." } },
+    { ELanguage::Italian,  { "Protezione Termica / Tier Mod", "Attiva o disattiva lo scaling automatico dei Tier termici e di carico per le Mod." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EModThermalTierOverride)
+{
+    {
+        ELanguage::English,
+        {
+            { EModThermalTierOverride::Auto, { "Auto", "Automatically step Mod tiers to prevent throttling and maintain smooth FPS." } },
+            { EModThermalTierOverride::Off,  { "Off", "Disable automatic Mod tier stepping (stay at Tier 0)." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EModThermalTierOverride::Auto, { "自動", "サーマルスロットリングを防ぐためTierを自動制御します。" } },
+            { EModThermalTierOverride::Off,  { "オフ", "自動Tier制御を無効化し、常にTier 0を維持します。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EModThermalTierOverride::Auto, { "Auto", "Automatische Mod-Tiers gegen Überhitzung und GPU-Drosselung." } },
+            { EModThermalTierOverride::Off,  { "Aus", "Automatische Mod-Tiers deaktivieren (bleibt auf Tier 0)." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EModThermalTierOverride::Auto, { "Auto", "Ajuste automatiquement les paliers Mod pour éviter la surchauffe." } },
+            { EModThermalTierOverride::Off,  { "Désactivée", "Désactive les paliers automatiques (reste au Tier 0)." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EModThermalTierOverride::Auto, { "Auto", "Ajusta automáticamente los niveles Mod para evitar sobrecalentamiento." } },
+            { EModThermalTierOverride::Off,  { "Desactivada", "Desactiva los niveles automáticos (permanece en Tier 0)." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EModThermalTierOverride::Auto, { "Auto", "Regola automaticamente i Tier Mod per prevenire il thermal throttling." } },
+            { EModThermalTierOverride::Off,  { "Disattivata", "Disattiva la scala automatica dei Tier Mod (resta fisso su Tier 0)." } }
+        }
+    }
+};
+
 CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
@@ -2758,6 +3250,13 @@ if cfg_p.exists():
             '    MarathonIOS_SetInputDevice(static_cast<int>(Config::InputDevice.Value));\n'
             '    MarathonIOS_SetControllerVibrationEnabled(Config::Vibration.Value);\n'
             '    MarathonIOS_SetMouseSensitivity(Config::MouseSensitivity.Value);\n'
+            '    MarathonIOS_SetModPerfControlMode(static_cast<int>(Config::ModPerfControlMode.Value));\n'
+            '    MarathonIOS_SetModDrawDistanceOverride(static_cast<int>(Config::ModDrawDistanceOverride.Value));\n'
+            '    MarathonIOS_SetModFrustumCullOverride(static_cast<int>(Config::ModFrustumCullOverride.Value));\n'
+            '    MarathonIOS_SetModShadowOverride(static_cast<int>(Config::ModShadowOverride.Value));\n'
+            '    MarathonIOS_SetModResolutionOverride(static_cast<int>(Config::ModResolutionOverride.Value));\n'
+            '    MarathonIOS_SetModFgOverride(static_cast<int>(Config::ModFgOverride.Value));\n'
+            '    MarathonIOS_SetModThermalTierOverride(static_cast<int>(Config::ModThermalTierOverride.Value));\n'
             '    MarathonIOS_NotifyFrameGenChanged();\n'
             '}\n'
             'static void ApplyIOSPerformanceModePreset(EPerformanceMode mode, bool applyValues)\n'
@@ -2972,7 +3471,6 @@ if cfg_p.exists():
             '}\n'
             'static bool g_iosModVideoOverrideActive = false;\n'
             'static int g_iosModAppliedTier = 0;\n'
-            'static float g_iosModAppliedOutCap = 1.00f;\n'
             'static float g_iosModAppliedResCap = 1.00f;\n'
             'static float g_iosModAppliedResFloor = 0.50f;\n'
             'static float g_iosModSavedResScale = 0.75f;\n'
@@ -3030,18 +3528,18 @@ if cfg_p.exists():
             '{\n'
             '    if (!MarathonIOS_IsModRuntimeActive() || g_iosP2EcoLockActive)\n'
             '        return false;\n'
-            '    const int tier = MarathonIOS_GetModPerfTier();\n'
-            '    const float outCap = MarathonIOS_GetModOutScaleCap();\n'
-            '    const float resCap = MarathonIOS_GetModRenderScaleCap();\n'
-            '    const float resFloor = MarathonIOS_GetModRenderScaleFloor();\n'
-            '    const bool outCapChanged = (std::fabs(outCap - g_iosModAppliedOutCap) > 0.005f);\n'
+            '    const bool keepUserRes = (MarathonIOS_GetEffectiveModResolutionOverride() == 1) ||\n'
+            '                             (MarathonIOS_GetEffectiveModThermalTierOverride() == 1);\n'
+            '    const int tier = keepUserRes ? 0 : MarathonIOS_GetModPerfTier();\n'
+            '    const float resCap = keepUserRes ? 1.00f : MarathonIOS_GetModRenderScaleCap();\n'
+            '    const float resFloor = keepUserRes ? 0.50f : MarathonIOS_GetModRenderScaleFloor();\n'
             '    const bool resCapChanged = (std::fabs(resCap - g_iosModAppliedResCap) > 0.005f) ||\n'
             '                               (std::fabs(resFloor - g_iosModAppliedResFloor) > 0.005f);\n'
             '    if (tier <= 0)\n'
             '    {\n'
-            '        if (!g_iosModVideoOverrideActive && !outCapChanged && !resCapChanged)\n'
+            '        if (!g_iosModVideoOverrideActive && !resCapChanged)\n'
             '            return false;\n'
-            '        bool changed = outCapChanged;\n'
+            '        bool changed = false;\n'
             '        if (g_iosModVideoOverrideActive)\n'
             '        {\n'
             '            g_iosModVideoOverrideActive = false;\n'
@@ -3068,12 +3566,11 @@ if cfg_p.exists():
             '            }\n'
             '        }\n'
             '        g_iosModAppliedTier = 0;\n'
-            '        g_iosModAppliedOutCap = outCap;\n'
             '        g_iosModAppliedResCap = resCap;\n'
             '        g_iosModAppliedResFloor = resFloor;\n'
             '        return changed;\n'
             '    }\n'
-            '    if (g_iosModVideoOverrideActive && tier == g_iosModAppliedTier && !outCapChanged && !resCapChanged)\n'
+            '    if (g_iosModVideoOverrideActive && tier == g_iosModAppliedTier && !resCapChanged)\n'
             '        return false;\n'
             '    if (!g_iosModVideoOverrideActive)\n'
             '    {\n'
@@ -3099,7 +3596,7 @@ if cfg_p.exists():
             '    const EReflectionResolution targetRefl = EReflectionResolution::Eighth;\n'
             '    const uint32_t maxAniso = (tier >= 2) ? 1u : 2u;\n'
             '    const uint32_t targetAniso = std::min(g_iosModSavedAniso, maxAniso);\n'
-            '    bool changed = outCapChanged;\n'
+            '    bool changed = false;\n'
             '    if (std::fabs(Config::ResolutionScale.Value - targetRes) > 0.001f)\n'
             '    {\n'
             '        Config::ResolutionScale.Value = targetRes;\n'
@@ -3122,7 +3619,6 @@ if cfg_p.exists():
             '        changed = true;\n'
             '    }\n'
             '    g_iosModAppliedTier = tier;\n'
-            '    g_iosModAppliedOutCap = outCap;\n'
             '    g_iosModAppliedResCap = resCap;\n'
             '    g_iosModAppliedResFloor = resFloor;\n'
             '    g_iosModAppliedResScale = targetRes;\n'
@@ -3132,8 +3628,8 @@ if cfg_p.exists():
             '    if (changed)\n'
             '    {\n'
             '        char msg[160];\n'
-            '        std::snprintf(msg, sizeof(msg), "RAM video caps applied: tier=%d res=%.2f outCap=%.2f shadow=x512 refl=Eighth aniso=%u",\n'
-            '                      tier, targetRes, outCap, targetAniso);\n'
+            '        std::snprintf(msg, sizeof(msg), "RAM internal video caps applied: tier=%d res=%.2f shadow=x512 refl=Eighth aniso=%u (zero swapchain resync)",\n'
+            '                      tier, targetRes, targetAniso);\n'
             '        MarathonIOS_PerfLogEvent("MODPERF", msg);\n'
             '    }\n'
             '    return changed;\n'
@@ -3208,6 +3704,59 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
     { "Xbox",          EInputDevice::Xbox },
     { "PS",            EInputDevice::PS },
     { "Generic",       EInputDevice::Generic }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModPerfControlMode)
+{
+    { "Dynamic", EModPerfControlMode::Dynamic },
+    { "Custom",  EModPerfControlMode::Custom }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModDrawDistanceOverride)
+{
+    { "Auto",     EModDrawDistanceOverride::Auto },
+    { "Original", EModDrawDistanceOverride::Original },
+    { "450m",     EModDrawDistanceOverride::Dist450m },
+    { "300m",     EModDrawDistanceOverride::Dist300m },
+    { "220m",     EModDrawDistanceOverride::Dist220m },
+    { "160m",     EModDrawDistanceOverride::Dist160m },
+    { "120m",     EModDrawDistanceOverride::Dist120m },
+    { "90m",      EModDrawDistanceOverride::Dist90m },
+    { "70m",      EModDrawDistanceOverride::Dist70m },
+    { "50m",      EModDrawDistanceOverride::Dist50m }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModFrustumCullOverride)
+{
+    { "On",  EModFrustumCullOverride::On },
+    { "Off", EModFrustumCullOverride::Off }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModShadowOverride)
+{
+    { "Auto",         EModShadowOverride::Auto },
+    { "All4Cascades", EModShadowOverride::All4Cascades },
+    { "Near1Cascade", EModShadowOverride::Near1Cascade },
+    { "Off",          EModShadowOverride::Off }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModResolutionOverride)
+{
+    { "Auto",       EModResolutionOverride::Auto },
+    { "UserPreset", EModResolutionOverride::UserPreset }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModFgOverride)
+{
+    { "Auto",    EModFgOverride::Auto },
+    { "ForceOn", EModFgOverride::ForceOn },
+    { "Off",     EModFgOverride::Off }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EModThermalTierOverride)
+{
+    { "Auto", EModThermalTierOverride::Auto },
+    { "Off",  EModThermalTierOverride::Off }
 };'''
         assert old_enum_tpl in csrc, "Failed to locate EUIAlignmentMode enum template in user/config.cpp"
         csrc = csrc.replace(old_enum_tpl, new_enum_tpl, 1)
@@ -3353,6 +3902,47 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EInputDevice)
     {
         if (!def) return;
         MarathonIOS_SetOutputResolutionScale(OutputScaleEnumToFloat(def->Value));
+    };
+    Config::ModPerfControlMode.Callback = [](ConfigDef<EModPerfControlMode>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModPerfControlMode(static_cast<int>(def->Value));
+        if (MarathonIOS_IsModRuntimeActive() && !MarathonIOS_IsTVModeActive())
+            MarathonIOS_RequestSwapChainResync();
+    };
+    Config::ModDrawDistanceOverride.Callback = [](ConfigDef<EModDrawDistanceOverride>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModDrawDistanceOverride(static_cast<int>(def->Value));
+    };
+    Config::ModFrustumCullOverride.Callback = [](ConfigDef<EModFrustumCullOverride>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModFrustumCullOverride(static_cast<int>(def->Value));
+    };
+    Config::ModShadowOverride.Callback = [](ConfigDef<EModShadowOverride>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModShadowOverride(static_cast<int>(def->Value));
+    };
+    Config::ModResolutionOverride.Callback = [](ConfigDef<EModResolutionOverride>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModResolutionOverride(static_cast<int>(def->Value));
+        if (MarathonIOS_IsModRuntimeActive() && !MarathonIOS_IsTVModeActive())
+            MarathonIOS_RequestSwapChainResync();
+    };
+    Config::ModFgOverride.Callback = [](ConfigDef<EModFgOverride>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModFgOverride(static_cast<int>(def->Value));
+    };
+    Config::ModThermalTierOverride.Callback = [](ConfigDef<EModThermalTierOverride>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetModThermalTierOverride(static_cast<int>(def->Value));
+        if (MarathonIOS_IsModRuntimeActive() && !MarathonIOS_IsTVModeActive())
+            MarathonIOS_RequestSwapChainResync();
     };
 #endif'''
         assert old_cb_end in csrc, "Failed to locate AlwaysUnlockedDebugSettings.Callback in user/config.cpp"
@@ -3998,11 +4588,17 @@ if app_p.exists():
         }
         else if (MarathonIOS_IsModRuntimeActive())
         {
-            if (MarathonIOS_SyncModRuntimeVideoOverrides())
+            // Build 2 (ZERO-FLASH): ONLY resize CAMetalLayer.drawableSize / swapchain during App::s_isLoading == true!
+            if (MarathonIOS_SyncModLoadingOutScale(App::s_isLoading))
             {
                 Video::s_needsResize = true;
                 if (!MarathonIOS_IsTVModeActive())
                     MarathonIOS_RequestSwapChainResync();
+            }
+            // Mid-gameplay internal ResolutionScale shifts NEVER call MarathonIOS_RequestSwapChainResync()!
+            if (MarathonIOS_SyncModRuntimeVideoOverrides())
+            {
+                Video::s_needsResize = true;
             }
         }
     }
@@ -4646,12 +5242,18 @@ static void ApplyIOSModDynamicDrawDistance(Sonicteam::DocMarathonState* pDoc)
                     IOSModCamNameStartsWithCI(camName, "light2") ||
                     IOSModCamNameStartsWithCI(camName, "light3");
 
+                const int shadowMode = MarathonIOS_GetEffectiveModShadowOverride();
                 float targetFar = entry->origFar;
-                if (effectiveModTier >= 4)
+                if (shadowMode == 1)
+                {
+                    // Custom: Tutte (4 cascate) -> never clamp shadow cameras!
+                    targetFar = entry->origFar;
+                }
+                else if (shadowMode == 3 || (shadowMode == 0 && effectiveModTier >= 4))
                 {
                     targetFar = std::min(entry->origFar, safeMinFar);
                 }
-                else if (effectiveModTier >= 2)
+                else if (shadowMode == 2 || (shadowMode == 0 && effectiveModTier >= 2))
                 {
                     if (isCascade123)
                     {
@@ -6440,6 +7042,7 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);\n'
             'extern "C" bool MarathonIOS_IsModRuntimeActive(void);\n'
             'extern "C" int MarathonIOS_GetModPerfTier(void);\n'
+            'extern "C" int MarathonIOS_GetEffectiveModShadowOverride(void);\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\n'
             "#endif\n"
@@ -8138,8 +8741,9 @@ if metal_cpp.exists():
                     ++g_iosModShadowDrawsSkipped;
                     return;
                 }
+                const int modShadowOverride = MarathonIOS_GetEffectiveModShadowOverride();
                 const int modTier = MarathonIOS_GetModPerfTier();
-                if (modTier >= 2 && instanceCount == 1u && indexCountPerInstance > 0u) {
+                if (modShadowOverride != 1 && modTier >= 2 && instanceCount == 1u && indexCountPerInstance > 0u) {
                     const uint32_t cullThresh = (modTier >= 3) ? 96u : 48u;
                     if (indexCountPerInstance <= cullThresh) {
                         ++g_iosModShadowDrawsCulled;
@@ -8764,6 +9368,22 @@ if metal_cpp.exists():
         if (isNewShadowPass && g_iosModCurrentShadowPassDraws > 0u) {
             ++g_iosModShadowPassIndex;
             g_iosModCurrentShadowPassDraws = 0u;
+        }
+        const int shadowMode = MarathonIOS_GetEffectiveModShadowOverride();
+        if (shadowMode == 1) {
+            // Custom: Tutte (4 cascate) -> never skip shadow draws!
+            g_iosModSkipShadowDraws = false;
+            return;
+        }
+        if (shadowMode == 2) {
+            // Custom: Solo vicina (1 cascata) -> keep cascade 0, skip cascades 1..3 unconditionally!
+            g_iosModSkipShadowDraws = (g_iosModShadowPassIndex >= 1u);
+            return;
+        }
+        if (shadowMode == 3) {
+            // Custom: Spente -> skip all shadow passes unconditionally!
+            g_iosModSkipShadowDraws = true;
+            return;
         }
         const int tier = MarathonIOS_GetModPerfTier();
         // Step I1: Tier 0=4 cascades, Tier 1=3 cascades, Tier 2-3=1 cascade (skip cascades 1..3), Tier 4=0 cascades (skip all)
@@ -9397,6 +10017,9 @@ static void DrawFPS()
         config == &Config::UnrestrictedThermal ||
         config == &Config::MetalFXUpscaling ||
         config == &Config::OutputResolutionScale ||
+        config == &Config::ModPerfControlMode ||
+        config == &Config::ModResolutionOverride ||
+        config == &Config::ModThermalTierOverride ||
         config == &Config::AntiAliasing ||
         config == &Config::ShadowResolution ||
         config == &Config::ReflectionResolution;
@@ -9517,6 +10140,8 @@ static uint32_t g_iosModCullStageEpoch = 0u;
 static uint32_t g_iosModCullDraws = 0u;
 static uint32_t g_iosModCullTris = 0u;
 static uint32_t g_iosModKeptTris = 0u;
+static uint32_t g_iosModBigTris = 0u;
+static uint32_t g_iosModLastBigTris = 0u;
 static uint32_t g_iosModCullStatusFrameCounter = 0u;
 
 enum IOSModCullMode : uint8_t
@@ -9803,9 +10428,9 @@ static void MarathonIOS_PublishModCullSummary()
     if (g_iosModRepMode == IOS_MOD_CULL_WVP) modeStr = "WVP";
     else if (g_iosModRepMode == IOS_MOD_CULL_VP_W) modeStr = "VP+W";
     else if (g_iosModRepMode == IOS_MOD_CULL_V_P_W) modeStr = "V+P+W";
-    char buf[224];
+    char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "endian=BE mode=%s slots=[v=%d p=%d vp=%d w=%d] calibrated=%u unsupported=%u cachedMeshes=%u",
+                  "endian=BE mode=%s slots=[v=%d p=%d vp=%d w=%d] calibrated=%u unsupported=%u cachedMeshes=%u bigTri=%uk",
                   modeStr,
                   static_cast<int>(g_iosModRepVSlot),
                   static_cast<int>(g_iosModRepPSlot),
@@ -9813,7 +10438,8 @@ static void MarathonIOS_PublishModCullSummary()
                   static_cast<int>(g_iosModRepWSlot),
                   g_iosModCalibratedCount,
                   g_iosModUnsupportedCount,
-                  g_iosModCachedMeshCount);
+                  g_iosModCachedMeshCount,
+                  (g_iosModLastBigTris + 500u) / 1000u);
     MarathonIOS_SetModCullStatusSummary(buf);
 }
 
@@ -10262,7 +10888,7 @@ static const IOSModAabbCacheEntry* MarathonIOS_GetOrBuildStaticAabb(
     uint32_t vbOffset, uint32_t vbStride, uint32_t startIndex, uint32_t primCount, int32_t baseVertexIndex,
     uint32_t vbGen, uint32_t ibGen)
 {
-    if (!vb || !ib || !decl || !vb->mappedMemory || !ib->mappedMemory || vbStride < 6u || primCount == 0u || primCount > 65536u)
+    if (!vb || !ib || !decl || !vb->mappedMemory || !ib->mappedMemory || vbStride < 6u || primCount == 0u || primCount > 262144u)
         return nullptr;
 
     const uint64_t keyHash = MarathonIOS_HashAabbKey(vb, ib, decl, vbOffset, vbStride, startIndex, primCount, baseVertexIndex);
@@ -10434,33 +11060,52 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
 
     const uint32_t drawTris = MarathonIOS_CalcD3DTris(args.primitiveType, args.primCount);
     outDrawTris = drawTris;
+    if (!MarathonIOS_IsModFrustumCullEnabled())
+        return false;
     if (args.primitiveType != D3DPT_TRIANGLELIST && args.primitiveType != D3DPT_TRIANGLESTRIP)
         return false;
-    if (drawTris < 24u || args.primCount > 65536u)
+    if (drawTris < 24u)
         return false;
+    if (args.primCount > 262144u)
+    {
+        g_iosModBigTris += drawTris;
+        return false;
+    }
     if (!g_iosModFrameCam.valid)
         return false;
 
     const GuestShader* vs = g_pipelineState.vertexShader;
     const GuestVertexDeclaration* decl = g_pipelineState.vertexDeclaration;
     if (!vs || !decl || !g_iosModCurVB0 || !g_iosModCurIB)
+    {
+        g_iosModBigTris += drawTris;
         return false;
+    }
 
     uint32_t vbGen = 0u, ibGen = 0u;
     if (MarathonIOS_ModCullIsBufferDynamic(g_iosModCurVB0, &vbGen) ||
         MarathonIOS_ModCullIsBufferDynamic(g_iosModCurIB, &ibGen))
+    {
+        g_iosModBigTris += drawTris;
         return false; // Dynamic VB/IB -> never cull!
+    }
 
     IOSModShaderCalibEntry* calib = MarathonIOS_FindOrCreateShaderCalib(vs);
     if (!calib)
+    {
+        g_iosModBigTris += drawTris;
         return false;
+    }
     if (calib->mode == IOS_MOD_CULL_CALIBRATING)
     {
         MarathonIOS_CalibrateShaderStep(calib);
         return false; // Never cull while calibrating!
     }
     if (calib->mode == IOS_MOD_CULL_UNSUPPORTED)
+    {
+        g_iosModBigTris += drawTris;
         return false;
+    }
 
     // Build row-vector clip matrix M (clip = localPos_row * M) + per-draw runtime verification (strict fail-open!)
     float M[16];
@@ -10474,50 +11119,75 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
         else
             std::memcpy(M, tmpA, sizeof(M));
         if (!MarathonIOS_IsPerspectiveClipRow(M) || !MarathonIOS_SpotCheckWvpRow(M, g_iosModFrameCam.invVP, 0.05f))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
     }
     else if (calib->mode == IOS_MOD_CULL_VP_W)
     {
         MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->vpSlot), tmpA);
         const float* vpRef = calib->vpTransposed ? g_iosModFrameCam.VPT : g_iosModFrameCam.VP;
         if (!MarathonIOS_MatNearlyEqual(tmpA, vpRef, 0.03f))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
         MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->wSlot), tmpB);
         if (calib->wTransposed)
             MarathonIOS_MatTranspose(tmpB, wMat);
         else
             std::memcpy(wMat, tmpB, sizeof(wMat));
         if (!MarathonIOS_IsAffineRow(wMat, 0.03f))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
         hasWMat = true;
         MarathonIOS_MatMul(wMat, g_iosModFrameCam.VP, M);
         if (!MarathonIOS_IsPerspectiveClipRow(M))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
     }
     else if (calib->mode == IOS_MOD_CULL_V_P_W)
     {
         MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->vSlot), tmpA);
         const float* vRef = calib->vTransposed ? g_iosModFrameCam.VT : g_iosModFrameCam.V;
         if (!MarathonIOS_MatNearlyEqual(tmpA, vRef, 0.03f))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
         MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->pSlot), tmpA);
         const float* pRef = calib->pTransposed ? g_iosModFrameCam.PT : g_iosModFrameCam.P;
         if (!MarathonIOS_MatNearlyEqual(tmpA, pRef, 0.03f))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
         MarathonIOS_ReadVSConstMat4(static_cast<uint32_t>(calib->wSlot), tmpB);
         if (calib->wTransposed)
             MarathonIOS_MatTranspose(tmpB, wMat);
         else
             std::memcpy(wMat, tmpB, sizeof(wMat));
         if (!MarathonIOS_IsAffineRow(wMat, 0.03f))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
         hasWMat = true;
         MarathonIOS_MatMul(wMat, g_iosModFrameCam.VP, M);
         if (!MarathonIOS_IsPerspectiveClipRow(M))
+        {
+            g_iosModBigTris += drawTris;
             return false;
+        }
     }
     else
     {
+        g_iosModBigTris += drawTris;
         return false;
     }
 
@@ -10527,25 +11197,28 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
         args.startIndex, args.primCount, args.baseVertexIndex,
         vbGen, ibGen);
     if (!aabb || aabb->uncullable)
+    {
+        g_iosModBigTris += drawTris;
         return false;
+    }
 
-    // Pad local AABB half-extents by +15% + 250.0 world units (strict anti-pop-in safety margin)
+    // Build 2: Tighter IB-derived AABB padding (+8% + 150.0 world units — still strictly anti-pop-in)
     const float cx0 = (aabb->minX + aabb->maxX) * 0.5f;
     const float cy0 = (aabb->minY + aabb->maxY) * 0.5f;
     const float cz0 = (aabb->minZ + aabb->maxZ) * 0.5f;
-    float padX = 250.0f, padY = 250.0f, padZ = 250.0f;
+    float padX = 150.0f, padY = 150.0f, padZ = 150.0f;
     if (hasWMat)
     {
         const float sx = std::sqrt(wMat[0] * wMat[0] + wMat[1] * wMat[1] + wMat[2] * wMat[2]);
         const float sy = std::sqrt(wMat[4] * wMat[4] + wMat[5] * wMat[5] + wMat[6] * wMat[6]);
         const float sz = std::sqrt(wMat[8] * wMat[8] + wMat[9] * wMat[9] + wMat[10] * wMat[10]);
-        padX = 250.0f / std::clamp(sx, 0.1f, 10.0f);
-        padY = 250.0f / std::clamp(sy, 0.1f, 10.0f);
-        padZ = 250.0f / std::clamp(sz, 0.1f, 10.0f);
+        padX = 150.0f / std::clamp(sx, 0.1f, 10.0f);
+        padY = 150.0f / std::clamp(sy, 0.1f, 10.0f);
+        padZ = 150.0f / std::clamp(sz, 0.1f, 10.0f);
     }
-    const float ex = (aabb->maxX - aabb->minX) * 0.575f + padX;
-    const float ey = (aabb->maxY - aabb->minY) * 0.575f + padY;
-    const float ez = (aabb->maxZ - aabb->minZ) * 0.575f + padZ;
+    const float ex = (aabb->maxX - aabb->minX) * 0.54f + padX;
+    const float ey = (aabb->maxY - aabb->minY) * 0.54f + padY;
+    const float ez = (aabb->maxZ - aabb->minZ) * 0.54f + padZ;
 
     const float xs[2] = { cx0 - ex, cx0 + ex };
     const float ys[2] = { cy0 - ey, cy0 + ey };
@@ -10553,7 +11226,7 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
 
     // 6-plane clip-space frustum + behind-camera + farCap distance test across all 8 corners
     const bool useFarCap = g_iosModFrameCam.wIsWorldUnits && (g_iosModFrameCam.farCap > 0.0f);
-    const float farLimit = g_iosModFrameCam.farCap + 250.0f;
+    const float farLimit = g_iosModFrameCam.farCap + 150.0f;
     uint32_t outMask = 0xFFu; // bits: 0=left, 1=right, 2=bottom, 3=top, 4=near, 5=far, 6=behind, 7=farCap
 
     for (int ix = 0; ix < 2; ++ix)
@@ -10753,6 +11426,8 @@ static void BeginCommandList()
         {
             MarathonIOS_PerfRecordModMainCull(g_iosModCullDraws, g_iosModCullTris, g_iosModKeptTris);
         }
+        g_iosModLastBigTris = g_iosModBigTris;
+        g_iosModBigTris = 0u;
         g_iosModCullDraws = 0u;
         g_iosModCullTris = 0u;
         g_iosModKeptTris = 0u;
@@ -14499,8 +15174,11 @@ static void ApplyIOSModShadowMapCameraClampDirect()
     if (!MarathonIOS_IsModRuntimeActive() || !MarathonIOS_IsModActiveGameplay() || App::s_isLoading)
         return;
 
+    const int shadowMode = MarathonIOS_GetEffectiveModShadowOverride();
+    if (shadowMode == 1)
+        return; // Custom: Tutte (4 cascate) -> never clamp Light0..Light3!
     const int modTier = MarathonIOS_GetModPerfTier();
-    if (modTier < 2)
+    if (shadowMode == 0 && modTier < 2)
         return;
 
     auto* pGame = static_cast<Sonicteam::GameImp*>(MarathonIOS_GetModActiveGamePtr());
@@ -14546,7 +15224,7 @@ static void ApplyIOSModShadowMapCameraClampDirect()
                 continue;
             const float safeMinFar = std::max(nearVal + 1.0f, 10.0f);
 
-            if (modTier >= 4)
+            if (shadowMode == 3 || (shadowMode == 0 && modTier >= 4))
             {
                 pCam->m_Far = safeMinFar;
             }
@@ -14595,10 +15273,10 @@ void FurtherObjectShadows(PPCRegister& scope)
     }
 
 #if defined(MARATHON_IOS_PORT)
-    // Step H1: Runs ONCE at stage RenderScript load (while Tier == 0).
-    // On Mods, return early unconditionally so Sonic '06 keeps its original Xbox 360 shadow-caster scope
-    // instead of baking distant stage-mesh shadows across all 4 CSM cascades. Vanilla stays 100% untouched.
-    if (MarathonIOS_IsModRuntimeActive())
+    // Step H1 + Build 2: Runs ONCE at stage RenderScript load (while Tier == 0).
+    // On Mods, keep original Xbox 360 shadow-caster scope unless user explicitly chose "Tutte (4 cascate)" in Custom.
+    // Vanilla stays 100% untouched.
+    if (MarathonIOS_IsModRuntimeActive() && MarathonIOS_GetEffectiveModShadowOverride() != 1)
     {
         MarathonIOS_RecordModFurtherShadowHook(true, scope.u32);
         return;

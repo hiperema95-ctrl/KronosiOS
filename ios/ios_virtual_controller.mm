@@ -2406,6 +2406,7 @@ struct TrackedTouchSlot {
 @property (nonatomic, strong) UIView *tvOledBlackoutView;
 @property (nonatomic, strong) NSTimer *tvOledBlackoutTimer;
 @property (nonatomic, assign) BOOL tvDisplayAvailable;
+@property (nonatomic, assign) BOOL tvHasCachedDisplayState;
 @property (nonatomic, assign) BOOL tvModeSuspendedForBackground;
 @property (nonatomic, assign) uint64_t tvResumeGeneration;
 @property (nonatomic, strong) UIWindow *tvExternalWindow;
@@ -3965,6 +3966,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
     BOOL hasExt = (extScene != nil) || (extScreen != nil);
     BOOL prev = self.tvDisplayAvailable;
+    const BOOL topologyChanged = (hasExt != prev) ||
+                                 (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil));
+    if (self.tvHasCachedDisplayState && !topologyChanged) {
+        return;
+    }
+    self.tvHasCachedDisplayState = YES;
     self.tvDisplayAvailable = hasExt;
     self.tvModeButton.available = hasExt;
     self.tvModeButton.active = self.tvGamepadMode;

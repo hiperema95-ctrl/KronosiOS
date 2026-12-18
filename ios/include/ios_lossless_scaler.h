@@ -122,6 +122,7 @@ float MarathonIOS_GetModOutScaleCap(void);
 float MarathonIOS_GetModRenderScaleCap(void);
 float MarathonIOS_GetModRenderScaleFloor(void);
 float MarathonIOS_GetModDynamicFarDistanceCap(void);
+bool MarathonIOS_SyncModLoadingOutScale(bool isLoading);
 void MarathonIOS_ReportModCameraFarState(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount);
 void MarathonIOS_SetModCameraDiscoverySummary(const char* summary);
 void MarathonIOS_GetModCameraDiscoverySummary(char* outBuf, size_t outBufSize);
@@ -132,6 +133,34 @@ void MarathonIOS_SetModActiveGamePtr(void* pGame);
 void* MarathonIOS_GetModActiveGamePtr(void);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
+
+// Build 2: Advanced "Ottimizzazione Mod" overrides (100% ignored when !MarathonIOS_IsModRuntimeActive())
+//   controlMode:       0 = Dinamica (Auto), 1 = Personalizzata (Custom)
+//   drawDistance:      0 = Auto, 1 = Orig(100%), 2..9 = 45000/30000/22000/16000/12000/9000/7000/5000
+//   frustumCull:       0 = Attivo (default), 1 = Disattivato
+//   shadowOverride:    0 = Auto, 1 = Tutte(4), 2 = Solo vicina(1), 3 = Spente(0)
+//   resOverride:       0 = Auto, 1 = Usa preset utente (Nessun taglio)
+//   fgOverride:        0 = Auto, 1 = Forza Attivo, 2 = Disattivato
+//   thermalTier:       0 = Auto, 1 = Disattivata
+void MarathonIOS_SetModPerfControlMode(int mode);
+int MarathonIOS_GetModPerfControlMode(void);
+void MarathonIOS_SetModDrawDistanceOverride(int mode);
+int MarathonIOS_GetModDrawDistanceOverride(void);
+void MarathonIOS_SetModFrustumCullOverride(int mode);
+int MarathonIOS_GetModFrustumCullOverride(void);
+bool MarathonIOS_IsModFrustumCullEnabled(void);
+void MarathonIOS_SetModShadowOverride(int mode);
+int MarathonIOS_GetModShadowOverride(void);
+int MarathonIOS_GetEffectiveModShadowOverride(void);
+void MarathonIOS_SetModResolutionOverride(int mode);
+int MarathonIOS_GetModResolutionOverride(void);
+int MarathonIOS_GetEffectiveModResolutionOverride(void);
+void MarathonIOS_SetModFgOverride(int mode);
+int MarathonIOS_GetModFgOverride(void);
+int MarathonIOS_GetEffectiveModFgOverride(void);
+void MarathonIOS_SetModThermalTierOverride(int mode);
+int MarathonIOS_GetModThermalTierOverride(void);
+int MarathonIOS_GetEffectiveModThermalTierOverride(void);
 
 // Thermal-aware base engine FPS (60) and output display FPS (120); returns 0 when FrameGen is inactive.
 int MarathonIOS_GetFrameGenBaseFPS(void);
