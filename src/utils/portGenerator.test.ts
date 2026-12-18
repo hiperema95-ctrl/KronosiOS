@@ -3592,22 +3592,34 @@ test('True ultrawide loading screens (aspect-fill backdrops, 1:1 foreground UI &
   const byPath = new Map(files.map((f) => [f.path, f.content]));
   const patcher = byPath.get('scripts/apply_ios_port.sh') ?? '';
 
-  // 1. True Ultrawide Loading Screens: CsdModifierManager category + foreground cast tracking
+  // 1. True Ultrawide Loading Screens: CsdModifierManager category + leaf-only foreground cast tracking
   assert.match(patcher, /static uint8_t FindNodeUltrawideCategory\(uint32_t in_data\);/);
   assert.match(patcher, /static bool IsNodeUltrawideForeground\(uint32_t in_data\);/);
-  assert.match(patcher, /lowerPath\.starts_with\("sprite\/interlude\/tips"\) \|\| lowerPath\.find\("\/tips_"\) != std::string::npos[\s\S]{0,60}uwCategory = 5;/);
+  assert.match(patcher, /lowerPath\.starts_with\("sprite\/interlude\/tips_x\/"\)\s*\|\|\s*lowerPath\.starts_with\("sprite\/interlude\/tips\/"\)\s*\|\|\s*lowerPath == "sprite\/interlude\/tips_x"[\s\S]{0,60}uwCategory = 5;/);
   assert.match(patcher, /lowerPath\.starts_with\("sprite\/interlude\/map_twn\/"\)[\s\S]{0,60}uwCategory = 2;/);
-  assert.match(patcher, /lowerPath\.starts_with\("sprite\/stagetitle\/"\) \|\| lowerPath\.starts_with\("sprite\/stage_title\/"\)/);
+  assert.match(patcher, /lowerPath\.starts_with\("sprite\/stagetitle"\)\s*\|\|\s*lowerPath\.starts_with\("sprite\/stage_title"\)\s*\|\|\s*lowerPath\.starts_with\("sprite\/stage\/"\)/);
   assert.match(patcher, /g_currentCastNodeForeground = CsdModifierManager::IsNodeUltrawideForeground\(r10\.u32 \+ r27\.u32\);/);
   assert.match(patcher, /g_currentCastForeground = CsdModifierManager::IsNodeUltrawideForeground\(r4\.u32\);/);
+  // Never block stage backdrops via generic parent/stage tokens ("title", "map", "loading")
+  assert.doesNotMatch(patcher, /kFgTokens\[\] = \{[\s\S]{0,220}"title"/);
+  assert.doesNotMatch(patcher, /kFgTokens\[\] = \{[\s\S]{0,220}"loading"/);
 
-  // 2. Zero horizontal stretching on textured loading quads; uniform CSD_CROP_TO_FIT for stage/hub backdrops (including map_twn),
-  //    strict 1:1 for CharacterTips (category 5) and foreground UI, plus App::s_isLoading targetScale guard
+  // 2. Zero 16:9 pillarbox black bars & zero horizontal stretching on loading backgrounds:
+  //    - Structural backdrop detection (>= 85% width & >= 55% height, plus half-screen tiles)
+  //    - Explicit uniform cover scale: coverScale = screenAspect / WIDE_ASPECT_RATIO; Scale.X = Scale.Y = uniformScale
+  //    - Strict 1:1 for CharacterTips (category 5) and foreground UI
+  //    - Full ultrawide viewport & scissor during App::s_isLoading (never 16:9 clipped)
   assert.doesNotMatch(patcher, /if \(isUntexturedFill \|\| !isFullHeight\)/);
   assert.doesNotMatch(patcher, /else if \(g_currentCsdCategory != 2\)/);
-  assert.match(patcher, /if \(isUntexturedFill && isFullWidth\)[\s\S]{0,160}flags \|= CSD_STRETCH_H;/);
-  assert.match(patcher, /else if \(isFullBleedBackdrop && !isForegroundCast && g_currentCsdCategory != 5\)[\s\S]{0,500}flags \|= CSD_CROP_TO_FIT;/);
+  assert.doesNotMatch(patcher, /minY <= 40\.0f && maxY >= 680\.0f && quadH >= 640\.0f/);
+  assert.match(patcher, /quadW >= \(1280\.0f \* 0\.85f\) && quadH >= \(720\.0f \* 0\.55f\)/);
+  assert.match(patcher, /const bool isHalfTiledBackdrop =/);
+  assert.match(patcher, /const bool isForegroundLeafCast = g_currentCastForeground;/);
+  assert.match(patcher, /if \(isUntexturedFill && isFullWidthFill\)[\s\S]{0,180}flags \|= CSD_STRETCH_H;/);
+  assert.match(patcher, /else if \(\(isFullWidthBackdrop \|\| isHalfTiledBackdrop\) && !isForegroundLeafCast && g_currentCsdCategory != 5\)[\s\S]{0,750}const float coverScale = screenAspect \/ WIDE_ASPECT_RATIO;[\s\S]{0,1400}transform\.Scale\.X = uniformScale;\s*transform\.Scale\.Y = uniformScale;/);
   assert.match(patcher, /else if \(App::s_isLoading && IsIosUltrawideActive\(\)\)[\s\S]{0,180}targetScaleX = 1\.0f;\s*targetScaleY = 1\.0f;/);
+  assert.match(patcher, /ProcRenderCommand\(const RenderCommands::SetViewport& args\)[\s\S]{0,2000}if \(App::s_isLoading \|\| isHardcoded720p \|\| isCentered16x9Pillarbox\)/);
+  assert.match(patcher, /ProcRenderCommand\(const RenderCommands::SetScissorRect& args\)[\s\S]{0,2000}if \(App::s_isLoading \|\| isHardcoded720p \|\| isCentered16x9Pillarbox\)/);
 
   // 3. Full 6-language localization for all 65 hidden Debug Mode ("Codes") options in locale/config_locale.cpp
   assert.match(patcher, /if "MARATHON_IOS_DEBUG_LOCALE" not in clsrc:/);

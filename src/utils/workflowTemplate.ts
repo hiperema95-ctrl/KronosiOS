@@ -16003,10 +16003,10 @@ if csd_mgr_h.exists() and csd_mgr_cpp.exists():
 #if defined(MARATHON_IOS_PORT)
     // True Ultrawide Loading Screen Classification:
     //   1 = sprite/loading/ or sprite/nowloading/
-    //   2 = sprite/interlude/map_twn/ (Hub/Soleanna stage loading: backdrop aspect-fill, minimap/title 1:1)
-    //   3 = sprite/interlude/ (non-tips), sprite/stagetitle/, sprite/stage_title/ (Stage loading: backdrop aspect-fill, UI 1:1)
+    //   2 = sprite/interlude/map_twn/ (Hub/Soleanna stage loading: backdrop uniform cover, minimap/title 1:1)
+    //   3 = sprite/interlude/ (non-tips), sprite/stagetitle/, sprite/stage_title/, sprite/stage/ (Action stage loading e.g. Aquatic Base: backdrop uniform cover, UI 1:1)
     //   4 = sprite/background/
-    //   5 = sprite/interlude/tips* (Character loading: Silver/Sonic/Shadow — strict 1:1 centered on OLED black, NEVER stretched or cropped)
+    //   5 = sprite/interlude/tips_x/* (Character loading: Silver/Sonic/Shadow — strict 1:1 centered on OLED black, NEVER stretched or cropped)
     auto toLowerCopy = [](std::string_view sv) -> std::string {
         std::string out;
         out.reserve(sv.size());
@@ -16016,13 +16016,18 @@ if csd_mgr_h.exists() and csd_mgr_cpp.exists():
     };
     const std::string lowerPath = toLowerCopy(in_value);
     uint8_t uwCategory = 0;
-    if (lowerPath.starts_with("sprite/interlude/tips") || lowerPath.find("/tips_") != std::string::npos)
+    if (lowerPath.starts_with("sprite/interlude/tips_x/") ||
+        lowerPath.starts_with("sprite/interlude/tips/") ||
+        lowerPath == "sprite/interlude/tips_x")
         uwCategory = 5;
     else if (lowerPath.starts_with("sprite/loading/") || lowerPath.starts_with("sprite/nowloading/"))
         uwCategory = 1;
     else if (lowerPath.starts_with("sprite/interlude/map_twn/"))
         uwCategory = 2;
-    else if (lowerPath.starts_with("sprite/interlude/") || lowerPath.starts_with("sprite/stagetitle/") || lowerPath.starts_with("sprite/stage_title/"))
+    else if (lowerPath.starts_with("sprite/interlude/") ||
+             lowerPath.starts_with("sprite/stagetitle") ||
+             lowerPath.starts_with("sprite/stage_title") ||
+             lowerPath.starts_with("sprite/stage/"))
         uwCategory = 3;
     else if (lowerPath.starts_with("sprite/background/"))
         uwCategory = 4;
@@ -16031,24 +16036,21 @@ if csd_mgr_h.exists() and csd_mgr_cpp.exists():
     {
         rProject.UltrawideCategories[in_pKey] = uwCategory;
 
-        // Inspect leaf cast/node segment (after last '/') to flag foreground UI elements
-        // (minimap, pins, stage title, mission plates, character sprites, loading text/arrows)
-        // so they are NEVER scaled with CSD_CROP_TO_FIT even if their bounds are large.
+        // Only flag unambiguous foreground/character leaf casts (NEVER generic "title"/"map"/"loading"
+        // which commonly name stage-background casts or parent CastNodes such as stagetitle/map_twn!).
         const size_t lastSlash = lowerPath.rfind('/');
         if (lastSlash != std::string::npos && lastSlash + 1 < lowerPath.size())
         {
             const std::string_view leaf = std::string_view(lowerPath).substr(lastSlash + 1);
             const bool isExplicitBg =
-                (leaf.find("bg") != std::string_view::npos || leaf.find("back") != std::string_view::npos) &&
-                leaf.find("plate") == std::string_view::npos &&
-                leaf.find("window") == std::string_view::npos &&
-                leaf.find("frame") == std::string_view::npos;
+                leaf.find("bg") != std::string_view::npos ||
+                leaf.find("back") != std::string_view::npos;
             if (!isExplicitBg)
             {
                 static constexpr const char* kFgTokens[] = {
-                    "mini", "radar", "pin", "cursor", "icon", "text", "title", "logo",
-                    "char", "tips", "sonic", "shadow", "silver", "frame", "window",
-                    "plate", "loading", "arrow", "mission", "emblem", "mark", "point", "pos", "map"
+                    "mini", "radar", "pin", "cursor", "icon", "arrow", "emblem", "logo",
+                    "char", "sonic", "shadow", "silver", "tails", "knuckles", "rouge",
+                    "blaze", "amy", "omega"
                 };
                 for (const char* tok : kFgTokens)
                 {
@@ -16185,19 +16187,24 @@ static inline bool IsIosUltrawideActive()
             asrc = asrc.replace(old_flags_const, '    auto flags = pModifier->GetFlags();', 1)
 
             old_get_transform = '    const auto transform = GetTransform(pModifier, flags);'
-            new_get_transform = '''#if defined(MARATHON_IOS_PORT)
-    // True Ultrawide Loading Screens (Zero Horizontal Stretch, Zero Black Pillarboxes):
+            new_get_transform = '''    auto transform = GetTransform(pModifier, flags);
+#if defined(MARATHON_IOS_PORT)
+    // True Edge-to-Edge Ultrawide Loading Screens (ZERO 16:9 Pillarboxes, ZERO Horizontal Stretch):
     //   1) Untextured full-width fills (stride == 0x0C): stretch edge-to-edge (CSD_STRETCH_H) for seamless OLED black/fade.
-    //   2) Textured quads: NEVER apply CSD_STRETCH_H!
-    //   3) Full-bleed textured stage/hub backdrops (map_twn, interlude, stagetitle, loading, background, or unknown during App::s_isLoading):
-    //      apply uniform aspect-fill cover (CSD_CROP_TO_FIT -> scale = max(vpW/1280, vpH/720), vertically centered) when NOT a foreground UI cast.
-    //   4) Character loading screens (g_currentCsdCategory == 5: tips_so_x / tips_sh_x / tips_si_x) & all foreground UI (minimap, title, mission, "Loading..."):
-    //      keep exact 1:1 unstretched proportions (never CSD_STRETCH_H, never CSD_CROP_TO_FIT).
-    if (IsIosUltrawideActive() && (g_currentCsdCategory != 0 || App::s_isLoading) && ctx.r5.u32 == 4)
+    //   2) Textured quads: NEVER stretch horizontally!
+    //   3) ALL Stage/Hub loading background artwork (both full-bleed Soleanna AND letterboxed action stages like Aquatic Base
+    //      spanning >= 85% of 16:9 width and >= 55% of 16:9 height, plus half-screen background tiles):
+    //      apply UNIFORM aspect-fill ("cover") scaling on BOTH X and Y by:
+    //        coverScale = screenAspect / (16.0f / 9.0f)   (~1.223x on iPhone 16 Pro 2.174:1)
+    //      centered at the screen midpoint — 100% edge-to-edge width, ZERO black sidebars, ZERO aspect distortion!
+    //   4) Character loading screens (g_currentCsdCategory == 5: sprite/interlude/tips_x/*) and ALL foreground UI
+    //      (stage titles, square minimap, A/X hint icons, tip text, "CARICAMENTO IN CORSO...", >>>):
+    //      keep exact 1:1 unstretched proportions (never stretched, never vertically cropped).
+    if (IsIosUltrawideActive() && (g_currentCsdCategory != 0 || App::s_isLoading) && ctx.r5.u32 >= 4 && ctx.r5.u32 <= 64)
     {
         float minX = FLT_MAX, maxX = -FLT_MAX;
         float minY = FLT_MAX, maxY = -FLT_MAX;
-        for (size_t i = 0; i < 4; i++)
+        for (size_t i = 0; i < ctx.r5.u32; i++)
         {
             const auto* v = reinterpret_cast<const Chao::CSD::Vertex*>(stack + (i * stride));
             minX = std::min(minX, float(v->X));
@@ -16208,12 +16215,18 @@ static inline bool IsIosUltrawideActive()
         const float quadW = maxX - minX;
         const float quadH = maxY - minY;
         const bool isUntexturedFill = (stride == 0x0C);
-        const bool isFullWidth = (minX <= 16.0f && maxX >= 1264.0f && quadW >= 1248.0f);
-        const bool isFullBleedBackdrop =
+        const bool isFullWidthFill = (minX <= 24.0f && maxX >= 1256.0f && quadW >= 1232.0f);
+        const bool isFullWidthBackdrop =
             !isUntexturedFill &&
-            minX <= 40.0f && maxX >= 1240.0f && quadW >= 1200.0f &&
-            minY <= 40.0f && maxY >= 680.0f && quadH >= 640.0f;
-        const bool isForegroundCast = (g_currentCastForeground || g_currentCastNodeForeground);
+            quadW >= (1280.0f * 0.85f) && quadH >= (720.0f * 0.55f) &&
+            minX <= 128.0f && maxX >= 1152.0f;
+        const bool isHalfTiledBackdrop =
+            !isUntexturedFill &&
+            quadH >= (720.0f * 0.55f) &&
+            quadW >= 616.0f &&
+            ((minX <= 16.0f && maxX >= 624.0f) || (minX <= 656.0f && maxX >= 1264.0f));
+        // Only reject unambiguous foreground/character leaf casts (never parent CastNodes like stagetitle/map_twn).
+        const bool isForegroundLeafCast = g_currentCastForeground;
         const bool hasExplicitLayout = (flags & (
             CSD_STRETCH_H | CSD_CROP_TO_FIT | CSD_CROP_TO_WIDESCREEN |
             CSD_EXTEND_LEFT | CSD_EXTEND_RIGHT | CSD_REPEAT_LEFT | CSD_REPEAT_RIGHT |
@@ -16221,23 +16234,41 @@ static inline bool IsIosUltrawideActive()
 
         if (!hasExplicitLayout)
         {
-            if (isUntexturedFill && isFullWidth)
+            if (isUntexturedFill && isFullWidthFill)
             {
                 // Solid/gradient fills (e.g. OLED black backdrop / screen fade) span edge-to-edge cleanly.
                 flags |= CSD_STRETCH_H;
+                transform = GetTransform(pModifier, flags);
             }
-            else if (isFullBleedBackdrop && !isForegroundCast && g_currentCsdCategory != 5)
+            else if ((isFullWidthBackdrop || isHalfTiledBackdrop) && !isForegroundLeafCast && g_currentCsdCategory != 5)
             {
-                // Stage/Hub full-bleed background artwork (e.g. Soleanna map_twn, action stages):
-                // uniform aspect-fill (CSD_CROP_TO_FIT) — fills full ultrawide width with zero horizontal stretch & zero black bars.
-                // CharacterTips (category 5: Silver/Sonic/Shadow) and foreground UI stay exact 1:1 unstretched.
+                // True uniform aspect-fill ("cover") on BOTH X and Y:
+                //   coverScale = screenAspect / (16.0f / 9.0f)
+                // Guarantees 100% edge-to-edge width with ZERO black sidebars and ZERO horizontal stretch!
+                const float screenAspect = viewportWidth / viewportHeight;
+                const float coverScale = screenAspect / WIDE_ASPECT_RATIO;
+                float uniformScale = g_aspectRatioScale * coverScale;
+                float originX = 640.0f;
+                float originY = 360.0f;
+                if (isFullWidthBackdrop && (minX > 2.0f || maxX < 1278.0f))
+                {
+                    // Slightly inset full-width stage frame (e.g. 90% width): expand uniformly around its
+                    // horizontal midpoint so left and right edges still reach 0..viewportWidth with zero black bars,
+                    // while keeping originY = 360.0f to preserve vertical framing above bottom tip text.
+                    uniformScale = std::max(uniformScale, viewportWidth / quadW);
+                    originX = (minX + maxX) * 0.5f;
+                }
                 flags |= CSD_CROP_TO_FIT;
+                transform.Origin.X = originX;
+                transform.Origin.Y = originY;
+                transform.Offset.X = viewportWidth * 0.5f;
+                transform.Offset.Y = viewportHeight * 0.5f;
+                transform.Scale.X = uniformScale;
+                transform.Scale.Y = uniformScale;
             }
         }
     }
-#endif
-
-    const auto transform = GetTransform(pModifier, flags);'''
+#endif'''
             assert old_get_transform in asrc, "Failed to locate GetTransform(pModifier, flags) in Draw() of patches/aspect_ratio_patches.cpp"
             asrc = asrc.replace(old_get_transform, new_get_transform, 1)
 
@@ -16319,13 +16350,18 @@ static inline bool IsIosUltrawideActive()
 
 static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_view& value)
 {
-    if (value.starts_with("sprite/interlude/tips") || value.find("/tips_") != std::string_view::npos)
+    if (value.starts_with("sprite/interlude/tips_x/") ||
+        value.starts_with("sprite/interlude/tips/") ||
+        value == "sprite/interlude/tips_x")
         return UltrawideCsdCategory::CharacterTips;
     if (value.starts_with("sprite/loading/") || value.starts_with("sprite/nowloading/"))
         return UltrawideCsdCategory::Loading;
     if (value.starts_with("sprite/interlude/map_twn/"))
         return UltrawideCsdCategory::InterludeMap;
-    if (value.starts_with("sprite/interlude/") || value.starts_with("sprite/stagetitle/") || value.starts_with("sprite/stage_title/"))
+    if (value.starts_with("sprite/interlude/") ||
+        value.starts_with("sprite/stagetitle") ||
+        value.starts_with("sprite/stage_title") ||
+        value.starts_with("sprite/stage/"))
         return UltrawideCsdCategory::InterludeGeneric;
     if (value.starts_with("sprite/background/"))
         return UltrawideCsdCategory::Background;
@@ -16378,13 +16414,14 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
 
             old_draw_scale = '    auto needsStretch = g_aspectRatio >= WIDE_ASPECT_RATIO;'
             new_draw_scale = '''#if defined(MARATHON_IOS_PORT)
-    // True Ultrawide Loading Screens: untextured fills stretch edge-to-edge; full-bleed stage/hub backdrops
-    // use uniform aspect-fill (CSD_CROP); CharacterTips & foreground UI stay exact 1:1 unstretched.
-    if (IsIosUltrawideActive() && (g_currentCsdCategory != UltrawideCsdCategory::None || App::s_isLoading) && ctx.r5.u32 == 4)
+    // True Edge-to-Edge Ultrawide Loading Screens: untextured fills stretch edge-to-edge;
+    // ALL full-width stage/hub backdrops (including letterboxed action stages like Aquatic Base >= 85% width & >= 55% height,
+    // plus half-screen tiles) use uniform aspect-fill (CSD_CROP); CharacterTips & foreground UI stay exact 1:1 unstretched.
+    if (IsIosUltrawideActive() && (g_currentCsdCategory != UltrawideCsdCategory::None || App::s_isLoading) && ctx.r5.u32 >= 4 && ctx.r5.u32 <= 64)
     {
         float minX = FLT_MAX, maxX = -FLT_MAX;
         float minY = FLT_MAX, maxY = -FLT_MAX;
-        for (size_t i = 0; i < 4; i++)
+        for (size_t i = 0; i < ctx.r5.u32; i++)
         {
             const auto* v = getVertex(i);
             minX = std::min(minX, float(v->X));
@@ -16395,22 +16432,27 @@ static inline UltrawideCsdCategory ClassifyUltrawideCsdPath(const std::string_vi
         const float quadW = maxX - minX;
         const float quadH = maxY - minY;
         const bool isUntexturedFill = (stride == 0x0C);
-        const bool isFullWidth = (minX <= 16.0f && maxX >= 1264.0f && quadW >= 1248.0f);
-        const bool isFullBleedBackdrop =
+        const bool isFullWidthFill = (minX <= 24.0f && maxX >= 1256.0f && quadW >= 1232.0f);
+        const bool isFullWidthBackdrop =
             !isUntexturedFill &&
-            minX <= 40.0f && maxX >= 1240.0f && quadW >= 1200.0f &&
-            minY <= 40.0f && maxY >= 680.0f && quadH >= 640.0f;
+            quadW >= (1280.0f * 0.85f) && quadH >= (720.0f * 0.55f) &&
+            minX <= 128.0f && maxX >= 1152.0f;
+        const bool isHalfTiledBackdrop =
+            !isUntexturedFill &&
+            quadH >= (720.0f * 0.55f) &&
+            quadW >= 616.0f &&
+            ((minX <= 16.0f && maxX >= 624.0f) || (minX <= 656.0f && maxX >= 1264.0f));
         const bool hasExplicitLayout = (modifier.Flags & (
             CSD_STRETCH_HORIZONTAL | CSD_CROP | CSD_EXTEND_LEFT | CSD_EXTEND_RIGHT |
             CSD_CHEVRON | CSD_OFFSET_SCALE_LEFT | CSD_OFFSET_SCALE_RIGHT)) != 0;
 
         if (!hasExplicitLayout)
         {
-            if (isUntexturedFill && isFullWidth)
+            if (isUntexturedFill && isFullWidthFill)
             {
                 modifier.Flags |= CSD_STRETCH_HORIZONTAL;
             }
-            else if (isFullBleedBackdrop && g_currentCsdCategory != UltrawideCsdCategory::CharacterTips)
+            else if ((isFullWidthBackdrop || isHalfTiledBackdrop) && g_currentCsdCategory != UltrawideCsdCategory::CharacterTips)
             {
                 modifier.Flags = (modifier.Flags & ~CSD_SCALE) | CSD_CROP;
             }
@@ -16788,7 +16830,7 @@ if video_cpp.exists():
                 (vpY == 0.0f && std::fabs(vpH - rtH) <= 2.0f && vpX > 1.0f && vpW < rtW - 2.0f &&
                  std::fabs(vpX - (rtW - vpW) * 0.5f) <= 2.5f &&
                  std::fabs((vpW / vpH) - WIDE_ASPECT_RATIO) < 0.03f);
-            if (isHardcoded720p || isCentered16x9Pillarbox)
+            if (App::s_isLoading || isHardcoded720p || isCentered16x9Pillarbox)
             {
                 vpX = 0.0f;
                 vpY = 0.0f;
@@ -16861,7 +16903,9 @@ if video_cpp.exists():
                 (sTop == 0 && std::fabs(scH - rtH) <= 2.0f && sLeft > 1 && scW < rtW - 2.0f &&
                  std::fabs(static_cast<float>(sLeft) - (rtW - scW) * 0.5f) <= 2.5f &&
                  scH > 0.0f && std::fabs((scW / scH) - WIDE_ASPECT_RATIO) < 0.03f);
-            if (isHardcoded720p || isCentered16x9Pillarbox)
+            // During App::s_isLoading, never allow any 16:9 scissor box to clip zoomed ultrawide loading
+            // backgrounds or loading tip text next to A/X button icons; also ensures pure-black full-screen clears.
+            if (App::s_isLoading || isHardcoded720p || isCentered16x9Pillarbox)
             {
                 sLeft = 0;
                 sTop = 0;
