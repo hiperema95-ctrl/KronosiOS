@@ -368,7 +368,7 @@ test('iOS lifecycle pause/resume, hardware thermal auto-config, 30/60/120 FPS Pr
   assert.match(patcher, /if \(g_optionCount > 0 && g_optionIndex >= g_optionCount\)/);
 
   // 4. Ultra-responsive direct multi-touch virtual controller (no UIButton lag, ABXY thumb-slide, pre-warmed UIImpactFeedbackGenerator)
-  assert.match(vcMm, /struct TrackedTouchSlot/);
+  assert.match(vcMm, /@interface Sonic06TrackedTouchSlot : NSObject/);
   assert.match(vcMm, /hitABXYButtonAtPoint:/);
   assert.match(vcMm, /UIImpactFeedbackGenerator/);
   assert.match(vcMm, /\[CATransaction setDisableActions:YES\]/);
@@ -1176,10 +1176,10 @@ test('P2 gear button matches P1 exact 12-tooth cogwheel & Sonic/Shadow/Silver em
   assert.match(vcMm, /beginLeftStickForTouch:/);
   assert.match(vcMm, /const CGFloat leashR = maxR \* 1\.18;/);
   assert.match(vcMm, /constexpr CGFloat kMinActiveOut = 0\.24;/);
-  assert.match(vcMm, /retainedTouches/);
+  assert.match(vcMm, /@property \(nonatomic, weak\) UITouch \*touch;/);
   assert.match(vcMm, /clearSlotAtIndex:/);
-  assert.match(vcMm, /if \(tracked\.window == nil\) return YES;/);
-  assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return YES;/);
+  assert.match(vcMm, /if \(tracked\.window == nil\) return kStalePhase;/);
+  assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return kStaleMissing;/);
   assert.match(vcMm, /InstallEdgeDeferralOnVC\(rootVC, s_swizzledVCClasses\);/);
   assert.match(vcMm, /lastConfiguredBoundsSize/);
   assert.match(vcMm, /CGRectGetMinX\(self\.dpadView\.frame\) - 4\.0/);
@@ -3522,18 +3522,27 @@ test('Virtual stick anti-freeze hardening: lock-free atomics, stale UITouch self
   assert.match(vcMm, /static std::atomic<int16_t> g_ry\{0\};/);
   assert.match(vcMm, /static std::atomic<uint32_t> g_buttons\{0\};/);
 
-  // 2. Bulletproof UITouch stale-touch guard (must NOT gate missing-from-allTouches on tracked.view != self!)
+  // 2. Bulletproof UITouch lifecycle: zero anyObject, weak UITouch slots, touchesEnded-before-prune ordering,
+  //    16ms Main-Thread active-only frame watchdog, palm/bezel rejection, and smart intentional thumb handoff
+  assert.doesNotMatch(vcMm, /\[touches anyObject\]/);
   assert.doesNotMatch(vcMm, /!\[allTouches containsObject:tracked\] && tracked\.view != self/);
-  assert.match(vcMm, /-\s*\(BOOL\)isTrackedTouchStale:\(UITouch \*\)tracked withAllTouches:\(NSSet<UITouch \*> \*\)allTouches/);
-  assert.match(vcMm, /if \(phase == UITouchPhaseEnded \|\| phase == UITouchPhaseCancelled\) return YES;/);
-  assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return YES;/);
-  assert.match(vcMm, /-\s*\(BOOL\)ensureLeftStickSlotHealthyWithEvent:\(UIEvent \*\)event/);
-  assert.match(vcMm, /if \(!\[self ensureLeftStickSlotHealthyWithEvent:event\] && \[self isPointNearLeftStickRing:pt\]\)/);
-  assert.match(vcMm, /if \(!\[self ensureLeftStickSlotHealthyWithEvent:event\] && CGRectContainsPoint\(self\.leftStickZone, pt\)\)/);
+  assert.match(vcMm, /@interface Sonic06TrackedTouchSlot : NSObject[\s\S]*?@property \(nonatomic, weak\) UITouch \*touch;/);
+  assert.match(vcMm, /-\s*\(StaleTouchReason\)staleReasonForSlot:\(Sonic06TrackedTouchSlot \*\)slot withAllTouches:\(NSSet<UITouch \*> \*\)allTouches/);
+  assert.match(vcMm, /if \(phase == UITouchPhaseEnded \|\| phase == UITouchPhaseCancelled\) return kStalePhase;/);
+  assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return kStaleMissing;/);
+  assert.match(vcMm, /16ULL \* NSEC_PER_MSEC/);
+  assert.match(vcMm, /-\s*\(void\)checkActiveSticksOnFrameTick/);
+  assert.match(vcMm, /-\s*\(BOOL\)isPalmOrBezelTouch:\(UITouch \*\)t atPoint:\(CGPoint\)pt/);
+  assert.match(vcMm, /majorR > 45\.0/);
+  assert.match(vcMm, /\[self isPointNearOuterBezel:pt margin:6\.0\]/);
+  assert.match(vcMm, /-\s*\(BOOL\)canClaimOrTakeoverLeftStickForTouch:\(UITouch \*\)incoming/);
+  assert.match(vcMm, /tracked\.phase == UITouchPhaseStationary &&[\s\S]{0,60}stationaryMs > 150ULL/);
+  assert.match(vcMm, /-\s*\(void\)touchesEnded:\(NSSet<UITouch \*> \*\)touches withEvent:\(UIEvent \*\)event \{[\s\S]*?for \(UITouch \*t in touches\)[\s\S]*?\[self pruneStaleTouchSlotsWithEvent:event\]/);
   assert.match(vcMm, /-\s*\(void\)touchesCancelled:\(NSSet<UITouch \*> \*\)touches withEvent:\(UIEvent \*\)event \{\s*\[self touchesEnded:touches withEvent:event\];/);
 
   // 3. Lifecycle / modal / menu cleanup, edge deferral, and hit-test / gesture hardening
   assert.match(vcMm, /self\.multipleTouchEnabled = YES;\s*self\.exclusiveTouch = NO;/);
+  assert.match(vcMm, /-\s*\(UIView \*\)hitTest:\(CGPoint\)point withEvent:\(UIEvent \*\)event \{[\s\S]*?\[self isPointNearLeftStickRing:point\] \|\|\s+CGRectContainsPoint\(self\.leftStickZone, point\)/);
   assert.match(vcMm, /MarathonIOSDeferAllEdgesIMP[\s\S]*?return UIRectEdgeAll;/);
   assert.match(vcMm, /@selector\(preferredScreenEdgesDeferringSystemGestures\)/);
   assert.match(vcMm, /self\.quickBarView\.userInteractionEnabled = NO;/);
@@ -3555,11 +3564,13 @@ test('Virtual stick anti-freeze hardening: lock-free atomics, stale UITouch self
   assert.match(platformMm, /AVAudioSessionMediaServicesWereResetNotification[\s\S]{0,140}queue:audioOpQueue/);
   assert.match(platformMm, /TriggerIOSAudioRecovery\("InterruptionEnded", true\);/);
 
-  // 5. TouchHealth counters in 10s diagnostic log ([CONTROLLERS, INPUT & HAPTICS])
+  // 5. Granular TouchHealth counters & [TOUCH] anomaly log in 10s diagnostic report
   assert.match(vcHeader, /void MarathonIOS_ResetTouchDiagCounters\(void\);/);
   assert.match(vcHeader, /uint32_t MarathonIOS_GetTouchStickStaleResets\(void\);/);
   assert.match(vcHeader, /double MarathonIOS_GetMainRunloopMaxStallMs\(void\);/);
-  assert.match(vcMm, /"TouchHealth: StickStaleResets=%u MainStallMs=%\.1f\\n"/);
+  assert.match(vcMm, /"TouchHealth: StickStaleResets=%u\(phase=%u,missing=%u,frame=%u,handoff=%u,palm=%u\) MainStallMs=%\.1f\\n"/);
+  assert.match(vcMm, /MarathonIOS_LogLine\("TOUCH", msg\);/);
+  assert.match(platformMm, /std::strcmp\(tag, "TOUCH"\) == 0/);
   assert.match(platformMm, /StartDiagMainThreadStallProbe\(\);/);
   assert.match(platformMm, /double MarathonIOS_GetMainRunloopMaxStallMs\(void\)/);
 

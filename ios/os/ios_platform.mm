@@ -318,6 +318,7 @@ static bool DiagIsAnomalyTag(const char* tag) {
            std::strcmp(tag, "AUDIO3D") == 0 ||
            std::strcmp(tag, "TVMODE") == 0 ||
            std::strcmp(tag, "CTRL") == 0 ||
+           std::strcmp(tag, "TOUCH") == 0 ||
            std::strcmp(tag, "LIFECYCLE") == 0 ||
            std::strcmp(tag, "TERMINATE") == 0 ||
            std::strcmp(tag, "NS_EXC") == 0;
