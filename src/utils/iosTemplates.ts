@@ -3664,8 +3664,7 @@ static std::atomic<uint32_t> g_stickStaleResets{0};
 static std::atomic<uint32_t> g_stickStalePhase{0};
 static std::atomic<uint32_t> g_stickStaleMissing{0};
 static std::atomic<uint32_t> g_stickStaleFrame{0};
-static std::atomic<uint32_t> g_stickHandoffs{0};
-static std::atomic<uint32_t> g_stickPalmRejects{0};
+static std::atomic<uint32_t> g_stickDriftGuards{0};
 
 enum StaleTouchReason : int {
     kStaleNone = 0,
@@ -5954,7 +5953,6 @@ static UIView *FindGameMetalView(UIView *overlaySelf) {
 @property (nonatomic, assign) uint64_t lastSeenMs;
 @property (nonatomic, assign) uint64_t lastMovedMs;
 @property (nonatomic, assign) CGPoint lastPoint;
-@property (nonatomic, assign) BOOL startedAtBezel;
 - (void)reset;
 @end
 
@@ -5967,7 +5965,6 @@ static UIView *FindGameMetalView(UIView *overlaySelf) {
     self.lastSeenMs = 0;
     self.lastMovedMs = 0;
     self.lastPoint = CGPointZero;
-    self.startedAtBezel = NO;
 }
 @end
 
@@ -8329,7 +8326,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)recomputeAtomicButtonState {
-    uint32_t btnMask = self.dpadView.activeMask;
+    const BOOL hasLiveDPad = [self hasActiveRole:kRoleDPad];
+    if (!hasLiveDPad && self.dpadView.activeMask != 0) {
+        [self.dpadView setVisualMask:0];
+    }
+    uint32_t btnMask = hasLiveDPad ? self.dpadView.activeMask : 0;
     uint8_t lt = 0;
     uint8_t rt = 0;
     BOOL pressedFlags[10] = {};
@@ -8371,35 +8372,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return std::hypot(pt.x - center.x, pt.y - center.y) <= (stickRadius + 14.0);
 }
 
-- (BOOL)isPointInStickCore:(CGPoint)pt {
-    CGPoint center = self.leftStickView.center;
-    CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
-    if (stickRadius < 10.0) return NO;
-    return std::hypot(pt.x - center.x, pt.y - center.y) <= (stickRadius * 0.85);
-}
-
-- (BOOL)isPointNearOuterBezel:(CGPoint)pt margin:(CGFloat)margin {
-    const CGFloat h = self.bounds.size.height;
-    return (pt.x < margin) || (h > 0.0 && pt.y > (h - margin));
-}
-
-- (BOOL)isPalmOrBezelTouch:(UITouch *)t atPoint:(CGPoint)pt {
-    if (!t) return YES;
-    const CGFloat majorR = t.majorRadius;
-    if (majorR > 45.0) {
-        return YES;
-    }
-    if (![self isPointInStickCore:pt] && [self isPointNearOuterBezel:pt margin:6.0]) {
-        return YES;
-    }
-    return NO;
-}
-
 - (BOOL)beginLeftStickForTouch:(UITouch *)t atPoint:(CGPoint)pt {
     if ([self hasActiveRole:kRoleLeftStick]) return NO;
     int slotIdx = [self allocSlotForTouch:t role:kRoleLeftStick button:nil atPoint:pt];
     if (slotIdx < 0) return NO;
-    self.touchSlots[slotIdx].startedAtBezel = [self isPointNearOuterBezel:pt margin:14.0];
     CGPoint center = self.leftStickView.center;
     CGFloat stickRadius = self.leftStickView.bounds.size.width * 0.5;
     CGFloat distFromCenter = std::hypot(pt.x - center.x, pt.y - center.y);
@@ -8533,11 +8509,98 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return -1;
 }
 
+- (void)clearSlotAtIndex:(int)idx {
+    if (idx < 0 || idx >= kMaxTrackedTouches) return;
+    [self.touchSlots[idx] reset];
+}
+
+// Single authoritative slot release path: ALWAYS resets visual + atomic state for the slot's role
+// before clearing the slot, making it mathematically impossible to orphan a latched axis or D-Pad mask!
+- (void)releaseSlotAtIndex:(int)idx animated:(BOOL)animated needButtonRecompute:(BOOL *)needRecompute {
+    if (idx < 0 || idx >= kMaxTrackedTouches) return;
+    Sonic06TrackedTouchSlot *slot = self.touchSlots[idx];
+    const TouchRole role = slot.role;
+    const NSInteger pillId = slot.quickPillId;
+    [self clearSlotAtIndex:idx];
+
+    switch (role) {
+        case kRoleLeftStick:
+            [self resetLeftStickVisualAndAtomicsAnimated:animated];
+            break;
+
+        case kRoleRightCamera:
+            [self resetRightCameraVisualAndAtomics];
+            break;
+
+        case kRoleDPad:
+            [self.dpadView setVisualMask:0];
+            if (needRecompute) *needRecompute = YES;
+            break;
+
+        case kRoleABXY:
+        case kRoleButton:
+            if (needRecompute) *needRecompute = YES;
+            break;
+
+        case kRoleGearMenu:
+            [self.gearButton setPressedVisual:NO];
+            break;
+
+        case kRoleQuickBar:
+            for (Sonic06QuickBarPill *pill in self.quickPills) {
+                if (pill.pillId == pillId || pill.pressedState) {
+                    pill.pressedState = NO;
+                }
+            }
+            if (pillId == kQuickPillTVMode || self.tvModeButton.pressedState) {
+                self.tvModeButton.pressedState = NO;
+            }
+            if (pillId == kQuickPillTwoPlayers || self.twoPlayersButton.pressedState) {
+                self.twoPlayersButton.pressedState = NO;
+            }
+            if (pillId == kQuickPillDiagLog || self.pillDiagLog.pressedState) {
+                self.pillDiagLog.pressedState = NO;
+            }
+            break;
+
+        case kRoleNone:
+        default:
+            break;
+    }
+}
+
 - (int)allocSlotForTouch:(UITouch *)t role:(TouchRole)role button:(Sonic06PadButton *)btn atPoint:(CGPoint)pt {
+    // First release ANY orphaned slot whose __weak UITouch became nil so we NEVER silently overwrite
+    // a slot while leaving its axis/D-Pad/button latched!
+    BOOL needRecompute = NO;
+    for (int i = 0; i < kMaxTrackedTouches; ++i) {
+        Sonic06TrackedTouchSlot *slot = self.touchSlots[i];
+        if (slot.role != kRoleNone && slot.touch == nil) {
+            const TouchRole orphanedRole = slot.role;
+            const CGPoint lastPt = slot.lastPoint;
+            [self releaseSlotAtIndex:i animated:NO needButtonRecompute:&needRecompute];
+            if (orphanedRole == kRoleLeftStick || orphanedRole == kRoleRightCamera || orphanedRole == kRoleDPad) {
+                g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
+                g_stickStalePhase.fetch_add(1u, std::memory_order_relaxed);
+                [self logTouchAnomaly:(orphanedRole == kRoleLeftStick ? "LeftStick orphan" :
+                                       (orphanedRole == kRoleRightCamera ? "RightCam orphan" : "DPad orphan"))
+                               reason:"alloc-nil"
+                                phase:-1
+                                   pt:lastPt
+                                newPt:pt
+                               hasNew:YES
+                               radius:0.0];
+            }
+        }
+    }
+    if (needRecompute) {
+        [self recomputeAtomicButtonState];
+    }
+
     const uint64_t nowMs = TouchMonotonicNowMs();
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         Sonic06TrackedTouchSlot *slot = self.touchSlots[i];
-        if (slot.role == kRoleNone || slot.touch == nil) {
+        if (slot.role == kRoleNone) {
             [slot reset];
             slot.touch = t;
             slot.role = role;
@@ -8546,16 +8609,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             slot.lastSeenMs = nowMs;
             slot.lastMovedMs = nowMs;
             slot.lastPoint = pt;
-            slot.startedAtBezel = NO;
+            [self updateStickFrameWatchdogState];
             return i;
         }
     }
     return -1;
-}
-
-- (void)clearSlotAtIndex:(int)idx {
-    if (idx < 0 || idx >= kMaxTrackedTouches) return;
-    [self.touchSlots[idx] reset];
 }
 
 - (BOOL)hasActiveRole:(TouchRole)role {
@@ -8566,16 +8624,25 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return NO;
 }
 
-- (BOOL)hasActiveStickOrCameraSlot {
+- (BOOL)hasAnyActiveTouchOrLatchedInput {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
-        TouchRole role = self.touchSlots[i].role;
-        if (role == kRoleLeftStick || role == kRoleRightCamera) return YES;
+        if (self.touchSlots[i].role != kRoleNone) return YES;
+    }
+    if (g_lx.load(std::memory_order_acquire) != 0 ||
+        g_ly.load(std::memory_order_acquire) != 0 ||
+        g_rx.load(std::memory_order_acquire) != 0 ||
+        g_ry.load(std::memory_order_acquire) != 0 ||
+        g_buttons.load(std::memory_order_acquire) != 0 ||
+        g_lt.load(std::memory_order_acquire) != 0 ||
+        g_rt.load(std::memory_order_acquire) != 0 ||
+        self.dpadView.activeMask != 0) {
+        return YES;
     }
     return NO;
 }
 
 - (void)updateStickFrameWatchdogState {
-    const BOOL needWatchdog = [self hasActiveStickOrCameraSlot];
+    const BOOL needWatchdog = [self hasAnyActiveTouchOrLatchedInput];
     if (needWatchdog) {
         if (!self.stickWatchdogTimer) {
             dispatch_source_t timer = dispatch_source_create(
@@ -8647,38 +8714,89 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [CATransaction commit];
 }
 
-// 16ms Main-Thread frame watchdog: immediately recovers any stick/camera slot whose UITouch ended,
-// cancelled, detached from window, or deallocated (__weak -> nil) without waiting for another tap!
+// Universal 16ms Main-Thread Zero-Drift Watchdog: covers ALL tracked roles (LeftStick, RightCamera,
+// D-Pad, ABXY, Buttons, Gear, QuickBar) AND enforces hard zero-drift invariants on every tick!
 - (void)checkActiveSticksOnFrameTick {
+    const BOOL viewUnavailable = (self.hidden || self.window == nil || self.controlsContainer.hidden);
+    BOOL needButtonRecompute = NO;
+
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         Sonic06TrackedTouchSlot *slot = self.touchSlots[i];
-        TouchRole role = slot.role;
-        if (role != kRoleLeftStick && role != kRoleRightCamera) continue;
+        const TouchRole role = slot.role;
+        if (role == kRoleNone) continue;
+
         UITouch *tracked = slot.touch;
         const BOOL isNil = (tracked == nil);
         const NSInteger phase = tracked ? static_cast<NSInteger>(tracked.phase) : -1;
         const BOOL badPhase = (!isNil && (tracked.phase == UITouchPhaseEnded || tracked.phase == UITouchPhaseCancelled));
         const BOOL noWindow = (!isNil && tracked.window == nil);
-        if (isNil || badPhase || noWindow) {
+        if (isNil || badPhase || noWindow || viewUnavailable) {
             const CGPoint lastPt = slot.lastPoint;
-            const char *reason = isNil ? "frame-nil" : (badPhase ? "frame-phase" : "frame-window");
-            [self clearSlotAtIndex:i];
-            g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
-            g_stickStaleFrame.fetch_add(1u, std::memory_order_relaxed);
-            [self logTouchAnomaly:(role == kRoleLeftStick ? "LeftStick stale" : "RightCam stale")
-                           reason:reason
-                            phase:phase
-                               pt:lastPt
-                            newPt:CGPointZero
-                           hasNew:NO
-                           radius:0.0];
-            if (role == kRoleLeftStick) {
-                [self resetLeftStickVisualAndAtomicsAnimated:NO];
-            } else {
-                [self resetRightCameraVisualAndAtomics];
+            const char *reason = isNil ? "frame-nil" : (badPhase ? "frame-phase" : (noWindow ? "frame-window" : "frame-hidden"));
+            [self releaseSlotAtIndex:i animated:NO needButtonRecompute:&needButtonRecompute];
+            if (role == kRoleLeftStick || role == kRoleRightCamera || role == kRoleDPad) {
+                g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
+                g_stickStaleFrame.fetch_add(1u, std::memory_order_relaxed);
+                [self logTouchAnomaly:(role == kRoleLeftStick ? "LeftStick stale" :
+                                       (role == kRoleRightCamera ? "RightCam stale" : "DPad stale"))
+                               reason:reason
+                                phase:phase
+                                   pt:lastPt
+                                newPt:CGPointZero
+                               hasNew:NO
+                               radius:0.0];
             }
         }
     }
+
+    if (needButtonRecompute) {
+        [self recomputeAtomicButtonState];
+    }
+
+    // Hard Zero-Drift Invariants: impossible for any axis, D-Pad, or button to stay non-zero with zero live touches!
+    if (![self hasActiveRole:kRoleLeftStick] &&
+        (g_lx.load(std::memory_order_acquire) != 0 || g_ly.load(std::memory_order_acquire) != 0)) {
+        [self resetLeftStickVisualAndAtomicsAnimated:NO];
+        g_stickDriftGuards.fetch_add(1u, std::memory_order_relaxed);
+        [self logTouchAnomaly:"LeftStick driftGuard"
+                       reason:"zero-drift"
+                        phase:-1
+                           pt:CGPointZero
+                        newPt:CGPointZero
+                       hasNew:NO
+                       radius:0.0];
+    }
+    if (![self hasActiveRole:kRoleRightCamera] &&
+        (g_rx.load(std::memory_order_acquire) != 0 || g_ry.load(std::memory_order_acquire) != 0)) {
+        [self resetRightCameraVisualAndAtomics];
+        g_stickDriftGuards.fetch_add(1u, std::memory_order_relaxed);
+        [self logTouchAnomaly:"RightCam driftGuard"
+                       reason:"zero-drift"
+                        phase:-1
+                           pt:CGPointZero
+                        newPt:CGPointZero
+                       hasNew:NO
+                       radius:0.0];
+    }
+    if (![self hasActiveRole:kRoleDPad] && self.dpadView.activeMask != 0) {
+        [self.dpadView setVisualMask:0];
+        [self recomputeAtomicButtonState];
+        g_stickDriftGuards.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (![self hasActiveRole:kRoleDPad] &&
+        ![self hasActiveRole:kRoleABXY] &&
+        ![self hasActiveRole:kRoleButton] &&
+        (g_buttons.load(std::memory_order_acquire) != 0 ||
+         g_lt.load(std::memory_order_acquire) != 0 ||
+         g_rt.load(std::memory_order_acquire) != 0)) {
+        [self.dpadView setVisualMask:0];
+        [self recomputeAtomicButtonState];
+        g_buttons.store(0, std::memory_order_release);
+        g_lt.store(0, std::memory_order_release);
+        g_rt.store(0, std::memory_order_release);
+        g_stickDriftGuards.fetch_add(1u, std::memory_order_relaxed);
+    }
+
     [self updateStickFrameWatchdogState];
 }
 
@@ -8689,9 +8807,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     const UITouchPhase phase = tracked.phase;
     if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) return kStalePhase;
     if (tracked.window == nil) return kStalePhase;
-    // CRITICAL iOS FIX: UIKit's event.allTouches contains EVERY active touch (including stationary fingers).
-    // If a tracked touch is absent from a non-empty allTouches set (e.g. silent palm/edge cancellation where
-    // tracked.view is still self), it is a zombie touch that would permanently lock the virtual stick!
+    // CRITICAL iOS FIX: Only treat event.allTouches as authoritative for UIEventTypeTouches events
+    // with a non-empty touch set; absent tracked touches are silently cancelled/dropped zombies.
     if (allTouches != nil && allTouches.count > 0 && ![allTouches containsObject:tracked]) return kStaleMissing;
     return kStaleNone;
 }
@@ -8699,11 +8816,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (BOOL)canClaimOrTakeoverLeftStickForTouch:(UITouch *)incoming
                                     atPoint:(CGPoint)pt
                                   withEvent:(UIEvent *)event {
-    if ([self isPalmOrBezelTouch:incoming atPoint:pt]) {
-        g_stickPalmRejects.fetch_add(1u, std::memory_order_relaxed);
-        return NO;
-    }
-    NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
+    if (!incoming) return NO;
+    NSSet<UITouch *> *allTouches = (event != nil && event.type == UIEventTypeTouches) ? [event allTouches] : nil;
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         Sonic06TrackedTouchSlot *slot = self.touchSlots[i];
         if (slot.role != kRoleLeftStick) continue;
@@ -8713,7 +8827,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (staleReason != kStaleNone) {
             const NSInteger phase = tracked ? static_cast<NSInteger>(tracked.phase) : -1;
             const CGPoint oldPt = tracked ? [tracked locationInView:self] : slot.lastPoint;
-            [self clearSlotAtIndex:i];
+            [self releaseSlotAtIndex:i animated:NO needButtonRecompute:nil];
             g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
             if (staleReason == kStaleMissing) {
                 g_stickStaleMissing.fetch_add(1u, std::memory_order_relaxed);
@@ -8727,37 +8841,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                             newPt:pt
                            hasNew:YES
                            radius:incoming.majorRadius];
-            [self resetLeftStickVisualAndAtomicsAnimated:NO];
             return YES;
-        }
-
-        // Smart Intentional Thumb Takeover: if a normal thumb lands directly inside the stick ring
-        // while an existing touch outside the inner core / near the bezel has sat Stationary > 150ms,
-        // immediately hand off to the intentional thumb (prevents palm/grip edge lockouts!).
-        const CGFloat incomingRadius = incoming.majorRadius;
-        if ([self isPointNearLeftStickRing:pt] && incomingRadius <= 45.0) {
-            const CGPoint existingPt = [tracked locationInView:self];
-            const BOOL existingOutsideCoreOrBezel =
-                ![self isPointInStickCore:existingPt] ||
-                [self isPointNearOuterBezel:existingPt margin:14.0] ||
-                slot.startedAtBezel;
-            const uint64_t nowMs = TouchMonotonicNowMs();
-            const uint64_t stationaryMs = (nowMs >= slot.lastMovedMs) ? (nowMs - slot.lastMovedMs) : 0ULL;
-            if (existingOutsideCoreOrBezel &&
-                tracked.phase == UITouchPhaseStationary &&
-                stationaryMs > 150ULL) {
-                const NSInteger oldPhase = static_cast<NSInteger>(tracked.phase);
-                [self clearSlotAtIndex:i];
-                g_stickHandoffs.fetch_add(1u, std::memory_order_relaxed);
-                [self logTouchAnomaly:"LeftStick handoff"
-                               reason:"bezel-stationary"
-                                phase:oldPhase
-                                   pt:existingPt
-                                newPt:pt
-                               hasNew:YES
-                               radius:incomingRadius];
-                return YES;
-            }
         }
         return NO;
     }
@@ -8765,52 +8849,35 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 // Automatically release any touch slot whose UITouch ended/cancelled, detached from window,
-// or disappeared from UIKit's active event.allTouches set.
+// or disappeared from UIKit's active UIEventTypeTouches event.allTouches set.
 - (BOOL)pruneStaleTouchSlotsWithEvent:(UIEvent *)event {
-    NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
+    NSSet<UITouch *> *allTouches = (event != nil && event.type == UIEventTypeTouches) ? [event allTouches] : nil;
     BOOL needButtonRecompute = NO;
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         Sonic06TrackedTouchSlot *slot = self.touchSlots[i];
         if (slot.role == kRoleNone) continue;
         const StaleTouchReason staleReason = [self staleReasonForSlot:slot withAllTouches:allTouches];
         if (staleReason != kStaleNone) {
-            TouchRole role = slot.role;
+            const TouchRole role = slot.role;
             UITouch *tracked = slot.touch;
             const NSInteger phase = tracked ? static_cast<NSInteger>(tracked.phase) : -1;
             const CGPoint oldPt = tracked ? [tracked locationInView:self] : slot.lastPoint;
-            [self clearSlotAtIndex:i];
-            if (role == kRoleLeftStick || role == kRoleRightCamera) {
+            [self releaseSlotAtIndex:i animated:NO needButtonRecompute:&needButtonRecompute];
+            if (role == kRoleLeftStick || role == kRoleRightCamera || role == kRoleDPad) {
                 g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
                 if (staleReason == kStaleMissing) {
                     g_stickStaleMissing.fetch_add(1u, std::memory_order_relaxed);
                 } else {
                     g_stickStalePhase.fetch_add(1u, std::memory_order_relaxed);
                 }
-                [self logTouchAnomaly:(role == kRoleLeftStick ? "LeftStick stale" : "RightCam stale")
+                [self logTouchAnomaly:(role == kRoleLeftStick ? "LeftStick stale" :
+                                       (role == kRoleRightCamera ? "RightCam stale" : "DPad stale"))
                                reason:(staleReason == kStaleMissing ? "missing" : "phase")
                                 phase:phase
                                    pt:oldPt
                                 newPt:CGPointZero
                                hasNew:NO
                                radius:0.0];
-                if (role == kRoleLeftStick) {
-                    [self resetLeftStickVisualAndAtomicsAnimated:NO];
-                } else {
-                    [self resetRightCameraVisualAndAtomics];
-                }
-            } else if (role == kRoleDPad) {
-                [self.dpadView setVisualMask:0];
-                needButtonRecompute = YES;
-            } else if (role == kRoleABXY || role == kRoleButton) {
-                needButtonRecompute = YES;
-            } else if (role == kRoleGearMenu) {
-                [self.gearButton setPressedVisual:NO];
-            } else if (role == kRoleQuickBar) {
-                for (Sonic06QuickBarPill *pill in self.quickPills) {
-                    pill.pressedState = NO;
-                }
-                self.tvModeButton.pressedState = NO;
-                self.twoPlayersButton.pressedState = NO;
             }
         }
     }
@@ -9066,58 +9133,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         int idx = [self findSlotForTouch:t];
         if (idx < 0) continue;
 
-        Sonic06TrackedTouchSlot *slot = self.touchSlots[idx];
-        TouchRole role = slot.role;
-        NSInteger pillId = slot.quickPillId;
-        [self clearSlotAtIndex:idx];
-
-        switch (role) {
-            case kRoleLeftStick: {
-                [self resetLeftStickVisualAndAtomicsAnimated:YES];
-                break;
-            }
-
-            case kRoleRightCamera: {
-                [self resetRightCameraVisualAndAtomics];
-                break;
-            }
-
-            case kRoleDPad: {
-                [self.dpadView setVisualMask:0];
-                needButtonRecompute = YES;
-                break;
-            }
-
-            case kRoleABXY:
-            case kRoleButton:
-                releasedPrimaryButton = YES;
-                needButtonRecompute = YES;
-                break;
-
-            case kRoleGearMenu:
-                [self.gearButton setPressedVisual:NO];
-                break;
-
-            case kRoleQuickBar:
-                for (Sonic06QuickBarPill *pill in self.quickPills) {
-                    if (pill.pillId == pillId || pill.pressedState) {
-                        pill.pressedState = NO;
-                    }
-                }
-                if (pillId == kQuickPillTVMode || self.tvModeButton.pressedState) {
-                    self.tvModeButton.pressedState = NO;
-                }
-                if (pillId == kQuickPillTwoPlayers || self.twoPlayersButton.pressedState) {
-                    self.twoPlayersButton.pressedState = NO;
-                }
-                if (pillId == kQuickPillDiagLog || self.pillDiagLog.pressedState) {
-                    self.pillDiagLog.pressedState = NO;
-                }
-                break;
-
-            default:
-                break;
+        const TouchRole role = self.touchSlots[idx].role;
+        if (role == kRoleABXY || role == kRoleButton) {
+            releasedPrimaryButton = YES;
         }
+        [self releaseSlotAtIndex:idx animated:YES needButtonRecompute:&needButtonRecompute];
     }
 
     // Now prune any OTHER tracked slots whose UITouch ended/cancelled/vanished without being delivered in \`touches\`.
@@ -9128,6 +9148,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (needButtonRecompute) {
         [self recomputeAtomicButtonState];
     }
+    [self updateStickFrameWatchdogState];
     // Crisp tactile microswitch release click in TV Mode so eyes-free fingers confirm button lift
     if (releasedPrimaryButton && self.tvGamepadMode) {
         [self triggerTVTactileDetentWithIntensity:0.55];
@@ -11764,12 +11785,18 @@ void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
     const uint32_t stalePhase   = g_stickStalePhase.load(std::memory_order_acquire);
     const uint32_t staleMissing = g_stickStaleMissing.load(std::memory_order_acquire);
     const uint32_t staleFrame   = g_stickStaleFrame.load(std::memory_order_acquire);
-    const uint32_t handoffs     = g_stickHandoffs.load(std::memory_order_acquire);
-    const uint32_t palmRejects  = g_stickPalmRejects.load(std::memory_order_acquire);
+    const uint32_t driftGuards  = g_stickDriftGuards.load(std::memory_order_acquire);
+    const double liveLX         = static_cast<double>(g_lx.load(std::memory_order_acquire)) / 32767.0;
+    const double liveLY         = static_cast<double>(g_ly.load(std::memory_order_acquire)) / 32767.0;
+    const double liveRX         = static_cast<double>(g_rx.load(std::memory_order_acquire)) / 32767.0;
+    const double liveRY         = static_cast<double>(g_ry.load(std::memory_order_acquire)) / 32767.0;
+    const uint32_t liveBtns     = g_buttons.load(std::memory_order_acquire);
+    const uint32_t liveDPad     = (liveBtns & 0x000Fu);
     const double mainStallMs    = MarathonIOS_GetMainRunloopMaxStallMs();
     AppendCtrlDiagFmt(outBuf, outBufSize, pos,
-        "TouchHealth: StickStaleResets=%u(phase=%u,missing=%u,frame=%u,handoff=%u,palm=%u) MainStallMs=%.1f\\n",
-        staleResets, stalePhase, staleMissing, staleFrame, handoffs, palmRejects, mainStallMs);
+        "TouchHealth: StickStaleResets=%u(phase=%u,missing=%u,frame=%u,driftGuard=%u) LiveL=(%.2f,%.2f) LiveR=(%.2f,%.2f) DPad=0x%X Btn=0x%X MainStallMs=%.1f\\n",
+        staleResets, stalePhase, staleMissing, staleFrame, driftGuards,
+        liveLX, liveLY, liveRX, liveRY, liveDPad, liveBtns, mainStallMs);
 
     @autoreleasepool {
         NSArray<GCController *> *pads = GetExtendedGamepads();
@@ -11940,8 +11967,7 @@ void MarathonIOS_ResetTouchDiagCounters(void) {
     g_stickStalePhase.store(0u, std::memory_order_release);
     g_stickStaleMissing.store(0u, std::memory_order_release);
     g_stickStaleFrame.store(0u, std::memory_order_release);
-    g_stickHandoffs.store(0u, std::memory_order_release);
-    g_stickPalmRejects.store(0u, std::memory_order_release);
+    g_stickDriftGuards.store(0u, std::memory_order_release);
 }
 
 uint32_t MarathonIOS_GetTouchStickStaleResets(void) {

@@ -3522,21 +3522,27 @@ test('Virtual stick anti-freeze hardening: lock-free atomics, stale UITouch self
   assert.match(vcMm, /static std::atomic<int16_t> g_ry\{0\};/);
   assert.match(vcMm, /static std::atomic<uint32_t> g_buttons\{0\};/);
 
-  // 2. Bulletproof UITouch lifecycle: zero anyObject, weak UITouch slots, touchesEnded-before-prune ordering,
-  //    16ms Main-Thread active-only frame watchdog, palm/bezel rejection, and smart intentional thumb handoff
+  // 2. Bulletproof zero-drift UITouch lifecycle: zero anyObject, weak UITouch slots, zero false palm/bezel rejection,
+  //    centralized releaseSlotAtIndex (allocSlotForTouch never orphans latched axes/D-Pad), UIEventTypeTouches safety,
+  //    universal 16ms zero-drift watchdog across ALL controls + hard zero-drift invariants, and touchesEnded-before-prune ordering
   assert.doesNotMatch(vcMm, /\[touches anyObject\]/);
   assert.doesNotMatch(vcMm, /!\[allTouches containsObject:tracked\] && tracked\.view != self/);
+  assert.doesNotMatch(vcMm, /isPalmOrBezelTouch/);
+  assert.doesNotMatch(vcMm, /g_stickPalmRejects/);
+  assert.doesNotMatch(vcMm, /g_stickHandoffs/);
+  assert.doesNotMatch(vcMm, /startedAtBezel/);
   assert.match(vcMm, /@interface Sonic06TrackedTouchSlot : NSObject[\s\S]*?@property \(nonatomic, weak\) UITouch \*touch;/);
+  assert.match(vcMm, /const BOOL hasLiveDPad = \[self hasActiveRole:kRoleDPad\];[\s\S]{0,160}uint32_t btnMask = hasLiveDPad \? self\.dpadView\.activeMask : 0;/);
+  assert.match(vcMm, /-\s*\(void\)releaseSlotAtIndex:\(int\)idx animated:\(BOOL\)animated needButtonRecompute:\(BOOL \*\)needRecompute/);
+  assert.match(vcMm, /-\s*\(int\)allocSlotForTouch:[\s\S]*?if \(slot\.role != kRoleNone && slot\.touch == nil\)[\s\S]*?\[self releaseSlotAtIndex:i animated:NO needButtonRecompute:&needRecompute\];[\s\S]*?if \(slot\.role == kRoleNone\)/);
+  assert.match(vcMm, /-\s*\(BOOL\)hasAnyActiveTouchOrLatchedInput/);
+  assert.match(vcMm, /16ULL \* NSEC_PER_MSEC/);
+  assert.match(vcMm, /-\s*\(void\)checkActiveSticksOnFrameTick[\s\S]*?if \(role == kRoleNone\) continue;[\s\S]*?if \(isNil \|\| badPhase \|\| noWindow \|\| viewUnavailable\)[\s\S]*?g_stickDriftGuards\.fetch_add/);
   assert.match(vcMm, /-\s*\(StaleTouchReason\)staleReasonForSlot:\(Sonic06TrackedTouchSlot \*\)slot withAllTouches:\(NSSet<UITouch \*> \*\)allTouches/);
   assert.match(vcMm, /if \(phase == UITouchPhaseEnded \|\| phase == UITouchPhaseCancelled\) return kStalePhase;/);
   assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return kStaleMissing;/);
-  assert.match(vcMm, /16ULL \* NSEC_PER_MSEC/);
-  assert.match(vcMm, /-\s*\(void\)checkActiveSticksOnFrameTick/);
-  assert.match(vcMm, /-\s*\(BOOL\)isPalmOrBezelTouch:\(UITouch \*\)t atPoint:\(CGPoint\)pt/);
-  assert.match(vcMm, /majorR > 45\.0/);
-  assert.match(vcMm, /\[self isPointNearOuterBezel:pt margin:6\.0\]/);
+  assert.match(vcMm, /\(event != nil && event\.type == UIEventTypeTouches\) \? \[event allTouches\] : nil/);
   assert.match(vcMm, /-\s*\(BOOL\)canClaimOrTakeoverLeftStickForTouch:\(UITouch \*\)incoming/);
-  assert.match(vcMm, /tracked\.phase == UITouchPhaseStationary &&[\s\S]{0,60}stationaryMs > 150ULL/);
   assert.match(vcMm, /-\s*\(void\)touchesEnded:\(NSSet<UITouch \*> \*\)touches withEvent:\(UIEvent \*\)event \{[\s\S]*?for \(UITouch \*t in touches\)[\s\S]*?\[self pruneStaleTouchSlotsWithEvent:event\]/);
   assert.match(vcMm, /-\s*\(void\)touchesCancelled:\(NSSet<UITouch \*> \*\)touches withEvent:\(UIEvent \*\)event \{\s*\[self touchesEnded:touches withEvent:event\];/);
 
@@ -3564,11 +3570,11 @@ test('Virtual stick anti-freeze hardening: lock-free atomics, stale UITouch self
   assert.match(platformMm, /AVAudioSessionMediaServicesWereResetNotification[\s\S]{0,140}queue:audioOpQueue/);
   assert.match(platformMm, /TriggerIOSAudioRecovery\("InterruptionEnded", true\);/);
 
-  // 5. Granular TouchHealth counters & [TOUCH] anomaly log in 10s diagnostic report
+  // 5. Granular TouchHealth live axis/drift counters & [TOUCH] anomaly log in 10s diagnostic report
   assert.match(vcHeader, /void MarathonIOS_ResetTouchDiagCounters\(void\);/);
   assert.match(vcHeader, /uint32_t MarathonIOS_GetTouchStickStaleResets\(void\);/);
   assert.match(vcHeader, /double MarathonIOS_GetMainRunloopMaxStallMs\(void\);/);
-  assert.match(vcMm, /"TouchHealth: StickStaleResets=%u\(phase=%u,missing=%u,frame=%u,handoff=%u,palm=%u\) MainStallMs=%\.1f\\n"/);
+  assert.match(vcMm, /"TouchHealth: StickStaleResets=%u\(phase=%u,missing=%u,frame=%u,driftGuard=%u\) LiveL=\(%\.2f,%\.2f\) LiveR=\(%\.2f,%\.2f\) DPad=0x%X Btn=0x%X MainStallMs=%\.1f\\n"/);
   assert.match(vcMm, /MarathonIOS_LogLine\("TOUCH", msg\);/);
   assert.match(platformMm, /std::strcmp\(tag, "TOUCH"\) == 0/);
   assert.match(platformMm, /StartDiagMainThreadStallProbe\(\);/);
