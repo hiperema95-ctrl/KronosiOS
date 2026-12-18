@@ -1178,8 +1178,8 @@ test('P2 gear button matches P1 exact 12-tooth cogwheel & Sonic/Shadow/Silver em
   assert.match(vcMm, /constexpr CGFloat kMinActiveOut = 0\.24;/);
   assert.match(vcMm, /retainedTouches/);
   assert.match(vcMm, /clearSlotAtIndex:/);
-  assert.match(vcMm, /const BOOL detachedFromWindow = \(tracked\.window == nil\);/);
-  assert.match(vcMm, /const BOOL missingAndStolen = \(allTouches != nil && !\[allTouches containsObject:tracked\] && tracked\.view != self\);/);
+  assert.match(vcMm, /if \(tracked\.window == nil\) return YES;/);
+  assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return YES;/);
   assert.match(vcMm, /InstallEdgeDeferralOnVC\(rootVC, s_swizzledVCClasses\);/);
   assert.match(vcMm, /lastConfiguredBoundsSize/);
   assert.match(vcMm, /CGRectGetMinX\(self\.dpadView\.frame\) - 4\.0/);
@@ -3507,6 +3507,69 @@ test('Build 2: Tight IB AABB ModCull, zero-flash MTLFXSpatialScaler DRS + loadin
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Virtual stick anti-freeze hardening: lock-free atomics, stale UITouch self-healing, off-main-thread AVAudioSession recovery, and TouchHealth diag counters', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const byPath = new Map(files.map((f) => [f.path, f.content]));
+  const vcHeader = byPath.get('ios/include/ios_virtual_controller.h') ?? '';
+  const vcMm = byPath.get('ios/ios_virtual_controller.mm') ?? '';
+  const platformMm = byPath.get('ios/os/ios_platform.mm') ?? '';
+
+  // 1. Lock-free atomic virtual analog stick & button state
+  assert.match(vcMm, /static std::atomic<int16_t> g_lx\{0\};/);
+  assert.match(vcMm, /static std::atomic<int16_t> g_ly\{0\};/);
+  assert.match(vcMm, /static std::atomic<int16_t> g_rx\{0\};/);
+  assert.match(vcMm, /static std::atomic<int16_t> g_ry\{0\};/);
+  assert.match(vcMm, /static std::atomic<uint32_t> g_buttons\{0\};/);
+
+  // 2. Bulletproof UITouch stale-touch guard (must NOT gate missing-from-allTouches on tracked.view != self!)
+  assert.doesNotMatch(vcMm, /!\[allTouches containsObject:tracked\] && tracked\.view != self/);
+  assert.match(vcMm, /-\s*\(BOOL\)isTrackedTouchStale:\(UITouch \*\)tracked withAllTouches:\(NSSet<UITouch \*> \*\)allTouches/);
+  assert.match(vcMm, /if \(phase == UITouchPhaseEnded \|\| phase == UITouchPhaseCancelled\) return YES;/);
+  assert.match(vcMm, /if \(allTouches != nil && allTouches\.count > 0 && !\[allTouches containsObject:tracked\]\) return YES;/);
+  assert.match(vcMm, /-\s*\(BOOL\)ensureLeftStickSlotHealthyWithEvent:\(UIEvent \*\)event/);
+  assert.match(vcMm, /if \(!\[self ensureLeftStickSlotHealthyWithEvent:event\] && \[self isPointNearLeftStickRing:pt\]\)/);
+  assert.match(vcMm, /if \(!\[self ensureLeftStickSlotHealthyWithEvent:event\] && CGRectContainsPoint\(self\.leftStickZone, pt\)\)/);
+  assert.match(vcMm, /-\s*\(void\)touchesCancelled:\(NSSet<UITouch \*> \*\)touches withEvent:\(UIEvent \*\)event \{\s*\[self touchesEnded:touches withEvent:event\];/);
+
+  // 3. Lifecycle / modal / menu cleanup, edge deferral, and hit-test / gesture hardening
+  assert.match(vcMm, /self\.multipleTouchEnabled = YES;\s*self\.exclusiveTouch = NO;/);
+  assert.match(vcMm, /MarathonIOSDeferAllEdgesIMP[\s\S]*?return UIRectEdgeAll;/);
+  assert.match(vcMm, /@selector\(preferredScreenEdgesDeferringSystemGestures\)/);
+  assert.match(vcMm, /self\.quickBarView\.userInteractionEnabled = NO;/);
+  assert.match(vcMm, /self\.p2PairingBackdropView\.userInteractionEnabled = open;/);
+  assert.match(vcMm, /const bool enteringMenu = \(!prevPaused && pausedOrMenu\);/);
+  assert.match(vcMm, /if \(enteringMenu && g_overlayView\) \{\s*\[g_overlayView resetAllInputs\];/);
+  assert.match(vcMm, /hostView\.multipleTouchEnabled = YES;\s*hostView\.exclusiveTouch = NO;/);
+  assert.doesNotMatch(vcMm, /\[ud synchronize\];/);
+  assert.match(vcMm, /com\.kronosios\.prefs\.io/);
+  assert.match(vcMm, /dispatch_async\(dispatch_get_global_queue\(QOS_CLASS_USER_INITIATED, 0\), \^\{\s*char pathBuf\[1024\] = \{\};\s*const bool ok = MarathonIOS_DiagSessionStopAndExport/);
+
+  // 4. Off-main-thread AVAudioSession recovery & retry ladder (preserves Build-142 unconditional post-call recovery)
+  assert.match(platformMm, /dispatch_queue_create\("com\.kronosios\.audio\.recovery", attr\)/);
+  assert.match(platformMm, /GetIOSAudioNotificationOpQueue\(\)/);
+  assert.match(platformMm, /dispatch_after\(dispatch_time\(DISPATCH_TIME_NOW, static_cast<int64_t>\(delayMs\) \* NSEC_PER_MSEC\),\s*GetIOSAudioRecoveryQueue\(\), \^\{\s*ScheduleIOSAudioRecovery/);
+  assert.match(platformMm, /dispatch_async\(GetIOSAudioRecoveryQueue\(\), \^\{\s*ScheduleIOSAudioRecovery\(safeReason, forceReopen, 0, gen\);/);
+  assert.match(platformMm, /AVAudioSessionInterruptionNotification[\s\S]{0,140}queue:audioOpQueue/);
+  assert.match(platformMm, /AVAudioSessionRouteChangeNotification[\s\S]{0,140}queue:audioOpQueue/);
+  assert.match(platformMm, /AVAudioSessionMediaServicesWereResetNotification[\s\S]{0,140}queue:audioOpQueue/);
+  assert.match(platformMm, /TriggerIOSAudioRecovery\("InterruptionEnded", true\);/);
+
+  // 5. TouchHealth counters in 10s diagnostic log ([CONTROLLERS, INPUT & HAPTICS])
+  assert.match(vcHeader, /void MarathonIOS_ResetTouchDiagCounters\(void\);/);
+  assert.match(vcHeader, /uint32_t MarathonIOS_GetTouchStickStaleResets\(void\);/);
+  assert.match(vcHeader, /double MarathonIOS_GetMainRunloopMaxStallMs\(void\);/);
+  assert.match(vcMm, /"TouchHealth: StickStaleResets=%u MainStallMs=%\.1f\\n"/);
+  assert.match(platformMm, /StartDiagMainThreadStallProbe\(\);/);
+  assert.match(platformMm, /double MarathonIOS_GetMainRunloopMaxStallMs\(void\)/);
+
+  // 6. Strict 23-file byte-for-byte parity
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

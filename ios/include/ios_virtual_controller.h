@@ -163,6 +163,9 @@ bool MarathonIOS_DiagSessionIsActive(void);
 int MarathonIOS_DiagSessionRemainingSeconds(void);
 bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathSize);
 void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize);
+void MarathonIOS_ResetTouchDiagCounters(void);
+uint32_t MarathonIOS_GetTouchStickStaleResets(void);
+double MarathonIOS_GetMainRunloopMaxStallMs(void);
 
 #ifdef __cplusplus
 }

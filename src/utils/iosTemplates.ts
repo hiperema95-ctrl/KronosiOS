@@ -1010,10 +1010,50 @@ static std::atomic<int> g_thermalState{0}; // 0=Nominal, 1=Fair, 2=Serious, 3=Cr
 static std::atomic<int> g_effectiveTargetFps{60};
 static MarathonProMotionDriver *g_proMotionDriver = nil;
 
+static std::atomic<uint64_t> g_diagMainStallMaxUs{0};
+static std::atomic<bool> g_diagMainProbeRunning{false};
+static std::atomic<bool> g_diagMainProbeInFlight{false};
+static std::atomic<uint64_t> g_diagMainProbeStartUs{0};
+
 static uint64_t MonotonicNowMs() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+static uint64_t MonotonicNowUs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+}
+
+static inline void UpdateAtomicMaxU64(std::atomic<uint64_t>& target, uint64_t val) {
+    uint64_t cur = target.load(std::memory_order_relaxed);
+    while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+static dispatch_queue_t GetIOSAudioRecoveryQueue() {
+    static dispatch_queue_t s_queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        s_queue = dispatch_queue_create("com.kronosios.audio.recovery", attr);
+    });
+    return s_queue;
+}
+
+static NSOperationQueue *GetIOSAudioNotificationOpQueue() {
+    static NSOperationQueue *s_opQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_opQueue = [[NSOperationQueue alloc] init];
+        s_opQueue.name = @"com.kronosios.audio.recovery.notifications";
+        s_opQueue.maxConcurrentOperationCount = 1;
+        s_opQueue.underlyingQueue = GetIOSAudioRecoveryQueue();
+    });
+    return s_opQueue;
 }
 
 static uint64_t CurrentTidHash() {
@@ -1628,7 +1668,7 @@ static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int a
         MarathonIOS_PerfLogEvent("AUDIO", msg);
         const char* safeReason = reason ? reason : "Audio";
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delayMs) * NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{
+                       GetIOSAudioRecoveryQueue(), ^{
             ScheduleIOSAudioRecovery(safeReason, true, nextAttempt, gen);
         });
     } else {
@@ -1645,24 +1685,25 @@ static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int a
 static void TriggerIOSAudioRecovery(const char* reason, bool forceReopen) {
     const uint32_t gen = g_audioRecoveryGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     const char* safeReason = reason ? reason : "Audio";
-    if ([NSThread isMainThread]) {
+    // Always run AVAudioSession IPC & SDL3 output reopen on dedicated serial background queue
+    // so mediaserverd stalls can NEVER freeze UIKit touch delivery on the Main Thread!
+    dispatch_async(GetIOSAudioRecoveryQueue(), ^{
         ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
-        });
-    }
+    });
 }
 
 static void CheckIOSAudioHealthOnForeground(const char* reason) {
-    if (g_appSuspended.load(std::memory_order_acquire)) {
-        return;
-    }
-    const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
-    const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
-    if (interrupted || outputStopped) {
-        TriggerIOSAudioRecovery(reason ? reason : "DidBecomeActive", true);
-    }
+    const char* safeReason = reason ? reason : "DidBecomeActive";
+    dispatch_async(GetIOSAudioRecoveryQueue(), ^{
+        if (g_appSuspended.load(std::memory_order_acquire)) {
+            return;
+        }
+        const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
+        const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
+        if (interrupted || outputStopped) {
+            TriggerIOSAudioRecovery(safeReason, true);
+        }
+    });
 }
 
 static void WriteRawLogLocked(const char* tag, const char* msg) {
@@ -1903,9 +1944,10 @@ static void RegisterIOSLifecycleObservers() {
                 MarathonIOS_PerfLogEvent("POWER", msg);
             }
         }];
+        NSOperationQueue *audioOpQueue = GetIOSAudioNotificationOpQueue();
         [nc addObserverForName:AVAudioSessionInterruptionNotification
                         object:[AVAudioSession sharedInstance]
-                         queue:[NSOperationQueue mainQueue]
+                         queue:audioOpQueue
                     usingBlock:^(NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
@@ -1929,7 +1971,7 @@ static void RegisterIOSLifecycleObservers() {
         }];
         [nc addObserverForName:AVAudioSessionRouteChangeNotification
                         object:[AVAudioSession sharedInstance]
-                         queue:[NSOperationQueue mainQueue]
+                         queue:audioOpQueue
                     usingBlock:^(NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioRouteChanges.fetch_add(1, std::memory_order_relaxed);
@@ -1953,7 +1995,7 @@ static void RegisterIOSLifecycleObservers() {
         }];
         [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
                         object:[AVAudioSession sharedInstance]
-                         queue:[NSOperationQueue mainQueue]
+                         queue:audioOpQueue
                     usingBlock:^(__unused NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
@@ -1963,7 +2005,9 @@ static void RegisterIOSLifecycleObservers() {
             MarathonIOS_PerfLogEvent("AUDIO", "MediaServicesWereReset -> rebuilding session & output");
             TriggerIOSAudioRecovery("MediaServicesWereReset", true);
         }];
-        RefreshSpatialAudioRouteProfile(false);
+        dispatch_async(GetIOSAudioRecoveryQueue(), ^{
+            RefreshSpatialAudioRouteProfile(false);
+        });
         RefreshThermalAndProMotion(false);
     };
 
@@ -2866,6 +2910,38 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
     MarathonIOS_LogLine("AUTOCFG", buf);
 }
 
+static void StartDiagMainThreadStallProbe() {
+    bool expected = false;
+    if (!g_diagMainProbeRunning.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        while (g_diagSessionActive.load(std::memory_order_acquire)) {
+            if (!g_appSuspended.load(std::memory_order_acquire)) {
+                bool inFlightExp = false;
+                if (g_diagMainProbeInFlight.compare_exchange_strong(inFlightExp, true, std::memory_order_acq_rel)) {
+                    const uint64_t t0 = MonotonicNowUs();
+                    g_diagMainProbeStartUs.store(t0, std::memory_order_release);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        const uint64_t nowUs = MonotonicNowUs();
+                        const uint64_t dtUs = (nowUs >= t0) ? (nowUs - t0) : 0ULL;
+                        UpdateAtomicMaxU64(g_diagMainStallMaxUs, dtUs);
+                        g_diagMainProbeInFlight.store(false, std::memory_order_release);
+                    });
+                } else {
+                    const uint64_t t0 = g_diagMainProbeStartUs.load(std::memory_order_acquire);
+                    const uint64_t nowUs = MonotonicNowUs();
+                    if (t0 > 0 && nowUs > t0) {
+                        UpdateAtomicMaxU64(g_diagMainStallMaxUs, nowUs - t0);
+                    }
+                }
+            }
+            usleep(50000); // 50ms probe cadence, active strictly during 10s diag window
+        }
+        g_diagMainProbeRunning.store(false, std::memory_order_release);
+    });
+}
+
 void MarathonIOS_DiagSessionStart(void) {
     EnsureDiagnosticsInitialized();
     {
@@ -2880,10 +2956,27 @@ void MarathonIOS_DiagSessionStart(void) {
         g_diagAudioInterruptions.store(0, std::memory_order_relaxed);
         g_diagThermalChanges.store(0, std::memory_order_relaxed);
         g_diagSwapchainResyncs.store(0, std::memory_order_relaxed);
+        g_diagMainStallMaxUs.store(0, std::memory_order_release);
+        g_diagMainProbeInFlight.store(false, std::memory_order_release);
+        g_diagMainProbeStartUs.store(0, std::memory_order_release);
+        MarathonIOS_ResetTouchDiagCounters();
         g_diagStartMs.store(MonotonicNowMs(), std::memory_order_release);
         g_diagSessionActive.store(true, std::memory_order_release);
     }
+    StartDiagMainThreadStallProbe();
     MarathonIOS_LogLine("DIAG", "10s diagnostic recording started");
+}
+
+double MarathonIOS_GetMainRunloopMaxStallMs(void) {
+    uint64_t maxUs = g_diagMainStallMaxUs.load(std::memory_order_acquire);
+    if (g_diagMainProbeInFlight.load(std::memory_order_acquire)) {
+        const uint64_t t0 = g_diagMainProbeStartUs.load(std::memory_order_acquire);
+        const uint64_t nowUs = MonotonicNowUs();
+        if (t0 > 0 && nowUs > t0) {
+            maxUs = std::max(maxUs, nowUs - t0);
+        }
+    }
+    return static_cast<double>(maxUs) / 1000.0;
 }
 
 bool MarathonIOS_DiagSessionIsActive(void) {
@@ -3500,6 +3593,9 @@ bool MarathonIOS_DiagSessionIsActive(void);
 int MarathonIOS_DiagSessionRemainingSeconds(void);
 bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathSize);
 void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize);
+void MarathonIOS_ResetTouchDiagCounters(void);
+uint32_t MarathonIOS_GetTouchStickStaleResets(void);
+double MarathonIOS_GetMainRunloopMaxStallMs(void);
 
 #ifdef __cplusplus
 }
@@ -3563,6 +3659,18 @@ static std::atomic<int> g_genericActionToPhys[kGenericMapSlotCount] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 };
 static std::atomic<uint64_t> g_lastTapHapticMs{0};
+static std::atomic<uint32_t> g_stickStaleResets{0};
+
+static dispatch_queue_t GetIOSPrefsIOQueue() {
+    static dispatch_queue_t s_queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        s_queue = dispatch_queue_create("com.kronosios.prefs.io", attr);
+    });
+    return s_queue;
+}
 
 static inline uint64_t TouchMonotonicNowMs() {
     struct timespec ts{};
@@ -5831,6 +5939,7 @@ struct TrackedTouchSlot {
     TouchRole role;
     __unsafe_unretained Sonic06PadButton *activeButton;
     NSInteger quickPillId;
+    uint64_t lastSeenMs;
 };
 
 // ============================================================================
@@ -6007,7 +6116,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         _retainedTouches = [NSMutableSet setWithCapacity:kMaxTrackedTouches];
         _lastConfiguredBoundsSize = CGSizeZero;
         for (int i = 0; i < kMaxTrackedTouches; ++i) {
-            _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
+            _slots[i] = { nullptr, kRoleNone, nullptr, 0, 0 };
         }
 
         [self loadSavedPreferences];
@@ -6808,6 +6917,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self setNeedsLayout];
         [self layoutIfNeeded];
         self.quickBarView.hidden = NO;
+        self.quickBarView.userInteractionEnabled = YES;
         if (animated) {
             self.quickBarView.alpha = 0.0;
             // Slide smoothly downward from the top-center Gear Button
@@ -6816,6 +6926,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 CGAffineTransformMakeTranslation(0.0, -8.0)
             );
         }
+    } else {
+        // Immediately disable hit-testing on closing drawer so fade-out never intercepts gameplay touches
+        self.quickBarView.userInteractionEnabled = NO;
     }
 
     void (^animBlock)(void) = ^{
@@ -6967,16 +7080,22 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.pillDiagLog.statusDotView.alpha = 1.0;
     [self refreshQuickBarLabels];
 
-    char pathBuf[1024] = {};
-    const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
-    if (!ok || pathBuf[0] == '\\0') {
-        [self showToast:MarathonIOSLocalizedString(@"diag_toast_failed") duration:3.0];
-        return;
-    }
-
-    NSString *filePath = [NSString stringWithUTF8String:pathBuf];
-    [self showToast:MarathonIOSLocalizedString(@"diag_toast_exported") duration:2.6];
-    [self presentDiagLogShareSheetForPath:filePath];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char pathBuf[1024] = {};
+        const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
+        NSString *filePath = (ok && pathBuf[0] != '\\0') ? [NSString stringWithUTF8String:pathBuf] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MarathonTouchOverlayView *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (filePath.length == 0) {
+                [strongSelf showToast:MarathonIOSLocalizedString(@"diag_toast_failed") duration:3.0];
+                return;
+            }
+            [strongSelf showToast:MarathonIOSLocalizedString(@"diag_toast_exported") duration:2.6];
+            [strongSelf presentDiagLogShareSheetForPath:filePath];
+        });
+    });
 }
 
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath {
@@ -7164,9 +7283,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)setP2PairingModalOpen:(BOOL)open animated:(BOOL)animated {
     if (open) {
+        [self resetAllInputs];
         [self refreshP2PairingCardContent];
     }
     self.p2PairingModalOpen = open;
+    self.p2PairingBackdropView.userInteractionEnabled = open;
     if (open) {
         self.p2PairingBackdropView.hidden = NO;
         [self updateP2FloatingFrames];
@@ -8349,6 +8470,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             _slots[i].role = role;
             _slots[i].activeButton = btn;
             _slots[i].quickPillId = 0;
+            _slots[i].lastSeenMs = TouchMonotonicNowMs();
             return i;
         }
     }
@@ -8358,7 +8480,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)clearSlotAtIndex:(int)idx {
     if (idx < 0 || idx >= kMaxTrackedTouches) return;
     UITouch *tracked = _slots[idx].touch;
-    _slots[idx] = { nullptr, kRoleNone, nullptr, 0 };
+    _slots[idx] = { nullptr, kRoleNone, nullptr, 0, 0 };
     if (tracked) {
         [self.retainedTouches removeObject:tracked];
     }
@@ -8371,27 +8493,56 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return NO;
 }
 
-// Automatically release any touch slot whose UITouch ended/cancelled or detached from window,
-// WITHOUT ever falsely pruning a live stationary/moving left-stick thumb during multi-touch!
+- (BOOL)isTrackedTouchStale:(UITouch *)tracked withAllTouches:(NSSet<UITouch *> *)allTouches {
+    if (tracked == nullptr) return YES;
+    const UITouchPhase phase = tracked.phase;
+    if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) return YES;
+    if (tracked.window == nil) return YES;
+    // CRITICAL iOS FIX: UIKit's event.allTouches contains EVERY active touch (including stationary fingers).
+    // If a tracked touch is absent from a non-empty allTouches set (e.g. silent palm/edge cancellation where
+    // tracked.view is still self), it is a zombie touch that would permanently lock the virtual stick!
+    if (allTouches != nil && allTouches.count > 0 && ![allTouches containsObject:tracked]) return YES;
+    return NO;
+}
+
+- (BOOL)ensureLeftStickSlotHealthyWithEvent:(UIEvent *)event {
+    NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
+    for (int i = 0; i < kMaxTrackedTouches; ++i) {
+        UITouch *tracked = _slots[i].touch;
+        if (tracked == nullptr || _slots[i].role != kRoleLeftStick) continue;
+        if ([self isTrackedTouchStale:tracked withAllTouches:allTouches]) {
+            [self clearSlotAtIndex:i];
+            g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
+            self.leftStickAtOuterRim = NO;
+            g_lx.store(0, std::memory_order_release);
+            g_ly.store(0, std::memory_order_release);
+            [self.leftStickView setStickVectorX:0 y:0 animated:NO];
+            return NO;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+// Automatically release any touch slot whose UITouch ended/cancelled, detached from window,
+// or disappeared from UIKit's active event.allTouches set.
 - (BOOL)pruneStaleTouchSlotsWithEvent:(UIEvent *)event {
     NSSet<UITouch *> *allTouches = event ? [event allTouches] : nil;
     BOOL needButtonRecompute = NO;
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
         UITouch *tracked = _slots[i].touch;
         if (tracked == nullptr) continue;
-        const UITouchPhase phase = tracked.phase;
-        const BOOL stalePhase = (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled);
-        const BOOL detachedFromWindow = (tracked.window == nil);
-        const BOOL missingAndStolen = (allTouches != nil && ![allTouches containsObject:tracked] && tracked.view != self);
-        if (stalePhase || detachedFromWindow || missingAndStolen) {
+        if ([self isTrackedTouchStale:tracked withAllTouches:allTouches]) {
             TouchRole role = _slots[i].role;
             [self clearSlotAtIndex:i];
             if (role == kRoleLeftStick) {
+                g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
                 self.leftStickAtOuterRim = NO;
                 g_lx.store(0, std::memory_order_release);
                 g_ly.store(0, std::memory_order_release);
                 [self.leftStickView setStickVectorX:0 y:0 animated:NO];
             } else if (role == kRoleRightCamera) {
+                g_stickStaleResets.fetch_add(1u, std::memory_order_relaxed);
                 g_rx.store(0, std::memory_order_release);
                 g_ry.store(0, std::memory_order_release);
                 self.cameraGhostRing.alpha = 0.0;
@@ -8523,7 +8674,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         // 2b. Prioritize direct touches on/around the Left Analog Stick ring BEFORE D-Pad
         // so pushing right on the joystick NEVER gets accidentally captured as D-Pad!
-        if (![self hasActiveRole:kRoleLeftStick] && [self isPointNearLeftStickRing:pt]) {
+        if (![self ensureLeftStickSlotHealthyWithEvent:event] && [self isPointNearLeftStickRing:pt]) {
             if ([self beginLeftStickForTouch:t atPoint:pt]) {
                 if (pendingHaptic == 0) pendingHaptic = 1;
             }
@@ -8543,7 +8694,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
 
         // 4. Check Left Analog Stick outer floating capture zone (instant directional response!)
-        if (![self hasActiveRole:kRoleLeftStick] && CGRectContainsPoint(self.leftStickZone, pt)) {
+        if (![self ensureLeftStickSlotHealthyWithEvent:event] && CGRectContainsPoint(self.leftStickZone, pt)) {
             if ([self beginLeftStickForTouch:t atPoint:pt]) {
                 if (pendingHaptic == 0) pendingHaptic = 1;
             }
@@ -8595,6 +8746,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
             continue;
         }
+        _slots[idx].lastSeenMs = TouchMonotonicNowMs();
 
         switch (_slots[idx].role) {
             case kRoleLeftStick:
@@ -8730,7 +8882,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)resetAllInputs {
     for (int i = 0; i < kMaxTrackedTouches; ++i) {
-        _slots[i] = { nullptr, kRoleNone, nullptr, 0 };
+        _slots[i] = { nullptr, kRoleNone, nullptr, 0, 0 };
     }
     [self.retainedTouches removeAllObjects];
     self.leftStickAtOuterRim = NO;
@@ -9055,14 +9207,16 @@ static void MarathonIOS_SaveGenericButtonMap(void) {
         [arr addObject:@(val)];
     }
     g_genericCustomMapActive.store(anyCustom, std::memory_order_release);
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if (anyCustom) {
-        [ud setObject:arr forKey:kPrefGenericButtonMap];
-    } else {
-        [ud removeObjectForKey:kPrefGenericButtonMap];
-        [ud removeObjectForKey:kPrefGenericButtonNames];
-    }
-    [ud synchronize];
+    NSArray<NSNumber *> *snapshot = [arr copy];
+    dispatch_async(GetIOSPrefsIOQueue(), ^{
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        if (anyCustom) {
+            [ud setObject:snapshot forKey:kPrefGenericButtonMap];
+        } else {
+            [ud removeObjectForKey:kPrefGenericButtonMap];
+            [ud removeObjectForKey:kPrefGenericButtonNames];
+        }
+    });
 }
 
 static int DetectGCControllerStyle(GCController *ctrl) {
@@ -10981,8 +11135,14 @@ static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView) {
     for (UIGestureRecognizer *gr in keyWin.gestureRecognizers) {
         gr.delaysTouchesBegan = NO;
         gr.delaysTouchesEnded = NO;
+        NSString *grName = NSStringFromClass([gr class]) ?: @"";
+        if (![grName hasPrefix:@"_UI"]) {
+            gr.cancelsTouchesInView = NO;
+        }
     }
     if (hostView) {
+        hostView.multipleTouchEnabled = YES;
+        hostView.exclusiveTouch = NO;
         for (UIGestureRecognizer *gr in hostView.gestureRecognizers) {
             gr.delaysTouchesBegan = NO;
             gr.delaysTouchesEnded = NO;
@@ -11339,6 +11499,11 @@ void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
         kDevNames[(dev >= 0 && dev < 5) ? dev : 0], dev,
         vib ? "ON" : "OFF", physCnt, hasKbm ? 1 : 0,
         p1Theme, p1Hud, p2Hud, p2Web ? 1 : 0);
+    const uint32_t staleResets = g_stickStaleResets.load(std::memory_order_acquire);
+    const double mainStallMs = MarathonIOS_GetMainRunloopMaxStallMs();
+    AppendCtrlDiagFmt(outBuf, outBufSize, pos,
+        "TouchHealth: StickStaleResets=%u MainStallMs=%.1f\\n",
+        staleResets, mainStallMs);
 
     @autoreleasepool {
         NSArray<GCController *> *pads = GetExtendedGamepads();
@@ -11394,7 +11559,11 @@ void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, boo
         ResetPlayerHapticsTracker(1);
     }
     if (prevPaused != pausedOrMenu) {
+        const bool enteringMenu = (!prevPaused && pausedOrMenu);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (enteringMenu && g_overlayView) {
+                [g_overlayView resetAllInputs];
+            }
             for (GCController *c in GetExtendedGamepads()) {
                 if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
                     MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
@@ -11453,6 +11622,9 @@ void MarathonIOS_OpenGenericButtonMapper(void) {
     MarathonIOS_LoadSavedGenericButtonMap();
     g_genericMapperOpen.store(true, std::memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlayView) {
+            [g_overlayView resetAllInputs];
+        }
         for (GCController *c in GetExtendedGamepads()) {
             MarathonDualSenseHapticsContext *ctx = objc_getAssociatedObject(c, kDualSenseHapticsCtxAssocKey);
             if (ctx) [ctx releaseAdaptiveTriggers:c];
@@ -11490,10 +11662,19 @@ void MarathonIOS_ResetGenericButtonMap(void) {
         g_genericActionToPhys[i].store(i, std::memory_order_release);
     }
     g_genericCustomMapActive.store(false, std::memory_order_release);
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud removeObjectForKey:kPrefGenericButtonMap];
-    [ud removeObjectForKey:kPrefGenericButtonNames];
-    [ud synchronize];
+    dispatch_async(GetIOSPrefsIOQueue(), ^{
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud removeObjectForKey:kPrefGenericButtonMap];
+        [ud removeObjectForKey:kPrefGenericButtonNames];
+    });
+}
+
+void MarathonIOS_ResetTouchDiagCounters(void) {
+    g_stickStaleResets.store(0u, std::memory_order_release);
+}
+
+uint32_t MarathonIOS_GetTouchStickStaleResets(void) {
+    return g_stickStaleResets.load(std::memory_order_acquire);
 }
 
 void MarathonIOS_SetCharacterTheme(int theme) {

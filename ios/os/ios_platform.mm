@@ -181,10 +181,50 @@ static std::atomic<int> g_thermalState{0}; // 0=Nominal, 1=Fair, 2=Serious, 3=Cr
 static std::atomic<int> g_effectiveTargetFps{60};
 static MarathonProMotionDriver *g_proMotionDriver = nil;
 
+static std::atomic<uint64_t> g_diagMainStallMaxUs{0};
+static std::atomic<bool> g_diagMainProbeRunning{false};
+static std::atomic<bool> g_diagMainProbeInFlight{false};
+static std::atomic<uint64_t> g_diagMainProbeStartUs{0};
+
 static uint64_t MonotonicNowMs() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+static uint64_t MonotonicNowUs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+}
+
+static inline void UpdateAtomicMaxU64(std::atomic<uint64_t>& target, uint64_t val) {
+    uint64_t cur = target.load(std::memory_order_relaxed);
+    while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+static dispatch_queue_t GetIOSAudioRecoveryQueue() {
+    static dispatch_queue_t s_queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        s_queue = dispatch_queue_create("com.kronosios.audio.recovery", attr);
+    });
+    return s_queue;
+}
+
+static NSOperationQueue *GetIOSAudioNotificationOpQueue() {
+    static NSOperationQueue *s_opQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_opQueue = [[NSOperationQueue alloc] init];
+        s_opQueue.name = @"com.kronosios.audio.recovery.notifications";
+        s_opQueue.maxConcurrentOperationCount = 1;
+        s_opQueue.underlyingQueue = GetIOSAudioRecoveryQueue();
+    });
+    return s_opQueue;
 }
 
 static uint64_t CurrentTidHash() {
@@ -799,7 +839,7 @@ static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int a
         MarathonIOS_PerfLogEvent("AUDIO", msg);
         const char* safeReason = reason ? reason : "Audio";
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delayMs) * NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{
+                       GetIOSAudioRecoveryQueue(), ^{
             ScheduleIOSAudioRecovery(safeReason, true, nextAttempt, gen);
         });
     } else {
@@ -816,24 +856,25 @@ static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int a
 static void TriggerIOSAudioRecovery(const char* reason, bool forceReopen) {
     const uint32_t gen = g_audioRecoveryGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     const char* safeReason = reason ? reason : "Audio";
-    if ([NSThread isMainThread]) {
+    // Always run AVAudioSession IPC & SDL3 output reopen on dedicated serial background queue
+    // so mediaserverd stalls can NEVER freeze UIKit touch delivery on the Main Thread!
+    dispatch_async(GetIOSAudioRecoveryQueue(), ^{
         ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ScheduleIOSAudioRecovery(safeReason, forceReopen, 0, gen);
-        });
-    }
+    });
 }
 
 static void CheckIOSAudioHealthOnForeground(const char* reason) {
-    if (g_appSuspended.load(std::memory_order_acquire)) {
-        return;
-    }
-    const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
-    const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
-    if (interrupted || outputStopped) {
-        TriggerIOSAudioRecovery(reason ? reason : "DidBecomeActive", true);
-    }
+    const char* safeReason = reason ? reason : "DidBecomeActive";
+    dispatch_async(GetIOSAudioRecoveryQueue(), ^{
+        if (g_appSuspended.load(std::memory_order_acquire)) {
+            return;
+        }
+        const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
+        const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
+        if (interrupted || outputStopped) {
+            TriggerIOSAudioRecovery(safeReason, true);
+        }
+    });
 }
 
 static void WriteRawLogLocked(const char* tag, const char* msg) {
@@ -1074,9 +1115,10 @@ static void RegisterIOSLifecycleObservers() {
                 MarathonIOS_PerfLogEvent("POWER", msg);
             }
         }];
+        NSOperationQueue *audioOpQueue = GetIOSAudioNotificationOpQueue();
         [nc addObserverForName:AVAudioSessionInterruptionNotification
                         object:[AVAudioSession sharedInstance]
-                         queue:[NSOperationQueue mainQueue]
+                         queue:audioOpQueue
                     usingBlock:^(NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
@@ -1100,7 +1142,7 @@ static void RegisterIOSLifecycleObservers() {
         }];
         [nc addObserverForName:AVAudioSessionRouteChangeNotification
                         object:[AVAudioSession sharedInstance]
-                         queue:[NSOperationQueue mainQueue]
+                         queue:audioOpQueue
                     usingBlock:^(NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioRouteChanges.fetch_add(1, std::memory_order_relaxed);
@@ -1124,7 +1166,7 @@ static void RegisterIOSLifecycleObservers() {
         }];
         [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
                         object:[AVAudioSession sharedInstance]
-                         queue:[NSOperationQueue mainQueue]
+                         queue:audioOpQueue
                     usingBlock:^(__unused NSNotification *note) {
             if (g_diagSessionActive.load(std::memory_order_relaxed)) {
                 g_diagAudioInterruptions.fetch_add(1, std::memory_order_relaxed);
@@ -1134,7 +1176,9 @@ static void RegisterIOSLifecycleObservers() {
             MarathonIOS_PerfLogEvent("AUDIO", "MediaServicesWereReset -> rebuilding session & output");
             TriggerIOSAudioRecovery("MediaServicesWereReset", true);
         }];
-        RefreshSpatialAudioRouteProfile(false);
+        dispatch_async(GetIOSAudioRecoveryQueue(), ^{
+            RefreshSpatialAudioRouteProfile(false);
+        });
         RefreshThermalAndProMotion(false);
     };
 
@@ -2037,6 +2081,38 @@ void MarathonIOS_GetHardwareProfile(MarathonIOSHardwareProfile* outProfile) {
     MarathonIOS_LogLine("AUTOCFG", buf);
 }
 
+static void StartDiagMainThreadStallProbe() {
+    bool expected = false;
+    if (!g_diagMainProbeRunning.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        while (g_diagSessionActive.load(std::memory_order_acquire)) {
+            if (!g_appSuspended.load(std::memory_order_acquire)) {
+                bool inFlightExp = false;
+                if (g_diagMainProbeInFlight.compare_exchange_strong(inFlightExp, true, std::memory_order_acq_rel)) {
+                    const uint64_t t0 = MonotonicNowUs();
+                    g_diagMainProbeStartUs.store(t0, std::memory_order_release);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        const uint64_t nowUs = MonotonicNowUs();
+                        const uint64_t dtUs = (nowUs >= t0) ? (nowUs - t0) : 0ULL;
+                        UpdateAtomicMaxU64(g_diagMainStallMaxUs, dtUs);
+                        g_diagMainProbeInFlight.store(false, std::memory_order_release);
+                    });
+                } else {
+                    const uint64_t t0 = g_diagMainProbeStartUs.load(std::memory_order_acquire);
+                    const uint64_t nowUs = MonotonicNowUs();
+                    if (t0 > 0 && nowUs > t0) {
+                        UpdateAtomicMaxU64(g_diagMainStallMaxUs, nowUs - t0);
+                    }
+                }
+            }
+            usleep(50000); // 50ms probe cadence, active strictly during 10s diag window
+        }
+        g_diagMainProbeRunning.store(false, std::memory_order_release);
+    });
+}
+
 void MarathonIOS_DiagSessionStart(void) {
     EnsureDiagnosticsInitialized();
     {
@@ -2051,10 +2127,27 @@ void MarathonIOS_DiagSessionStart(void) {
         g_diagAudioInterruptions.store(0, std::memory_order_relaxed);
         g_diagThermalChanges.store(0, std::memory_order_relaxed);
         g_diagSwapchainResyncs.store(0, std::memory_order_relaxed);
+        g_diagMainStallMaxUs.store(0, std::memory_order_release);
+        g_diagMainProbeInFlight.store(false, std::memory_order_release);
+        g_diagMainProbeStartUs.store(0, std::memory_order_release);
+        MarathonIOS_ResetTouchDiagCounters();
         g_diagStartMs.store(MonotonicNowMs(), std::memory_order_release);
         g_diagSessionActive.store(true, std::memory_order_release);
     }
+    StartDiagMainThreadStallProbe();
     MarathonIOS_LogLine("DIAG", "10s diagnostic recording started");
+}
+
+double MarathonIOS_GetMainRunloopMaxStallMs(void) {
+    uint64_t maxUs = g_diagMainStallMaxUs.load(std::memory_order_acquire);
+    if (g_diagMainProbeInFlight.load(std::memory_order_acquire)) {
+        const uint64_t t0 = g_diagMainProbeStartUs.load(std::memory_order_acquire);
+        const uint64_t nowUs = MonotonicNowUs();
+        if (t0 > 0 && nowUs > t0) {
+            maxUs = std::max(maxUs, nowUs - t0);
+        }
+    }
+    return static_cast<double>(maxUs) / 1000.0;
 }
 
 bool MarathonIOS_DiagSessionIsActive(void) {
