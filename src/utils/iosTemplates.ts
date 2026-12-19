@@ -8446,11 +8446,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         MarathonIOS_RequestSwapChainResync();
 
         if (!wasActive) {
-            MarathonIOS_LogLine("DUO",
+            char duoMsg[192];
+            std::snprintf(duoMsg, sizeof(duoMsg),
                 "iPhone Duo DS Mode ENABLED — top=(%.0f,%.0f %.0fx%.0f) bottom=(%.0f,%.0f %.0fx%.0f) deg=%.0f",
-                topRect.origin.x, topRect.origin.y, topRect.size.width, topRect.size.height,
-                botRect.origin.x, botRect.origin.y, botRect.size.width, botRect.size.height,
-                g_duoHingeAngleDeg.load(std::memory_order_acquire));
+                (double)topRect.origin.x, (double)topRect.origin.y, (double)topRect.size.width, (double)topRect.size.height,
+                (double)botRect.origin.x, (double)botRect.origin.y, (double)botRect.size.width, (double)botRect.size.height,
+                (double)g_duoHingeAngleDeg.load(std::memory_order_acquire));
+            MarathonIOS_LogLine("DUO", duoMsg);
             [self showToast:MarathonIOSLocalizedString(@"duo_toast_on") duration:2.4];
         }
         return;
