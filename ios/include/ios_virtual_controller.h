@@ -167,6 +167,14 @@ void MarathonIOS_ResetTouchDiagCounters(void);
 uint32_t MarathonIOS_GetTouchStickStaleResets(void);
 double MarathonIOS_GetMainRunloopMaxStallMs(void);
 
+// Runtime-safe iPhone Duo foldable hinge observer & Seated / DS dual-screen mode (iOS 27.1+ dynamic ObjC runtime)
+bool MarathonIOS_IsFoldableDevice(void);
+bool MarathonIOS_IsDuoDSModeActive(void);
+bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH);
+bool MarathonIOS_GetDuoDSModeEnabled(void);
+void MarathonIOS_SetDuoDSModeEnabled(bool enabled);
+void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outDSActive);
+
 #ifdef __cplusplus
 }
 #endif

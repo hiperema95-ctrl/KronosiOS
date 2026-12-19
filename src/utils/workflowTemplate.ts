@@ -2336,6 +2336,8 @@ if opt_c.exists():
                 DrawOption(rowCount++, &Config::GenericButtonMap, canMapGeneric, &Localise("Options_Desc_NotAvailableHardware"));
             }
             DrawOption(rowCount++, &Config::Vibration, true);
+            if (MarathonIOS_IsFoldableDevice())
+                DrawOption(rowCount++, &Config::DuoDSMode, true);
 #endif
             DrawOption(rowCount++, &Config::HorizontalCamera, true);
             DrawOption(rowCount++, &Config::VerticalCamera, true);
@@ -2848,6 +2850,12 @@ enum class EModThermalTierOverride : uint32_t
 {
     Auto,
     Off
+};
+
+enum class EDuoDSMode : uint32_t
+{
+    Off,
+    Auto
 };'''
         assert old_ui_enum in chsrc, "Failed to locate EUIAlignmentMode in user/config.h"
         chsrc = chsrc.replace(old_ui_enum, new_ui_enum, 1)
@@ -2878,6 +2886,7 @@ if cfg_def_h.exists():
         'CONFIG_DEFINE_ENUM_LOCALISED("Input", EInputDevice, InputDevice, EInputDevice::Touch, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Input", bool, GenericButtonMap, false, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Input", bool, Vibration, true, false);\\n'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Input", EDuoDSMode, DuoDSMode, EDuoDSMode::Auto, false);\\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Input", ECameraRotationMode, HorizontalCamera, ECameraRotationMode::Reverse, false);'
     )
     if "InputDevice" not in dsrc:
@@ -3285,6 +3294,62 @@ CONFIG_DEFINE_ENUM_LOCALE(EMultiplayerVideoQuality)
             { EMultiplayerVideoQuality::Smooth,   { "Fluida (Hotspot)", "Stream 480x270 a bassissima latenza per massimi FPS su Hotspot personale." } },
             { EMultiplayerVideoQuality::Balanced, { "Bilanciata", "Stream 640x360 equilibrato tra nitidezza e fluidità." } },
             { EMultiplayerVideoQuality::High,     { "Alta (Wi-Fi)", "Stream HD 854x480 nitido per reti Wi-Fi locali veloci." } }
+        }
+    }
+};
+
+CONFIG_DEFINE_LOCALE(DuoDSMode)
+{
+    { ELanguage::English,  { "Duo Dual-Screen Mode", "Automatically splits gameplay onto the top display and a dedicated controller deck onto the bottom display when iPhone Duo is seated (55°-155°)." } },
+    { ELanguage::Japanese, { "Duo 2画面モード", "iPhone Duoを折り曲げた際（55°〜155°）、上画面にゲーム映像、下画面に専用コントローラーを自動配置します。" } },
+    { ELanguage::German,   { "Duo Dual-Screen-Modus", "Teilt im angewinkelten Zustand (55°-155°) auf dem iPhone Duo das Spiel automatisch auf das obere Display und die Steuerung auf das untere." } },
+    { ELanguage::French,   { "Mode Double Écran Duo", "Place automatiquement le jeu sur l'écran supérieur et une manette dédiée sur l'écran inférieur lorsque l'iPhone Duo est incliné (55°-155°)." } },
+    { ELanguage::Spanish,  { "Modo Doble Pantalla Duo", "Divide automáticamente el juego en la pantalla superior y un mando dedicado en la inferior cuando iPhone Duo está plegado (55°-155°)." } },
+    { ELanguage::Italian,  { "Modalità Doppio Schermo Duo", "Divide automaticamente il gioco sullo schermo superiore e un controller dedicato sullo schermo inferiore quando iPhone Duo è piegato (55°-155°)." } }
+};
+
+CONFIG_DEFINE_ENUM_LOCALE(EDuoDSMode)
+{
+    {
+        ELanguage::English,
+        {
+            { EDuoDSMode::Off,  { "Off", "Keep standard full-screen widescreen layout even when the hinge is partially open." } },
+            { EDuoDSMode::Auto, { "Auto", "Automatically enter dual-screen top/bottom mode when iPhone Duo is seated horizontally." } }
+        }
+    },
+    {
+        ELanguage::Japanese,
+        {
+            { EDuoDSMode::Off,  { "オフ", "ヒンジを曲げた状態でも通常の全画面ワイド表示を維持します。" } },
+            { EDuoDSMode::Auto, { "自動", "iPhone Duoを水平に折り曲げたとき自動で上下2画面モードに切り替えます。" } }
+        }
+    },
+    {
+        ELanguage::German,
+        {
+            { EDuoDSMode::Off,  { "Aus", "Behält auch bei angewinkeltem Scharnier das normale Vollbild-Breitbild-Layout bei." } },
+            { EDuoDSMode::Auto, { "Automatisch", "Aktiviert automatisch den oberen/unteren Dual-Screen-Modus, wenn iPhone Duo horizontal angewinkelt ist." } }
+        }
+    },
+    {
+        ELanguage::French,
+        {
+            { EDuoDSMode::Off,  { "Désactivé", "Conserve l'affichage plein écran classique même lorsque la charnière est entrouverte." } },
+            { EDuoDSMode::Auto, { "Auto", "Active automatiquement le mode double écran haut/bas lorsque l'iPhone Duo est incliné à l'horizontale." } }
+        }
+    },
+    {
+        ELanguage::Spanish,
+        {
+            { EDuoDSMode::Off,  { "Desactivado", "Mantiene el formato panorámico a pantalla completa incluso con la bisagra parcialmente abierta." } },
+            { EDuoDSMode::Auto, { "Automático", "Activa automáticamente el modo de doble pantalla superior/inferior al plegar iPhone Duo horizontalmente." } }
+        }
+    },
+    {
+        ELanguage::Italian,
+        {
+            { EDuoDSMode::Off,  { "Off", "Mantiene la visualizzazione widescreen a schermo intero anche con la cerniera parzialmente piegata." } },
+            { EDuoDSMode::Auto, { "Auto", "Attiva automaticamente la modalità doppio schermo alto/basso quando iPhone Duo è piegato in orizzontale." } }
         }
     }
 };
@@ -4594,6 +4659,7 @@ if cfg_p.exists():
             '    MarathonIOS_SetSpatialAudioMode(static_cast<int>(Config::Audio3DMode.Value));\\n'
             '    MarathonIOS_SetInputDevice(static_cast<int>(Config::InputDevice.Value));\\n'
             '    MarathonIOS_SetControllerVibrationEnabled(Config::Vibration.Value);\\n'
+            '    MarathonIOS_SetDuoDSModeEnabled(Config::DuoDSMode.Value == EDuoDSMode::Auto);\\n'
             '    MarathonIOS_SetMouseSensitivity(Config::MouseSensitivity.Value);\\n'
             '    MarathonIOS_SetModPerfControlMode(static_cast<int>(Config::ModPerfControlMode.Value));\\n'
             '    MarathonIOS_SetModDrawDistanceOverride(static_cast<int>(Config::ModDrawDistanceOverride.Value));\\n'
@@ -5102,6 +5168,12 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EModThermalTierOverride)
 {
     { "Auto", EModThermalTierOverride::Auto },
     { "Off",  EModThermalTierOverride::Off }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EDuoDSMode)
+{
+    { "Off",  EDuoDSMode::Off },
+    { "Auto", EDuoDSMode::Auto }
 };'''
         assert old_enum_tpl in csrc, "Failed to locate EUIAlignmentMode enum template in user/config.cpp"
         csrc = csrc.replace(old_enum_tpl, new_enum_tpl, 1)
@@ -5194,6 +5266,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EModThermalTierOverride)
     {
         if (!def) return;
         MarathonIOS_SetControllerVibrationEnabled(def->Value);
+    };
+    Config::DuoDSMode.Callback = [](ConfigDef<EDuoDSMode>* def)
+    {
+        if (!def) return;
+        MarathonIOS_SetDuoDSModeEnabled(def->Value == EDuoDSMode::Auto);
     };
     Config::MouseSensitivity.Callback = [](ConfigDef<float>* def)
     {
@@ -7973,6 +8050,8 @@ extern "C" float MarathonIOS_GetOutputResolutionScale(void);
 extern "C" void MarathonIOS_PerfLogEvent(const char* tag, const char* msg);
 extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);
 extern "C" bool MarathonIOS_IsTVModeActive(void);
+extern "C" bool MarathonIOS_IsFoldableDevice(void);
+extern "C" bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH);
 
 namespace plume {
 
@@ -8068,8 +8147,8 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         if (scene) {
             CGRect sceneBounds = scene.coordinateSpace.bounds;
             // On iOS 16+ inside LiveContainer, host phone scene may still be Portrait right after launch; gently request Landscape.
-            // Never request phone orientation changes on an external AirPlay/HDMI TV scene!
-            if (!isTVExternal) {
+            // Never request forced Landscape on an external AirPlay/HDMI TV scene OR on confirmed foldable iPhone Duo hardware!
+            if (!isTVExternal && !MarathonIOS_IsFoldableDevice()) {
                 if (@available(iOS 16.0, *)) {
                     if (sceneBounds.size.height > sceneBounds.size.width) {
                         static int s_rotateAttempts = 0;
@@ -8102,10 +8181,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
 
     // Never mutate metalLayer.frame directly on a UIView-backed layer; update via UIView when unrotated.
     if (metalView && metalView.superview && CGAffineTransformIsIdentity(metalView.transform)) {
-        CGRect superBounds = metalView.superview.bounds;
-        if (superBounds.size.width > 0 && superBounds.size.height > 0 &&
-            !CGRectEqualToRect(metalView.frame, superBounds)) {
-            metalView.frame = superBounds;
+        CGRect targetFrame = metalView.superview.bounds;
+        float duoX = 0.0f, duoY = 0.0f, duoW = 0.0f, duoH = 0.0f;
+        if (!isTVExternal && MarathonIOS_GetDuoDSGameViewportRect(&duoX, &duoY, &duoW, &duoH)) {
+            targetFrame = CGRectMake((CGFloat)duoX, (CGFloat)duoY, (CGFloat)duoW, (CGFloat)duoH);
+        }
+        if (targetFrame.size.width > 0 && targetFrame.size.height > 0 &&
+            !CGRectEqualToRect(metalView.frame, targetFrame)) {
+            metalView.frame = targetFrame;
             [metalView setNeedsLayout];
             [metalView layoutIfNeeded];
         }
@@ -14031,15 +14114,56 @@ if sdl_appdel.exists():
 {
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationDidEnterBackground();
-}'''
+}
+
+#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
+{
+    (void)application;
+    (void)window;
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware; keep standard iPhones/iPads strictly Landscape-only! */
+    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+}
+#endif'''
         if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
+            if "@implementation SDLUIKitDelegate" in adsrc and "MarathonIOS_IsFoldableDevice" not in adsrc:
+                adsrc = adsrc.replace(
+                    "@implementation SDLUIKitDelegate",
+                    "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n\\n@implementation SDLUIKitDelegate",
+                    1
+                )
             adsrc = (adsrc
                      .replace(old_cfg, new_cfg, 1)
                      .replace(old_conn, new_conn, 1)
                      .replace(old_post, new_post, 1)
                      .replace(old_fg, new_fg, 1))
             sdl_appdel.write_text(adsrc, encoding="utf-8")
-            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI TV Mode external scene isolation + single main() guard).")
+            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI TV Mode external scene isolation + foldable-only Portrait orientation + single main() guard).")
+
+sdl_vc = sdl_uikit.parent / "SDL_uikitviewcontroller.m"
+if sdl_vc.exists():
+    vcsrc = sdl_vc.read_text(encoding="utf-8")
+    if "MARATHON_IOS_DUO_ORIENTATION_FIX" not in vcsrc:
+        old_vc_ret = "    return UIKit_GetSupportedOrientations(window);"
+        new_vc_ret = '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware */
+    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+    }
+#endif
+    return UIKit_GetSupportedOrientations(window);'''
+        if old_vc_ret in vcsrc and "@implementation SDL_uikitviewcontroller" in vcsrc:
+            vcsrc = vcsrc.replace(
+                "@implementation SDL_uikitviewcontroller",
+                "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
+                1
+            )
+            vcsrc = vcsrc.replace(old_vc_ret, new_vc_ret, 1)
+            sdl_vc.write_text(vcsrc, encoding="utf-8")
+            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait orientation support).")
 
 sdl_modes = sdl_uikit.parent / "SDL_uikitmodes.m"
 if sdl_modes.exists():
@@ -14069,7 +14193,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\n#include <stdbool.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));',
+            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\n#include <stdbool.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\\nextern bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -14094,10 +14218,18 @@ if sdl_metalview.exists():
         }
     }
     if (self.superview && CGAffineTransformIsIdentity(self.transform)) {
-        CGRect superBounds = self.superview.bounds;
-        if (superBounds.size.width > 0 && superBounds.size.height > 0 &&
-            !CGRectEqualToRect(self.frame, superBounds)) {
-            self.frame = superBounds;
+        CGRect targetFrame = self.superview.bounds;
+        const BOOL isTVExtLayout = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
+                                    self.window != nil && self.window.screen != nil &&
+                                    self.window.screen != [UIScreen mainScreen]);
+        float duoX = 0.0f, duoY = 0.0f, duoW = 0.0f, duoH = 0.0f;
+        if (!isTVExtLayout && MarathonIOS_GetDuoDSGameViewportRect != NULL &&
+            MarathonIOS_GetDuoDSGameViewportRect(&duoX, &duoY, &duoW, &duoH)) {
+            targetFrame = CGRectMake((CGFloat)duoX, (CGFloat)duoY, (CGFloat)duoW, (CGFloat)duoH);
+        }
+        if (targetFrame.size.width > 0 && targetFrame.size.height > 0 &&
+            !CGRectEqualToRect(self.frame, targetFrame)) {
+            self.frame = targetFrame;
         }
     }
 #endif
@@ -14158,7 +14290,9 @@ if sdl_window.exists():
     @autoreleasepool {
         SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
         [data.uiwindow makeKeyAndVisible];'''
-        new_show = '''void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
+        new_show = '''extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
+
+void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     @autoreleasepool {
         /* MARATHON_IOS_WINDOW_ROTATION_FIX */
@@ -14168,7 +14302,7 @@ if sdl_window.exists():
         if (@available(iOS 16.0, *)) {
             [data.viewcontroller setNeedsUpdateOfSupportedInterfaceOrientations];
             UIWindowScene *scene = data.uiwindow.windowScene;
-            if (scene) {
+            if (scene && !(MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice())) {
                 NSUInteger orients = UIKit_GetSupportedOrientations(window);
                 BOOL supportsLandscape = (orients & UIInterfaceOrientationMaskLandscape) != 0;
                 BOOL supportsPortrait = (orients & (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown)) != 0;

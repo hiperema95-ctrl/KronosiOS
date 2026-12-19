@@ -3721,6 +3721,88 @@ test('True ultrawide loading screens (aspect-fill backdrops, 1:1 foreground UI &
   }
 });
 
+test('Native iPhone Duo DS / Seated dual-screen mode: runtime-safe iOS 27.1+ hinge observer, strict 4-condition gating + 250ms debounce, foldable-only Portrait orientation, clean split-screen deck, settings, and telemetry', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. ZERO static Xcode 27.1 SDK compile-time dependencies (strictly ObjC runtime lookup via NSClassFromString / NSSelectorFromString / objc_msgSend)
+  assert.match(vcMm, /#import <objc\/message\.h>/);
+  assert.match(vcMm, /NSClassFromString\(@"UIHingeInteraction"\)/);
+  assert.match(vcMm, /NSSelectorFromString\(@"initWithUpdateHandler:"\)/);
+  assert.match(vcMm, /NSSelectorFromString\(@"addInteraction:"\)/);
+  assert.match(vcMm, /NSClassFromString\(@"UIViewReservedRegionKind"\)/);
+  assert.match(vcMm, /NSSelectorFromString\(@"divisionRegionKind"\)/);
+  assert.match(vcMm, /NSSelectorFromString\(@"reservedRegionsOfKind:"\)/);
+  assert.match(vcMm, /objc_msgSend/);
+  assert.doesNotMatch(vcMm, /\bUIHingeInteraction\s*\*/);
+  assert.doesNotMatch(vcMm, /\bUIViewReservedRegionKind\s*\*/);
+  assert.doesNotMatch(vcMm, /\[UIHingeInteraction\s+alloc\]/);
+
+  // 2. C API declarations & exports for foldable detection, viewport rect, user setting, and telemetry
+  for (const sym of [
+    'MarathonIOS_IsFoldableDevice',
+    'MarathonIOS_IsDuoDSModeActive',
+    'MarathonIOS_GetDuoDSGameViewportRect',
+    'MarathonIOS_GetDuoDSModeEnabled',
+    'MarathonIOS_SetDuoDSModeEnabled',
+    'MarathonIOS_GetDuoHingeTelemetry',
+  ]) {
+    assert.ok(vcHeader.includes(sym), `Missing declaration ${sym} in ios_virtual_controller.h`);
+    assert.ok(vcMm.includes(sym), `Missing implementation ${sym} in ios_virtual_controller.mm`);
+  }
+
+  // 3. Strict 4-condition gating, horizontal fold + 20pt gutter fallback, 250ms debounce, and resetAllInputs on transition
+  assert.match(vcMm, /kDuoDSDebounceSeconds\s*=\s*0\.25/);
+  assert.match(vcMm, /\(status == 2\)/);
+  assert.match(vcMm, /angleDeg >= 55\.0f && angleDeg <= 155\.0f/);
+  assert.match(vcMm, /!self\.tvGamepadMode &&[\s\S]*?!MarathonIOS_IsTVModeActive\(\)/);
+  assert.match(vcMm, /divRect\.size\.width > divRect\.size\.height/);
+  assert.match(vcMm, /foldMinY = midY - 10\.0;\s*foldMaxY = midY \+ 10\.0;/);
+  assert.match(vcMm, /if \(!\[self pointInside:point withEvent:event\]\) \{\s*return nil;\s*\}/);
+  assert.match(vcMm, /if \(!wasActive\) \{\s*\[self resetAllInputs\];\s*\}/);
+  assert.match(vcMm, /Physical controller connected in Duo DS Mode: pure OLED black resting surface \+ Gear button/);
+  assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f DuoDS=%d\\n/);
+
+  // 4. Foldable-only Portrait orientation support (Info.plist remains strictly Landscape-only untouched!)
+  assert.doesNotMatch(infoPlist, /UIInterfaceOrientationPortrait/);
+  assert.match(patcher, /MARATHON_IOS_DUO_ORIENTATION_FIX/);
+  assert.match(patcher, /application:\(UIApplication \*\)application supportedInterfaceOrientationsForWindow:\(UIWindow \*\)window/);
+  assert.match(patcher, /SDL_uikitviewcontroller\.m/);
+  assert.match(patcher, /if \(MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)\) \{\s*return UIInterfaceOrientationMaskLandscape \| UIInterfaceOrientationMaskPortrait;\s*\}/);
+  assert.match(patcher, /if \(!isTVExternal && !MarathonIOS_IsFoldableDevice\(\)\)/);
+
+  // 5. Top-half viewport rect alignment in both plume_apple.mm and SDL_uikitmetalview.m
+  assert.match(patcher, /if \(!isTVExternal && MarathonIOS_GetDuoDSGameViewportRect\(&duoX, &duoY, &duoW, &duoH\)\)/);
+  assert.match(patcher, /if \(!isTVExtLayout && MarathonIOS_GetDuoDSGameViewportRect != NULL &&[\s\S]*?MarathonIOS_GetDuoDSGameViewportRect\(&duoX, &duoY, &duoW, &duoH\)\)/);
+
+  // 6. Persisted DuoDSMode user setting in Input Options menu (foldable-only, 6 languages) + Quick-HUD Gear pill
+  assert.match(patcher, /enum class EDuoDSMode : uint32_t/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Input", EDuoDSMode, DuoDSMode, EDuoDSMode::Auto, false\);/);
+  assert.match(patcher, /if \(MarathonIOS_IsFoldableDevice\(\)\)\s*DrawOption\(rowCount\+\+, &Config::DuoDSMode, true\);/);
+  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(DuoDSMode\)/);
+  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALE\(EDuoDSMode\)/);
+  assert.match(patcher, /Config::DuoDSMode\.Callback/);
+  assert.match(vcMm, /kPrefDuoDSModeEnabled\s*=\s*@"MarathonIOS_DuoDSModeEnabled"/);
+  assert.match(vcMm, /self\.pillDuoDS\.hidden\s*=\s*\(!isFoldable \|\| self\.tvGamepadMode\);/);
+
+  // 7. Forbidden trademark guard + ObjC++ block hygiene + strict 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
