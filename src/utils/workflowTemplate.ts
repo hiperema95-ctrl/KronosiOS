@@ -14064,20 +14064,7 @@ if sdl_appdel.exists():
         old_post = '''- (void)postFinishLaunch
 {
     [self performSelector:@selector(hideLaunchScreen) withObject:nil afterDelay:0.0];'''
-        new_post = '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
-- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
-{
-    (void)application;
-    (void)window;
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware; keep standard iPhones/iPads strictly Landscape-only! */
-    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
-    }
-    return UIInterfaceOrientationMaskLandscape;
-}
-#endif
-
-- (void)postFinishLaunch
+        new_post = '''- (void)postFinishLaunch
 {
     static BOOL s_marathonSdlMainStarted = NO;
     if (s_marathonSdlMainStarted) {
@@ -14128,18 +14115,38 @@ if sdl_appdel.exists():
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationDidEnterBackground();
 }'''
+        duo_orient_cat = '''
+
+#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+#include <stdbool.h>
+extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
+
+@interface SDLUIKitDelegate (MarathonIOSDuoOrientation)
+@end
+
+@implementation SDLUIKitDelegate (MarathonIOSDuoOrientation)
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
+{
+    (void)application;
+    (void)window;
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware; keep standard iPhones/iPads strictly Landscape-only! */
+    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+}
+@end
+#endif'''
         if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
-            if "@implementation SDLUIKitDelegate" in adsrc and "MarathonIOS_IsFoldableDevice" not in adsrc:
-                adsrc = adsrc.replace(
-                    "@implementation SDLUIKitDelegate",
-                    "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n\\n@implementation SDLUIKitDelegate",
-                    1
-                )
             adsrc = (adsrc
                      .replace(old_cfg, new_cfg, 1)
                      .replace(old_conn, new_conn, 1)
                      .replace(old_post, new_post, 1)
                      .replace(old_fg, new_fg, 1))
+            last_end = adsrc.rfind("@end")
+            if last_end != -1 and "MARATHON_IOS_DUO_ORIENTATION_FIX" not in adsrc:
+                insert_pos = last_end + len("@end")
+                adsrc = adsrc[:insert_pos] + duo_orient_cat + adsrc[insert_pos:]
             sdl_appdel.write_text(adsrc, encoding="utf-8")
             print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI TV Mode external scene isolation + foldable-only Portrait orientation + single main() guard).")
 
