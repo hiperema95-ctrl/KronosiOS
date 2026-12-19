@@ -175,6 +175,9 @@ bool MarathonIOS_GetDuoDSModeEnabled(void);
 void MarathonIOS_SetDuoDSModeEnabled(bool enabled);
 void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outDSActive);
 
+// Register 4GB guest memory arena base pointer for SA_SIGINFO signal crash diagnostics
+void MarathonIOS_SetGuestMemoryBase(const void* basePtr);
+
 #ifdef __cplusplus
 }
 #endif

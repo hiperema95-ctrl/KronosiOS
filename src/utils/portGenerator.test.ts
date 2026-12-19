@@ -3867,7 +3867,46 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   }
 });
 
+test('Fix non-4GiB-aligned g_memory.base SIGBUS in sub_828B5050 (MmGetHostAddress/MapVirtual/ArgTranslator/GetRenderWorldFBO) and upgrade SignalCrashHandler to SA_SIGINFO', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
 
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
 
+  // 1. MmGetHostAddress(0) returns g_memory.base (not nullptr) so xpointer(T*) works on any ASLR memBase (e.g. 0x340000000)
+  assert.match(patcher, /MARATHON_IOS_XPOINTER_BASE_FIX/);
+  assert.match(patcher, /if \(g_memory\.base == nullptr\)\s*return nullptr;\s*return g_memory\.base \+ ptr;/);
 
+  // 2. Sibling guards: Memory::MapVirtual(nullptr) returns 0 (not 0xC0000000) & ArgTranslator::SetValue zeroes null ptr arg
+  assert.match(patcher, /MARATHON_IOS_MAPVIRTUAL_NULL_FIX/);
+  assert.match(patcher, /if \(!host\)\s+return 0;/);
+  assert.match(patcher, /MARATHON_IOS_ARG_NULL_PTR_FIX/);
 
+  // 3. GetRenderWorldFBO translates guest offset name.u32 via g_memory.Translate(name.u32) in new_shadow_hooks
+  assert.match(patcher, /const auto\* pName = static_cast<const char\*>\(g_memory\.Translate\(name\.u32\)\);/);
+  assert.equal((patcher.match(/xpointer\(reinterpret_cast<char\*>\(name\.u32\)\)/g) || []).length, 1);
+
+  // 4. SignalCrashHandler upgraded to sigaction(..., SA_SIGINFO) logging FaultAddr, GuestOffset, inGuest, and si_code
+  assert.match(vcHeader, /void MarathonIOS_SetGuestMemoryBase\(const void\* basePtr\);/);
+  assert.match(patcher, /MarathonIOS_SetGuestMemoryBase\(g_memory\.base\);/);
+  assert.match(platformMm, /static std::atomic<uintptr_t> g_guestMemBase\{0\};/);
+  assert.match(platformMm, /void MarathonIOS_SetGuestMemoryBase\(const void\* basePtr\)/);
+  assert.match(platformMm, /static void SignalCrashHandler\(int sig, siginfo_t\* info, void\* uctx\)/);
+  assert.match(platformMm, /FaultAddr=0x%llx GuestOffset=0x%llx \(inGuest=%d\) si_code=%d/);
+  assert.match(platformMm, /sa\.sa_flags = SA_SIGINFO \| SA_RESETHAND;/);
+  assert.match(platformMm, /sigaction\(SIGBUS,\s+&sa, nullptr\);/);
+
+  // 5. Strict 23-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

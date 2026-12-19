@@ -1162,7 +1162,83 @@ if mem_c.exists():
             ksrc = ksrc.replace(old_update_pages_zero, new_update_pages_zero, 1)
         print("Patched kernel/memory.cpp: added safe MADV_FREE Jetsam reclamation for physical & virtual memory (MARATHON_IOS_JETSAM_VM_DISCARD).")
 
+    if "MARATHON_IOS_XPOINTER_BASE_FIX" not in ksrc:
+        old_mm_host = '''void* MmGetHostAddress(uint32_t ptr)
+{
+    return g_memory.Translate(ptr);
+}'''
+        new_mm_host = '''void* MmGetHostAddress(uint32_t ptr)
+{
+    // MARATHON_IOS_XPOINTER_BASE_FIX: XenonUtils/xbox.h xpointer(T* p) computes
+    // (size_t(p) - size_t(MmGetHostAddress(0))). When iOS ASLR places g_memory.base at a
+    // non-4GiB-aligned address (e.g. 0x340000000 on vphone / iPhone Duo), g_memory.Translate(0)
+    // returned nullptr (0), corrupting every xpointer(hostPtr) by +(uint32_t)g_memory.base
+    // (crashing with SIGBUS in sub_828B5050 / FixFrameBufferTileRects and CreateDevice!).
+    // Note: xpointer::get() already returns nullptr when ptr.value == 0 before calling this.
+    if (g_memory.base == nullptr)
+        return nullptr;
+    return g_memory.base + ptr;
+}'''
+        assert old_mm_host in ksrc, "Failed to locate MmGetHostAddress in kernel/memory.cpp"
+        ksrc = ksrc.replace(old_mm_host, new_mm_host, 1)
+        print("Patched kernel/memory.cpp: fixed MmGetHostAddress(0) base offset for non-4GiB-aligned iOS ASLR memory arenas (MARATHON_IOS_XPOINTER_BASE_FIX).")
+
     mem_c.write_text(ksrc, encoding="utf-8")
+
+# 5e-bis. kernel/memory.h & kernel/function.h: null-safe MapVirtual(nullptr)==0 & ArgTranslator::SetValue(nullptr) on non-4GiB-aligned iOS ASLR bases
+mem_h = mem_c.parent / "memory.h"
+if mem_h.exists():
+    mhsrc = mem_h.read_text(encoding="utf-8")
+    if "MARATHON_IOS_MAPVIRTUAL_NULL_FIX" not in mhsrc:
+        old_map_virt = '''    uint32_t MapVirtual(const void* host) const noexcept
+    {
+        if (host)
+            assert(IsInMemoryRange(host));
+
+        return static_cast<uint32_t>(static_cast<const uint8_t*>(host) - base);
+    }'''
+        new_map_virt = '''    uint32_t MapVirtual(const void* host) const noexcept
+    {
+        // MARATHON_IOS_MAPVIRTUAL_NULL_FIX: when base is not 4GiB-aligned (e.g. 0x340000000),
+        // (nullptr - base) truncated to uint32_t produced 0xC0000000 instead of 0!
+        if (!host)
+            return 0;
+
+        assert(IsInMemoryRange(host));
+
+        return static_cast<uint32_t>(static_cast<const uint8_t*>(host) - base);
+    }'''
+        assert old_map_virt in mhsrc, "Failed to locate Memory::MapVirtual in kernel/memory.h"
+        mhsrc = mhsrc.replace(old_map_virt, new_map_virt, 1)
+        mem_h.write_text(mhsrc, encoding="utf-8")
+        print("Patched kernel/memory.h: fixed MapVirtual(nullptr) returning 0 on non-4GiB-aligned bases.")
+
+func_h = mem_c.parent / "function.h"
+if func_h.exists():
+    fhsrc = func_h.read_text(encoding="utf-8")
+    if "MARATHON_IOS_ARG_NULL_PTR_FIX" not in fhsrc:
+        old_set_ptr = '''    template<typename T>
+    constexpr static std::enable_if_t<std::is_pointer_v<T>, void> SetValue(PPCContext& ctx, uint8_t* base, size_t idx, T value) noexcept
+    {
+        const auto v = g_memory.MapVirtual((void*)value);
+        if (!v)
+        {
+            return;
+        }
+
+        SetValue(ctx, base, idx, v);
+    }'''
+        new_set_ptr = '''    template<typename T>
+    constexpr static std::enable_if_t<std::is_pointer_v<T>, void> SetValue(PPCContext& ctx, uint8_t* base, size_t idx, T value) noexcept
+    {
+        // MARATHON_IOS_ARG_NULL_PTR_FIX: always write 0 into the guest register for nullptr instead of leaving GuestToHostFunction's newCtx uninitialized.
+        const auto v = g_memory.MapVirtual((void*)value);
+        SetValue(ctx, base, idx, v);
+    }'''
+        assert old_set_ptr in fhsrc, "Failed to locate ArgTranslator::SetValue(pointer) in kernel/function.h"
+        fhsrc = fhsrc.replace(old_set_ptr, new_set_ptr, 1)
+        func_h.write_text(fhsrc, encoding="utf-8")
+        print("Patched kernel/function.h: zero-initialize guest register on nullptr pointer argument.")
 
 # 5f. locale/locale.cpp: crediti multilingua del porting iOS ("Porting iOS creato da hiperema") nella schermata InstallSucceeded
 if loc_c.exists():
@@ -13857,6 +13933,7 @@ if main_cpp.exists():
             "        char bootInfo[160];\n"
             "        snprintf(bootInfo, sizeof(bootInfo), \"memBase=%p installed=%d runInstaller=%d\", (void*)g_memory.base, isGameInstalled ? 1 : 0, runInstallerWizard ? 1 : 0);\n"
             "        MarathonIOS_LogLine(\"BOOT\", bootInfo);\n"
+            "        MarathonIOS_SetGuestMemoryBase(g_memory.base);\n"
             "        // MARATHON_IOS_EARLY_HEAP_INIT: initialize g_userHeap before InstallerWizard starts g_renderThread\n"
             "        // (prevents Frame-0 SIGSEGV in Heap::AllocPhysical on fresh Feather/LiveContainer installs).\n"
             "        if (g_memory.base != nullptr)\n"
@@ -16167,8 +16244,8 @@ static void ApplyIOSModShadowMapCameraClampDirect()
 
 void GetRenderWorldFBO(PPCRegister& name)
 {
-    const auto pName = xpointer(reinterpret_cast<char*>(name.u32));
-    g_renderWorldFBO = std::string(pName.get());
+    const auto* pName = static_cast<const char*>(g_memory.Translate(name.u32));
+    g_renderWorldFBO = pName ? std::string(pName) : std::string();
 #if defined(MARATHON_IOS_PORT)
     if (MarathonIOS_IsModRuntimeActive())
     {

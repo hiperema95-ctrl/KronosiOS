@@ -951,14 +951,34 @@ static void SafeWriteFd(int fd, const char* str) {
     }
 }
 
-static void SignalCrashHandler(int sig) {
+static std::atomic<uintptr_t> g_guestMemBase{0};
+
+extern "C" void MarathonIOS_SetGuestMemoryBase(const void* basePtr) {
+    g_guestMemBase.store(reinterpret_cast<uintptr_t>(basePtr), std::memory_order_release);
+}
+
+static void SignalCrashHandler(int sig, siginfo_t* info, void* uctx) {
+    (void)uctx;
     int fd = g_logFd;
     if (fd >= 0) {
-        char hdr[160];
+        const uintptr_t faultAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+        const uintptr_t memBase = g_guestMemBase.load(std::memory_order_relaxed);
+        const bool inGuest = (memBase != 0 &&
+                              faultAddr >= memBase &&
+                              faultAddr < (memBase + 0x100000000ULL));
+        const uint64_t guestOffset = inGuest ? static_cast<uint64_t>(faultAddr - memBase) : 0ULL;
+        const int siCode = info ? info->si_code : 0;
+
+        char hdr[320];
         std::snprintf(hdr, sizeof(hdr),
                       "\n================ FATAL SIGNAL %d ================\n"
+                      "FaultAddr=0x%llx GuestOffset=0x%llx (inGuest=%d) si_code=%d\n"
                       "MainPhase=%s | RenderPhase=%s | Frames=%llu\n",
                       sig,
+                      static_cast<unsigned long long>(faultAddr),
+                      static_cast<unsigned long long>(guestOffset),
+                      inGuest ? 1 : 0,
+                      siCode,
                       g_lastMainPhase.load(std::memory_order_relaxed),
                       g_lastRenderPhase.load(std::memory_order_relaxed),
                       static_cast<unsigned long long>(g_hbFrameCount.load(std::memory_order_relaxed)));
@@ -1322,12 +1342,16 @@ static void EnsureDiagnosticsInitialized() {
         }
     }
 
-    signal(SIGSEGV, SignalCrashHandler);
-    signal(SIGBUS,  SignalCrashHandler);
-    signal(SIGABRT, SignalCrashHandler);
-    signal(SIGILL,  SignalCrashHandler);
-    signal(SIGTRAP, SignalCrashHandler);
-    signal(SIGFPE,  SignalCrashHandler);
+    struct sigaction sa{};
+    sa.sa_sigaction = SignalCrashHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS,  &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGILL,  &sa, nullptr);
+    sigaction(SIGTRAP, &sa, nullptr);
+    sigaction(SIGFPE,  &sa, nullptr);
 
     std::set_terminate([]() {
         std::lock_guard<std::mutex> lock(g_logFileMutex);
