@@ -3818,6 +3818,7 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   assert.match(wf, /runs-on:\s*\$\{\{\s*inputs\.runner\s*\|\|\s*'xcode-27'\s*\}\}/);
   assert.doesNotMatch(wf, /Xcode_16\.2\.app/);
   assert.match(wf, /for XAPP in \/Applications\/Xcode\*\.app;/);
+  assert.match(wf, /xcodebuild -downloadComponent MetalToolchain/);
   assert.match(wf, /xcrun ibtool --compile "\$\{APP_DIR\}\/LaunchScreen\.storyboardc"/);
   assert.match(wf, /xcrun vtool -show-build "\$\{APP_DIR\}\/MarathonRecomp"/);
   assert.match(wf, /\(parts\[0\], parts\[1\]\) >= \(27, 1\)/);

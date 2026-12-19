@@ -1,0 +1,1806 @@
+Run CONFIG="Release"
+  CONFIG="Release"
+  IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+  FREETYPE_ROOT="${GITHUB_WORKSPACE}/ios-deps/freetype-install"
+  FFMPEG_ROOT="${GITHUB_WORKSPACE}/ios-deps/ffmpeg-install"
+  BIN_DIR="${GITHUB_WORKSPACE}/ios-deps/host-tools-bin"
+  
+  # Localizza i 5 host tool nativi macOS (dalla cache o appena compilati allo Step 7b)
+  HOST_XENON="${BIN_DIR}/XenonRecomp"
+  HOST_XENOS="${BIN_DIR}/XenosRecomp"
+  HOST_U8="${BIN_DIR}/u8extract"
+  HOST_F2C="${BIN_DIR}/file_to_c"
+  HOST_XEXSHADER="${BIN_DIR}/xexshaderextract"
+  for BIN in "${HOST_XENON}" "${HOST_XENOS}" "${HOST_U8}" "${HOST_F2C}" "${HOST_XEXSHADER}"; do
+    if [ ! -x "${BIN}" ]; then
+      echo "::error::Host tool macOS mancante (${BIN})! Verifica lo Step 7."
+      exit 1
+    fi
+  done
+  echo "==> Host tools pronti (cache-hit=false):"
+  echo "    XenonRecomp:      ${HOST_XENON}"
+  echo "    XenosRecomp:      ${HOST_XENOS}"
+  echo "    u8extract:        ${HOST_U8}"
+  echo "    file_to_c:        ${HOST_F2C}"
+  echo "    xexshaderextract: ${HOST_XEXSHADER}"
+  
+  mkdir -p "${CCACHE_DIR}"
+  ccache --zero-stats || true
+  
+  cmake -S . -B "${GITHUB_WORKSPACE}/build-ios" -G Ninja \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_SYSROOT="${IOS_SDK}" \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+    -DCMAKE_BUILD_TYPE="${CONFIG}" \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_FIND_ROOT_PATH="${IOS_SDK};${FREETYPE_ROOT};${FFMPEG_ROOT}" \
+    -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+    -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+    -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+    -DFREETYPE_LIBRARY="${FREETYPE_ROOT}/lib/libfreetype.a" \
+    -DFREETYPE_INCLUDE_DIRS="${FREETYPE_ROOT}/include/freetype2" \
+    -DFREETYPE_INCLUDE_DIR_ft2build="${FREETYPE_ROOT}/include/freetype2" \
+    -DFREETYPE_INCLUDE_DIR_freetype2="${FREETYPE_ROOT}/include/freetype2" \
+    -DMARATHON_IOS_PORT=ON \
+    -DMARATHON_RECOMP_METAL=ON \
+    -DSDL_HIDAPI_LIBUSB=OFF \
+    -DSDL_HIDAPI_LIBUSB_SHARED=OFF \
+    -DSDL_HIDAPI_JOYSTICK=OFF \
+    -DSDL_VULKAN=OFF \
+    -DSDL_RENDER_VULKAN=OFF \
+    -DMARATHON_HOST_XENON_RECOMP="${HOST_XENON}" \
+    -DMARATHON_HOST_XENOS_RECOMP="${HOST_XENOS}" \
+    -DMARATHON_HOST_U8EXTRACT="${HOST_U8}" \
+    -DMARATHON_HOST_FILE_TO_C="${HOST_F2C}" \
+    -DMARATHON_HOST_XEXSHADEREXTRACT="${HOST_XEXSHADER}" \
+    -DMARATHON_IOS_FFMPEG_ROOT="${FFMPEG_ROOT}" \
+    -DMARATHON_IOS_FREETYPE_ROOT="${FREETYPE_ROOT}" \
+    -DCMAKE_PREFIX_PATH="${FREETYPE_ROOT};${FFMPEG_ROOT}"
+  
+  cmake --build "${GITHUB_WORKSPACE}/build-ios" --target MarathonRecomp --parallel
+  ccache --show-stats || true
+  shell: /bin/bash -e {0}
+  env:
+    IOS_DEPLOYMENT_TARGET: 17.0
+    FREETYPE_VERSION: 2.13.3
+    FFMPEG_VERSION: 7.1
+    APP_DISPLAY_NAME: KronosiOS
+    APP_BUNDLE_ID: com.hiperema.kronos06.ios
+    APP_VERSION: 1.0.0
+    HOMEBREW_NO_AUTO_UPDATE: 1
+    HOMEBREW_NO_INSTALL_CLEANUP: 1
+    HOMEBREW_NO_ENV_HINTS: 1
+    HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+    CCACHE_DIR: /Users/runner/work/KronosiOS/KronosiOS/.ccache
+    CCACHE_MAXSIZE: 2G
+    CCACHE_COMPRESS: 1
+    CCACHE_COMPRESSLEVEL: 6
+    CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime
+    VCPKG_ROOT: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/vcpkg-ios-stub
+==> Host tools pronti (cache-hit=false):
+    XenonRecomp:      /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/XenonRecomp
+    XenosRecomp:      /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/XenosRecomp
+    u8extract:        /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/u8extract
+    file_to_c:        /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/file_to_c
+    xexshaderextract: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/host-tools-bin/xexshaderextract
+Statistics zeroed
+-- The C compiler identification is AppleClang 21.0.0.21000503
+-- The CXX compiler identification is AppleClang 21.0.0.21000503
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- The OBJC compiler identification is AppleClang 21.0.0.21000503
+-- The OBJCXX compiler identification is AppleClang 21.0.0.21000503
+-- Detecting OBJC compiler ABI info
+-- Detecting OBJC compiler ABI info - done
+-- Check for working OBJC compiler: /usr/bin/cc - skipped
+-- Detecting OBJCXX compiler ABI info
+-- Detecting OBJCXX compiler ABI info - done
+-- Check for working OBJCXX compiler: /usr/bin/c++ - skipped
+-- Detected architecture: arm64
+-- Configuring MarathonRecomp v1.0.0 for iOS arm64 (Deployment Target: 17.0)
+-- Using static iOS FreeType: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/freetype-install/lib/libfreetype.a
+-- Using static iOS FFmpeg (XMA decoder): /Users/runner/work/KronosiOS/KronosiOS/ios-deps/ffmpeg-install
+-- Found Freetype: /Users/runner/work/KronosiOS/KronosiOS/ios-deps/freetype-install/lib/libfreetype.a (found version "2.13.3")
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found PkgConfig: /opt/homebrew/bin/pkg-config (found version "3.0.11")
+-- Performing Test HAVE_GCC_WALL
+-- Performing Test HAVE_GCC_WALL - Success
+-- Performing Test HAVE_GCC_WUNDEF
+-- Performing Test HAVE_GCC_WUNDEF - Success
+-- Performing Test HAVE_GCC_WFLOAT_CONVERSION
+-- Performing Test HAVE_GCC_WFLOAT_CONVERSION - Success
+-- Performing Test HAVE_GCC_NO_STRICT_ALIASING
+-- Performing Test HAVE_GCC_NO_STRICT_ALIASING - Success
+-- Performing Test HAVE_GCC_WDOCUMENTATION
+-- Performing Test HAVE_GCC_WDOCUMENTATION - Success
+-- Performing Test HAVE_GCC_WDOCUMENTATION_UNKNOWN_COMMAND
+-- Performing Test HAVE_GCC_WDOCUMENTATION_UNKNOWN_COMMAND - Success
+-- Performing Test HAVE_GCC_COMMENT_BLOCK_COMMANDS
+-- Performing Test HAVE_GCC_COMMENT_BLOCK_COMMANDS - Success
+-- Performing Test HAVE_GCC_WSHADOW
+-- Performing Test HAVE_GCC_WSHADOW - Success
+-- Performing Test HAVE_GCC_WUNUSED_LOCAL_TYPEDEFS
+-- Performing Test HAVE_GCC_WUNUSED_LOCAL_TYPEDEFS - Success
+-- Performing Test HAVE_GCC_WIMPLICIT_FALLTHROUGH
+-- Performing Test HAVE_GCC_WIMPLICIT_FALLTHROUGH - Success
+-- Performing Test COMPILER_SUPPORTS_FCOLOR_DIAGNOSTICS
+-- Performing Test COMPILER_SUPPORTS_FCOLOR_DIAGNOSTICS - Success
+-- Looking for __GLIBC__
+-- Looking for __GLIBC__ - not found
+-- Performing Test HAVE_WL_VERSION_SCRIPT
+-- Performing Test HAVE_WL_VERSION_SCRIPT - Failed
+-- Performing Test COMPILER_SUPPORTS_GCC_ATOMICS
+-- Performing Test COMPILER_SUPPORTS_GCC_ATOMICS - Success
+-- Performing Test HAVE_GCC_FVISIBILITY
+-- Performing Test HAVE_GCC_FVISIBILITY - Success
+-- Performing Test COMPILER_SUPPORTS_WNO_ERROR_DEPRECATED_DECLARATIONS
+-- Performing Test COMPILER_SUPPORTS_WNO_ERROR_DEPRECATED_DECLARATIONS - Success
+-- Performing Test COMPILER_SUPPORTS_WNO_DEPRECATED_DECLARATIONS
+-- Performing Test COMPILER_SUPPORTS_WNO_DEPRECATED_DECLARATIONS - Success
+-- Performing Test LINKER_SUPPORTS_WL_NO_UNDEFINED
+-- Performing Test LINKER_SUPPORTS_WL_NO_UNDEFINED - Failed
+-- Performing Test COMPILER_SUPPORTS_ARMNEON
+-- Performing Test COMPILER_SUPPORTS_ARMNEON - Success
+-- Looking for alloca.h
+-- Looking for alloca.h - found
+-- Looking for float.h
+-- Looking for float.h - found
+-- Looking for iconv.h
+-- Looking for iconv.h - found
+-- Looking for inttypes.h
+-- Looking for inttypes.h - found
+-- Looking for limits.h
+-- Looking for limits.h - found
+-- Looking for malloc.h
+-- Looking for malloc.h - not found
+-- Looking for math.h
+-- Looking for math.h - found
+-- Looking for memory.h
+-- Looking for memory.h - found
+-- Looking for signal.h
+-- Looking for signal.h - found
+-- Looking for stdarg.h
+-- Looking for stdarg.h - found
+-- Looking for stdbool.h
+-- Looking for stdbool.h - found
+-- Looking for stddef.h
+-- Looking for stddef.h - found
+-- Looking for stdint.h
+-- Looking for stdint.h - found
+-- Looking for stdio.h
+-- Looking for stdio.h - found
+-- Looking for stdlib.h
+-- Looking for stdlib.h - found
+-- Looking for string.h
+-- Looking for string.h - found
+-- Looking for strings.h
+-- Looking for strings.h - found
+-- Looking for sys/types.h
+-- Looking for sys/types.h - found
+-- Looking for time.h
+-- Looking for time.h - found
+-- Looking for wchar.h
+-- Looking for wchar.h - found
+-- Looking for pow in m
+-- Looking for pow in m - found
+-- Looking for abs
+-- Looking for abs - found
+-- Looking for acos
+-- Looking for acos - found
+-- Looking for acosf
+-- Looking for acosf - found
+-- Looking for asin
+-- Looking for asin - found
+-- Looking for asinf
+-- Looking for asinf - found
+-- Looking for atan
+-- Looking for atan - found
+-- Looking for atan2
+-- Looking for atan2 - found
+-- Looking for atan2f
+-- Looking for atan2f - found
+-- Looking for atanf
+-- Looking for atanf - found
+-- Looking for atof
+-- Looking for atof - found
+-- Looking for atoi
+-- Looking for atoi - found
+-- Looking for bcopy
+-- Looking for bcopy - found
+-- Looking for ceil
+-- Looking for ceil - found
+-- Looking for ceilf
+-- Looking for ceilf - found
+-- Looking for copysign
+-- Looking for copysign - found
+-- Looking for copysignf
+-- Looking for copysignf - found
+-- Looking for cos
+-- Looking for cos - found
+-- Looking for cosf
+-- Looking for cosf - found
+-- Looking for _Exit
+-- Looking for _Exit - found
+-- Looking for exp
+-- Looking for exp - found
+-- Looking for expf
+-- Looking for expf - found
+-- Looking for fabs
+-- Looking for fabs - found
+-- Looking for fabsf
+-- Looking for fabsf - found
+-- Looking for floor
+-- Looking for floor - found
+-- Looking for floorf
+-- Looking for floorf - found
+-- Looking for fmod
+-- Looking for fmod - found
+-- Looking for fmodf
+-- Looking for fmodf - found
+-- Looking for fopen64
+-- Looking for fopen64 - not found
+-- Looking for fseeko
+-- Looking for fseeko - found
+-- Looking for fseeko64
+-- Looking for fseeko64 - not found
+-- Looking for getenv
+-- Looking for getenv - found
+-- Looking for _i64toa
+-- Looking for _i64toa - not found
+-- Looking for index
+-- Looking for index - found
+-- Looking for itoa
+-- Looking for itoa - not found
+-- Looking for log
+-- Looking for log - found
+-- Looking for log10
+-- Looking for log10 - found
+-- Looking for log10f
+-- Looking for log10f - found
+-- Looking for logf
+-- Looking for logf - found
+-- Looking for lround
+-- Looking for lround - found
+-- Looking for lroundf
+-- Looking for lroundf - found
+-- Looking for _ltoa
+-- Looking for _ltoa - not found
+-- Looking for malloc
+-- Looking for malloc - found
+-- Looking for memcmp
+-- Looking for memcmp - found
+-- Looking for memcpy
+-- Looking for memcpy - found
+-- Looking for memmove
+-- Looking for memmove - found
+-- Looking for memset
+-- Looking for memset - found
+-- Looking for modf
+-- Looking for modf - found
+-- Looking for modff
+-- Looking for modff - found
+-- Looking for pow
+-- Looking for pow - found
+-- Looking for powf
+-- Looking for powf - found
+-- Looking for putenv
+-- Looking for putenv - found
+-- Looking for rindex
+-- Looking for rindex - found
+-- Looking for round
+-- Looking for round - found
+-- Looking for roundf
+-- Looking for roundf - found
+-- Looking for scalbn
+-- Looking for scalbn - found
+-- Looking for scalbnf
+-- Looking for scalbnf - found
+-- Looking for setenv
+-- Looking for setenv - found
+-- Looking for sin
+-- Looking for sin - found
+-- Looking for sinf
+-- Looking for sinf - found
+-- Looking for sqr
+-- Looking for sqr - not found
+-- Looking for sqrt
+-- Looking for sqrt - found
+-- Looking for sqrtf
+-- Looking for sqrtf - found
+-- Looking for sscanf
+-- Looking for sscanf - found
+-- Looking for strchr
+-- Looking for strchr - found
+-- Looking for strcmp
+-- Looking for strcmp - found
+-- Looking for strlcat
+-- Looking for strlcat - found
+-- Looking for strlcpy
+-- Looking for strlcpy - found
+-- Looking for strlen
+-- Looking for strlen - found
+-- Looking for strncmp
+-- Looking for strncmp - found
+-- Looking for strnlen
+-- Looking for strnlen - found
+-- Looking for strpbrk
+-- Looking for strpbrk - found
+-- Looking for strrchr
+-- Looking for strrchr - found
+-- Looking for strstr
+-- Looking for strstr - found
+-- Looking for strnstr
+-- Looking for strnstr - found
+-- Looking for strtod
+-- Looking for strtod - found
+-- Looking for strtok_r
+-- Looking for strtok_r - found
+-- Looking for strtol
+-- Looking for strtol - found
+-- Looking for strtoll
+-- Looking for strtoll - found
+-- Looking for strtoul
+-- Looking for strtoul - found
+-- Looking for strtoull
+-- Looking for strtoull - found
+-- Looking for tan
+-- Looking for tan - found
+-- Looking for tanf
+-- Looking for tanf - found
+-- Looking for trunc
+-- Looking for trunc - found
+-- Looking for truncf
+-- Looking for truncf - found
+-- Looking for unsetenv
+-- Looking for unsetenv - found
+-- Looking for vsnprintf
+-- Looking for vsnprintf - found
+-- Looking for vsscanf
+-- Looking for vsscanf - found
+-- Looking for wcsnlen
+-- Looking for wcsnlen - found
+-- Looking for wcscmp
+-- Looking for wcscmp - found
+-- Looking for wcsdup
+-- Looking for wcsdup - found
+-- Looking for wcslcat
+-- Looking for wcslcat - found
+-- Looking for wcslcpy
+-- Looking for wcslcpy - found
+-- Looking for wcslen
+-- Looking for wcslen - found
+-- Looking for wcsncmp
+-- Looking for wcsncmp - found
+-- Looking for wcsstr
+-- Looking for wcsstr - found
+-- Looking for wcstol
+-- Looking for wcstol - found
+-- Looking for strcasestr
+-- Looking for strcasestr - found
+-- Performing Test LIBC_HAS_ISINF
+-- Performing Test LIBC_HAS_ISINF - Success
+-- Performing Test LIBC_ISINF_HANDLES_FLOAT
+-- Performing Test LIBC_ISINF_HANDLES_FLOAT - Success
+-- Performing Test LIBC_HAS_ISINFF
+-- Performing Test LIBC_HAS_ISINFF - Failed
+-- Performing Test LIBC_HAS_ISNAN
+-- Performing Test LIBC_HAS_ISNAN - Success
+-- Performing Test LIBC_ISNAN_HANDLES_FLOAT
+-- Performing Test LIBC_ISNAN_HANDLES_FLOAT - Success
+-- Performing Test LIBC_HAS_ISNANF
+-- Performing Test LIBC_HAS_ISNANF - Failed
+-- Looking for fdatasync
+-- Looking for fdatasync - not found
+-- Looking for gethostname
+-- Looking for gethostname - found
+-- Looking for getpagesize
+-- Looking for getpagesize - found
+-- Looking for getresgid
+-- Looking for getresgid - not found
+-- Looking for getresuid
+-- Looking for getresuid - not found
+-- Looking for sigaction
+-- Looking for sigaction - found
+-- Looking for sigtimedwait
+-- Looking for sigtimedwait - not found
+-- Looking for setjmp
+-- Looking for setjmp - found
+-- Looking for nanosleep
+-- Looking for nanosleep - found
+-- Looking for gmtime_r
+-- Looking for gmtime_r - found
+-- Looking for localtime_r
+-- Looking for localtime_r - found
+-- Looking for nl_langinfo
+-- Looking for nl_langinfo - found
+-- Looking for sysconf
+-- Looking for sysconf - found
+-- Looking for sysctlbyname
+-- Looking for sysctlbyname - found
+-- Looking for getauxval
+-- Looking for getauxval - not found
+-- Looking for elf_aux_info
+-- Looking for elf_aux_info - not found
+-- Looking for ppoll
+-- Looking for ppoll - not found
+-- Looking for memfd_create
+-- Looking for memfd_create - not found
+-- Looking for posix_fallocate
+-- Looking for posix_fallocate - not found
+-- Looking for posix_spawn_file_actions_addchdir
+-- Looking for posix_spawn_file_actions_addchdir - not found
+-- Looking for posix_spawn_file_actions_addchdir_np
+-- Looking for posix_spawn_file_actions_addchdir_np - not found
+-- Looking for dlopen
+-- Looking for dlopen - found
+-- Performing Test HAVE_O_CLOEXEC
+-- Performing Test HAVE_O_CLOEXEC - Success
+-- Performing Test HAVE_FRAMEWORK_METAL
+-- Performing Test HAVE_FRAMEWORK_METAL - Success
+-- Performing Test HAVE_PTHREADS
+-- Performing Test HAVE_PTHREADS - Success
+-- Performing Test HAVE_RECURSIVE_MUTEXES
+-- Performing Test HAVE_RECURSIVE_MUTEXES - Success
+-- Performing Test HAVE_PTHREADS_SEM
+-- Performing Test HAVE_PTHREADS_SEM - Success
+-- Performing Test COMPILER_HAS_SEM_TIMEDWAIT
+-- Performing Test COMPILER_HAS_SEM_TIMEDWAIT - Failed
+-- Looking for pthread.h
+-- Looking for pthread.h - found
+-- Looking for pthread_np.h
+-- Looking for pthread_np.h - not found
+-- Performing Test HAVE_PTHREAD_SETNAME_NP
+-- Performing Test HAVE_PTHREAD_SETNAME_NP - Success
+-- Performing Test HAVE_POSIX_SPAWN
+-- Performing Test HAVE_POSIX_SPAWN - Success
+-- Performing Test COMPILER_SUPPORTS_FOBJC_ARC
+-- Performing Test COMPILER_SUPPORTS_FOBJC_ARC - Success
+-- 
+-- SDL3 was configured with the following options:
+-- 
+-- Platform: iOS
+-- 64-bit:   TRUE
+-- Compiler: /usr/bin/cc
+-- Revision: SDL-3.4.16-fa2c02b
+-- Vendor:   
+-- 
+-- Subsystems:
+--   Audio:    ON
+--   Video:    ON
+--   GPU:      ON
+--   Render:   ON
+--   Camera:   ON
+--   Joystick: ON
+--   Haptic:   ON
+--   Hidapi:   ON
+--   Power:    ON
+--   Sensor:   ON
+--   Dialog:   ON
+--   Tray:     ON
+-- 
+-- Options:
+--   SDL_ALSA                    (Wanted: OFF): OFF
+--   SDL_ALSA_SHARED             (Wanted: OFF): OFF
+--   SDL_ALTIVEC                 (Wanted: OFF): OFF
+--   SDL_ARMNEON                 (Wanted: ON): ON
+--   SDL_ASAN                    (Wanted: OFF): OFF
+--   SDL_ASSEMBLY                (Wanted: ON): ON
+--   SDL_ASSERTIONS              (Wanted: auto): auto
+--   SDL_AVX                     (Wanted: OFF): OFF
+--   SDL_AVX2                    (Wanted: OFF): OFF
+--   SDL_AVX512F                 (Wanted: OFF): OFF
+--   SDL_BACKGROUNDING_SIGNAL    (Wanted: OFF): OFF
+--   SDL_CCACHE                  (Wanted: OFF): OFF
+--   SDL_CLANG_TIDY              (Wanted: OFF): OFF
+--   SDL_CLOCK_GETTIME           (Wanted: OFF): OFF
+--   SDL_COCOA                   (Wanted: ON): OFF
+--   SDL_DBUS                    (Wanted: OFF): OFF
+--   SDL_DEPS_SHARED             (Wanted: ON): OFF
+--   SDL_DIRECTX                 (Wanted: OFF): OFF
+--   SDL_DISKAUDIO               (Wanted: ON): ON
+--   SDL_DLOPEN_NOTES            (Wanted: OFF): OFF
+--   SDL_DUMMYAUDIO              (Wanted: ON): ON
+--   SDL_DUMMYCAMERA             (Wanted: ON): ON
+--   SDL_DUMMYVIDEO              (Wanted: ON): ON
+--   SDL_EXAMPLES                (Wanted: OFF): OFF
+--   SDL_EXAMPLES_LINK_SHARED    (Wanted: OFF): OFF
+--   SDL_FOREGROUNDING_SIGNAL    (Wanted: OFF): OFF
+--   SDL_FRIBIDI                 (Wanted: OFF): OFF
+--   SDL_FRIBIDI_SHARED          (Wanted: OFF): OFF
+--   SDL_GCC_ATOMICS             (Wanted: ON): ON
+--   SDL_HIDAPI                  (Wanted: ON): ON
+--   SDL_HIDAPI_JOYSTICK         (Wanted: OFF): OFF
+--   SDL_HIDAPI_LIBUSB           (Wanted: OFF): OFF
+--   SDL_HIDAPI_LIBUSB_SHARED    (Wanted: OFF): OFF
+--   SDL_IBUS                    (Wanted: OFF): OFF
+--   SDL_INSTALL                 (Wanted: OFF): OFF
+--   SDL_INSTALL_TESTS           (Wanted: OFF): OFF
+--   SDL_JACK                    (Wanted: OFF): OFF
+--   SDL_JACK_SHARED             (Wanted: OFF): OFF
+--   SDL_KMSDRM                  (Wanted: OFF): OFF
+--   SDL_KMSDRM_SHARED           (Wanted: OFF): OFF
+--   SDL_LASX                    (Wanted: OFF): OFF
+--   SDL_LIBC                    (Wanted: ON): ON
+--   SDL_LIBICONV                (Wanted: OFF): OFF
+--   SDL_LIBTHAI                 (Wanted: OFF): OFF
+--   SDL_LIBTHAI_SHARED          (Wanted: OFF): OFF
+--   SDL_LIBUDEV                 (Wanted: ON): OFF
+--   SDL_LIBURING                (Wanted: OFF): OFF
+--   SDL_LSX                     (Wanted: OFF): OFF
+--   SDL_METAL                   (Wanted: ON): ON
+--   SDL_MMX                     (Wanted: OFF): OFF
+--   SDL_OFFSCREEN               (Wanted: ON): ON
+--   SDL_OPENGL                  (Wanted: OFF): OFF
+--   SDL_OPENGLES                (Wanted: ON): ON
+--   SDL_OPENVR                  (Wanted: OFF): OFF
+--   SDL_OSS                     (Wanted: OFF): OFF
+--   SDL_PIPEWIRE                (Wanted: OFF): OFF
+--   SDL_PIPEWIRE_SHARED         (Wanted: OFF): OFF
+--   SDL_PTHREADS                (Wanted: ON): ON
+--   SDL_PTHREADS_SEM            (Wanted: ON): ON
+--   SDL_PULSEAUDIO              (Wanted: OFF): OFF
+--   SDL_PULSEAUDIO_SHARED       (Wanted: OFF): OFF
+--   SDL_RENDER_D3D              (Wanted: OFF): OFF
+--   SDL_RENDER_D3D11            (Wanted: OFF): OFF
+--   SDL_RENDER_D3D12            (Wanted: OFF): OFF
+--   SDL_RENDER_GPU              (Wanted: ON): ON
+--   SDL_RENDER_METAL            (Wanted: ON): ON
+--   SDL_RENDER_VULKAN           (Wanted: OFF): OFF
+--   SDL_ROCKCHIP                (Wanted: OFF): OFF
+--   SDL_RPATH                   (Wanted: ON): OFF
+--   SDL_RPI                     (Wanted: OFF): OFF
+--   SDL_SNDIO                   (Wanted: OFF): OFF
+--   SDL_SNDIO_SHARED            (Wanted: OFF): OFF
+--   SDL_SSE                     (Wanted: OFF): OFF
+--   SDL_SSE2                    (Wanted: OFF): OFF
+--   SDL_SSE3                    (Wanted: OFF): OFF
+--   SDL_SSE4_1                  (Wanted: OFF): OFF
+--   SDL_SSE4_2                  (Wanted: OFF): OFF
+--   SDL_SYSTEM_ICONV            (Wanted: OFF): OFF
+--   SDL_TESTS                   (Wanted: OFF): OFF
+--   SDL_TESTS_LINK_SHARED       (Wanted: OFF): OFF
+--   SDL_UNINSTALL               (Wanted: OFF): OFF
+--   SDL_VIRTUAL_JOYSTICK        (Wanted: ON): ON
+--   SDL_VIVANTE                 (Wanted: OFF): OFF
+--   SDL_VULKAN                  (Wanted: OFF): OFF
+--   SDL_WASAPI                  (Wanted: OFF): OFF
+--   SDL_WAYLAND                 (Wanted: OFF): OFF
+--   SDL_WAYLAND_LIBDECOR        (Wanted: OFF): OFF
+--   SDL_WAYLAND_LIBDECOR_SHARED (Wanted: OFF): OFF
+--   SDL_WAYLAND_SHARED          (Wanted: OFF): OFF
+--   SDL_X11                     (Wanted: OFF): OFF
+--   SDL_X11_SHARED              (Wanted: OFF): OFF
+--   SDL_X11_XCURSOR             (Wanted: OFF): OFF
+--   SDL_X11_XDBE                (Wanted: OFF): OFF
+--   SDL_X11_XFIXES              (Wanted: OFF): OFF
+--   SDL_X11_XINPUT              (Wanted: OFF): OFF
+--   SDL_X11_XRANDR              (Wanted: OFF): OFF
+--   SDL_X11_XSCRNSAVER          (Wanted: OFF): OFF
+--   SDL_X11_XSHAPE              (Wanted: OFF): OFF
+--   SDL_X11_XSYNC               (Wanted: OFF): OFF
+--   SDL_X11_XTEST               (Wanted: OFF): OFF
+--   SDL_XINPUT                  (Wanted: OFF): OFF
+-- 
+--  Build Shared Library: OFF
+--  Build Static Library: ON
+--  Build libraries as Apple Framework: OFF
+-- 
+-- Enabled backends:
+--   Video drivers: dummy offscreen uikit
+--   Render drivers: gpu metal ogl_es2
+--   GPU drivers: metal
+--   Audio drivers: coreaudio disk dummy
+--   Joystick drivers: mfi virtual
+--   Camera drivers: coremedia dummy
+-- 
+-- If something was not detected, although the libraries
+-- were installed, then make sure you have set the
+-- CMAKE_C_FLAGS and CMAKE_PREFIX_PATH CMake variables correctly.
+-- 
+-- Configuring SDL3_mixer 3.2.4
+-- Performing Test LINKER_SUPPORTS_VERSION_SCRIPT
+-- Performing Test LINKER_SUPPORTS_VERSION_SCRIPT - Failed
+-- Using vendored libogg
+-- Configuring libogg 1.3.5
+-- Looking for include file inttypes.h
+-- Looking for include file inttypes.h - found
+-- Looking for include file stdint.h
+-- Looking for include file stdint.h - found
+-- Looking for include file sys/types.h
+-- Looking for include file sys/types.h - found
+-- Looking for sys/types.h
+-- Looking for sys/types.h - found
+-- Looking for stdint.h
+-- Looking for stdint.h - found
+-- Looking for stddef.h
+-- Looking for stddef.h - found
+-- Check size of int16_t
+-- Check size of int16_t - done
+-- Check size of uint16_t
+-- Check size of uint16_t - done
+-- Check size of u_int16_t
+-- Check size of u_int16_t - done
+-- Check size of int32_t
+-- Check size of int32_t - done
+-- Check size of uint32_t
+-- Check size of uint32_t - done
+-- Check size of u_int32_t
+-- Check size of u_int32_t - done
+-- Check size of int64_t
+-- Check size of int64_t - done
+-- Check size of short
+-- Check size of short - done
+-- Check size of int
+-- Check size of int - done
+-- Check size of long
+-- Check size of long - done
+-- Check size of long long
+-- Check size of long long - done
+-- Using vendored vorbis + vorbisfile
+-- Configuring vorbis 1.3.7
+-- Using vendored libgme
+-- VGM/GYM: Nuked OPN2 emulator will be used
+-- Zlib-Compressed formats excluded
+-- Performing Test LIBM_NOT_NEEDED
+-- Performing Test LIBM_NOT_NEEDED - Success
+-- SDL3_mixer backends:
+-- - enabled:  vorbis_vorbisfile gme wave aiff voc au
+-- - disabled: opus vorbis_stb vorbis_tremor flac_libflac flac_drflac mod_xmp mp3_drmp3 mp3_mpg123 midi_fluidsynth midi_timidity wavpack
+-- Plume - Building with backends: Vulkan=1 Metal=1 D3D12=
+-- Plume - SDL2 Vulkan integration: OFF
+-- Plume - SDL3 Vulkan integration: OFF
+-- Plume - D3D12 Agility SDK: OFF
+-- Plume - Building examples: OFF
+-- {fmt} version: 11.0.2
+-- Build type: Release
+-- Performing Test HAS_NULLPTR_WARNING
+-- Performing Test HAS_NULLPTR_WARNING - Success
+CMake Warning (deprecated) at tools/XenonRecomp/thirdparty/xxHash/cmake_unofficial/CMakeLists.txt:8 (cmake_minimum_required):
+  Compatibility with CMake < 3.10 will be removed from a future version of
+  CMake.
+  Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+  to tell CMake that the project requires at least <min> but has been updated
+  to work with policies introduced by <max> or earlier.
+This warning is for project developers.  Use -Wno-author or -Wno-deprecated
+to suppress it.
+-- xxHash build type: Release
+-- Architecture: arm64
+-- The ASM compiler identification is AppleClang
+-- Found assembler: /usr/bin/cc
+-- ZSTD VERSION: 1.5.7
+-- Performing Test C_FLAG_WALL
+-- Performing Test C_FLAG_WALL - Success
+-- Performing Test CXX_FLAG_WALL
+-- Performing Test CXX_FLAG_WALL - Success
+-- Performing Test C_FLAG_WEXTRA
+-- Performing Test C_FLAG_WEXTRA - Success
+-- Performing Test CXX_FLAG_WEXTRA
+-- Performing Test CXX_FLAG_WEXTRA - Success
+-- Performing Test C_FLAG_WUNDEF
+-- Performing Test C_FLAG_WUNDEF - Success
+-- Performing Test CXX_FLAG_WUNDEF
+-- Performing Test CXX_FLAG_WUNDEF - Success
+-- Performing Test C_FLAG_WSHADOW
+-- Performing Test C_FLAG_WSHADOW - Success
+-- Performing Test CXX_FLAG_WSHADOW
+-- Performing Test CXX_FLAG_WSHADOW - Success
+-- Performing Test C_FLAG_WCAST_ALIGN
+-- Performing Test C_FLAG_WCAST_ALIGN - Success
+-- Performing Test CXX_FLAG_WCAST_ALIGN
+-- Performing Test CXX_FLAG_WCAST_ALIGN - Success
+-- Performing Test C_FLAG_WCAST_QUAL
+-- Performing Test C_FLAG_WCAST_QUAL - Success
+-- Performing Test CXX_FLAG_WCAST_QUAL
+-- Performing Test CXX_FLAG_WCAST_QUAL - Success
+-- Performing Test C_FLAG_WSTRICT_PROTOTYPES
+-- Performing Test C_FLAG_WSTRICT_PROTOTYPES - Success
+-- Performing Test LD_FLAG_Z_NOEXECSTACK
+-- Performing Test LD_FLAG_Z_NOEXECSTACK - Failed
+-- Performing Test C_FLAG_QUNUSED_ARGUMENTS
+-- Performing Test C_FLAG_QUNUSED_ARGUMENTS - Success
+-- Performing Test CXX_FLAG_QUNUSED_ARGUMENTS
+-- Performing Test CXX_FLAG_QUNUSED_ARGUMENTS - Success
+-- Performing Test C_FLAG_WA_NOEXECSTACK
+-- Performing Test C_FLAG_WA_NOEXECSTACK - Success
+-- Performing Test CXX_FLAG_WA_NOEXECSTACK
+-- Performing Test CXX_FLAG_WA_NOEXECSTACK - Success
+-- CMAKE_INSTALL_PREFIX: /usr/local
+-- CMAKE_INSTALL_LIBDIR: lib
+-- ZSTD_LEGACY_SUPPORT defined!
+-- ZSTD_MULTITHREAD_SUPPORT is enabled
+-- Generating version information...
+-- Build: v1.0.1
+-- Creating /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/version.h
+-- Creating /Users/runner/work/KronosiOS/KronosiOS/build-ios/MarathonRecomp/generated/version.cpp
+-- Configuring done (37.9s)
+-- Generating done (0.2s)
+-- Build files have been written to: /Users/runner/work/KronosiOS/KronosiOS/build-ios
+[0/2] Re-checking globbed directories...
+[1/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/DistanceMapping.cpp.o
+[2/846] Building C object thirdparty/SDL_mixer/external/ogg-build/CMakeFiles/ogg.dir/src/bitwise.c.o
+[3/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/EdgeHolder.cpp.o
+[4/846] Building C object thirdparty/SDL_mixer/external/ogg-build/CMakeFiles/ogg.dir/src/framing.c.o
+[5/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Projection.cpp.o
+[6/846] Generating shader
+Extraction complete!
+Extraction complete!
+Extraction complete!
+[7/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Scanline.cpp.o
+[8/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Contour.cpp.o
+[9/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-segments.cpp.o
+[10/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-selectors.cpp.o
+[11/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/Shape.cpp.o
+[12/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/equation-solver.cpp.o
+[13/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/contour-combiners.cpp.o
+[14/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/MSDFErrorCorrection.cpp.o
+[15/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/export-svg.cpp.o
+[16/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/render-sdf.cpp.o
+[17/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/msdf-error-correction.cpp.o
+[18/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-bmp.cpp.o
+[19/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-fl32.cpp.o
+[20/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-rgba.cpp.o
+[21/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/save-tiff.cpp.o
+[22/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/edge-coloring.cpp.o
+[23/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/rasterization.cpp.o
+[24/846] Linking C static library thirdparty/SDL_mixer/external/ogg-build/libogg.a
+[25/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/mdct.c.o
+[26/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/msdfgen.cpp.o
+[27/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/envelope.c.o
+[28/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/window.c.o
+[29/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/block.c.o
+[30/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lpc.c.o
+[31/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lsp.c.o
+[32/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/analysis.c.o
+[33/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/synthesis.c.o
+[34/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/info.c.o
+[35/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/smallft.c.o
+[36/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/shape-description.cpp.o
+[37/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/floor0.c.o
+[38/846] Building CXX object thirdparty/msdf-atlas-gen/msdfgen/CMakeFiles/msdfgen-core.dir/core/sdf-error-estimation.cpp.o
+[39/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/mapping0.c.o
+[40/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/registry.c.o
+[41/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/floor1.c.o
+[42/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/codebook.c.o
+[43/846] Building C object thirdparty/SDL_mixer/external/vorbis-build/lib/CMakeFiles/vorbis.dir/lookup.c.o
+[43/846] Generating generated/ppc/ppc_config.h, generated/ppc/ppc_context.h, generated/ppc/ppc_func_mapping.cpp, generated/ppc/ppc_recomp_shared.h, generated/ppc/ppc_recomp.0.cpp, generated/ppc/ppc_recomp.1.cpp, generated/ppc/ppc_recomp.2.cpp, generated/ppc/ppc_recomp.3.cpp, generated/ppc/ppc_recomp.4.cpp, generated/ppc/ppc_recomp.5.cpp, generated/ppc/ppc_recomp.6.cpp, generated/ppc/ppc_recomp.7.cpp, generated/ppc/ppc_recomp.8.cpp, generated/ppc/ppc_recomp.9.cpp, generated/ppc/ppc_recomp.10.cpp, generated/ppc/ppc_recomp.11.cpp, generated/ppc/ppc_recomp.12.cpp, generated/ppc/ppc_recomp.13.cpp, generated/ppc/ppc_recomp.14.cpp, generated/ppc/ppc_recomp.15.cpp, generated/ppc/ppc_recomp.16.cpp, generated/ppc/ppc_recomp.17.cpp, generated/ppc/ppc_recomp.18.cpp, generated/ppc/ppc_recomp.19.cpp, generated/ppc/ppc_recomp.20.cpp, generated/ppc/ppc_recomp.21.cpp, generated/ppc/ppc_recomp.22.cpp, generated/ppc/ppc_recomp.23.cpp, generated/ppc/ppc_recomp.24.cpp, generated/ppc/ppc_recomp.25.cpp, generated/ppc/ppc_recomp.26.
+Recompiling functions... 0.0026865832%
+Recompiling functions... 5.504809%
+Recompiling functions... 11.006931%
+Recompiling functions... 16.509052%
+Recompiling functions... 22.011175%
+Recompiling functions... 27.513298%
+Recompiling functions... 33.015423%
+Recompiling functions... 38.517544%
+Recompiling functions... 44.019665%
+Recompiling functions... 49.52179%
+Recompiling functions... 55.02391%
+Recompiling functions... 60.52603%
+Recompiling functions... 66.02815%
+Recompiling functions... 71.53027%
+Recompiling functions... 77.0324%
+Recompiling functions... 82.53452%
+Recompiling functions... 88.036644%
+Recompiling functions... 93.538765%
+Recompiling functions... 99.04089%
+Recompiling functions... 100%
+[119/846] Building CXX object thirdparty/msdf-atlas-gen/CMakeFiles/msdf-atlas-gen.dir/msdf-atlas-gen/charset-parser.cpp.o
+[120/846] Generating generated/shader/shader_cache.cpp
+error: error: cannot execute tool 'metal' due to missing Metal Toolchain; use: xcodebuild -downloadComponent MetalToolchain
+error: error: cannot execute tool 'metal' due to missing Metal Toolchain; use: xcodebuild -downloadComponent MetalToolchain
+Recompiling shaders with 3 threads
+Metal compiler exited with status: 256
+Generated source:
+#ifndef SHADER_COMMON_H_INCLUDED
+#define SHADER_COMMON_H_INCLUDED
+#define SPEC_CONSTANT_R11G11B10_NORMAL  (1 << 0)
+#define SPEC_CONSTANT_ALPHA_TEST        (1 << 1)
+#if defined(UNLEASHED_RECOMP) || defined(MARATHON_RECOMP)
+    #define SPEC_CONSTANT_ALPHA_TO_COVERAGE (1 << 3)
+    #define SPEC_CONSTANT_REVERSE_Z         (1 << 4)
+#endif
+#if defined(UNLEASHED_RECOMP)
+    #define SPEC_CONSTANT_BICUBIC_GI_FILTER (1 << 2)
+#elif defined(MARATHON_RECOMP)
+    #define SPEC_CONSTANT_CONDITIONAL_RENDERING (1 << 5)
+#endif
+#if defined(__air__) || !defined(__cplusplus) || defined(__INTELLISENSE__)
+#ifndef __air__
+#define FLT_MIN asfloat(0xff7fffff)
+#define FLT_MAX asfloat(0x7f7fffff)
+#endif
+#ifdef __spirv__
+struct PushConstants
+{
+    uint64_t VertexShaderConstants;
+    uint64_t PixelShaderConstants;
+    uint64_t SharedConstants;
+};
+[[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants;
+#define g_Booleans                  vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 256)
+#define g_SwappedTexcoords          vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 260)
+#define g_SwappedNormals            vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 264)
+#define g_SwappedBinormals          vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 268)
+#define g_SwappedTangents           vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 272)
+#define g_SwappedBlendWeights       vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 276)
+#define g_HalfPixelOffset           vk::RawBufferLoad<float2>(g_PushConstants.SharedConstants + 280)
+#define g_ClipPlane                 vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 288)
+#define g_ClipPlaneEnabled          vk::RawBufferLoad<bool>(g_PushConstants.SharedConstants + 304)
+#define g_AlphaThreshold            vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 308)
+#define g_conditionalSurveyIndex    vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 312)
+#define g_conditionalRenderingIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 316)
+[[vk::constant_id(0)]] const uint g_SpecConstants = 0;
+#define g_SpecConstants() g_SpecConstants
+#elif defined(__air__)
+#include <metal_stdlib>
+using namespace metal;
+constant uint G_SPEC_CONSTANTS [[function_constant(0)]];
+constant uint G_SPEC_CONSTANTS_VAL = is_function_constant_defined(G_SPEC_CONSTANTS) ? G_SPEC_CONSTANTS : 0;
+uint g_SpecConstants()
+{
+    return G_SPEC_CONSTANTS_VAL;
+}
+struct PushConstants
+{
+    ulong VertexShaderConstants;
+    ulong PixelShaderConstants;
+    ulong SharedConstants;
+};
+#define g_Booleans (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 256)))
+#define g_SwappedTexcoords (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 260)))
+#define g_SwappedNormals (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 264)))
+#define g_SwappedBinormals (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 268)))
+#define g_SwappedTangents (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 272)))
+#define g_SwappedBlendWeights (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 276)))
+#define g_HalfPixelOffset (*(reinterpret_cast<device float2*>(g_PushConstants.SharedConstants + 280)))
+#define g_ClipPlane (*(reinterpret_cast<device float4*>(g_PushConstants.SharedConstants + 288)))
+#define g_ClipPlaneEnabled (*(reinterpret_cast<device bool*>(g_PushConstants.SharedConstants + 304)))
+#define g_AlphaThreshold (*(reinterpret_cast<device float*>(g_PushConstants.SharedConstants + 308)))
+#define g_conditionalSurveyIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 312)))
+#define g_conditionalRenderingIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 316)))
+#else
+#define DEFINE_SHARED_CONSTANTS() \
+    uint g_Booleans : packoffset(c16.x); \
+    uint g_SwappedTexcoords : packoffset(c16.y); \
+    uint g_SwappedNormals : packoffset(c16.z); \
+    uint g_SwappedBinormals : packoffset(c16.w); \
+    uint g_SwappedTangents : packoffset(c17.x);  \
+    uint g_SwappedBlendWeights : packoffset(c17.y); \
+    float2 g_HalfPixelOffset : packoffset(c17.z); \
+    float4 g_ClipPlane : packoffset(c18.x); \
+    bool g_ClipPlaneEnabled : packoffset(c19.x); \
+    float g_AlphaThreshold : packoffset(c19.y); \
+    uint g_conditionalSurveyIndex : packoffset(c19.z); \
+    uint g_conditionalRenderingIndex : packoffset(c19.w);
+uint g_SpecConstants();
+#endif
+float4 cube(float4 value)
+{
+    float3 src = value.zwx;
+    float3 abs_src = abs(src);
+    float sc, tc, ma, id;
+    if (abs_src.z >= abs_src.x && abs_src.z >= abs_src.y)
+    {
+        // Z major axis
+        tc = -src.y;
+        sc = src.z < 0.0 ? -src.x : src.x;
+        ma = 2.0 * src.z;
+        id = src.z < 0.0 ? 5.0 : 4.0;
+    }
+    else if (abs_src.y >= abs_src.x)
+    {
+        // Y major axis
+        tc = src.y < 0.0 ? -src.z : src.z;
+        sc = src.x;
+        ma = 2.0 * src.y;
+        id = src.y < 0.0 ? 3.0 : 2.0;
+    }
+    else
+    {
+        // X major axis
+        tc = -src.y;
+        sc = src.x < 0.0 ? src.z : -src.z;
+        ma = 2.0 * src.x;
+        id = src.x < 0.0 ? 1.0 : 0.0;
+    }
+    // Return as per Xbox 360 cube instruction output format:
+    // x = t coordinate
+    // y = s coordinate
+    // z = 2 * major axis
+    // w = face ID
+    return float4(tc, sc, ma, id);
+}
+float3 cubeDir(float3 texCoord)
+{
+    // Move from 1...2 to -1...1
+    float sc = (texCoord.x * 2.0) - 3.0;
+    float tc = (texCoord.y * 2.0) - 3.0;
+    uint face = uint(clamp(texCoord.z, 0.0, 5.0));
+    // Split face into axis and sign
+    uint axis = face >> 1;
+    uint neg = face & 1;
+    float3 dir;
+    switch(axis)
+    {
+    case 0: // X major axis
+        dir.y = -tc;
+        dir.z = neg ? sc : -sc;
+        dir.x = neg ? -1.0 : 1.0;
+        break;
+    case 1: // Y major axis
+        dir.x = sc;
+        dir.z = neg ? -tc : tc;
+        dir.y = neg ? -1.0 : 1.0;
+        break;
+    default: // Z major axis
+        dir.x = neg ? -sc : sc;
+        dir.y = -tc;
+        dir.z = neg ? -1.0 : 1.0;
+        break;
+    }
+    return dir;
+}
+#ifdef __air__
+struct Texture2DDescriptorHeap
+{
+    texture2d<float> tex;
+};
+struct Texture2DArrayDescriptorHeap
+{
+    texture2d_array<float> tex;
+};
+struct TextureCubeDescriptorHeap
+{
+    texturecube<float> tex;
+};
+struct SamplerDescriptorHeap
+{
+    sampler samp;
+};
+struct AtomicUintBuffer
+{
+    device atomic_uint* buffer;
+};
+uint2 getTexture2DDimensions(texture2d<float> texture)
+{
+    return uint2(texture.get_width(), texture.get_height());
+}
+uint3 getTexture2DArrayDimensions(texture2d_array<float> texture)
+{
+    return uint3(texture.get_width(), texture.get_height(), texture.get_array_size());
+}
+float4 tfetch2D(constant Texture2DDescriptorHeap* textureHeap,
+                constant SamplerDescriptorHeap* samplerHeap,
+                uint resourceDescriptorIndex,
+                uint samplerDescriptorIndex,
+                float2 texCoord, float2 offset)
+{
+    texture2d<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    return texture.sample(sampler, texCoord + offset / (float2)getTexture2DDimensions(texture));
+}
+float4 tfetch2DArray(constant Texture2DArrayDescriptorHeap* textureHeap,
+                     constant SamplerDescriptorHeap* samplerHeap,
+                     uint resourceDescriptorIndex,
+                     uint samplerDescriptorIndex,
+                     float3 texCoord, float3 offset)
+{
+    texture2d_array<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    uint3 dimensions = getTexture2DArrayDimensions(texture);
+    return texture.sample(sampler, texCoord.xy + offset.xy / float2(dimensions.xy), uint(texCoord.z * dimensions.z));
+error: error: cannot execute tool 'metal' due to missing Metal Toolchain; use: xcodebuild -downloadComponent MetalToolchain
+}
+float4 tfetchCube(constant TextureCubeDescriptorHeap* textureHeap,
+                  constant SamplerDescriptorHeap* samplerHeap,
+                  uint resourceDescriptorIndex,
+                  uint samplerDescriptorIndex,
+                  float3 texCoord)
+{
+    texturecube<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    float3 dir = cubeDir(texCoord);
+    return texture.sample(sampler, dir);
+}
+float2 getWeights2D(constant Texture2DDescriptorHeap* textureHeap,
+                    constant SamplerDescriptorHeap* samplerHeap,
+                    uint resourceDescriptorIndex,
+                    uint samplerDescriptorIndex,
+                    float2 texCoord, float2 offset)
+{
+    texture2d<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    return select(fract(texCoord * float2(getTexture2DDimensions(texture)) + offset - 0.5), 0.0, isnan(texCoord));
+}
+float3 getWeights2DArray(constant Texture2DArrayDescriptorHeap* textureHeap,
+                         constant SamplerDescriptorHeap* samplerHeap,
+                         uint resourceDescriptorIndex,
+                         uint samplerDescriptorIndex,
+                         float3 texCoord, float3 offset)
+{
+    texture2d_array<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    return select(fract(texCoord * float3(getTexture2DArrayDimensions(texture)) + offset - 0.5), 0.0, isnan(texCoord));
+}
+#else
+Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
+Texture2DArray<float4> g_Texture2DArrayDescriptorHeap[] : register(t0, space1);
+TextureCube<float4> g_TextureCubeDescriptorHeap[] : register(t0, space2);
+SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);
+#ifdef MARATHON_RECOMP
+RWStructuredBuffer<uint> g_ConditionalSurveyBuffer : register(u0, space4);
+#endif
+uint2 getTexture2DDimensions(Texture2D<float4> texture)
+{
+    uint2 dimensions;
+    texture.GetDimensions(dimensions.x, dimensions.y);
+    return dimensions;
+}
+uint3 getTexture2DArrayDimensions(Texture2DArray<float4> texture)
+{
+    uint4 dimensions;
+    texture.GetDimensions(0, dimensions.x, dimensions.y, dimensions.z, dimensions.w);
+    return dimensions.xyz;
+}
+float4 tfetch2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+{
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord + offset / getTexture2DDimensions(texture));
+}
+float4 tfetch2DArray(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset)
+{
+    Texture2DArray<float4> texture = g_Texture2DArrayDescriptorHeap[resourceDescriptorIndex];
+    uint3 dimensions = getTexture2DArrayDimensions(texture);
+    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], float3(texCoord.xy + offset.xy / dimensions.xy, texCoord.z * dimensions.z));
+}
+float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord)
+{
+    float3 dir = cubeDir(texCoord);
+    return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(
+        g_SamplerDescriptorHeap[samplerDescriptorIndex], dir);
+}
+float2 getWeights2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+{
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    return select(isnan(texCoord), 0.0, frac(texCoord * getTexture2DDimensions(texture) + offset - 0.5));
+}
+float3 getWeights2DArray(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset)
+{
+    Texture2DArray<float4> texture = g_Texture2DArrayDescriptorHeap[resourceDescriptorIndex];
+    return select(isnan(texCoord), 0.0, frac(texCoord * getTexture2DArrayDimensions(texture) + offset - 0.5));
+}
+#endif
+#ifdef __air__
+#define selectWrapper(a, b, c) select(c, b, a)
+#else
+#define selectWrapper(a, b, c) select(a, b, c)
+#endif
+#ifdef __air__
+#define frac(X) fract(X)
+template<typename T>
+void clip(T a)
+{
+    if (a < 0.0) {
+        discard_fragment();
+    }
+}
+template<typename T>
+float rcp(T a)
+{
+    return 1.0 / a;
+}
+template<typename T>
+float4x4 mul(T a, T b)
+{
+    return b * a;
+}
+#endif
+#ifdef __air__
+#define UNROLL
+#define BRANCH
+#else
+#define UNROLL [unroll]
+#define BRANCH [branch]
+#endif
+float w0(float a)
+{
+    return (1.0f / 6.0f) * (a * (a * (-a + 3.0f) - 3.0f) + 1.0f);
+}
+float w1(float a)
+{
+    return (1.0f / 6.0f) * (a * a * (3.0f * a - 6.0f) + 4.0f);
+}
+float w2(float a)
+{
+    return (1.0f / 6.0f) * (a * (a * (-3.0f * a + 3.0f) + 3.0f) + 1.0f);
+}
+float w3(float a)
+{
+    return (1.0f / 6.0f) * (a * a * a);
+}
+float g0(float a)
+{
+    return w0(a) + w1(a);
+}
+float g1(float a)
+{
+    return w2(a) + w3(a);
+}
+float h0(float a)
+{
+    return -1.0f + w1(a) / (w0(a) + w1(a)) + 0.5f;
+}
+float h1(float a)
+{
+    return 1.0f + w3(a) / (w2(a) + w3(a)) + 0.5f;
+}
+#ifdef __air__
+float4 tfetch2DBicubic(constant Texture2DDescriptorHeap* textureHeap,
+                       constant SamplerDescriptorHeap* samplerHeap,
+                       uint resourceDescriptorIndex,
+                       uint samplerDescriptorIndex,
+                       float2 texCoord, float2 offset)
+{
+    texture2d<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    uint2 dimensions = getTexture2DDimensions(texture);
+    float x = texCoord.x * dimensions.x + offset.x;
+    float y = texCoord.y * dimensions.y + offset.y;
+    x -= 0.5f;
+    y -= 0.5f;
+    float px = floor(x);
+    float py = floor(y);
+    float fx = x - px;
+    float fy = y - py;
+    float g0x = g0(fx);
+    float g1x = g1(fx);
+    float h0x = h0(fx);
+    float h1x = h1(fx);
+    float h0y = h0(fy);
+    float h1y = h1(fy);
+    float4 r =
+        g0(fy) * (g0x * texture.sample(sampler, float2(px + h0x, py + h0y) / float2(dimensions)) +
+              g1x * texture.sample(sampler, float2(px + h1x, py + h0y) / float2(dimensions))) +
+        g1(fy) * (g0x * texture.sample(sampler, float2(px + h0x, py + h1y) / float2(dimensions)) +
+              g1x * texture.sample(sampler, float2(px + h1x, py + h1y) / float2(dimensions)));
+    return r;
+}
+#else
+float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+{
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    SamplerState samplerState = g_SamplerDescriptorHeap[samplerDescriptorIndex];
+    uint2 dimensions = getTexture2DDimensions(texture);
+    
+    float x = texCoord.x * dimensions.x + offset.x;
+    float y = texCoord.y * dimensions.y + offset.y;
+    x -= 0.5f;
+    y -= 0.5f;
+    float px = floor(x);
+    float py = floor(y);
+    float fx = x - px;
+    float fy = y - py;
+    float g0x = g0(fx);
+    float g1x = g1(fx);
+    float h0x = h0(fx);
+    float h1x = h1(fx);
+    float h0y = h0(fy);
+    float h1y = h1(fy);
+    float4 r =
+        g0(fy) * (g0x * texture.Sample(samplerState, float2(px + h0x, py + h0y) / float2(dimensions)) +
+            g1x * texture.Sample(samplerState, float2(px + h1x, py + h0y) / float2(dimensions))) +
+        g1(fy) * (g0x * texture.Sample(samplerState, float2(px + h0x, py + h1y) / float2(dimensions)) +
+            g1x * texture.Sample(samplerState, float2(px + h1x, py + h1y) / float2(dimensions)));
+    return r;
+}
+#endif
+float4 tfetchR11G11B10(uint4 value)
+{
+    if (g_SpecConstants() & SPEC_CONSTANT_R11G11B10_NORMAL)
+    {
+        return float4(
+            (value.x & 0x00000400 ? -1.0 : 0.0) + ((value.x & 0x3FF) / 1024.0),
+            (value.x & 0x00200000 ? -1.0 : 0.0) + (((value.x >> 11) & 0x3FF) / 1024.0),
+            (value.x & 0x80000000 ? -1.0 : 0.0) + (((value.x >> 22) & 0x1FF) / 512.0),
+            0.0);
+    }
+    else
+    {
+#ifdef __air__
+        return as_type<float4>(value);
+#else
+        return asfloat(value);
+#endif
+    }
+}
+float4 swapFloats(uint swappedFloats, float4 value, uint semanticIndex)
+{
+    return (swappedFloats & (1ull << semanticIndex)) != 0 ? value.yxwz : value;
+}
+float4 dst(float4 src0, float4 src1)
+{
+    float4 dest;
+    dest.x = 1.0;
+    dest.y = src0.y * src1.y;
+    dest.z = src0.z;
+    dest.w = src1.w;
+    return dest;
+}
+float4 max4(float4 src0)
+{
+    return max(max(src0.x, src0.y), max(src0.z, src0.w));
+}
+#ifdef __air__
+float2 getPixelCoord(constant Texture2DDescriptorHeap* textureHeap,
+                     uint resourceDescriptorIndex,
+                     float2 texCoord)
+{
+    texture2d<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    return (float2)getTexture2DDimensions(texture) * texCoord;
+}
+#else
+float2 getPixelCoord(uint resourceDescriptorIndex, float2 texCoord)
+{
+    return getTexture2DDimensions(g_Texture2DDescriptorHeap[resourceDescriptorIndex]) * texCoord;
+}
+#endif
+float computeMipLevel(float2 pixelCoord)
+{
+#ifdef __air__
+    float2 dx = dfdx(pixelCoord);
+    float2 dy = dfdy(pixelCoord);
+#else
+    float2 dx = ddx(pixelCoord);
+    float2 dy = ddy(pixelCoord);
+#endif
+    float deltaMaxSqr = max(dot(dx, dx), dot(dy, dy));
+    return max(0.0, 0.5 * log2(deltaMaxSqr));
+}
+#ifdef __air__
+uint atomicLoadUint(device AtomicUintBuffer* buffer, uint index)
+{
+    return atomic_load_explicit(&buffer->buffer[index], memory_order_relaxed);
+}
+uint atomicFetchAddUint(device AtomicUintBuffer* buffer, uint index, uint value)
+{
+    return atomic_fetch_add_explicit(&buffer->buffer[index], value, memory_order_relaxed);
+}
+#else
+uint atomicLoadUint(RWStructuredBuffer<uint> buffer, uint index)
+{
+    return buffer[index];
+}
+uint atomicFetchAddUint(RWStructuredBuffer<uint> buffer, uint index, uint value)
+{
+    uint originalValue;
+    InterlockedAdd(buffer[index], value, originalValue);
+    return originalValue;
+}
+#endif
+#endif
+#endif
+#ifdef __spirv__
+#define g_DirectionalLights(INDEX) selectWrapper((INDEX) < 193, vk::RawBufferLoad<float4>(g_PushConstants.PixelShaderConstants + (31 + min(INDEX, 192)) * 16, 0x10), 0.0)
+#define g_LightMisc vk::RawBufferLoad<float4>(g_PushConstants.PixelShaderConstants + 448, 0x10)
+#define g_Material vk::RawBufferLoad<float4>(g_PushConstants.PixelShaderConstants + 0, 0x10)
+#define s0_Texture2DDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 0)
+#define s0_Texture2DArrayDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 64)
+#define s0_TextureCubeDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 128)
+#define s0_SamplerDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 192)
+#define s3_Texture2DDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 12)
+#define s3_Texture2DArrayDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 76)
+#define s3_TextureCubeDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 140)
+#define s3_SamplerDescriptorIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 204)
+#elif defined(__air__)
+#define g_DirectionalLights(INDEX) selectWrapper((INDEX) < 193, (*(reinterpret_cast<device float4*>(g_PushConstants.PixelShaderConstants + (31 + min(INDEX, 192)) * 16))), 0.0)
+#define g_LightMisc (*(reinterpret_cast<device float4*>(g_PushConstants.PixelShaderConstants + 448)))
+#define g_Material (*(reinterpret_cast<device float4*>(g_PushConstants.PixelShaderConstants + 0)))
+#define s0_Texture2DDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 0)))
+#define s0_Texture2DArrayDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 64)))
+#define s0_TextureCubeDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 128)))
+#define s0_SamplerDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 192)))
+#define s3_Texture2DDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 12)))
+#define s3_Texture2DArrayDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 76)))
+#define s3_TextureCubeDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 140)))
+#define s3_SamplerDescriptorIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 204)))
+#else
+cbuffer PixelShaderConstants : register(b1, space4)
+{
+	float4 g_DirectionalLights[4] : packoffset(c31);
+#define g_DirectionalLights(INDEX) selectWrapper((INDEX) < 193, g_DirectionalLights[min(INDEX, 192)], 0.0)
+	float4 g_LightMisc : packoffset(c28);
+	float4 g_Material : packoffset(c0);
+};
+cbuffer SharedConstants : register(b2, space4)
+{
+	uint s0_Texture2DDescriptorIndex : packoffset(c0.x);
+	uint s0_Texture2DArrayDescriptorIndex : packoffset(c4.x);
+	uint s0_TextureCubeDescriptorIndex : packoffset(c8.x);
+	uint s0_SamplerDescriptorIndex : packoffset(c12.x);
+	uint s3_Texture2DDescriptorIndex : packoffset(c0.w);
+	uint s3_Texture2DArrayDescriptorIndex : packoffset(c4.w);
+	uint s3_TextureCubeDescriptorIndex : packoffset(c8.w);
+	uint s3_SamplerDescriptorIndex : packoffset(c12.w);
+	DEFINE_SHARED_CONSTANTS();
+};
+#endif
+struct Interpolators
+{
+#ifdef __air__
+	float4 iPos [[position]];
+	float4 iTexCoord0 [[user(TEXCOORD0), centroid_perspective]];
+	float4 iTexCoord1 [[user(TEXCOORD1), centroid_perspective]];
+	float4 iTexCoord2 [[user(TEXCOORD2), centroid_perspective]];
+	float4 iTexCoord3 [[user(TEXCOORD3), centroid_perspective]];
+	float4 iTexCoord4 [[user(TEXCOORD4), centroid_perspective]];
+	float4 iTexCoord5 [[user(TEXCOORD5), centroid_perspective]];
+	float4 iTexCoord6 [[user(TEXCOORD6), centroid_perspective]];
+	float4 iTexCoord7 [[user(TEXCOORD7), centroid_perspective]];
+	float4 iTexCoord8 [[user(TEXCOORD8), centroid_perspective]];
+	float4 iTexCoord9 [[user(TEXCOORD9), centroid_perspective]];
+	float4 iTexCoord10 [[user(TEXCOORD10), centroid_perspective]];
+	float4 iTexCoord11 [[user(TEXCOORD11), centroid_perspective]];
+	float4 iTexCoord12 [[user(TEXCOORD12), centroid_perspective]];
+	float4 iTexCoord13 [[user(TEXCOORD13), centroid_perspective]];
+	float4 iTexCoord14 [[user(TEXCOORD14), centroid_perspective]];
+	float4 iTexCoord15 [[user(TEXCOORD15), centroid_perspective]];
+	float4 iColor0 [[user(COLOR0), centroid_perspective]];
+	float4 iColor1 [[user(COLOR1), centroid_perspective]];
+#else
+	float4 iPos : SV_Position;
+	centroid float4 iTexCoord0 : TEXCOORD0;
+	centroid float4 iTexCoord1 : TEXCOORD1;
+	centroid float4 iTexCoord2 : TEXCOORD2;
+	centroid float4 iTexCoord3 : TEXCOORD3;
+	centroid float4 iTexCoord4 : TEXCOORD4;
+	centroid float4 iTexCoord5 : TEXCOORD5;
+	centroid float4 iTexCoord6 : TEXCOORD6;
+	centroid float4 iTexCoord7 : TEXCOORD7;
+	centroid float4 iTexCoord8 : TEXCOORD8;
+	centroid float4 iTexCoord9 : TEXCOORD9;
+	centroid float4 iTexCoord10 : TEXCOORD10;
+	centroid float4 iTexCoord11 : TEXCOORD11;
+	centroid float4 iTexCoord12 : TEXCOORD12;
+	centroid float4 iTexCoord13 : TEXCOORD13;
+	centroid float4 iTexCoord14 : TEXCOORD14;
+	centroid float4 iTexCoord15 : TEXCOORD15;
+	centroid float4 iColor0 : COLOR0;
+	centroid float4 iColor1 : COLOR1;
+#endif
+};
+struct PixelShaderOutput
+{
+#ifdef __air__
+	float4 oC0 [[color(0)]];
+#else
+	float4 oC0 : SV_Target0;
+#endif
+};
+#ifdef __air__
+[[fragment]]
+#elif !defined(__spirv__)
+[shader("pixel")]
+#endif
+PixelShaderOutput shaderMain(
+#ifdef __air__
+	Interpolators input [[stage_in]],
+	bool iFace [[front_facing]],
+	constant Texture2DDescriptorHeap* g_Texture2DDescriptorHeap [[buffer(0)]],
+	constant Texture2DArrayDescriptorHeap* g_Texture2DArrayDescriptorHeap [[buffer(1)]],
+	constant TextureCubeDescriptorHeap* g_TextureCubeDescriptorHeap [[buffer(2)]],
+	constant SamplerDescriptorHeap* g_SamplerDescriptorHeap [[buffer(3)]],
+	device AtomicUintBuffer* g_ConditionalSurveyBuffer [[buffer(4)]],
+	constant PushConstants& g_PushConstants [[buffer(8)]]
+#else
+	Interpolators input,
+#ifdef __spirv__
+	in bool iFace : SV_IsFrontFace
+#else
+	in uint iFace : SV_IsFrontFace
+#endif
+#endif
+)
+{
+#ifdef __air__
+	PixelShaderOutput output = PixelShaderOutput{};
+#else
+	PixelShaderOutput output = (PixelShaderOutput)0;
+#endif
+	float4 r0 = input.iTexCoord0;
+	float4 r1 = input.iTexCoord1;
+	float4 r2 = input.iTexCoord2;
+	float4 r3 = input.iTexCoord3;
+	float4 r4 = input.iTexCoord4;
+	float4 r5 = input.iTexCoord5;
+	float4 r6 = input.iTexCoord6;
+	float4 r7 = input.iColor0;
+	float4 r8 = input.iColor1;
+	float4 r9 = 0.0;
+	float4 r10 = 0.0;
+	float4 r11 = 0.0;
+	float4 r12 = 0.0;
+	float4 r13 = 0.0;
+	float4 r14 = 0.0;
+	float4 r15 = 0.0;
+	float4 r16 = 0.0;
+	float4 r17 = 0.0;
+	float4 r18 = 0.0;
+	float4 r19 = 0.0;
+	float4 r20 = 0.0;
+	float4 r21 = 0.0;
+	float4 r22 = 0.0;
+	float4 r23 = 0.0;
+	float4 r24 = 0.0;
+	float4 r25 = 0.0;
+	float4 r26 = 0.0;
+	float4 r27 = 0.0;
+	float4 r28 = 0.0;
+	float4 r29 = 0.0;
+	float4 r30 = 0.0;
+	float4 r31 = 0.0;
+	int a0 = 0;
+	int aL = 0;
+	bool p0 = false;
+	float ps = 0.0;
+	float2 pixelCoord = 0.0;
+	BRANCH if ((g_SpecConstants() & SPEC_CONSTANT_CONDITIONAL_RENDERING))
+	{
+		uint sampleCount = atomicLoadUint(g_ConditionalSurveyBuffer, g_conditionalSurveyIndex);
+		BRANCH if (sampleCount == 0)
+		{
+#ifdef __air__
+			discard_fragment();
+#else
+			discard;
+#endif
+		}
+	}
+	r1.x = tfetch2D(
+#ifdef __air__
+		g_Texture2DDescriptorHeap,
+		g_SamplerDescriptorHeap,
+#endif
+		s3_Texture2DDescriptorIndex, s3_SamplerDescriptorIndex, r6.xy, float2(0, 0)).w;
+	pixelCoord = getPixelCoord(
+#ifdef __air__
+	g_Texture2DDescriptorHeap,
+#endif
+	s0_Texture2DDescriptorIndex, r0.xy);
+	r0.xyz = tfetch2D(
+#ifdef __air__
+		g_Texture2DDescriptorHeap,
+		g_SamplerDescriptorHeap,
+#endif
+		s0_Texture2DDescriptorIndex, s0_SamplerDescriptorIndex, r0.xy, float2(0, 0)).xyz;
+	r0.w = (float)((dot(r2.zxy, r2.zxy)));
+	r0.xyz = (float3)((r0.zxy * r7.zxy));
+	ps = clamp(rsqrt(abs(r0.w)), -FLT_MAX, FLT_MAX);
+	r0.w = ps;
+	r1.yzw = (float3)((r0.www * r2.xyz));
+	r0.w = (float)((saturate(dot(r1.wyz, -g_DirectionalLights(2).zxy))));
+	r1.y = (float)((saturate(dot(r1.wyz, -g_DirectionalLights(0).zxy))));
+	r1.yzw = (float3)((r1.yyy * g_DirectionalLights(1).xyz));
+	ps = g_Material.z * r0.x;
+	r7.x = ps;
+	r1.xyz = (float3)((r1.wzy * r1.xxx));
+	ps = g_Material.y * r0.z;
+	r7.y = ps;
+	r1.xyz = (float3)((r0.www * g_DirectionalLights(3).xzy + r1.zxy));
+	r1.xyz = (float3)((r1.zxy + g_LightMisc.yxz));
+	ps = g_Material.x * r0.y;
+	r7.z = ps;
+	r0.xyz = (float3)((r7.xyz * r1.zxy));
+	output.oC0.xyz = (float3)((r0.zyxx * r5.xyzz + r8.xyzz).xyz);
+	output.oC0.w = 1.0;
+	BRANCH if (g_SpecConstants() & SPEC_CONSTANT_ALPHA_TEST)
+	{
+		clip(output.oC0.w - g_AlphaThreshold);
+	}
+	else if (g_SpecConstants() & SPEC_CONSTANT_ALPHA_TO_COVERAGE)
+	{
+		output.oC0.w *= 1.0 + computeMipLevel(pixelCoord) * 0.25;
+		output.oC0.w = 0.5 + (output.oC0.w - g_AlphaThreshold) / max(fwidth(output.oC0.w), 1e-6);
+	}
+	return output;
+}
+Metal compiler exited with status: 256
+Generated source:
+#ifndef SHADER_COMMON_H_INCLUDED
+#define SHADER_COMMON_H_INCLUDED
+#define SPEC_CONSTANT_R11G11B10_NORMAL  (1 << 0)
+#define SPEC_CONSTANT_ALPHA_TEST        (1 << 1)
+#if defined(UNLEASHED_RECOMP) || defined(MARATHON_RECOMP)
+    #define SPEC_CONSTANT_ALPHA_TO_COVERAGE (1 << 3)
+    #define SPEC_CONSTANT_REVERSE_Z         (1 << 4)
+#endif
+#if defined(UNLEASHED_RECOMP)
+    #define SPEC_CONSTANT_BICUBIC_GI_FILTER (1 << 2)
+#elif defined(MARATHON_RECOMP)
+    #define SPEC_CONSTANT_CONDITIONAL_RENDERING (1 << 5)
+#endif
+#if defined(__air__) || !defined(__cplusplus) || defined(__INTELLISENSE__)
+#ifndef __air__
+#define FLT_MIN asfloat(0xff7fffff)
+#define FLT_MAX asfloat(0x7f7fffff)
+#endif
+#ifdef __spirv__
+struct PushConstants
+{
+    uint64_t VertexShaderConstants;
+    uint64_t PixelShaderConstants;
+    uint64_t SharedConstants;
+};
+[[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants;
+#define g_Booleans                  vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 256)
+#define g_SwappedTexcoords          vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 260)
+#define g_SwappedNormals            vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 264)
+#define g_SwappedBinormals          vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 268)
+#define g_SwappedTangents           vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 272)
+#define g_SwappedBlendWeights       vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 276)
+#define g_HalfPixelOffset           vk::RawBufferLoad<float2>(g_PushConstants.SharedConstants + 280)
+#define g_ClipPlane                 vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 288)
+#define g_ClipPlaneEnabled          vk::RawBufferLoad<bool>(g_PushConstants.SharedConstants + 304)
+#define g_AlphaThreshold            vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 308)
+#define g_conditionalSurveyIndex    vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 312)
+#define g_conditionalRenderingIndex vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 316)
+[[vk::constant_id(0)]] const uint g_SpecConstants = 0;
+#define g_SpecConstants() g_SpecConstants
+#elif defined(__air__)
+#include <metal_stdlib>
+using namespace metal;
+constant uint G_SPEC_CONSTANTS [[function_constant(0)]];
+constant uint G_SPEC_CONSTANTS_VAL = is_function_constant_defined(G_SPEC_CONSTANTS) ? G_SPEC_CONSTANTS : 0;
+uint g_SpecConstants()
+{
+    return G_SPEC_CONSTANTS_VAL;
+}
+struct PushConstants
+{
+    ulong VertexShaderConstants;
+    ulong PixelShaderConstants;
+    ulong SharedConstants;
+};
+#define g_Booleans (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 256)))
+#define g_SwappedTexcoords (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 260)))
+#define g_SwappedNormals (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 264)))
+#define g_SwappedBinormals (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 268)))
+#define g_SwappedTangents (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 272)))
+#define g_SwappedBlendWeights (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 276)))
+#define g_HalfPixelOffset (*(reinterpret_cast<device float2*>(g_PushConstants.SharedConstants + 280)))
+#define g_ClipPlane (*(reinterpret_cast<device float4*>(g_PushConstants.SharedConstants + 288)))
+#define g_ClipPlaneEnabled (*(reinterpret_cast<device bool*>(g_PushConstants.SharedConstants + 304)))
+#define g_AlphaThreshold (*(reinterpret_cast<device float*>(g_PushConstants.SharedConstants + 308)))
+#define g_conditionalSurveyIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 312)))
+#define g_conditionalRenderingIndex (*(reinterpret_cast<device uint*>(g_PushConstants.SharedConstants + 316)))
+#else
+#define DEFINE_SHARED_CONSTANTS() \
+    uint g_Booleans : packoffset(c16.x); \
+    uint g_SwappedTexcoords : packoffset(c16.y); \
+    uint g_SwappedNormals : packoffset(c16.z); \
+    uint g_SwappedBinormals : packoffset(c16.w); \
+    uint g_SwappedTangents : packoffset(c17.x);  \
+    uint g_SwappedBlendWeights : packoffset(c17.y); \
+    float2 g_HalfPixelOffset : packoffset(c17.z); \
+    float4 g_ClipPlane : packoffset(c18.x); \
+    bool g_ClipPlaneEnabled : packoffset(c19.x); \
+    float g_AlphaThreshold : packoffset(c19.y); \
+    uint g_conditionalSurveyIndex : packoffset(c19.z); \
+    uint g_conditionalRenderingIndex : packoffset(c19.w);
+uint g_SpecConstants();
+#endif
+float4 cube(float4 value)
+{
+    float3 src = value.zwx;
+    float3 abs_src = abs(src);
+    float sc, tc, ma, id;
+    if (abs_src.z >= abs_src.x && abs_src.z >= abs_src.y)
+    {
+        // Z major axis
+        tc = -src.y;
+        sc = src.z < 0.0 ? -src.x : src.x;
+        ma = 2.0 * src.z;
+        id = src.z < 0.0 ? 5.0 : 4.0;
+    }
+    else if (abs_src.y >= abs_src.x)
+    {
+        // Y major axis
+        tc = src.y < 0.0 ? -src.z : src.z;
+        sc = src.x;
+        ma = 2.0 * src.y;
+        id = src.y < 0.0 ? 3.0 : 2.0;
+    }
+    else
+    {
+        // X major axis
+        tc = -src.y;
+        sc = src.x < 0.0 ? src.z : -src.z;
+        ma = 2.0 * src.x;
+        id = src.x < 0.0 ? 1.0 : 0.0;
+    }
+    // Return as per Xbox 360 cube instruction output format:
+    // x = t coordinate
+    // y = s coordinate
+    // z = 2 * major axis
+    // w = face ID
+    return float4(tc, sc, ma, id);
+}
+float3 cubeDir(float3 texCoord)
+{
+    // Move from 1...2 to -1...1
+    float sc = (texCoord.x * 2.0) - 3.0;
+    float tc = (texCoord.y * 2.0) - 3.0;
+    uint face = uint(clamp(texCoord.z, 0.0, 5.0));
+    // Split face into axis and sign
+    uint axis = face >> 1;
+    uint neg = face & 1;
+    float3 dir;
+    switch(axis)
+    {
+    case 0: // X major axis
+        dir.y = -tc;
+        dir.z = neg ? sc : -sc;
+        dir.x = neg ? -1.0 : 1.0;
+        break;
+    case 1: // Y major axis
+        dir.x = sc;
+        dir.z = neg ? -tc : tc;
+        dir.y = neg ? -1.0 : 1.0;
+        break;
+    default: // Z major axis
+        dir.x = neg ? -sc : sc;
+        dir.y = -tc;
+        dir.z = neg ? -1.0 : 1.0;
+        break;
+    }
+    return dir;
+}
+#ifdef __air__
+struct Texture2DDescriptorHeap
+{
+    texture2d<float> tex;
+};
+struct Texture2DArrayDescriptorHeap
+{
+    texture2d_array<float> tex;
+};
+struct TextureCubeDescriptorHeap
+{
+    texturecube<float> tex;
+};
+struct SamplerDescriptorHeap
+{
+    sampler samp;
+};
+struct AtomicUintBuffer
+{
+    device atomic_uint* buffer;
+};
+uint2 getTexture2DDimensions(texture2d<float> texture)
+{
+    return uint2(texture.get_width(), texture.get_height());
+}
+uint3 getTexture2DArrayDimensions(texture2d_array<float> texture)
+{
+    return uint3(texture.get_width(), texture.get_height(), texture.get_array_size());
+}
+float4 tfetch2D(constant Texture2DDescriptorHeap* textureHeap,
+                constant SamplerDescriptorHeap* samplerHeap,
+                uint resourceDescriptorIndex,
+                uint samplerDescriptorIndex,
+                float2 texCoord, float2 offset)
+{
+    texture2d<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    return texture.sample(sampler, texCoord + offset / (float2)getTexture2DDimensions(texture));
+}
+float4 tfetch2DArray(constant Texture2DArrayDescriptorHeap* textureHeap,
+                     constant SamplerDescriptorHeap* samplerHeap,
+                     uint resourceDescriptorIndex,
+                     uint samplerDescriptorIndex,
+                     float3 texCoord, float3 offset)
+{
+    texture2d_array<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    uint3 dimensions = getTexture2DArrayDimensions(texture);
+    return texture.sample(sampler, texCoord.xy + offset.xy / float2(dimensions.xy), uint(texCoord.z * dimensions.z));
+}
+float4 tfetchCube(constant TextureCubeDescriptorHeap* textureHeap,
+                  constant SamplerDescriptorHeap* samplerHeap,
+                  uint resourceDescriptorIndex,
+                  uint samplerDescriptorIndex,
+                  float3 texCoord)
+{
+    texturecube<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    sampler sampler = samplerHeap[samplerDescriptorIndex].samp;
+    float3 dir = cubeDir(texCoord);
+    return texture.sample(sampler, dir);
+}
+float2 getWeights2D(constant Texture2DDescriptorHeap* textureHeap,
+                    constant SamplerDescriptorHeap* samplerHeap,
+                    uint resourceDescriptorIndex,
+                    uint samplerDescriptorIndex,
+                    float2 texCoord, float2 offset)
+{
+    texture2d<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    return select(fract(texCoord * float2(getTexture2DDimensions(texture)) + offset - 0.5), 0.0, isnan(texCoord));
+}
+float3 getWeights2DArray(constant Texture2DArrayDescriptorHeap* textureHeap,
+                         constant SamplerDescriptorHeap* samplerHeap,
+                         uint resourceDescriptorIndex,
+                         uint samplerDescriptorIndex,
+                         float3 texCoord, float3 offset)
+{
+    texture2d_array<float> texture = textureHeap[resourceDescriptorIndex].tex;
+    return select(fract(texCoord * float3(getTexture2DArrayDimensions(texture)) + offset - 0.5), 0.0, isnan(texCoord));
+}
+#else
+Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
+Texture2DArray<float4> g_Texture2DArrayDescriptorHeap[] : register(t0, space1);
+TextureCube<float4> g_TextureCubeDescriptorHeap[] : register(t0, space2);
+SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);
+#ifdef MARATHON_RECOMP
+RWStructuredBuffer<uint> g_ConditionalSurveyBuffer : register(u0, space4);
+#endif
+uint2 getTexture2DDimensions(Texture2D<float4> texture)
+{
+    uint2 dimensions;
+    texture.GetDimensions(dimensions.x, dimensions.y);
+    return dimensions;
+}
+uint3 getTexture2DArrayDimensions(Texture2DArray<float4> texture)
+{
+    uint4 dimensions;
+    texture.GetDimensions(0, dimensions.x, dimensions.y, dimensions.z, dimensions.w);
+    return dimensions.xyz;
+}
+float4 tfetch2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+{
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord + offset / getTexture2DDimensions(texture));
+}
+float4 tfetch2DArray(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset)
+{
+    Texture2DArray<float4> texture = g_Texture2DArrayDescriptorHeap[resourceDescriptorIndex];
+    uint3 dimensions = getTexture2DArrayDimensions(texture);
+    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], float3(texCoord.xy + offset.xy / dimensions.xy, texCoord.z * dimensions.z));
+}
+float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord)
+{
+    float3 dir = cubeDir(texCoord);
+    return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(
+        g_SamplerDescriptorHeap[samplerDescriptorIndex], dir);
+}
+float2 getWeights2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+{
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    return select(isnan(texCoord), 0.0, frac(texCoord * getTexture2DDimensions(texture) + offset - 0.5));
+}
+float3 getWeights2DArray(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset)
+{
+    Texture2DArray<float4> texture = g_Texture2DArrayDescriptorHeap[resourceDescriptorIndex];
+    return select(isnan(texCoord), 0.0, frac(texCoord * getTexture2DArrayDimensions(texture) + offset - 0.5));
+}
+#endif
+#ifdef __air__
+#define selectWrapper(a, b, c) select(c, b, a)
+#else
+#define selectWrapper(a, b, c) select(a, b, c)
+#endif
+#ifdef __air__
+#define frac(X) fract(X)
+template<typename T>
+void clip(T a)
+{

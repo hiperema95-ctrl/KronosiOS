@@ -358,6 +358,14 @@ ${secretSection}
           echo "version=\${XCODE_VER}" >> "\${GITHUB_OUTPUT}"
           echo "ios_sdk=\${IOS_SDK_VER}" >> "\${GITHUB_OUTPUT}"
 
+          # Xcode 26+/27+ separa la Metal Toolchain dal bundle base: scaricala se xcrun metal non risponde
+          if ! xcrun --sdk iphoneos metal -v >/dev/null 2>&1; then
+            echo "==> Metal Toolchain non presente su \${XCODE_VER}: download componente MetalToolchain..."
+            sudo xcodebuild -runFirstLaunch || true
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --sdk iphoneos metal -v
+
           # ZERO HOMEBREW! Homebrew ha rimosso le bottle x86_64 macOS 15/26 e compila
           # ldid/ccache/openssl/ruby da sorgente per 45-60+ minuti. Scarichiamo binari
           # ufficiali precompilati statici/universali direttamente (~5 secondi su ogni runner!).
