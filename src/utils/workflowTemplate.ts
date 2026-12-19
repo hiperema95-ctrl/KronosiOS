@@ -14064,7 +14064,20 @@ if sdl_appdel.exists():
         old_post = '''- (void)postFinishLaunch
 {
     [self performSelector:@selector(hideLaunchScreen) withObject:nil afterDelay:0.0];'''
-        new_post = '''- (void)postFinishLaunch
+        new_post = '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
+{
+    (void)application;
+    (void)window;
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware; keep standard iPhones/iPads strictly Landscape-only! */
+    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+}
+#endif
+
+- (void)postFinishLaunch
 {
     static BOOL s_marathonSdlMainStarted = NO;
     if (s_marathonSdlMainStarted) {
@@ -14114,20 +14127,7 @@ if sdl_appdel.exists():
 {
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationDidEnterBackground();
-}
-
-#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
-- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
-{
-    (void)application;
-    (void)window;
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware; keep standard iPhones/iPads strictly Landscape-only! */
-    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
-    }
-    return UIInterfaceOrientationMaskLandscape;
-}
-#endif'''
+}'''
         if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
             if "@implementation SDLUIKitDelegate" in adsrc and "MarathonIOS_IsFoldableDevice" not in adsrc:
                 adsrc = adsrc.replace(
