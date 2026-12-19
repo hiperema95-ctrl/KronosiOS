@@ -7239,7 +7239,13 @@ RenderDeviceVendor getRenderDeviceVendor(uint64_t) {
 
 static CGFloat getIOSNativeScaleFactor(UIWindow *uiWindow) {
 #ifdef PLUME_APPLE_RETINA_ENABLED
-    UIScreen *screen = uiWindow ? uiWindow.screen : nil;
+    UIScreen *screen = nil;
+    if (@available(iOS 13.0, *)) {
+        if (uiWindow && uiWindow.windowScene && uiWindow.windowScene.screen) {
+            screen = uiWindow.windowScene.screen;
+        }
+    }
+    if (!screen) screen = uiWindow ? uiWindow.screen : nil;
     if (!screen) screen = [UIScreen mainScreen];
     CGFloat native = screen ? screen.nativeScale : 1.0;
     return (native > 0.0) ? native : 1.0;
@@ -7437,12 +7443,25 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
 
 static void readIOSWindowMetrics(void *windowHandle, CocoaWindowAttributes &outAttrs, int &outRefreshRate) {
     UIWindow *uiWindow = (__bridge UIWindow *)windowHandle;
-    UIScreen *screen = uiWindow ? uiWindow.screen : nil;
+    UIScreen *screen = nil;
+    if (@available(iOS 13.0, *)) {
+        if (uiWindow && uiWindow.windowScene && uiWindow.windowScene.screen) {
+            screen = uiWindow.windowScene.screen;
+        }
+    }
+    if (!screen) screen = uiWindow ? uiWindow.screen : nil;
     if (!screen) screen = [UIScreen mainScreen];
-    // Prefer rootViewController.view.bounds (matches rotated container in LiveContainer) over raw uiWindow.bounds
+    // Prefer rootViewController.view.bounds -> UIWindowScene.coordinateSpace.bounds -> uiWindow.bounds (never stale UIScreen.mainScreen.bounds on fold/unfold!)
     CGRect bounds = CGRectZero;
     if (uiWindow && uiWindow.rootViewController && uiWindow.rootViewController.view) {
         bounds = uiWindow.rootViewController.view.bounds;
+    }
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) {
+        if (@available(iOS 13.0, *)) {
+            if (uiWindow && uiWindow.windowScene) {
+                bounds = uiWindow.windowScene.coordinateSpace.bounds;
+            }
+        }
     }
     if (bounds.size.width <= 0 || bounds.size.height <= 0) {
         bounds = uiWindow ? uiWindow.bounds : (screen ? screen.bounds : CGRectMake(0, 0, 1280, 720));
@@ -13276,6 +13295,47 @@ extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
     return UIInterfaceOrientationMaskLandscape;
 }
 @end
+
+API_AVAILABLE(ios(13.0))
+@interface SDLUIKitSceneDelegate (MarathonIOSDuoScene)
+@end
+
+API_AVAILABLE(ios(13.0))
+@implementation SDLUIKitSceneDelegate (MarathonIOSDuoScene)
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
+{
+    (void)application;
+    (void)window;
+    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+}
+
+- (void)windowScene:(UIWindowScene *)windowScene
+    didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
+    interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
+    traitCollection:(UITraitCollection *)previousTraitCollection
+{
+    (void)previousCoordinateSpace;
+    (void)previousInterfaceOrientation;
+    (void)previousTraitCollection;
+    if (!windowScene || ![windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        return;
+    }
+    CGRect sceneBounds = windowScene.coordinateSpace.bounds;
+    if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+        for (UIWindow *win in windowScene.windows) {
+            if (!CGRectEqualToRect(win.frame, sceneBounds)) {
+                win.frame = sceneBounds;
+                [win setNeedsLayout];
+                [win layoutIfNeeded];
+            }
+        }
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:windowScene];
+}
+@end
 #endif'''
         if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
             adsrc = (adsrc
@@ -13288,12 +13348,34 @@ extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
                 insert_pos = last_end + len("@end")
                 adsrc = adsrc[:insert_pos] + duo_orient_cat + adsrc[insert_pos:]
             sdl_appdel.write_text(adsrc, encoding="utf-8")
-            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI TV Mode external scene isolation + foldable-only Portrait orientation + single main() guard).")
+            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI external scene isolation + SDLUIKitSceneDelegate Duo orientation & live fold/unfold geometry sync + single main() guard).")
 
 sdl_vc = sdl_uikit.parent / "SDL_uikitviewcontroller.m"
 if sdl_vc.exists():
     vcsrc = sdl_vc.read_text(encoding="utf-8")
     if "MARATHON_IOS_DUO_ORIENTATION_FIX" not in vcsrc:
+        import re as _re_vc
+
+        def _replace_objc_method_body(src_text, method_sig_regex, new_method_code):
+            m = _re_vc.search(method_sig_regex, src_text)
+            if not m:
+                return src_text, False
+            brace_open = src_text.find("{", m.end() - 1)
+            if brace_open == -1:
+                return src_text, False
+            depth = 0
+            idx = brace_open
+            while idx < len(src_text):
+                ch = src_text[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src_text[:m.start()] + new_method_code + src_text[idx + 1:], True
+                idx += 1
+            return src_text, False
+
         old_vc_ret = "    return UIKit_GetSupportedOrientations(window);"
         new_vc_ret = '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
     /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware */
@@ -13309,8 +13391,59 @@ if sdl_vc.exists():
                 1
             )
             vcsrc = vcsrc.replace(old_vc_ret, new_vc_ret, 1)
+
+            # Edge-to-edge full-bleed root VC overrides (prevents top status-bar black strip & home-bar intrusion on iPhone Duo + all iPhones)
+            vcsrc, replaced_sb = _replace_objc_method_body(
+                vcsrc,
+                r"-\s*\(\s*BOOL\s*\)\s*prefersStatusBarHidden\s*\{",
+                "- (BOOL)prefersStatusBarHidden\n{\n    return YES;\n}"
+            )
+            vcsrc, replaced_hi = _replace_objc_method_body(
+                vcsrc,
+                r"-\s*\(\s*BOOL\s*\)\s*prefersHomeIndicatorAutoHidden\s*\{",
+                "- (BOOL)prefersHomeIndicatorAutoHidden\n{\n    return YES;\n}"
+            )
+            extra_vc_methods = "\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\n"
+            if not replaced_sb:
+                extra_vc_methods += "- (BOOL)prefersStatusBarHidden\n{\n    return YES;\n}\n\n"
+            if not replaced_hi:
+                extra_vc_methods += "- (BOOL)prefersHomeIndicatorAutoHidden\n{\n    return YES;\n}\n\n"
+            if "edgesForExtendedLayout" not in vcsrc:
+                extra_vc_methods += "- (UIRectEdge)edgesForExtendedLayout\n{\n    return UIRectEdgeAll;\n}\n\n- (BOOL)extendedLayoutIncludesOpaqueBars\n{\n    return YES;\n}\n\n"
+            if "viewWillTransitionToSize:" not in vcsrc:
+                extra_vc_methods += '''- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        UIWindow *win = self.view.window;
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *scene = win ? win.windowScene : nil;
+            if (scene) {
+                CGRect sceneBounds = scene.coordinateSpace.bounds;
+                if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                    !CGRectEqualToRect(win.frame, sceneBounds)) {
+                    win.frame = sceneBounds;
+                }
+            }
+        }
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        if (@available(iOS 13.0, *)) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:self.view.window.windowScene];
+        }
+    }];
+}
+'''
+            extra_vc_methods += "#endif\n"
+            impl_pos = vcsrc.find("@implementation SDL_uikitviewcontroller")
+            end_pos = vcsrc.find("\n@end", impl_pos) if impl_pos != -1 else -1
+            if end_pos != -1:
+                vcsrc = vcsrc[:end_pos] + "\n" + extra_vc_methods + vcsrc[end_pos:]
             sdl_vc.write_text(vcsrc, encoding="utf-8")
-            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait orientation support).")
+            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait + prefersStatusBarHidden/prefersHomeIndicatorAutoHidden/edgesForExtendedLayout/viewWillTransitionToSize).")
 
 sdl_modes = sdl_uikit.parent / "SDL_uikitmodes.m"
 if sdl_modes.exists():

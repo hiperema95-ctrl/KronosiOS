@@ -198,11 +198,12 @@ on:
       runner:
         description: "macOS Runner GitHub (cambia pool se uno è in coda)"
         required: false
-        default: "macos-15"
+        default: "xcode-27"
         type: choice
         options:
-          - macos-15
+          - xcode-27
           - macos-26
+          - macos-15
           - macos-latest
           - macos-15-intel
           - macos-26-intel
@@ -249,7 +250,7 @@ env:
 jobs:
   build-ios-ipa:
     name: Cross-Compile iOS arm64 (.ipa)
-    runs-on: \${{ inputs.runner || 'macos-15' }}
+    runs-on: \${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 60
 
     steps:
@@ -334,12 +335,28 @@ ${secretSection}
       - name: 5. Configura Xcode & Tool Precompilati (Zero Brew, ~5s)
         id: xcode
         run: |
-          if [ -d "/Applications/Xcode_16.2.app/Contents/Developer" ]; then
-            sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+          # Seleziona automaticamente Xcode 27.1+ (o la versione più recente installata sul runner)
+          BEST_XCODE=""
+          BEST_VER=""
+          for XAPP in /Applications/Xcode*.app; do
+            [ -d "\${XAPP}/Contents/Developer" ] || continue
+            VER="$("\${XAPP}/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | awk 'NR==1{print $2}')"
+            [ -n "\${VER}" ] || continue
+            if [ -z "\${BEST_VER}" ] || [ "$(printf '%s\\n%s\\n' "\${BEST_VER}" "\${VER}" | sort -V | tail -n 1)" = "\${VER}" ]; then
+              BEST_VER="\${VER}"
+              BEST_XCODE="\${XAPP}/Contents/Developer"
+            fi
+          done
+          if [ -n "\${BEST_XCODE}" ]; then
+            echo "==> Selezione Xcode più recente sul runner: \${BEST_XCODE} (v\${BEST_VER})"
+            sudo xcode-select -s "\${BEST_XCODE}"
           fi
           xcodebuild -version
+          IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "==> Active iOS SDK: \${IOS_SDK_VER}"
           XCODE_VER="$(xcodebuild -version | head -n 1 | tr ' ' '_')"
           echo "version=\${XCODE_VER}" >> "\${GITHUB_OUTPUT}"
+          echo "ios_sdk=\${IOS_SDK_VER}" >> "\${GITHUB_OUTPUT}"
 
           # ZERO HOMEBREW! Homebrew ha rimosso le bottle x86_64 macOS 15/26 e compila
           # ldid/ccache/openssl/ruby da sorgente per 45-60+ minuti. Scarichiamo binari
@@ -830,6 +847,57 @@ ${secretSection}
               --app-icon AppIcon \\
               --output-partial-info-plist /tmp/icon-info.plist \\
               /tmp/MarathonAppIconAssets/Assets.xcassets || true
+          fi
+
+          # Compila LaunchScreen.storyboardc nativo (valido per UILaunchStoryboardName su iOS 17-27+ e iPhone Duo edge-to-edge)
+          cat << 'EOF_LAUNCH_SB' > /tmp/LaunchScreen.storyboard
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="23507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <color key="backgroundColor" red="0.0" green="0.0" blue="0.0" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                  </scene>
+              </scenes>
+          </document>
+          EOF_LAUNCH_SB
+          xcrun ibtool --compile "\${APP_DIR}/LaunchScreen.storyboardc" /tmp/LaunchScreen.storyboard || echo "::warning::ibtool LaunchScreen compile warning (fallback UILaunchScreen attivo)"
+          rm -f /tmp/LaunchScreen.storyboard
+
+          # Verifica Mach-O LC_BUILD_VERSION (iOS SDK >= 27.1 sblocca il layout nativo edge-to-edge su iPhone Duo)
+          echo "==> Post-link Mach-O LC_BUILD_VERSION (xcrun vtool -show-build):"
+          xcrun vtool -show-build "\${APP_DIR}/MarathonRecomp"
+          MACHO_SDK="$(xcrun vtool -show-build "\${APP_DIR}/MarathonRecomp" | awk '$1=="sdk"{print $2; exit}')"
+          echo "==> Detected Mach-O iOS SDK: \${MACHO_SDK:-unknown}"
+          SDK_OK="$(python3 -c '
+          import sys
+          ver = sys.argv[1] if len(sys.argv) > 1 else ""
+          parts = [int(p) for p in ver.split(".") if p.isdigit()]
+          while len(parts) < 2:
+              parts.append(0)
+          print("1" if (parts[0], parts[1]) >= (27, 1) else "0")
+          ' "\${MACHO_SDK}")"
+          if [ "\${SDK_OK}" = "1" ]; then
+            echo "OK: Binario linkato nativamente con iOS SDK \${MACHO_SDK} (>= 27.1) per iPhone Duo edge-to-edge."
+          else
+            echo "::warning::Mach-O iOS SDK=\${MACHO_SDK:-unknown} (< 27.1). Verifico presenza UIApplicationSceneManifest prima del fallback vtool..."
+            if plutil -extract UIApplicationSceneManifest xml1 -o - "\${APP_DIR}/Info.plist" >/dev/null 2>&1; then
+              echo "==> UIApplicationSceneManifest verificato in Info.plist: applico fallback vtool sdk=27.1..."
+              xcrun vtool -set-build-version ios "\${IOS_DEPLOYMENT_TARGET}" 27.1 \\
+                -replace -output "\${APP_DIR}/MarathonRecomp" "\${APP_DIR}/MarathonRecomp"
+              xcrun vtool -show-build "\${APP_DIR}/MarathonRecomp"
+            else
+              echo "::error::UIApplicationSceneManifest mancante in Info.plist: impossibile impostare iOS SDK 27.1!"
+              exit 1
+            fi
           fi
 
           # Rimuovi eventuali file privati dalla VM e firme residue prima del packaging
@@ -8099,7 +8167,13 @@ RenderDeviceVendor getRenderDeviceVendor(uint64_t) {
 
 static CGFloat getIOSNativeScaleFactor(UIWindow *uiWindow) {
 #ifdef PLUME_APPLE_RETINA_ENABLED
-    UIScreen *screen = uiWindow ? uiWindow.screen : nil;
+    UIScreen *screen = nil;
+    if (@available(iOS 13.0, *)) {
+        if (uiWindow && uiWindow.windowScene && uiWindow.windowScene.screen) {
+            screen = uiWindow.windowScene.screen;
+        }
+    }
+    if (!screen) screen = uiWindow ? uiWindow.screen : nil;
     if (!screen) screen = [UIScreen mainScreen];
     CGFloat native = screen ? screen.nativeScale : 1.0;
     return (native > 0.0) ? native : 1.0;
@@ -8297,12 +8371,25 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
 
 static void readIOSWindowMetrics(void *windowHandle, CocoaWindowAttributes &outAttrs, int &outRefreshRate) {
     UIWindow *uiWindow = (__bridge UIWindow *)windowHandle;
-    UIScreen *screen = uiWindow ? uiWindow.screen : nil;
+    UIScreen *screen = nil;
+    if (@available(iOS 13.0, *)) {
+        if (uiWindow && uiWindow.windowScene && uiWindow.windowScene.screen) {
+            screen = uiWindow.windowScene.screen;
+        }
+    }
+    if (!screen) screen = uiWindow ? uiWindow.screen : nil;
     if (!screen) screen = [UIScreen mainScreen];
-    // Prefer rootViewController.view.bounds (matches rotated container in LiveContainer) over raw uiWindow.bounds
+    // Prefer rootViewController.view.bounds -> UIWindowScene.coordinateSpace.bounds -> uiWindow.bounds (never stale UIScreen.mainScreen.bounds on fold/unfold!)
     CGRect bounds = CGRectZero;
     if (uiWindow && uiWindow.rootViewController && uiWindow.rootViewController.view) {
         bounds = uiWindow.rootViewController.view.bounds;
+    }
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) {
+        if (@available(iOS 13.0, *)) {
+            if (uiWindow && uiWindow.windowScene) {
+                bounds = uiWindow.windowScene.coordinateSpace.bounds;
+            }
+        }
     }
     if (bounds.size.width <= 0 || bounds.size.height <= 0) {
         bounds = uiWindow ? uiWindow.bounds : (screen ? screen.bounds : CGRectMake(0, 0, 1280, 720));
@@ -14136,6 +14223,47 @@ extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
     return UIInterfaceOrientationMaskLandscape;
 }
 @end
+
+API_AVAILABLE(ios(13.0))
+@interface SDLUIKitSceneDelegate (MarathonIOSDuoScene)
+@end
+
+API_AVAILABLE(ios(13.0))
+@implementation SDLUIKitSceneDelegate (MarathonIOSDuoScene)
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
+{
+    (void)application;
+    (void)window;
+    if (MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+}
+
+- (void)windowScene:(UIWindowScene *)windowScene
+    didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
+    interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
+    traitCollection:(UITraitCollection *)previousTraitCollection
+{
+    (void)previousCoordinateSpace;
+    (void)previousInterfaceOrientation;
+    (void)previousTraitCollection;
+    if (!windowScene || ![windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        return;
+    }
+    CGRect sceneBounds = windowScene.coordinateSpace.bounds;
+    if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+        for (UIWindow *win in windowScene.windows) {
+            if (!CGRectEqualToRect(win.frame, sceneBounds)) {
+                win.frame = sceneBounds;
+                [win setNeedsLayout];
+                [win layoutIfNeeded];
+            }
+        }
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:windowScene];
+}
+@end
 #endif'''
         if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
             adsrc = (adsrc
@@ -14148,12 +14276,34 @@ extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
                 insert_pos = last_end + len("@end")
                 adsrc = adsrc[:insert_pos] + duo_orient_cat + adsrc[insert_pos:]
             sdl_appdel.write_text(adsrc, encoding="utf-8")
-            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI TV Mode external scene isolation + foldable-only Portrait orientation + single main() guard).")
+            print("Patched SDL_uikitappdelegate.m (AirPlay/HDMI external scene isolation + SDLUIKitSceneDelegate Duo orientation & live fold/unfold geometry sync + single main() guard).")
 
 sdl_vc = sdl_uikit.parent / "SDL_uikitviewcontroller.m"
 if sdl_vc.exists():
     vcsrc = sdl_vc.read_text(encoding="utf-8")
     if "MARATHON_IOS_DUO_ORIENTATION_FIX" not in vcsrc:
+        import re as _re_vc
+
+        def _replace_objc_method_body(src_text, method_sig_regex, new_method_code):
+            m = _re_vc.search(method_sig_regex, src_text)
+            if not m:
+                return src_text, False
+            brace_open = src_text.find("{", m.end() - 1)
+            if brace_open == -1:
+                return src_text, False
+            depth = 0
+            idx = brace_open
+            while idx < len(src_text):
+                ch = src_text[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src_text[:m.start()] + new_method_code + src_text[idx + 1:], True
+                idx += 1
+            return src_text, False
+
         old_vc_ret = "    return UIKit_GetSupportedOrientations(window);"
         new_vc_ret = '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
     /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware */
@@ -14169,8 +14319,59 @@ if sdl_vc.exists():
                 1
             )
             vcsrc = vcsrc.replace(old_vc_ret, new_vc_ret, 1)
+
+            # Edge-to-edge full-bleed root VC overrides (prevents top status-bar black strip & home-bar intrusion on iPhone Duo + all iPhones)
+            vcsrc, replaced_sb = _replace_objc_method_body(
+                vcsrc,
+                r"-\\s*\\(\\s*BOOL\\s*\\)\\s*prefersStatusBarHidden\\s*\\{",
+                "- (BOOL)prefersStatusBarHidden\\n{\\n    return YES;\\n}"
+            )
+            vcsrc, replaced_hi = _replace_objc_method_body(
+                vcsrc,
+                r"-\\s*\\(\\s*BOOL\\s*\\)\\s*prefersHomeIndicatorAutoHidden\\s*\\{",
+                "- (BOOL)prefersHomeIndicatorAutoHidden\\n{\\n    return YES;\\n}"
+            )
+            extra_vc_methods = "\\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\\n"
+            if not replaced_sb:
+                extra_vc_methods += "- (BOOL)prefersStatusBarHidden\\n{\\n    return YES;\\n}\\n\\n"
+            if not replaced_hi:
+                extra_vc_methods += "- (BOOL)prefersHomeIndicatorAutoHidden\\n{\\n    return YES;\\n}\\n\\n"
+            if "edgesForExtendedLayout" not in vcsrc:
+                extra_vc_methods += "- (UIRectEdge)edgesForExtendedLayout\\n{\\n    return UIRectEdgeAll;\\n}\\n\\n- (BOOL)extendedLayoutIncludesOpaqueBars\\n{\\n    return YES;\\n}\\n\\n"
+            if "viewWillTransitionToSize:" not in vcsrc:
+                extra_vc_methods += '''- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        UIWindow *win = self.view.window;
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *scene = win ? win.windowScene : nil;
+            if (scene) {
+                CGRect sceneBounds = scene.coordinateSpace.bounds;
+                if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                    !CGRectEqualToRect(win.frame, sceneBounds)) {
+                    win.frame = sceneBounds;
+                }
+            }
+        }
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        if (@available(iOS 13.0, *)) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:self.view.window.windowScene];
+        }
+    }];
+}
+'''
+            extra_vc_methods += "#endif\\n"
+            impl_pos = vcsrc.find("@implementation SDL_uikitviewcontroller")
+            end_pos = vcsrc.find("\\n@end", impl_pos) if impl_pos != -1 else -1
+            if end_pos != -1:
+                vcsrc = vcsrc[:end_pos] + "\\n" + extra_vc_methods + vcsrc[end_pos:]
             sdl_vc.write_text(vcsrc, encoding="utf-8")
-            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait orientation support).")
+            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait + prefersStatusBarHidden/prefersHomeIndicatorAutoHidden/edgesForExtendedLayout/viewWillTransitionToSize).")
 
 sdl_modes = sdl_uikit.parent / "SDL_uikitmodes.m"
 if sdl_modes.exists():

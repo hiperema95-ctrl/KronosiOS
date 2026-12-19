@@ -102,8 +102,27 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
         <integer>1</integer>
         <integer>2</integer>
     </array>
+    <key>UILaunchStoryboardName</key>
+    <string>LaunchScreen</string>
     <key>UILaunchScreen</key>
     <dict/>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>SDLSceneConfiguration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>SDLUIKitSceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
     <key>UIApplicationSupportsIndirectInputEvents</key>
     <true/>
     <key>UIRequiredDeviceCapabilities</key>
@@ -112,11 +131,11 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
         <string>metal</string>
     </array>
     <key>UIRequiresFullScreen</key>
-    <true/>
+    <false/>
     <key>UIStatusBarHidden</key>
     <true/>
     <key>UIViewControllerBasedStatusBarAppearance</key>
-    <false/>
+    <true/>
     <key>UISupportedInterfaceOrientations</key>
     <array>
         <string>UIInterfaceOrientationLandscapeLeft</string>
@@ -3748,6 +3767,7 @@ static NSString *const kPrefGenericButtonMap   = @"MarathonIOS_GenericButtonMap"
 static NSString *const kPrefGenericButtonNames = @"MarathonIOS_GenericButtonNames";
 static NSString *const kPrefDuoDSModeEnabled   = @"MarathonIOS_DuoDSModeEnabled";
 static NSString *const kMarathonExternalDisplayChangedNotification = @"MarathonIOSExternalDisplayChanged";
+static NSString *const kMarathonSceneGeometryChangedNotification   = @"MarathonIOSSceneGeometryChanged";
 
 static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode);
 static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput(BOOL tvMode);
@@ -6215,6 +6235,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) BOOL isCompactLayout;
 @property (nonatomic, assign) int activeTheme;
 @property (nonatomic, assign) CGSize lastConfiguredBoundsSize;
+@property (nonatomic, assign) CGSize lastSceneBoundsSize;
 
 - (void)applyTheme:(int)theme animated:(BOOL)animated;
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness;
@@ -7905,7 +7926,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvOriginalMetalFrame = metalView.frame;
     self.tvOriginalMetalAutoresizing = metalView.autoresizingMask;
     CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
-    self.tvOriginalMetalScale = ml ? ml.contentsScale : [UIScreen mainScreen].nativeScale;
+    UIScreen *phoneScreen = (phoneWin && phoneWin.windowScene && phoneWin.windowScene.screen)
+        ? phoneWin.windowScene.screen
+        : (phoneWin && phoneWin.screen ? phoneWin.screen : [UIScreen mainScreen]);
+    self.tvOriginalMetalScale = ml ? ml.contentsScale : (phoneScreen ? phoneScreen.nativeScale : 2.0);
 
     // 3. Detach touch overlay from metalView so ZERO virtual buttons ever render on the TV!
     if (self.tvMetalWasRootVCView) {
@@ -8006,9 +8030,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         if (self.tvMetalWasRootVCView && phoneVC) {
             [self removeFromSuperview];
-            CGRect targetBounds = phoneWin ? phoneWin.bounds : self.tvOriginalMetalFrame;
+            CGRect targetBounds = CGRectZero;
+            if (phoneWin && phoneWin.windowScene) {
+                targetBounds = phoneWin.windowScene.coordinateSpace.bounds;
+            }
             if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
-                targetBounds = [UIScreen mainScreen].bounds;
+                targetBounds = phoneWin ? phoneWin.bounds : self.tvOriginalMetalFrame;
+            }
+            if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
+                targetBounds = self.tvOriginalMetalFrame;
             }
             metalView.frame = targetBounds;
             phoneVC.view = metalView;
@@ -8040,7 +8070,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // Restore iPhone native CAMetalLayer scale & force Plume swapchain resync back to iPhone dimensions
         CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
         if (ml) {
-            CGFloat phoneScale = (self.tvOriginalMetalScale > 0.0) ? self.tvOriginalMetalScale : [UIScreen mainScreen].nativeScale;
+            UIScreen *phoneScreen = (phoneWin && phoneWin.windowScene && phoneWin.windowScene.screen)
+                ? phoneWin.windowScene.screen
+                : (phoneWin && phoneWin.screen ? phoneWin.screen : [UIScreen mainScreen]);
+            CGFloat phoneScale = (self.tvOriginalMetalScale > 0.0)
+                ? self.tvOriginalMetalScale
+                : (phoneScreen ? phoneScreen.nativeScale : 2.0);
             if (phoneScale <= 0.0) phoneScale = 2.0;
             ml.contentsScale = phoneScale;
             ml.frame = metalView.bounds;
@@ -8126,6 +8161,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [nc addObserver:self selector:@selector(onAppDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(onAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(onDuoDeviceOrientationDidChange:) name:UIDeviceOrientationDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(onSceneGeometryChanged:) name:kMarathonSceneGeometryChangedNotification object:nil];
 }
 
 // ============================================================================
@@ -8172,6 +8208,48 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_isFoldableDevice.load(std::memory_order_acquire)) return;
         [self evaluateDuoDSModeWithDebounce:YES];
+    });
+}
+
+- (void)onSceneGeometryChanged:(NSNotification *)note {
+    UIWindowScene *notifiedScene = [note.object isKindOfClass:[UIWindowScene class]] ? (UIWindowScene *)note.object : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+        UIWindowScene *scene = notifiedScene ?: (win ? win.windowScene : nil);
+        CGRect sceneBounds = (scene != nil) ? scene.coordinateSpace.bounds : (win ? win.bounds : CGRectZero);
+        if (win && sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+            !CGRectEqualToRect(win.frame, sceneBounds)) {
+            win.frame = sceneBounds;
+            [win setNeedsLayout];
+            [win layoutIfNeeded];
+        }
+        const BOOL boundsChanged = (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) &&
+            (std::fabs(sceneBounds.size.width - self.lastSceneBoundsSize.width) > 1.0 ||
+             std::fabs(sceneBounds.size.height - self.lastSceneBoundsSize.height) > 1.0);
+        if (boundsChanged) {
+            self.lastSceneBoundsSize = sceneBounds.size;
+            if (!self.tvGamepadMode && !self.duoDSModeActive) {
+                UIView *metalView = FindGameMetalView(self);
+                if (metalView && metalView.superview && CGAffineTransformIsIdentity(metalView.transform)) {
+                    CGRect target = metalView.superview.bounds;
+                    if (target.size.width > 0 && target.size.height > 0 &&
+                        !CGRectEqualToRect(metalView.frame, target)) {
+                        metalView.frame = target;
+                    }
+                    [metalView setNeedsLayout];
+                    [metalView layoutIfNeeded];
+                }
+                if (self.superview && !CGRectEqualToRect(self.frame, self.superview.bounds)) {
+                    self.frame = self.superview.bounds;
+                }
+                [self setNeedsLayout];
+                [self layoutIfNeeded];
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+        if (g_isFoldableDevice.load(std::memory_order_acquire) && !self.tvGamepadMode) {
+            [self evaluateDuoDSModeWithDebounce:YES];
+        }
     });
 }
 
@@ -8480,9 +8558,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.duoMetalWasRootVCView && phoneVC) {
             [self removeFromSuperview];
             [metalView removeFromSuperview];
-            CGRect targetBounds = win ? win.bounds : self.duoOriginalMetalFrame;
+            CGRect targetBounds = CGRectZero;
+            if (win && win.windowScene) {
+                targetBounds = win.windowScene.coordinateSpace.bounds;
+            }
             if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
-                targetBounds = [UIScreen mainScreen].bounds;
+                targetBounds = win ? win.bounds : self.duoOriginalMetalFrame;
+            }
+            if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
+                targetBounds = self.duoOriginalMetalFrame;
             }
             metalView.frame = targetBounds;
             metalView.autoresizingMask = self.duoOriginalMetalAutoresizing;

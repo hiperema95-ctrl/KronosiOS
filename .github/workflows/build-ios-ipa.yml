@@ -16,11 +16,12 @@ on:
       runner:
         description: "macOS Runner GitHub (cambia pool se uno è in coda)"
         required: false
-        default: "macos-15"
+        default: "xcode-27"
         type: choice
         options:
-          - macos-15
+          - xcode-27
           - macos-26
+          - macos-15
           - macos-latest
           - macos-15-intel
           - macos-26-intel
@@ -67,7 +68,7 @@ env:
 jobs:
   build-ios-ipa:
     name: Cross-Compile iOS arm64 (.ipa)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 60
 
     steps:
@@ -219,12 +220,28 @@ jobs:
       - name: 5. Configura Xcode & Tool Precompilati (Zero Brew, ~5s)
         id: xcode
         run: |
-          if [ -d "/Applications/Xcode_16.2.app/Contents/Developer" ]; then
-            sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+          # Seleziona automaticamente Xcode 27.1+ (o la versione più recente installata sul runner)
+          BEST_XCODE=""
+          BEST_VER=""
+          for XAPP in /Applications/Xcode*.app; do
+            [ -d "${XAPP}/Contents/Developer" ] || continue
+            VER="$("${XAPP}/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | awk 'NR==1{print $2}')"
+            [ -n "${VER}" ] || continue
+            if [ -z "${BEST_VER}" ] || [ "$(printf '%s\n%s\n' "${BEST_VER}" "${VER}" | sort -V | tail -n 1)" = "${VER}" ]; then
+              BEST_VER="${VER}"
+              BEST_XCODE="${XAPP}/Contents/Developer"
+            fi
+          done
+          if [ -n "${BEST_XCODE}" ]; then
+            echo "==> Selezione Xcode più recente sul runner: ${BEST_XCODE} (v${BEST_VER})"
+            sudo xcode-select -s "${BEST_XCODE}"
           fi
           xcodebuild -version
+          IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "==> Active iOS SDK: ${IOS_SDK_VER}"
           XCODE_VER="$(xcodebuild -version | head -n 1 | tr ' ' '_')"
           echo "version=${XCODE_VER}" >> "${GITHUB_OUTPUT}"
+          echo "ios_sdk=${IOS_SDK_VER}" >> "${GITHUB_OUTPUT}"
 
           # ZERO HOMEBREW! Homebrew ha rimosso le bottle x86_64 macOS 15/26 e compila
           # ldid/ccache/openssl/ruby da sorgente per 45-60+ minuti. Scarichiamo binari
@@ -716,6 +733,57 @@ jobs:
               --app-icon AppIcon \
               --output-partial-info-plist /tmp/icon-info.plist \
               /tmp/MarathonAppIconAssets/Assets.xcassets || true
+          fi
+
+          # Compila LaunchScreen.storyboardc nativo (valido per UILaunchStoryboardName su iOS 17-27+ e iPhone Duo edge-to-edge)
+          cat << 'EOF_LAUNCH_SB' > /tmp/LaunchScreen.storyboard
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="23507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <color key="backgroundColor" red="0.0" green="0.0" blue="0.0" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                  </scene>
+              </scenes>
+          </document>
+          EOF_LAUNCH_SB
+          xcrun ibtool --compile "${APP_DIR}/LaunchScreen.storyboardc" /tmp/LaunchScreen.storyboard || echo "::warning::ibtool LaunchScreen compile warning (fallback UILaunchScreen attivo)"
+          rm -f /tmp/LaunchScreen.storyboard
+
+          # Verifica Mach-O LC_BUILD_VERSION (iOS SDK >= 27.1 sblocca il layout nativo edge-to-edge su iPhone Duo)
+          echo "==> Post-link Mach-O LC_BUILD_VERSION (xcrun vtool -show-build):"
+          xcrun vtool -show-build "${APP_DIR}/MarathonRecomp"
+          MACHO_SDK="$(xcrun vtool -show-build "${APP_DIR}/MarathonRecomp" | awk '$1=="sdk"{print $2; exit}')"
+          echo "==> Detected Mach-O iOS SDK: ${MACHO_SDK:-unknown}"
+          SDK_OK="$(python3 -c '
+          import sys
+          ver = sys.argv[1] if len(sys.argv) > 1 else ""
+          parts = [int(p) for p in ver.split(".") if p.isdigit()]
+          while len(parts) < 2:
+              parts.append(0)
+          print("1" if (parts[0], parts[1]) >= (27, 1) else "0")
+          ' "${MACHO_SDK}")"
+          if [ "${SDK_OK}" = "1" ]; then
+            echo "OK: Binario linkato nativamente con iOS SDK ${MACHO_SDK} (>= 27.1) per iPhone Duo edge-to-edge."
+          else
+            echo "::warning::Mach-O iOS SDK=${MACHO_SDK:-unknown} (< 27.1). Verifico presenza UIApplicationSceneManifest prima del fallback vtool..."
+            if plutil -extract UIApplicationSceneManifest xml1 -o - "${APP_DIR}/Info.plist" >/dev/null 2>&1; then
+              echo "==> UIApplicationSceneManifest verificato in Info.plist: applico fallback vtool sdk=27.1..."
+              xcrun vtool -set-build-version ios "${IOS_DEPLOYMENT_TARGET}" 27.1 \
+                -replace -output "${APP_DIR}/MarathonRecomp" "${APP_DIR}/MarathonRecomp"
+              xcrun vtool -show-build "${APP_DIR}/MarathonRecomp"
+            else
+              echo "::error::UIApplicationSceneManifest mancante in Info.plist: impossibile impostare iOS SDK 27.1!"
+              exit 1
+            fi
           fi
 
           # Rimuovi eventuali file privati dalla VM e firme residue prima del packaging

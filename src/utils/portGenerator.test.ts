@@ -2174,9 +2174,10 @@ test('Zero-Brew GitHub Actions workflow eliminates 45-min Homebrew source-build 
   assert.doesNotMatch(wf, /\bbrew\s+install\b/);
   assert.match(wf, /HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:\s*"1"/);
 
-  // 2. Default runner switched to Apple Silicon macos-15 while keeping all 5 runners fast
-  assert.match(wf, /default:\s*"macos-15"/);
-  assert.match(wf, /runs-on:\s*\$\{\{\s*inputs\.runner\s*\|\|\s*'macos-15'\s*\}\}/);
+  // 2. Default runner upgraded to xcode-27 (iOS 27.1+ SDK) while keeping macos-26/15/Intel fallback pools
+  assert.match(wf, /default:\s*"xcode-27"/);
+  assert.match(wf, /runs-on:\s*\$\{\{\s*inputs\.runner\s*\|\|\s*'xcode-27'\s*\}\}/);
+  assert.match(wf, /-\s+macos-15/);
 
   // 3. Direct official precompiled binaries for ninja, ccache, ldid (arm64 + x86_64), and CMake fallback
   assert.match(wf, /ninja-build\/ninja\/releases\/download\/v1\.13\.2\/ninja-mac\.zip/);
@@ -3791,6 +3792,68 @@ test('Native iPhone Duo DS / Seated dual-screen mode: runtime-safe iOS 27.1+ hin
   assert.match(vcMm, /self\.pillDuoDS\.hidden\s*=\s*\(!isFoldable \|\| self\.tvGamepadMode\);/);
 
   // 7. Forbidden trademark guard + ObjC++ block hygiene + strict 23-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool verification, UIScene manifest, UIRequiresFullScreen=false, SDL3 scene & root VC hooks, and UIWindowScene bounds sync', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const wf = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Workflow targets xcode-27, selects highest Xcode 27.1+ dynamically, compiles LaunchScreen.storyboardc, and verifies LC_BUILD_VERSION via vtool -show-build
+  assert.match(wf, /default:\s*"xcode-27"/);
+  assert.match(wf, /runs-on:\s*\$\{\{\s*inputs\.runner\s*\|\|\s*'xcode-27'\s*\}\}/);
+  assert.doesNotMatch(wf, /Xcode_16\.2\.app/);
+  assert.match(wf, /for XAPP in \/Applications\/Xcode\*\.app;/);
+  assert.match(wf, /xcrun ibtool --compile "\$\{APP_DIR\}\/LaunchScreen\.storyboardc"/);
+  assert.match(wf, /xcrun vtool -show-build "\$\{APP_DIR\}\/MarathonRecomp"/);
+  assert.match(wf, /\(parts\[0\], parts\[1\]\) >= \(27, 1\)/);
+  assert.match(wf, /plutil -extract UIApplicationSceneManifest xml1 -o - "\$\{APP_DIR\}\/Info\.plist"/);
+  assert.match(wf, /xcrun vtool -set-build-version ios "\$\{IOS_DEPLOYMENT_TARGET\}" 27\.1/);
+
+  // 2. Info.plist adopts full UIScene manifest wired to SDL 3.4.16 SDLUIKitSceneDelegate, disables UIRequiresFullScreen, and enables edge-to-edge status bar & launch storyboard
+  assert.match(plist, /<key>UIApplicationSceneManifest<\/key>/);
+  assert.match(plist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<false\/>/);
+  assert.match(plist, /<key>UIWindowSceneSessionRoleApplication<\/key>/);
+  assert.match(plist, /<key>UISceneConfigurationName<\/key>\s*<string>SDLSceneConfiguration<\/string>/);
+  assert.match(plist, /<key>UISceneDelegateClassName<\/key>\s*<string>SDLUIKitSceneDelegate<\/string>/);
+  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<false\/>/);
+  assert.doesNotMatch(plist, /<key>UIRequiresFullScreen<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>UILaunchStoryboardName<\/key>\s*<string>LaunchScreen<\/string>/);
+  assert.match(plist, /<key>UIStatusBarHidden<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>UIViewControllerBasedStatusBarAppearance<\/key>\s*<true\/>/);
+  assert.doesNotMatch(plist, /UIInterfaceOrientationPortrait/);
+
+  // 3. SDL3 SDLUIKitSceneDelegate orientation + live coordinateSpace geometry sync, and SDL_uikitviewcontroller full-bleed overrides
+  assert.match(patcher, /@interface SDLUIKitSceneDelegate \(MarathonIOSDuoScene\)/);
+  assert.match(patcher, /windowScene:\(UIWindowScene \*\)windowScene[\s\S]*?didUpdateCoordinateSpace:/);
+  assert.match(patcher, /postNotificationName:@"MarathonIOSSceneGeometryChanged"/);
+  assert.match(patcher, /prefersStatusBarHidden/);
+  assert.match(patcher, /prefersHomeIndicatorAutoHidden/);
+  assert.match(patcher, /edgesForExtendedLayout[\s\S]*?return UIRectEdgeAll;/);
+  assert.match(patcher, /extendedLayoutIncludesOpaqueBars[\s\S]*?return YES;/);
+  assert.match(patcher, /viewWillTransitionToSize:\(CGSize\)size withTransitionCoordinator:/);
+
+  // 4. Scene-aware edge-to-edge bounds (no stale UIScreen.mainScreen.bounds in virtual controller teardown or plume_apple.mm)
+  assert.match(patcher, /uiWindow\.windowScene\.coordinateSpace\.bounds/);
+  assert.match(vcMm, /kMarathonSceneGeometryChangedNotification\s*=\s*@"MarathonIOSSceneGeometryChanged"/);
+  assert.match(vcMm, /- \(void\)onSceneGeometryChanged:\(NSNotification \*\)note/);
+  assert.doesNotMatch(vcMm, /targetBounds = \[UIScreen mainScreen\]\.bounds;/);
+
+  // 5. Strict 23-file byte-for-byte parity + hygiene
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
     assert.doesNotMatch(
