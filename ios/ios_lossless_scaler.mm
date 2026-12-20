@@ -4039,15 +4039,17 @@ void MarathonIOS_PerfLogTick1Hz(void) {
 
 void MarathonIOS_LosslessOnSuspendChanged(bool suspended) {
     g_mfxSuspended.store(suspended, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
-        FlushPacerQueueLocked();
-    }
-    g_mfx.pacerCv.notify_all();
     if (suspended) {
+        // PASS 2 (Task 1): Drain active pacer presentation + in-flight pacer MTLCommandBuffer
+        // ONLY during background/display-swap transition (NEVER per-frame!) to prevent gpus_ReturnNotPermittedKillClient!
+        DrainPacerInFlight(/*waitGpu=*/true);
         std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
         g_mfx.bridgeSceneTex = nil;
         g_mfx.bridgeUiTex = nil;
+    } else {
+        std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+        FlushPacerQueueLocked();
+        g_mfx.pacerCv.notify_all();
     }
     os_unfair_lock_lock(&g_mfx.lock);
     g_mfx.hasHistory = false;
@@ -4059,7 +4061,9 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
     CAMetalLayer *layer = (__bridge CAMetalLayer *)metalLayerPtr;
     if (!layer || width == 0 || height == 0) return false;
 
-    const CGFloat scale = (contentScale > 0.0) ? static_cast<CGFloat>(contentScale) : 1.0;
+    const CGFloat scale = (contentScale > 0.0)
+        ? static_cast<CGFloat>(contentScale)
+        : ((layer.contentsScale > 0.0) ? layer.contentsScale : 1.0);
     const CGSize expected = CGSizeMake(static_cast<CGFloat>(width), static_cast<CGFloat>(height));
 
     // DEADLOCK-SAFE ATOMIC RESIZE:
@@ -4117,6 +4121,10 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
         std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
         FlushPacerQueueLocked();
         g_mfx.pacerCv.notify_all();
+        os_unfair_lock_lock(&g_mfx.lock);
+        g_mfx.hasHistory = false;
+        g_mfx.forceResetNext = true;
+        os_unfair_lock_unlock(&g_mfx.lock);
     }
     return false;
 }

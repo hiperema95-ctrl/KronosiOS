@@ -3976,3 +3976,286 @@ test('Fix non-4GiB-aligned g_memory.base SIGBUS in sub_828B5050 (MmGetHostAddres
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Pass 1: Fix LoadTexture NULL SIGSEGV, Metal GPU UAF/residency 00000003 hang, TBDR attachment feedback loop, and 1GB diskwrites_resource burst', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+
+  // 1. Bug 1: LoadTexture NULL/bounds/retry guards + MetalBuffer null-safe map/unmap + UnlockTextureRect guard
+  assert.match(patcher, /MARATHON_IOS_LOADTEXTURE_NULL_GUARD/);
+  assert.match(patcher, /#include <cstdio>/);
+  assert.match(patcher, /if \(dataSize >= 128 && ddspp::decode_header/);
+  assert.match(patcher, /LoadTexture\(DDS\): uploadBuffer->map\(\) returned NULL/);
+  assert.match(patcher, /LoadTexture\(STB\): uploadBuffer->map\(\) returned NULL/);
+  assert.match(patcher, /if \(mtl == nullptr\) return nullptr;/);
+  assert.match(patcher, /UnlockTextureRect: upload allocation mapped memory is NULL/);
+
+  // 2. Bug 2: Non-blocking GPU-completion deferred deletion queue + view/parent/buffer residency + ZERO per-frame waitUntilCompleted
+  assert.match(patcher, /g_iosSubmittedCbSerial/);
+  assert.match(patcher, /g_iosCompletedCbSerial/);
+  assert.match(patcher, /attachIOSDeferredCompletion\(/);
+  assert.match(patcher, /deferIOSResourceRelease\(/);
+  assert.match(patcher, /drainIOSDeferredReleases\(/);
+  assert.match(patcher, /drainIOSDeferredReleasesForDevice\(/);
+  assert.match(patcher, /texRes->parentTexture\(\)/);
+  assert.match(patcher, /texRes->buffer\(\)/);
+  assert.match(patcher, /texture->device->addResource\(this->texture, false\);/);
+  assert.match(patcher, /buffer->device->addResource\(this->texture, false\);/);
+  // waitUntilCompleted() is strictly forbidden on per-frame paths and may ONLY exist once inside background-only MarathonIOS_DrainPlumeInFlightGPU
+  assert.equal((patcher.match(/->waitUntilCompleted\(\)/g) || []).length, 1);
+  assert.match(patcher, /extern "C" void MarathonIOS_DrainPlumeInFlightGPU\(void\)[\s\S]{0,600}cb->waitUntilCompleted\(\);/);
+
+  // 3. Bug 3: Metal TBDR active render-pass attachment exclusion (plume_metal.cpp + video.cpp)
+  assert.match(patcher, /matchesIOSActiveAttachmentTex\(const MetalAttachment& att, MTL::Texture\* tex\)/);
+  assert.match(patcher, /isIOSActiveFramebufferMtlTexture\(const MetalFramebuffer\* fb, MTL::Texture\* tex\)/);
+  assert.match(patcher, /g_iosActiveBindFb/);
+  assert.match(patcher, /uint32_t activeRtDesc = 0u;/);
+  assert.match(patcher, /uint32_t activeDsDesc = 0u;/);
+  assert.match(patcher, /TEXTURE_DESCRIPTOR_NULL_TEXTURE_2D_ARRAY/);
+
+  // 4. Bug 4: diskwrites_resource guard (PSO precompile thread cap + skip bulk 1487-PSO blast on non-Apple6 + fsync throttling)
+  assert.match(patcher, /MARATHON_IOS_PSO_DISKWRITE_GUARD/);
+  assert.match(patcher, /MarathonIOS_ShouldSkipBulkPipelinePrecompile/);
+  assert.match(platformMm, /DuoDiagIsImmediateFsyncTag/);
+  assert.match(platformMm, /kDuoDiagMaxBytes/);
+
+  // 5. KRONOS_DUO_SESSION_DIAG kept intact for Pass 1 verification run
+  assert.match(vcHeader, /#define KRONOS_DUO_SESSION_DIAG 1/);
+
+  // 6. Strict 23-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hierarchy, atomic Duo resize, GFX_1HZ fix, and dynamic collision-free controller layout', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+
+  // 1. TASK 1: iOS Background Metal Barrier + Audio & Watchdog Pause (prevents gpus_ReturnNotPermittedKillClient)
+  assert.match(platformMm, /extern "C" void MarathonIOS_DrainPlumeInFlightGPU\(void\) __attribute__\(\(weak\)\);/);
+  assert.match(platformMm, /static std::atomic<bool> g_audioPausedByBackground\{false\};/);
+  assert.match(platformMm, /UIApplicationDidEnterBackgroundNotification[\s\S]{0,600}MarathonIOS_DrainPlumeInFlightGPU\(\)/);
+  assert.match(platformMm, /g_audioPausedByBackground\.store\(true, std::memory_order_release\)/);
+  assert.match(platformMm, /CheckIOSAudioHealthOnForeground\(wasPausedByBg \? "BackgroundResume" : "AppResume"\)/);
+  // Build-142 post-call audio interruption recovery preserved intact
+  assert.match(platformMm, /AVAudioSessionInterruptionTypeEnded/);
+  assert.match(lsMm, /void MarathonIOS_LosslessOnSuspendChanged\(bool suspended\)[\s\S]{0,400}DrainPacerInFlight\(\/\*waitGpu=\*\/true\);/);
+  assert.match(patcher, /extern "C" void MarathonIOS_DrainPlumeInFlightGPU\(void\)/);
+  assert.match(patcher, /void MetalCommandList::commit\(\)[\s\S]{0,260}if \(MarathonIOS_IsAppSuspended\(\)\)/);
+  assert.match(patcher, /NEVER commit a Present Command Buffer while app is backgrounded/);
+
+  // 2. TASK 2: Permanent Sibling Overlay View Hierarchy, Atomic Fold/Unfold/DS Resize, tvBackdropView Guard & GFX_1HZ Fix
+  assert.match(vcMm, /#include <ios_lossless_scaler\.h>/);
+  assert.match(vcMm, /@interface MarathonIOSRootContainerView : UIView/);
+  assert.match(vcMm, /static UIView \*EnsureSiblingRootContainerForWindow\(UIWindow \*keyWin, UIView \* __autoreleasing \*outMetalView\)/);
+  assert.match(vcMm, /UIView \*hostView = EnsureSiblingRootContainerForWindow\(keyWin, &sdlView\);/);
+  assert.match(vcMm, /MarathonIOS_VideoParkForDisplaySwap\(true\);/);
+  assert.match(vcMm, /MarathonIOS_MetalFXResizeLayerAtomically\(/);
+  assert.match(vcMm, /MarathonIOS_VideoParkForDisplaySwap\(false\);/);
+  assert.match(vcMm, /if \(!tvMode && !duoMode\) \{\s*self\.tvBackdropView\.hidden = YES;/);
+  assert.match(lsMm, /g_mfx\.hasHistory = false;\s*g_mfx\.forceResetNext = true;/);
+  assert.match(patcher, /MarathonIOS_MetalFXResizeLayerAtomically\(layer, 0\.0, width, height\)/);
+  assert.match(patcher, /drawable\.mtl->release\(\);/);
+  // GFX_1HZ reliability fix
+  assert.match(platformMm, /QOS_CLASS_UTILITY/);
+  assert.match(platformMm, /g_duoLastTickMs\.compare_exchange_strong\(prevMs, nowMs, std::memory_order_acq_rel\)/);
+  assert.match(platformMm, /DuoDiagWriteLineLocked\("GFX_1HZ", line, true\);/);
+  assert.match(platformMm, /EnsureDiagnosticsInitialized\(\);/);
+
+  // 3. TASK 3: Dynamic Collision-Free Controller Layout Math (source markers + exact 1-to-1 numerical verification across 5 geometries)
+  assert.match(vcMm, /const CGFloat usableW = MAX\(280\.0, w - safe\.left - safe\.right\);/);
+  assert.match(vcMm, /const BOOL isCompact = \(usableW < 720\.0 \|\| usableH < 430\.0\);/);
+  assert.match(vcMm, /const CGFloat topCenterX = leftEdge \+ topSpanW \* 0\.5;/);
+  assert.match(vcMm, /abxyStep\s*=\s*abxyBtn \+ 2\.0;/);
+
+  type Rect = { name: string; x: number; y: number; w: number; h: number };
+  type DeviceCase = {
+    label: string;
+    bw: number;
+    bh: number;
+    safe: { t: number; l: number; b: number; r: number };
+    duoDS: boolean;
+    expectCompact: boolean;
+  };
+  const clampF = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+  const simulateLayout = (c: DeviceCase) => {
+    const w = c.bw;
+    const h = c.bh;
+    const safe = c.safe;
+    const duoMode = c.duoDS;
+    const usableW = Math.max(280, w - safe.l - safe.r);
+    const usableH = Math.max(200, h - safe.t - safe.b);
+    const isCompact = usableW < 720 || usableH < 430;
+    const leftEdge = Math.max(safe.l, duoMode ? 12 : 16) + (duoMode ? 4 : 6);
+    const rightEdge = w - (Math.max(safe.r, duoMode ? 12 : 16) + (duoMode ? 4 : 6));
+    const topSpanW = Math.max(260, rightEdge - leftEdge);
+    const topCenterX = leftEdge + topSpanW * 0.5;
+    const topPad = duoMode ? 10 : Math.max(safe.t, 12) + 6;
+    const bottomPad = duoMode ? Math.max(safe.b, 12) + 6 : Math.max(safe.b, 12) + 8;
+
+    let shW = 0, shH = 0, menuW = 0, menuH = 0, gearSize = 0, shGap = 6, gearGap = 8;
+    if (duoMode) {
+      shW = Math.round(clampF(topSpanW * 0.112, 46, 76));
+      shH = Math.round(clampF(usableH * 0.135, 32, 44));
+      menuW = Math.round(clampF(topSpanW * 0.100, 44, 68));
+      menuH = isCompact ? 32 : 34;
+      gearSize = Math.round(clampF(topSpanW * 0.068, 36, 44));
+      shGap = 6;
+      gearGap = 8;
+    } else {
+      shW = Math.round(clampF(topSpanW * 0.098, 48, isCompact ? 68 : 78));
+      shH = Math.round(clampF(usableH * 0.095, 32, isCompact ? 36 : 42));
+      menuW = Math.round(clampF(topSpanW * 0.092, 46, isCompact ? 64 : 74));
+      menuH = isCompact ? 30 : 34;
+      gearSize = Math.round(clampF(topSpanW * 0.064, 38, isCompact ? 44 : 48));
+      shGap = Math.round(clampF(topSpanW * 0.013, 6, 10));
+      gearGap = Math.round(clampF(topSpanW * 0.015, 8, 14));
+    }
+
+    const outerMinGap = 8;
+    const minGapsSum = 2 * shGap + 2 * gearGap + 2 * outerMinGap;
+    const availItemsW = Math.max(160, topSpanW - minGapsSum);
+    const rawItemsW = 4 * shW + 2 * menuW + gearSize;
+    if (rawItemsW > availItemsW) {
+      const sc = availItemsW / rawItemsW;
+      shW = Math.floor(shW * sc);
+      menuW = Math.floor(menuW * sc);
+      gearSize = Math.floor(gearSize * sc);
+    }
+
+    const lb: Rect = { name: 'LB', x: leftEdge, y: topPad, w: shW, h: shH };
+    const lt: Rect = { name: 'LT', x: leftEdge + shW + shGap, y: topPad, w: shW, h: shH };
+    const rb: Rect = { name: 'RB', x: rightEdge - shW, y: topPad, w: shW, h: shH };
+    const rt: Rect = { name: 'RT', x: rightEdge - shW * 2 - shGap, y: topPad, w: shW, h: shH };
+
+    const gearX = Math.round(topCenterX - gearSize * 0.5);
+    const gearY = Math.max(topPad - 2, topPad + 2 + (menuH - gearSize) * 0.5);
+    const gear: Rect = { name: 'Gear', x: gearX, y: gearY, w: gearSize, h: gearSize };
+    const back: Rect = { name: 'BACK', x: gearX - gearGap - menuW, y: topPad + 2, w: menuW, h: menuH };
+    const start: Rect = { name: 'START', x: gearX + gearSize + gearGap, y: topPad + 2, w: menuW, h: menuH };
+
+    const topBarMaxY = Math.max(lb.y + lb.h, Math.max(back.y + back.h, gear.y + gear.h));
+    const bottomBandH = Math.max(130, h - bottomPad - topBarMaxY - 10);
+
+    let stickSize = 0, dpadSize = 0, dpadGap = 0, abxyBtn = 0, abxyStep = 0;
+    if (duoMode) {
+      stickSize = Math.round(clampF(Math.min(usableH * 0.44, usableW * 0.25), 96, 152));
+      dpadSize = Math.round(clampF(Math.min(usableH * 0.29, usableW * 0.165), 64, 98));
+      dpadGap = Math.round(clampF(usableW * 0.024, 10, 16));
+      abxyBtn = Math.round(clampF(Math.min(usableH * 0.19, usableW * 0.105), 42, 66));
+      abxyStep = abxyBtn + 2;
+    } else {
+      stickSize = Math.round(clampF(Math.min(usableW * 0.195, usableH * 0.355), 108, isCompact ? 134 : 158));
+      dpadSize = Math.round(clampF(Math.min(usableW * 0.128, usableH * 0.230), 74, isCompact ? 88 : 102));
+      dpadGap = Math.round(clampF(usableW * 0.024, 12, isCompact ? 18 : 28));
+      abxyBtn = Math.round(clampF(Math.min(usableW * 0.080, usableH * 0.148), 46, isCompact ? 56 : 64));
+      abxyStep = abxyBtn + 2;
+    }
+
+    if (stickSize + 8 > bottomBandH) stickSize = Math.floor(Math.max(80, bottomBandH - 8));
+    if (dpadSize + 6 > bottomBandH) dpadSize = Math.floor(Math.max(56, bottomBandH - 6));
+    const abxySpanV = 2 * abxyStep + abxyBtn;
+    if (abxySpanV + 10 > bottomBandH) {
+      const vsc = Math.max(0.55, (bottomBandH - 10) / abxySpanV);
+      abxyBtn = Math.floor(abxyBtn * vsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * vsc));
+      if (2 * abxyStep + abxyBtn + 10 > bottomBandH) {
+        abxyBtn = Math.floor((bottomBandH - 12) / 3);
+        abxyStep = abxyBtn + 1;
+      }
+    }
+
+    const leftInset = duoMode ? 8 : 10;
+    const rightInset = duoMode ? 6 : 8;
+    const totalBottomW = leftInset + stickSize + dpadGap + dpadSize + 18 + (2 * abxyStep + abxyBtn) + rightInset;
+    if (totalBottomW > topSpanW) {
+      const denom = Math.max(1, stickSize + dpadGap + dpadSize + 2 * abxyStep + abxyBtn);
+      const hsc = Math.max(0.55, (topSpanW - leftInset - rightInset - 18) / denom);
+      stickSize = Math.floor(stickSize * hsc);
+      dpadGap = Math.max(8, Math.floor(dpadGap * hsc));
+      dpadSize = Math.floor(dpadSize * hsc);
+      abxyBtn = Math.floor(abxyBtn * hsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * hsc));
+    }
+
+    const stickX = leftEdge + leftInset;
+    const stickY = h - bottomPad - stickSize - (duoMode ? 6 : 8);
+    const stick: Rect = { name: 'LeftStick', x: stickX, y: stickY, w: stickSize, h: stickSize };
+    const dpad: Rect = { name: 'DPad', x: stick.x + stick.w + dpadGap, y: h - bottomPad - dpadSize - 4, w: dpadSize, h: dpadSize };
+
+    const clusterCX = rightEdge - abxyStep - abxyBtn * 0.5 - rightInset;
+    const clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - (duoMode ? 8 : 10);
+    const btnA: Rect = { name: 'A', x: clusterCX - abxyBtn * 0.5, y: clusterCY + abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnB: Rect = { name: 'B', x: clusterCX + abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnX: Rect = { name: 'X', x: clusterCX - abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnY: Rect = { name: 'Y', x: clusterCX - abxyBtn * 0.5, y: clusterCY - abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+
+    const rects: Rect[] = [lb, lt, back, gear, start, rt, rb, stick, dpad, btnA, btnB, btnX, btnY];
+    return { isCompact, lb, lt, back, gear, start, rt, rb, rects };
+  };
+
+  const cases: DeviceCase[] = [
+    { label: 'Folded iPhone Duo', bw: 678, bh: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, duoDS: false, expectCompact: true },
+    { label: 'Unfolded iPhone Duo', bw: 951, bh: 669, safe: { t: 24, l: 0, b: 20, r: 0 }, duoDS: false, expectCompact: false },
+    { label: 'Duo DS Half-Screen', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
+    { label: 'Duo DS Compact Split', bw: 466, bh: 330, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
+    { label: 'iPhone 16 Pro Landscape', bw: 874, bh: 402, safe: { t: 0, l: 62, b: 21, r: 62 }, duoDS: false, expectCompact: true },
+  ];
+
+  for (const c of cases) {
+    const res = simulateLayout(c);
+    assert.equal(res.isCompact, c.expectCompact, `${c.label}: unexpected isCompact`);
+    // Hard top-bar non-overlap gap invariants
+    assert.ok(res.lb.x + res.lb.w + 6 <= res.lt.x, `${c.label}: LB->LT gap violated`);
+    assert.ok(res.lt.x + res.lt.w + 8 <= res.back.x, `${c.label}: LT->BACK gap violated`);
+    assert.ok(res.back.x + res.back.w + 8 <= res.gear.x, `${c.label}: BACK->Gear gap violated`);
+    assert.ok(res.gear.x + res.gear.w + 8 <= res.start.x, `${c.label}: Gear->START gap violated`);
+    assert.ok(res.start.x + res.start.w + 8 <= res.rt.x, `${c.label}: START->RT gap violated`);
+    assert.ok(res.rt.x + res.rt.w + 6 <= res.rb.x, `${c.label}: RT->RB gap violated`);
+    // Zero pairwise CGRect intersections
+    for (let i = 0; i < res.rects.length; i++) {
+      for (let j = i + 1; j < res.rects.length; j++) {
+        const a = res.rects[i];
+        const b = res.rects[j];
+        const ix = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const iy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        assert.ok(!(ix > 0.5 && iy > 0.5), `${c.label}: ${a.name} intersects ${b.name} (${ix}x${iy})`);
+      }
+    }
+  }
+
+  // 4. KRONOS_DUO_SESSION_DIAG kept intact for Pass 2 verification test
+  assert.match(vcHeader, /#define KRONOS_DUO_SESSION_DIAG 1/);
+
+  // 5. Strict 23-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+

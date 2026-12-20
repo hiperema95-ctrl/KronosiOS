@@ -1014,11 +1014,13 @@ static std::mutex g_renderIdleMutex;
 static std::condition_variable g_renderIdleCv;
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
+extern "C" void MarathonIOS_DrainPlumeInFlightGPU(void) __attribute__((weak));
 extern "C" void MarathonIOS_AudioSuspendOutput(void) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioIsOutputRunning(void) __attribute__((weak));
 
 static std::atomic<bool> g_audioSessionInterrupted{false};
+static std::atomic<bool> g_audioPausedByBackground{false};
 static std::atomic<uint32_t> g_audioRecoveryGen{0u};
 static std::atomic<bool> g_spatial3dDspNeedsReset{false};
 
@@ -1953,7 +1955,14 @@ static void RegisterIOSLifecycleObservers() {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+            // Idempotent hard GPU/render drain BEFORE DidEnterBackground returns so iOS NEVER
+            // hits gpus_ReturnNotPermittedKillClient even if WillResignActive already set suspended=true!
             MarathonIOS_SetAppSuspended(true);
+            MarathonIOS_LosslessOnSuspendChanged(true);
+            WaitForRenderThreadIdle(400);
+            if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
+                MarathonIOS_DrainPlumeInFlightGPU();
+            }
         }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
@@ -2141,8 +2150,22 @@ static void DuoDiagInitIfNeeded() {
     }
 }
 
+static std::atomic<uint64_t> g_duoDiagLastFsyncMs{0};
+static std::atomic<uint64_t> g_duoDiagBytesWritten{0};
+static constexpr uint64_t kDuoDiagMaxBytes = 4ULL * 1024ULL * 1024ULL;
+
+static bool DuoDiagIsImmediateFsyncTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "CMD_ERR") == 0 ||
+           std::strcmp(tag, "SIGNAL") == 0 ||
+           std::strcmp(tag, "FATAL") == 0 ||
+           std::strcmp(tag, "SCENE") == 0 ||
+           std::strcmp(tag, "VC_TRANSITION") == 0;
+}
+
 static void DuoDiagWriteLineLocked(const char* tag, const char* msg, bool fsyncNow) {
     if (!g_duoDiagFile || !msg) return;
+    if (g_duoDiagBytesWritten.load(std::memory_order_relaxed) >= kDuoDiagMaxBytes) return;
     const uint64_t nowMs = MonotonicNowMs();
     const uint64_t startMs = g_duoDiagStartMs.load(std::memory_order_relaxed);
     const uint64_t deltaMs = (nowMs >= startMs) ? (nowMs - startMs) : 0ULL;
@@ -2154,22 +2177,35 @@ static void DuoDiagWriteLineLocked(const char* tag, const char* msg, bool fsyncN
     for (char& ch : clean) {
         if (ch == '\\r' || ch == '\\n') ch = ' ';
     }
-    std::fprintf(g_duoDiagFile, "[+%04llu.%03u][%s] %s\\n", secs, ms, safeTag, clean.c_str());
+    const int n = std::fprintf(g_duoDiagFile, "[+%04llu.%03u][%s] %s\\n", secs, ms, safeTag, clean.c_str());
+    if (n > 0) {
+        g_duoDiagBytesWritten.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+    }
     std::fflush(g_duoDiagFile);
     if (fsyncNow && g_duoDiagFd >= 0) {
-        fsync(g_duoDiagFd);
+        const uint64_t lastSync = g_duoDiagLastFsyncMs.load(std::memory_order_relaxed);
+        if (DuoDiagIsImmediateFsyncTag(safeTag) || nowMs < lastSync || (nowMs - lastSync) >= 1000ULL) {
+            fsync(g_duoDiagFd);
+            g_duoDiagLastFsyncMs.store(nowMs, std::memory_order_relaxed);
+        }
     }
 }
 
 static void DuoDiagTick1Hz() {
     DuoDiagInitIfNeeded();
+    const uint64_t nowMs = MonotonicNowMs();
+    uint64_t prevMs = g_duoLastTickMs.load(std::memory_order_acquire);
+    if (prevMs != 0 && nowMs > prevMs && (nowMs - prevMs) < 950ULL) {
+        return;
+    }
+    if (!g_duoLastTickMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel)) {
+        return;
+    }
     MarathonIOS_DuoDiagRefreshUIStateAsync();
 
-    const uint64_t nowMs = MonotonicNowMs();
-    const uint64_t prevMs = g_duoLastTickMs.exchange(nowMs, std::memory_order_relaxed);
     const uint64_t curFrames = g_hbFrameCount.load(std::memory_order_relaxed);
     const uint64_t prevFrames = g_duoLastTickFrames.exchange(curFrames, std::memory_order_relaxed);
-    const double dtSec = (nowMs > prevMs) ? (static_cast<double>(nowMs - prevMs) / 1000.0) : 1.0;
+    const double dtSec = (prevMs > 0 && nowMs > prevMs) ? (static_cast<double>(nowMs - prevMs) / 1000.0) : 1.0;
     const double fps = (dtSec > 0.05 && curFrames >= prevFrames)
         ? (static_cast<double>(curFrames - prevFrames) / dtSec)
         : 0.0;
@@ -2225,17 +2261,22 @@ static void DuoDiagTick1Hz() {
         sdlHid, bdHid, duoDS ? 1 : 0, hingeSt, static_cast<double>(hingeDeg),
         susp ? 1 : 0, park ? 1 : 0);
 
-    const bool anomaly = (nil1s > 0 || err1s > 0 || (curFrames > 30 && pres1s == 0 && !susp));
     std::lock_guard<std::mutex> lk(g_duoDiagMutex);
-    DuoDiagWriteLineLocked("GFX_1HZ", line, anomaly);
+    // Rate-limited to >=1s inside DuoDiagWriteLineLocked so fsyncNow=true guarantees persistence without NAND thrashing!
+    DuoDiagWriteLineLocked("GFX_1HZ", line, true);
 }
 #endif // KRONOS_DUO_SESSION_DIAG
 
 static void StartFreezeWatchdogThread() {
     std::thread([]() {
         pthread_setname_np("MarathonIOSWatchdog");
+#if KRONOS_DUO_SESSION_DIAG
+        // Utility QoS prevents Darwin background throttling from starving [GFX_1HZ] on virtualized GPUs while keeping P-cores free.
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
         // Pin watchdog strictly to Apple Silicon E-cores (zero interference with 120 FPS P-cores)
         pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
         static constexpr uint64_t kThresholdsMs[3] = { 4000, 12000, 30000 };
         uint32_t tick = 0;
         while (true) {
@@ -2443,6 +2484,9 @@ void MarathonIOS_Heartbeat(const char* phase) {
         g_lastMainHbMs.store(MonotonicNowMs(), std::memory_order_release);
         if (isFrameEnd) {
             g_hbFrameCount.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+            DuoDiagTick1Hz();
+#endif
         }
         if (g_stallDumpStage.load(std::memory_order_relaxed) != 0) {
             g_stallDumpStage.store(0, std::memory_order_relaxed);
@@ -2901,26 +2945,51 @@ void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount)
 void MarathonIOS_SetAppSuspended(bool suspended) {
     EnsureDiagnosticsInitialized();
     bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);
-    if (prev == suspended) return;
+    if (prev == suspended) {
+        if (suspended) {
+            // Idempotent safety: ensure any late-arriving render/GPU work is drained before backgrounding
+            WaitForRenderThreadIdle(400);
+            if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
+                MarathonIOS_DrainPlumeInFlightGPU();
+            }
+        }
+        return;
+    }
 
     if (suspended) {
+        // 1. Immediately pause MetalFX pacer & drain any in-flight pacer MTLCommandBuffer (NEVER per-frame!)
         MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
         MarathonIOS_ApplyProMotionRefreshRate(g_effectiveTargetFps.load(std::memory_order_acquire));
-        // Drain any in-flight Metal command buffer on g_renderThread before iOS revokes GPU access!
-        WaitForRenderThreadIdle(300);
-        MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — pausing Metal submissions & ProMotion cleanly");
+        // 2. Pause SDLAudio cleanly across background transitions (separate flag preserves Build-142 post-call recovery!)
+        if (MarathonIOS_AudioSuspendOutput != nullptr) {
+            MarathonIOS_AudioSuspendOutput();
+            g_audioPausedByBackground.store(true, std::memory_order_release);
+        }
+        // 3. Synchronously wait for Render Thread to exit ExecuteCommandList, then drain in-flight Plume GPU CBs
+        //    so ZERO GPU commands run after DidEnterBackground (eliminates gpus_ReturnNotPermittedKillClient!)
+        WaitForRenderThreadIdle(400);
+        if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
+            MarathonIOS_DrainPlumeInFlightGPU();
+        }
+        // 4. Freeze watchdog clocks cleanly while backgrounded
+        const uint64_t nowBg = MonotonicNowMs();
+        g_lastMainHbMs.store(nowBg, std::memory_order_release);
+        g_lastRenderHbMs.store(nowBg, std::memory_order_release);
+        g_stallDumpStage.store(0, std::memory_order_relaxed);
+        MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — drained GPU, paused audio & watchdog cleanly");
     } else {
         g_swapChainForceResync.store(true, std::memory_order_release);
         if (MarathonIOS_ResetMetalLayerCache != nullptr) {
             MarathonIOS_ResetMetalLayerCache();
         }
+        // Always reset watchdog timestamps on foreground return so long background sleep never triggers a false stall!
+        uint64_t now = MonotonicNowMs();
+        g_lastMainHbMs.store(now, std::memory_order_release);
+        g_lastRenderHbMs.store(now, std::memory_order_release);
+        g_stallDumpStage.store(0, std::memory_order_relaxed);
         // Only unpark GPU when display-swap handoff isn't actively holding the park lock (e.g. AirPlay unlock retry!)
         if (!g_displaySwapParked.load(std::memory_order_acquire)) {
-            uint64_t now = MonotonicNowMs();
-            g_lastMainHbMs.store(now, std::memory_order_release);
-            g_lastRenderHbMs.store(now, std::memory_order_release);
-            g_stallDumpStage.store(0, std::memory_order_relaxed);
             MarathonIOS_LosslessOnSuspendChanged(false);
             {
                 std::lock_guard<std::mutex> lock(g_suspendMutex);
@@ -2928,9 +2997,10 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             RefreshSpatialAudioRouteProfile(false);
-            CheckIOSAudioHealthOnForeground("AppResume");
+            const bool wasPausedByBg = g_audioPausedByBackground.exchange(false, std::memory_order_acq_rel);
+            CheckIOSAudioHealthOnForeground(wasPausedByBg ? "BackgroundResume" : "AppResume");
         }
-        MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
+        MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal, audio & watchdog cleanly");
     }
 }
 
@@ -3489,6 +3559,7 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
 
 #if KRONOS_DUO_SESSION_DIAG
 void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow) {
+    EnsureDiagnosticsInitialized();
     DuoDiagInitIfNeeded();
     if (!msg) return;
     std::lock_guard<std::mutex> lk(g_duoDiagMutex);
@@ -3948,6 +4019,7 @@ export function generateVirtualControllerMm(_p: MarathonIosTemplateParams): stri
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <ios_virtual_controller.h>
+#include <ios_lossless_scaler.h>
 #include <ios_p2_server.h>
 
 #include <algorithm>
@@ -8526,6 +8598,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (boundsChanged) {
             self.lastSceneBoundsSize = sceneBounds.size;
             if (!self.tvGamepadMode && !self.duoDSModeActive) {
+                // PASS 2 (Task 2): Serialize Fold <-> Unfold resize against Render Thread so CAMetalLayer,
+                // Plume swapchain, and MetalFX NEVER race an active command buffer or sample stale textures!
+                MarathonIOS_VideoParkForDisplaySwap(true);
                 UIView *metalView = FindGameMetalView(self);
                 if (metalView && metalView.superview && CGAffineTransformIsIdentity(metalView.transform)) {
                     CGRect target = metalView.superview.bounds;
@@ -8535,13 +8610,36 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                     }
                     [metalView setNeedsLayout];
                     [metalView layoutIfNeeded];
+                    CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+                    if (ml) {
+                        UIScreen *scr = (scene && scene.screen) ? scene.screen
+                            : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
+                        CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
+                            : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
+                        CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
+                        if (effScale <= 0.0) effScale = nativeScale;
+                        const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
+                        const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
+                        if (drwW > 0 && drwH > 0) {
+                            ml.frame = metalView.bounds;
+                            MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
+                        }
+                    }
                 }
                 if (self.superview && !CGRectEqualToRect(self.frame, self.superview.bounds)) {
                     self.frame = self.superview.bounds;
                 }
+                if (self.superview) {
+                    [self.superview bringSubviewToFront:self];
+                }
+                // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo DS Mode!
+                self.tvBackdropView.alpha = 0.0;
+                self.tvBackdropView.hidden = YES;
+                self.tvOledBlackoutView.alpha = 0.0;
+                self.tvOledBlackoutView.hidden = YES;
                 [self setNeedsLayout];
                 [self layoutIfNeeded];
-                MarathonIOS_RequestSwapChainResync();
+                MarathonIOS_VideoParkForDisplaySwap(false);
             }
         }
         if (g_isFoldableDevice.load(std::memory_order_acquire) && !self.tvGamepadMode) {
@@ -8846,6 +8944,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         g_duoDSModeActive.store(true, std::memory_order_release);
         self.duoDSModeActive = YES;
 
+        // PASS 2 (Task 2): Serialize Duo DS split resize cleanly against Render Thread before mutating frames/layer
+        MarathonIOS_VideoParkForDisplaySwap(true);
+
         metalView.autoresizingMask = UIViewAutoresizingNone;
         metalView.frame = topRect;
         self.autoresizingMask = UIViewAutoresizingNone;
@@ -8858,13 +8959,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         [metalView setNeedsLayout];
         [metalView layoutIfNeeded];
+        {
+            CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+            if (ml) {
+                UIScreen *scr = (win && win.windowScene && win.windowScene.screen) ? win.windowScene.screen
+                    : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
+                CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
+                    : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
+                CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
+                if (effScale <= 0.0) effScale = nativeScale;
+                const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
+                const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
+                if (drwW > 0 && drwH > 0) {
+                    ml.frame = metalView.bounds;
+                    MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
+                }
+            }
+        }
         [self applyInputDeviceVisibility];
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
         [self layoutIfNeeded];
 
-        // Trigger a SINGLE clean swapchain resync for the top-screen aspect ratio (zero per-frame resizes!)
-        MarathonIOS_RequestSwapChainResync();
+        // Unpark Render Thread & trigger a SINGLE clean swapchain resync for the top-screen aspect ratio!
+        MarathonIOS_VideoParkForDisplaySwap(false);
 
         if (!wasActive) {
             char duoMsg[192];
@@ -8899,56 +9017,54 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.duoPhysicalControllerActive = NO;
     self.duoLastRootBounds = CGRectZero;
 
+    // PASS 2 (Task 2): Serialize Duo DS exit against Render Thread & keep overlayView as permanent SIBLING of metalView!
+    MarathonIOS_VideoParkForDisplaySwap(true);
+
     UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
     if (metalView) {
-        if (self.duoMetalWasRootVCView && phoneVC) {
-            [self removeFromSuperview];
-            [metalView removeFromSuperview];
-            CGRect targetBounds = CGRectZero;
-            if (win && win.windowScene) {
-                targetBounds = win.windowScene.coordinateSpace.bounds;
+        UIView *hostView = self.duoSplitHostView ?: self.duoOriginalMetalSuperview ?: (phoneVC ? phoneVC.view : win);
+        if (hostView) {
+            if (self.duoOriginalHostBgColor && hostView != self.duoSplitHostView) {
+                hostView.backgroundColor = self.duoOriginalHostBgColor;
             }
+            CGRect targetBounds = hostView.bounds;
             if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
-                targetBounds = win ? win.bounds : self.duoOriginalMetalFrame;
+                targetBounds = (win && win.windowScene) ? win.windowScene.coordinateSpace.bounds
+                    : (win ? win.bounds : self.duoOriginalMetalFrame);
             }
-            if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
-                targetBounds = self.duoOriginalMetalFrame;
+            if (metalView.superview != hostView) {
+                [metalView removeFromSuperview];
+                [hostView insertSubview:metalView atIndex:0];
             }
-            metalView.frame = targetBounds;
-            metalView.autoresizingMask = self.duoOriginalMetalAutoresizing;
-            phoneVC.view = metalView;
-            self.duoSplitHostView = nil;
-
-            self.frame = metalView.bounds;
+            metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            metalView.frame = (targetBounds.size.width > 0 && targetBounds.size.height > 0)
+                ? targetBounds
+                : self.duoOriginalMetalFrame;
+            if (self.superview != hostView) {
+                [self removeFromSuperview];
+                [hostView addSubview:self];
+            }
+            self.frame = hostView.bounds;
             self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            [metalView addSubview:self];
-            [metalView bringSubviewToFront:self];
-        } else {
-            UIView *hostView = self.duoOriginalMetalSuperview ?: (phoneVC ? phoneVC.view : win);
-            if (hostView) {
-                if (self.duoOriginalHostBgColor) {
-                    hostView.backgroundColor = self.duoOriginalHostBgColor;
-                }
-                CGRect targetBounds = hostView.bounds;
-                metalView.autoresizingMask = self.duoOriginalMetalAutoresizing;
-                metalView.frame = (targetBounds.size.width > 0 && targetBounds.size.height > 0)
-                    ? targetBounds
-                    : self.duoOriginalMetalFrame;
-                if (self.duoOverlayWasInMetalView) {
-                    [self removeFromSuperview];
-                    self.frame = metalView.bounds;
-                    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                    [metalView addSubview:self];
-                    [metalView bringSubviewToFront:self];
-                } else {
-                    self.frame = hostView.bounds;
-                    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                    [hostView bringSubviewToFront:self];
-                }
-            }
+            [hostView bringSubviewToFront:self];
         }
         [metalView setNeedsLayout];
         [metalView layoutIfNeeded];
+        CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+        if (ml) {
+            UIScreen *scr = (win && win.windowScene && win.windowScene.screen) ? win.windowScene.screen
+                : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
+            CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
+                : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
+            CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
+            if (effScale <= 0.0) effScale = nativeScale;
+            const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
+            const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
+            if (drwW > 0 && drwH > 0) {
+                ml.frame = metalView.bounds;
+                MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
+            }
+        }
     }
 
     self.duoMetalView = nil;
@@ -8969,7 +9085,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self layoutIfNeeded];
     [self scheduleIdleFadeTimer];
 
-    MarathonIOS_RequestSwapChainResync();
+    MarathonIOS_VideoParkForDisplaySwap(false);
     MarathonIOS_LogLine("DUO", "iPhone Duo DS Mode DISABLED — full-screen widescreen restored cleanly");
     if (!self.tvGamepadMode) {
         [self showToast:MarathonIOSLocalizedString(@"duo_toast_off") duration:2.2];
@@ -9105,70 +9221,159 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvOledBlackoutView.frame = self.bounds;
 
     UIEdgeInsets safe = self.safeAreaInsets;
-    const BOOL duoMode = self.duoDSModeActive && !self.tvGamepadMode;
-    CGFloat leftPad   = duoMode ? (MAX(safe.left, 12.0) + 4.0)  : (MAX(safe.left, 18.0) + 6.0);
-    CGFloat rightPad  = duoMode ? (MAX(safe.right, 12.0) + 4.0) : (MAX(safe.right, 18.0) + 6.0);
-    CGFloat topPad    = duoMode ? 10.0                           : (MAX(safe.top, 12.0) + 6.0);
-    CGFloat bottomPad = duoMode ? (MAX(safe.bottom, 12.0) + 6.0) : (MAX(safe.bottom, 12.0) + 8.0);
+    const BOOL tvMode = self.tvGamepadMode;
+    const BOOL duoMode = self.duoDSModeActive && !tvMode;
 
-    BOOL isCompact = (MIN(w, h) < 420.0);
+    // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo DS Mode!
+    if (!tvMode && !duoMode) {
+        self.tvBackdropView.hidden = YES;
+        self.tvBackdropView.alpha = 0.0;
+        self.tvOledBlackoutView.hidden = YES;
+        self.tvOledBlackoutView.alpha = 0.0;
+    }
+
+    // PASS 2 (Task 3): Fully dynamic, mathematically collision-free layout across ALL screen sizes
+    // (Folded Duo 678x466 safe.l=84, Unfolded Duo 951x669, Duo DS half-screen, iPhone 16 Pro 874x402, iPad)
+    const CGFloat usableW = MAX(280.0, w - safe.left - safe.right);
+    const CGFloat usableH = MAX(200.0, h - safe.top - safe.bottom);
+    const BOOL isCompact = (usableW < 720.0 || usableH < 430.0);
     self.isCompactLayout = isCompact;
-    BOOL tvMode = self.tvGamepadMode;
 
-    CGFloat usableW = MAX(320.0, w - leftPad - rightPad);
-    CGFloat usableH = MAX(220.0, h - topPad - bottomPad);
+    const CGFloat leftEdge   = MAX(safe.left, duoMode ? 12.0 : 16.0) + (duoMode ? 4.0 : 6.0);
+    const CGFloat rightEdge  = w - (MAX(safe.right, duoMode ? 12.0 : 16.0) + (duoMode ? 4.0 : 6.0));
+    const CGFloat topSpanW   = MAX(260.0, rightEdge - leftEdge);
+    // Center BACK / Gear / START inside the USABLE horizontal span (NOT raw w*0.5 when safeAreaInsets is asymmetric!)
+    const CGFloat topCenterX = leftEdge + topSpanW * 0.5;
+    const CGFloat topPad     = duoMode ? 10.0 : (MAX(safe.top, 12.0) + 6.0);
+    const CGFloat bottomPad  = duoMode ? (MAX(safe.bottom, 12.0) + 6.0) : (MAX(safe.bottom, 12.0) + 8.0);
 
-    // Dedicated full-screen TV Mode & iPhone Duo bottom-deck scale controls ergonomically without overlap!
-    CGFloat stickSize = tvMode
-        ? std::round(MIN(usableH * 0.52, MIN(usableW * 0.25, isCompact ? 178.0 : 216.0)))
-        : (duoMode
-            ? std::round(MIN(usableH * 0.44, MIN(usableW * 0.26, 152.0)))
-            : (isCompact ? 132.0 : 158.0));
-    CGFloat dpadSize  = tvMode
-        ? std::round(MIN(usableH * 0.36, MIN(usableW * 0.175, isCompact ? 124.0 : 148.0)))
-        : (duoMode
-            ? std::round(MIN(usableH * 0.30, MIN(usableW * 0.17, 98.0)))
-            : (isCompact ? 86.0  : 102.0));
-    CGFloat abxyBtn   = tvMode
-        ? std::round(MIN(usableH * 0.23, MIN(usableW * 0.11, isCompact ? 76.0 : 90.0)))
-        : (duoMode
-            ? std::round(MIN(usableH * 0.20, MIN(usableW * 0.115, 68.0)))
-            : (isCompact ? 56.0  : 64.0));
-    CGFloat abxyStep  = tvMode
-        ? std::round(abxyBtn * 0.98)
-        : (duoMode
-            ? std::round(abxyBtn * 0.96)
-            : (isCompact ? 55.0  : 64.0));
-    CGFloat shW       = tvMode
-        ? std::round(MIN(usableW * 0.132, isCompact ? 94.0 : 114.0))
-        : (duoMode
-            ? std::round(MIN(usableW * 0.115, 76.0))
-            : (isCompact ? 66.0  : 78.0));
-    CGFloat shH       = tvMode
-        ? std::round(MIN(usableH * 0.145, isCompact ? 48.0 : 56.0))
-        : (duoMode
-            ? std::round(MIN(usableH * 0.135, 44.0))
-            : (isCompact ? 36.0  : 42.0));
-    CGFloat menuW     = tvMode
-        ? std::round(MIN(usableW * 0.11, isCompact ? 78.0 : 90.0))
-        : (duoMode
-            ? std::round(MIN(usableW * 0.105, 68.0))
-            : (isCompact ? 64.0  : 74.0));
-    CGFloat menuH     = tvMode
-        ? (isCompact ? 38.0 : 42.0)
-        : (duoMode
-            ? 34.0
-            : (isCompact ? 30.0 : 34.0));
-    CGFloat gearSize  = tvMode
-        ? (isCompact ? 48.0 : 54.0)
-        : (duoMode
-            ? 44.0
-            : (isCompact ? 42.0 : 48.0));
+    auto clampF = [](CGFloat v, CGFloat lo, CGFloat hi) -> CGFloat {
+        return (v < lo) ? lo : ((v > hi) ? hi : v);
+    };
+
+    // Top bar target dimensions scaled proportionally to usable topSpanW
+    CGFloat shW = 0.0, shH = 0.0, menuW = 0.0, menuH = 0.0, gearSize = 0.0;
+    CGFloat shGap = 6.0, gearGap = 8.0;
+    if (tvMode) {
+        shW      = std::round(clampF(topSpanW * 0.125, 54.0, isCompact ? 94.0 : 114.0));
+        shH      = std::round(clampF(usableH * 0.145, 36.0, isCompact ? 48.0 : 56.0));
+        menuW    = std::round(clampF(topSpanW * 0.105, 50.0, isCompact ? 78.0 : 90.0));
+        menuH    = isCompact ? 38.0 : 42.0;
+        gearSize = std::round(clampF(topSpanW * 0.072, 42.0, isCompact ? 48.0 : 54.0));
+        shGap    = 8.0;
+        gearGap  = 10.0;
+    } else if (duoMode) {
+        shW      = std::round(clampF(topSpanW * 0.112, 46.0, 76.0));
+        shH      = std::round(clampF(usableH * 0.135, 32.0, 44.0));
+        menuW    = std::round(clampF(topSpanW * 0.100, 44.0, 68.0));
+        menuH    = isCompact ? 32.0 : 34.0;
+        gearSize = std::round(clampF(topSpanW * 0.068, 36.0, 44.0));
+        shGap    = 6.0;
+        gearGap  = 8.0;
+    } else {
+        shW      = std::round(clampF(topSpanW * 0.098, 48.0, isCompact ? 68.0 : 78.0));
+        shH      = std::round(clampF(usableH * 0.095, 32.0, isCompact ? 36.0 : 42.0));
+        menuW    = std::round(clampF(topSpanW * 0.092, 46.0, isCompact ? 64.0 : 74.0));
+        menuH    = isCompact ? 30.0 : 34.0;
+        gearSize = std::round(clampF(topSpanW * 0.064, 38.0, isCompact ? 44.0 : 48.0));
+        shGap    = std::round(clampF(topSpanW * 0.013, 6.0, 10.0));
+        gearGap  = std::round(clampF(topSpanW * 0.015, 8.0, 14.0));
+    }
+
+    // Hard top-bar non-overlap invariant:
+    // maxX(LB)+6<=minX(LT), maxX(LT)+8<=minX(BACK), maxX(BACK)+8<=minX(Gear),
+    // maxX(Gear)+8<=minX(START), maxX(START)+8<=minX(RT), maxX(RT)+6<=minX(RB)
+    const CGFloat outerMinGap = 8.0;
+    const CGFloat minGapsSum  = 2.0 * shGap + 2.0 * gearGap + 2.0 * outerMinGap;
+    const CGFloat availItemsW = MAX(160.0, topSpanW - minGapsSum);
+    const CGFloat rawItemsW   = 4.0 * shW + 2.0 * menuW + gearSize;
+    if (rawItemsW > availItemsW) {
+        const CGFloat sc = availItemsW / rawItemsW;
+        shW      = std::floor(shW * sc);
+        menuW    = std::floor(menuW * sc);
+        gearSize = std::floor(gearSize * sc);
+    }
+
+    // 4. Top-Left & Top-Right Shoulders/Triggers (placed first so bottomBandH has exact topBarMaxY)
+    self.btnLB.frame = CGRectMake(leftEdge, topPad, shW, shH);
+    self.btnLT.frame = CGRectMake(leftEdge + shW + shGap, topPad, shW, shH);
+    self.btnRB.frame = CGRectMake(rightEdge - shW, topPad, shW, shH);
+    self.btnRT.frame = CGRectMake(rightEdge - shW * 2.0 - shGap, topPad, shW, shH);
+
+    // 5. Top-Center Cluster: [ BACK ]   ( GEAR )   [ START ] centered inside usable horizontal span
+    const CGFloat gearX = std::round(topCenterX - gearSize * 0.5);
+    const CGFloat gearY = MAX(topPad - 2.0, topPad + 2.0 + (menuH - gearSize) * 0.5);
+
+    CGAffineTransform prevGearT = self.gearButton.transform;
+    self.gearButton.transform = CGAffineTransformIdentity;
+    self.gearButton.frame = CGRectMake(gearX, gearY, gearSize, gearSize);
+    self.gearButton.transform = prevGearT;
+    self.gearHitZone = CGRectInset(self.gearButton.frame, -10.0, -10.0);
+
+    self.btnBack.frame  = CGRectMake(gearX - gearGap - menuW, topPad + 2.0, menuW, menuH);
+    self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
+
+    const CGFloat topBarMaxY  = MAX(CGRectGetMaxY(self.btnLB.frame), MAX(CGRectGetMaxY(self.btnBack.frame), CGRectGetMaxY(self.gearButton.frame)));
+    const CGFloat bottomBandH = MAX(130.0, h - bottomPad - topBarMaxY - 10.0);
+
+    // Proportional dynamic bottom controls (Left Stick, D-Pad, ABXY diamond)
+    CGFloat stickSize = 0.0, dpadSize = 0.0, dpadGap = 0.0, abxyBtn = 0.0, abxyStep = 0.0;
+    if (tvMode) {
+        stickSize = std::round(MIN(usableH * 0.52, MIN(usableW * 0.25, isCompact ? 178.0 : 216.0)));
+        dpadSize  = std::round(MIN(usableH * 0.36, MIN(usableW * 0.175, isCompact ? 124.0 : 148.0)));
+        dpadGap   = isCompact ? 18.0 : 26.0;
+        abxyBtn   = std::round(MIN(usableH * 0.23, MIN(usableW * 0.11, isCompact ? 76.0 : 90.0)));
+        abxyStep  = abxyBtn + 2.0;
+    } else if (duoMode) {
+        stickSize = std::round(clampF(MIN(usableH * 0.44, usableW * 0.25), 96.0, 152.0));
+        dpadSize  = std::round(clampF(MIN(usableH * 0.29, usableW * 0.165), 64.0, 98.0));
+        dpadGap   = std::round(clampF(usableW * 0.024, 10.0, 16.0));
+        abxyBtn   = std::round(clampF(MIN(usableH * 0.19, usableW * 0.105), 42.0, 66.0));
+        abxyStep  = abxyBtn + 2.0;
+    } else {
+        stickSize = std::round(clampF(MIN(usableW * 0.195, usableH * 0.355), 108.0, isCompact ? 134.0 : 158.0));
+        dpadSize  = std::round(clampF(MIN(usableW * 0.128, usableH * 0.230), 74.0, isCompact ? 88.0 : 102.0));
+        dpadGap   = std::round(clampF(usableW * 0.024, 12.0, isCompact ? 18.0 : 28.0));
+        abxyBtn   = std::round(clampF(MIN(usableW * 0.080, usableH * 0.148), 46.0, isCompact ? 56.0 : 64.0));
+        abxyStep  = abxyBtn + 2.0;
+    }
+
+    // Vertical fit guard: guarantee LeftStick, DPad, and ABXY diamond NEVER collide with top bar
+    if (stickSize + 8.0 > bottomBandH) {
+        stickSize = std::floor(MAX(80.0, bottomBandH - 8.0));
+    }
+    if (dpadSize + 6.0 > bottomBandH) {
+        dpadSize = std::floor(MAX(56.0, bottomBandH - 6.0));
+    }
+    const CGFloat abxySpanV = 2.0 * abxyStep + abxyBtn;
+    if (abxySpanV + 10.0 > bottomBandH) {
+        const CGFloat vsc = MAX(0.55, (bottomBandH - 10.0) / abxySpanV);
+        abxyBtn  = std::floor(abxyBtn * vsc);
+        abxyStep = MAX(abxyBtn + 1.0, std::floor(abxyStep * vsc));
+        if (2.0 * abxyStep + abxyBtn + 10.0 > bottomBandH) {
+            abxyBtn  = std::floor((bottomBandH - 12.0) / 3.0);
+            abxyStep = abxyBtn + 1.0;
+        }
+    }
+
+    // Horizontal fit guard: guarantee DPad and ABXY X NEVER collide on narrow screens
+    const CGFloat leftInset  = tvMode ? 6.0 : (duoMode ? 8.0 : 10.0);
+    const CGFloat rightInset = tvMode ? 4.0 : (duoMode ? 6.0 : 8.0);
+    const CGFloat totalBottomW = leftInset + stickSize + dpadGap + dpadSize + 18.0 + (2.0 * abxyStep + abxyBtn) + rightInset;
+    if (totalBottomW > topSpanW) {
+        const CGFloat denom = MAX(1.0, stickSize + dpadGap + dpadSize + 2.0 * abxyStep + abxyBtn);
+        const CGFloat hsc   = MAX(0.55, (topSpanW - leftInset - rightInset - 18.0) / denom);
+        stickSize = std::floor(stickSize * hsc);
+        dpadGap   = MAX(8.0, std::floor(dpadGap * hsc));
+        dpadSize  = std::floor(dpadSize * hsc);
+        abxyBtn   = std::floor(abxyBtn * hsc);
+        abxyStep  = MAX(abxyBtn + 1.0, std::floor(abxyStep * hsc));
+    }
 
     // Scale button typography cleanly between handheld, Duo DS deck, and dedicated TV Mode controller
-    CGFloat abxyFont = tvMode ? (isCompact ? 24.0 : 28.0) : (duoMode ? 20.0 : 18.0);
-    CGFloat shFont   = tvMode ? (isCompact ? 16.0 : 18.0) : (duoMode ? 14.0 : 13.0);
-    CGFloat menuFont = tvMode ? (isCompact ? 13.0 : 14.0) : (duoMode ? 11.5 : 11.0);
+    CGFloat abxyFont = tvMode ? (isCompact ? 24.0 : 28.0) : (duoMode ? 19.0 : (isCompact ? 17.0 : 18.0));
+    CGFloat shFont   = tvMode ? (isCompact ? 16.0 : 18.0) : (duoMode ? 13.5 : (isCompact ? 12.0 : 13.0));
+    CGFloat menuFont = tvMode ? (isCompact ? 13.0 : 14.0) : (duoMode ? 11.0 : (isCompact ? 10.0 : 11.0));
     for (Sonic06PadButton *btn in self.abxyButtons) {
         btn.titleLabel.font = [UIFont systemFontOfSize:abxyFont weight:UIFontWeightHeavy];
     }
@@ -9180,17 +9385,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.btnStart.titleLabel.font = [UIFont systemFontOfSize:menuFont weight:UIFontWeightHeavy];
 
     // 1. Left Analog Stick
-    CGFloat stickX = leftPad + (tvMode ? 6.0 : (duoMode ? 8.0 : 12.0));
-    CGFloat stickY = h - bottomPad - stickSize - (tvMode ? 4.0 : (duoMode ? 6.0 : 8.0));
+    const CGFloat stickX = leftEdge + leftInset;
+    const CGFloat stickY = h - bottomPad - stickSize - (tvMode ? 4.0 : (duoMode ? 6.0 : 8.0));
     self.leftStickView.frame = CGRectMake(stickX, stickY, stickSize, stickSize);
 
     // 2. 8-Way D-Pad (cleanly positioned to inner-right of left stick)
-    CGFloat dpadGap = tvMode ? (isCompact ? 18.0 : 26.0) : (duoMode ? 14.0 : (isCompact ? 18.0 : 28.0));
-    CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + dpadGap;
-    CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
+    const CGFloat dpadX = CGRectGetMaxX(self.leftStickView.frame) + dpadGap;
+    const CGFloat dpadY = h - bottomPad - dpadSize - 4.0;
     self.dpadView.frame = CGRectMake(dpadX, dpadY, dpadSize, dpadSize);
     // Keep D-Pad's LEFT hit expansion tight (-4pt) so right-side left-stick drags NEVER get stolen by D-Pad!
-    CGFloat dpadOuterPad = tvMode ? 18.0 : 14.0;
+    const CGFloat dpadOuterPad = tvMode ? 18.0 : 14.0;
     self.dpadHitZone = CGRectMake(
         CGRectGetMinX(self.dpadView.frame) - 4.0,
         CGRectGetMinY(self.dpadView.frame) - dpadOuterPad,
@@ -9199,46 +9403,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     );
 
     // Left stick capture zone covers the full left thumb region below LB/LT cleanly past the stick's right rim
-    CGFloat stickZoneTop = topPad + shH + 4.0;
-    self.leftStickZone = CGRectMake(0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), h - stickZoneTop);
+    const CGFloat stickZoneTop = topPad + shH + 4.0;
+    self.leftStickZone = CGRectMake(0.0, stickZoneTop, CGRectGetMinX(self.dpadHitZone), MAX(0.0, h - stickZoneTop));
 
     // 3. ABXY Diamond Cluster
-    CGFloat clusterCX = w - rightPad - abxyStep - abxyBtn * 0.5 - (tvMode ? 4.0 : (duoMode ? 6.0 : 8.0));
-    CGFloat clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - (tvMode ? 6.0 : (duoMode ? 8.0 : 10.0));
+    const CGFloat clusterCX = rightEdge - abxyStep - abxyBtn * 0.5 - rightInset;
+    const CGFloat clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - (tvMode ? 6.0 : (duoMode ? 8.0 : 10.0));
     self.btnA.frame = CGRectMake(clusterCX - abxyBtn * 0.5, clusterCY + abxyStep - abxyBtn * 0.5, abxyBtn, abxyBtn);
     self.btnB.frame = CGRectMake(clusterCX + abxyStep - abxyBtn * 0.5, clusterCY - abxyBtn * 0.5, abxyBtn, abxyBtn);
     self.btnX.frame = CGRectMake(clusterCX - abxyStep - abxyBtn * 0.5, clusterCY - abxyBtn * 0.5, abxyBtn, abxyBtn);
     self.btnY.frame = CGRectMake(clusterCX - abxyBtn * 0.5, clusterCY - abxyStep - abxyBtn * 0.5, abxyBtn, abxyBtn);
 
-    CGFloat abxyExtent = abxyStep + abxyBtn * 0.5 + (tvMode ? 18.0 : 14.0);
+    const CGFloat abxyExtent = abxyStep + abxyBtn * 0.5 + (tvMode ? 18.0 : 14.0);
     self.abxyClusterZone = CGRectMake(clusterCX - abxyExtent, clusterCY - abxyExtent, abxyExtent * 2.0, abxyExtent * 2.0);
 
-    // 4. Top-Left & Top-Right Shoulders/Triggers
-    CGFloat shGap = duoMode ? 6.0 : 10.0;
-    self.btnLB.frame = CGRectMake(leftPad, topPad, shW, shH);
-    self.btnLT.frame = CGRectMake(leftPad + shW + shGap, topPad, shW, shH);
-    self.btnRB.frame = CGRectMake(w - rightPad - shW, topPad, shW, shH);
-    self.btnRT.frame = CGRectMake(w - rightPad - shW * 2.0 - shGap, topPad, shW, shH);
-
-    // 5. Top-Center Cluster: [ BACK ]   ( GEAR )   [ START ]
-    CGFloat centerX  = w * 0.5;
-    CGFloat gearGap  = duoMode ? 8.0 : (isCompact ? 10.0 : 14.0);
-    CGFloat gearX    = centerX - gearSize * 0.5;
-    CGFloat gearY    = MAX(topPad - 2.0, topPad + 2.0 + (menuH - gearSize) * 0.5);
-
-    CGAffineTransform prevGearT = self.gearButton.transform;
-    self.gearButton.transform = CGAffineTransformIdentity;
-    self.gearButton.frame = CGRectMake(gearX, gearY, gearSize, gearSize);
-    self.gearButton.transform = prevGearT;
-    self.gearHitZone = CGRectInset(self.gearButton.frame, -10.0, -10.0);
-
-    self.btnBack.frame  = CGRectMake(gearX - gearGap - menuW, topPad + 2.0, menuW, menuH);
-    self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
-
-    // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button
-    // Handheld: [ Opacità ] [ Aptica ] [ Sfuma ] [ (Duo DS) ] [ TV ] [ 2P ] [ LOG • ]
-    // TV Mode:  [ Aptica ] [ Virtuale/Controller ] [ TV ] [ 2P ] [ LOG • ]
-    // Duo DS:   [ Aptica ] [ DS: Auto/Off ] [ TV ] [ 2P ] [ LOG • ]
+    // 6. Quick-HUD Drawer expanding cleanly BELOW the Top-Center Gear Button (clamped inside usable horizontal span)
     CGFloat qbH    = isCompact ? 40.0 : 44.0;
     CGFloat qbPad  = 5.0;
     CGFloat itemH  = qbH - qbPad * 2.0;
@@ -9255,8 +9434,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     CGFloat desiredW = (tvMode || duoMode)
         ? (isCompact ? 388.0 : 444.0)
         : (isCompact ? 468.0 : 546.0);
-    CGFloat qbW    = MIN(w - 20.0, desiredW);
-    CGFloat qbX    = centerX - qbW * 0.5;
+    CGFloat qbW    = MIN(topSpanW, desiredW);
+    CGFloat qbX    = clampF(topCenterX - qbW * 0.5, leftEdge, MAX(leftEdge, rightEdge - qbW));
     CGFloat qbY    = CGRectGetMaxY(self.gearButton.frame) + 8.0;
 
     CGAffineTransform prevQbT = self.quickBarView.transform;
@@ -9288,9 +9467,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self updateToastFrame];
     }
 
-    // 7. Right-side camera swipe zone
-    CGFloat camMinX = duoMode ? MAX(w * 0.50, CGRectGetMaxX(self.dpadHitZone)) : (w * 0.54);
-    CGFloat camMinY = topPad + shH + 10.0;
+    // 7. Right-side camera swipe zone (recomputed cleanly from live D-Pad & top-bar frames)
+    const CGFloat camMinX = MAX(topCenterX, CGRectGetMaxX(self.dpadHitZone) + 4.0);
+    const CGFloat camMinY = topPad + shH + 10.0;
     self.rightCameraZone = CGRectMake(camMinX, camMinY, MAX(0.0, w - camMinX), MAX(0.0, h - camMinY));
 
     [self updateFPSOverlayAnchor];
@@ -10458,6 +10637,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
         [self bringSubviewToFront:self.toastLabel];
     } else if (!effectiveHidden && !(self.tvGamepadMode && self.tvPhysicalControllerMode)) {
+        if (!self.tvGamepadMode) {
+            self.tvBackdropView.hidden = YES;
+            self.tvBackdropView.alpha = 0.0;
+            self.tvOledBlackoutView.hidden = YES;
+            self.tvOledBlackoutView.alpha = 0.0;
+        }
         if (gearOnly) {
             self.controlsContainer.hidden = YES;
             self.controlsContainer.alpha = 0.0;
@@ -10474,6 +10659,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             [self bringSubviewToFront:self.p2PairingBackdropView];
         }
         [self bringSubviewToFront:self.toastLabel];
+    } else if (!self.tvGamepadMode && !duoMode) {
+        self.tvBackdropView.hidden = YES;
+        self.tvBackdropView.alpha = 0.0;
+        self.tvOledBlackoutView.hidden = YES;
+        self.tvOledBlackoutView.alpha = 0.0;
     }
     [self updateFPSOverlayAnchor];
     if (!effectiveHidden) {
@@ -12692,6 +12882,85 @@ static UIWindow *FindActiveAppWindow() {
     return fallback;
 }
 
+// PASS 2 (Task 2): Dedicated sibling root container view holding sdlView (z=0) and MarathonTouchOverlayView (z=1)
+// so overlayView is NEVER clipped inside sdlView (ovInSdl=0, sameSuper=1) during Fold <-> Unfold or Duo DS split-screen!
+@interface MarathonIOSRootContainerView : UIView
+@property (nonatomic, weak) UIView *sdlMetalView;
+@property (nonatomic, weak) UIView *touchOverlayView;
+@end
+
+@implementation MarathonIOSRootContainerView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.bounds.size.width <= 0.0 || self.bounds.size.height <= 0.0) return;
+    const BOOL duoActive = g_duoDSModeActive.load(std::memory_order_acquire);
+    const BOOL tvActive  = MarathonIOS_IsTVModeActive();
+    if (!duoActive && !tvActive) {
+        UIView *mv = self.sdlMetalView;
+        if (mv && mv.superview == self && CGAffineTransformIsIdentity(mv.transform) &&
+            !CGRectEqualToRect(mv.frame, self.bounds)) {
+            mv.frame = self.bounds;
+        }
+        UIView *ov = self.touchOverlayView;
+        if (ov && ov.superview == self && !CGRectEqualToRect(ov.frame, self.bounds)) {
+            ov.frame = self.bounds;
+        }
+    }
+    if (self.touchOverlayView && self.touchOverlayView.superview == self) {
+        [self bringSubviewToFront:self.touchOverlayView];
+    }
+}
+@end
+
+static UIView *EnsureSiblingRootContainerForWindow(UIWindow *keyWin, UIView * __autoreleasing *outMetalView) {
+    UIView *sdlView = FindMetalLayerViewInTree(keyWin, g_overlayView);
+    if (outMetalView) *outMetalView = sdlView;
+
+    UIViewController *rootVC = keyWin.rootViewController;
+    if (rootVC) {
+        if ([rootVC.view isKindOfClass:[MarathonIOSRootContainerView class]]) {
+            MarathonIOSRootContainerView *container = (MarathonIOSRootContainerView *)rootVC.view;
+            if (sdlView) {
+                container.sdlMetalView = sdlView;
+                if (sdlView.superview != container && !MarathonIOS_IsTVModeActive()) {
+                    [sdlView removeFromSuperview];
+                    sdlView.frame = container.bounds;
+                    sdlView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                    [container insertSubview:sdlView atIndex:0];
+                }
+            }
+            return container;
+        }
+        if (sdlView && rootVC.view == sdlView) {
+            CGRect hostBounds = (keyWin.windowScene != nil &&
+                                 keyWin.windowScene.coordinateSpace.bounds.size.width > 0 &&
+                                 keyWin.windowScene.coordinateSpace.bounds.size.height > 0)
+                ? keyWin.windowScene.coordinateSpace.bounds
+                : keyWin.bounds;
+            MarathonIOSRootContainerView *container = [[MarathonIOSRootContainerView alloc] initWithFrame:hostBounds];
+            container.backgroundColor = [UIColor blackColor];
+            container.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            container.multipleTouchEnabled = YES;
+            container.sdlMetalView = sdlView;
+            if (g_overlayView && g_overlayView.superview == sdlView) {
+                [g_overlayView removeFromSuperview];
+            }
+            rootVC.view = container;
+            sdlView.frame = container.bounds;
+            sdlView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [container insertSubview:sdlView atIndex:0];
+            return container;
+        }
+        if (sdlView && sdlView.superview != nil && sdlView.superview != g_overlayView) {
+            return sdlView.superview;
+        }
+        if (rootVC.view) {
+            return rootVC.view;
+        }
+    }
+    return (sdlView && sdlView.superview && sdlView.superview != g_overlayView) ? sdlView.superview : keyWin;
+}
+
 static void AttachVirtualControllerAttempt(int remainingAttempts) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *keyWin = FindActiveAppWindow();
@@ -12704,16 +12973,24 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             }
             return;
         }
-        UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
+        UIView *sdlView = nil;
+        UIView *hostView = EnsureSiblingRootContainerForWindow(keyWin, &sdlView);
         ConfigureInstantTouchDelivery(keyWin, hostView);
+        if (sdlView && sdlView != hostView) {
+            ConfigureInstantTouchDelivery(keyWin, sdlView);
+        }
         MarathonIOS_LoadSavedGenericButtonMap();
         MarathonIOS_RefreshConnectedInputHardware();
         if (g_overlayView) {
             if (!g_overlayView.tvGamepadMode && !g_overlayView.duoDSModeActive && g_overlayView.superview != hostView) {
                 [g_overlayView removeFromSuperview];
                 g_overlayView.frame = hostView.bounds;
+                g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
                 [hostView addSubview:g_overlayView];
                 [g_overlayView setNeedsLayout];
+            }
+            if ([hostView isKindOfClass:[MarathonIOSRootContainerView class]]) {
+                ((MarathonIOSRootContainerView *)hostView).touchOverlayView = g_overlayView;
             }
             [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
             [g_overlayView applyInputDeviceVisibility];
@@ -12727,10 +13004,16 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [hostView addSubview:g_overlayView];
         [hostView bringSubviewToFront:g_overlayView];
+        if ([hostView isKindOfClass:[MarathonIOSRootContainerView class]]) {
+            ((MarathonIOSRootContainerView *)hostView).touchOverlayView = g_overlayView;
+        }
         [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
         [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
+#if KRONOS_DUO_SESSION_DIAG
+        MarathonIOS_DuoDiagLogHierarchySnapshot("attachSiblingOverlay", (__bridge void *)keyWin.windowScene, true);
+#endif
     });
 }
 
@@ -18547,15 +18830,17 @@ void MarathonIOS_PerfLogTick1Hz(void) {
 
 void MarathonIOS_LosslessOnSuspendChanged(bool suspended) {
     g_mfxSuspended.store(suspended, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
-        FlushPacerQueueLocked();
-    }
-    g_mfx.pacerCv.notify_all();
     if (suspended) {
+        // PASS 2 (Task 1): Drain active pacer presentation + in-flight pacer MTLCommandBuffer
+        // ONLY during background/display-swap transition (NEVER per-frame!) to prevent gpus_ReturnNotPermittedKillClient!
+        DrainPacerInFlight(/*waitGpu=*/true);
         std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
         g_mfx.bridgeSceneTex = nil;
         g_mfx.bridgeUiTex = nil;
+    } else {
+        std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+        FlushPacerQueueLocked();
+        g_mfx.pacerCv.notify_all();
     }
     os_unfair_lock_lock(&g_mfx.lock);
     g_mfx.hasHistory = false;
@@ -18567,7 +18852,9 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
     CAMetalLayer *layer = (__bridge CAMetalLayer *)metalLayerPtr;
     if (!layer || width == 0 || height == 0) return false;
 
-    const CGFloat scale = (contentScale > 0.0) ? static_cast<CGFloat>(contentScale) : 1.0;
+    const CGFloat scale = (contentScale > 0.0)
+        ? static_cast<CGFloat>(contentScale)
+        : ((layer.contentsScale > 0.0) ? layer.contentsScale : 1.0);
     const CGSize expected = CGSizeMake(static_cast<CGFloat>(width), static_cast<CGFloat>(height));
 
     // DEADLOCK-SAFE ATOMIC RESIZE:
@@ -18625,6 +18912,10 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
         std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
         FlushPacerQueueLocked();
         g_mfx.pacerCv.notify_all();
+        os_unfair_lock_lock(&g_mfx.lock);
+        g_mfx.hasHistory = false;
+        g_mfx.forceResetNext = true;
+        os_unfair_lock_unlock(&g_mfx.lock);
     }
     return false;
 }

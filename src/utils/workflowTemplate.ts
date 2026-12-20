@@ -8169,7 +8169,9 @@ python3 - \\
   "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitvideo.m" \\
   "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitmetalview.m" \\
   "\${UPSTREAM_DIR}/thirdparty/SDL/src/video/uikit/SDL_uikitwindow.m" \\
-  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/resources.cpp" << 'PY_PLUME'
+  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/resources.cpp" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/texture_loader.cpp" \\
+  "\${UPSTREAM_DIR}/MarathonRecomp/gpu/pipeline_precompile.cpp" << 'PY_PLUME'
 import sys, pathlib
 
 mm = pathlib.Path(sys.argv[1])
@@ -8181,6 +8183,8 @@ sdl_uikit = pathlib.Path(sys.argv[6])
 sdl_metalview = pathlib.Path(sys.argv[7])
 sdl_window = pathlib.Path(sys.argv[8])
 res_cpp = pathlib.Path(sys.argv[9])
+tex_loader_cpp = pathlib.Path(sys.argv[10])
+pipe_precompile_cpp = pathlib.Path(sys.argv[11])
 
 # 1. plume_apple.mm: UIKit + CAMetalLayer real bounds*contentsScale (fixes LiveContainer portrait-squished half-screen!)
 if mm.exists():
@@ -8646,6 +8650,7 @@ if metal_cpp.exists():
             "#include <chrono>\\n"
             "#include <cstdio>\\n"
             "#include <cstring>\\n"
+            "#include <deque>\\n"
             "#include <unordered_map>\\n"
             "#include <vector>\\n"
             "#include \\"ios_bc_decode.h\\"\\n"
@@ -8666,6 +8671,7 @@ if metal_cpp.exists():
             'extern "C" int MarathonIOS_GetEffectiveModShadowOverride(void);\\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\\n'
+            'extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);\\n'
             "#ifndef KRONOS_DUO_SESSION_DIAG\\n"
             "#define KRONOS_DUO_SESSION_DIAG 1\\n"
             "#endif\\n"
@@ -8737,9 +8743,122 @@ if metal_cpp.exists():
             "    static std::mutex g_iosDescriptorSetMutex;\\n"
             "    static std::atomic<uint64_t> g_iosAddressableGen{1};\\n"
             "    static std::atomic<uint64_t> g_iosDescriptorGen{1};\\n"
+            "    static std::atomic<bool> g_iosSkipBulkPipelinePrecompile{false};\\n"
+            "    // PASS 1 (Bug 2): Non-blocking GPU-completion deferred deletion queue (ZERO per-frame waitUntilCompleted!).\\n"
+            "    // Keeps MTL::Texture / MTL::Buffer / MTLTextureView alive & resident until EVERY in-flight & currently-recording\\n"
+            "    // MTL::CommandBuffer has finished on the GPU, preventing iOS 27.1 'bytes were detached' GPU page faults & 00000003 hangs.\\n"
+            "    static std::atomic<uint64_t> g_iosSubmittedCbSerial{0};\\n"
+            "    static std::atomic<uint64_t> g_iosCompletedCbSerial{0};\\n"
+            "    struct IOSDeferredResource {\\n"
+            "        MetalDevice* device = nullptr;\\n"
+            "        MTL::Resource* resource = nullptr;\\n"
+            "        bool removeFromDevice = false;\\n"
+            "        bool addressable = false;\\n"
+            "        uint64_t retireSerial = 0;\\n"
+            "    };\\n"
+            "    static std::mutex g_iosDeferredMutex;\\n"
+            "    static std::deque<IOSDeferredResource> g_iosDeferredQueue;\\n"
+            "    // PASS 2 (Task 1): Track latest submitted CB for background-ONLY GPU drain (ZERO per-frame waits!).\\n"
+            "    static std::mutex g_iosLastCbMutex;\\n"
+            "    static MTL::CommandBuffer* g_iosLastSubmittedCb = nullptr;\\n"
+            "    static inline void attachIOSDeferredCompletion(MTL::CommandBuffer* cb) {\\n"
+            "        if (cb == nullptr) return;\\n"
+            "        const uint64_t serial = g_iosSubmittedCbSerial.fetch_add(1, std::memory_order_acq_rel) + 1ULL;\\n"
+            "        {\\n"
+            "            std::lock_guard<std::mutex> cbLock(g_iosLastCbMutex);\\n"
+            "            cb->retain();\\n"
+            "            if (g_iosLastSubmittedCb != nullptr) {\\n"
+            "                g_iosLastSubmittedCb->release();\\n"
+            "            }\\n"
+            "            g_iosLastSubmittedCb = cb;\\n"
+            "        }\\n"
+            "        cb->addCompletedHandler([serial, cb](MTL::CommandBuffer* /*doneCb*/) {\\n"
+            "            uint64_t cur = g_iosCompletedCbSerial.load(std::memory_order_acquire);\\n"
+            "            while (cur < serial &&\\n"
+            "                   !g_iosCompletedCbSerial.compare_exchange_weak(cur, serial, std::memory_order_acq_rel, std::memory_order_acquire)) {}\\n"
+            "            std::lock_guard<std::mutex> cbLock(g_iosLastCbMutex);\\n"
+            "            if (g_iosLastSubmittedCb == cb) {\\n"
+            "                g_iosLastSubmittedCb->release();\\n"
+            "                g_iosLastSubmittedCb = nullptr;\\n"
+            "            }\\n"
+            "        });\\n"
+            "    }\\n"
+            "    static inline void drainIOSDeferredReleases(bool forceAll) {\\n"
+            "        std::vector<IOSDeferredResource> ready;\\n"
+            "        {\\n"
+            "            std::lock_guard<std::mutex> lock(g_iosDeferredMutex);\\n"
+            "            if (g_iosDeferredQueue.empty()) return;\\n"
+            "            const uint64_t completed = g_iosCompletedCbSerial.load(std::memory_order_acquire);\\n"
+            "            while (!g_iosDeferredQueue.empty()) {\\n"
+            "                if (!forceAll && g_iosDeferredQueue.front().retireSerial > completed) {\\n"
+            "                    break;\\n"
+            "                }\\n"
+            "                ready.push_back(g_iosDeferredQueue.front());\\n"
+            "                g_iosDeferredQueue.pop_front();\\n"
+            "            }\\n"
+            "        }\\n"
+            "        for (const auto& item : ready) {\\n"
+            "            if (item.removeFromDevice && item.device != nullptr && item.resource != nullptr) {\\n"
+            "                item.device->removeResource(item.resource, item.addressable);\\n"
+            "            }\\n"
+            "            if (item.resource != nullptr) {\\n"
+            "                item.resource->release();\\n"
+            "            }\\n"
+            "        }\\n"
+            "    }\\n"
+            "    static inline void drainIOSDeferredReleasesForDevice(MetalDevice* dev) {\\n"
+            "        if (dev == nullptr) return;\\n"
+            "        std::vector<IOSDeferredResource> ready;\\n"
+            "        {\\n"
+            "            std::lock_guard<std::mutex> lock(g_iosDeferredMutex);\\n"
+            "            std::deque<IOSDeferredResource> remaining;\\n"
+            "            while (!g_iosDeferredQueue.empty()) {\\n"
+            "                auto item = g_iosDeferredQueue.front();\\n"
+            "                g_iosDeferredQueue.pop_front();\\n"
+            "                if (item.device == dev || item.device == nullptr) {\\n"
+            "                    ready.push_back(item);\\n"
+            "                } else {\\n"
+            "                    remaining.push_back(item);\\n"
+            "                }\\n"
+            "            }\\n"
+            "            g_iosDeferredQueue.swap(remaining);\\n"
+            "        }\\n"
+            "        for (const auto& item : ready) {\\n"
+            "            if (item.removeFromDevice && item.device != nullptr && item.resource != nullptr) {\\n"
+            "                item.device->removeResource(item.resource, item.addressable);\\n"
+            "            }\\n"
+            "            if (item.resource != nullptr) {\\n"
+            "                item.resource->release();\\n"
+            "            }\\n"
+            "        }\\n"
+            "    }\\n"
+            "    static inline void deferIOSResourceRelease(MetalDevice* device, MTL::Resource* resource, bool removeFromDevice, bool addressable) {\\n"
+            "        if (resource == nullptr) return;\\n"
+            "        // +1 covers both all previously submitted CBs AND any currently-recording open CB!\\n"
+            "        const uint64_t retireSerial = g_iosSubmittedCbSerial.load(std::memory_order_acquire) + 1ULL;\\n"
+            "        std::vector<IOSDeferredResource> ready;\\n"
+            "        {\\n"
+            "            std::lock_guard<std::mutex> lock(g_iosDeferredMutex);\\n"
+            "            g_iosDeferredQueue.push_back(IOSDeferredResource{device, resource, removeFromDevice, addressable, retireSerial});\\n"
+            "            const uint64_t completed = g_iosCompletedCbSerial.load(std::memory_order_acquire);\\n"
+            "            while (!g_iosDeferredQueue.empty() && g_iosDeferredQueue.front().retireSerial <= completed) {\\n"
+            "                ready.push_back(g_iosDeferredQueue.front());\\n"
+            "                g_iosDeferredQueue.pop_front();\\n"
+            "            }\\n"
+            "        }\\n"
+            "        for (const auto& item : ready) {\\n"
+            "            if (item.removeFromDevice && item.device != nullptr && item.resource != nullptr) {\\n"
+            "                item.device->removeResource(item.resource, item.addressable);\\n"
+            "            }\\n"
+            "            if (item.resource != nullptr) {\\n"
+            "                item.resource->release();\\n"
+            "            }\\n"
+            "        }\\n"
+            "    }\\n"
             "    static thread_local const MTL::CommandEncoder* g_iosLastRenderEncoder = nullptr;\\n"
             "    static thread_local uint64_t g_iosLastRenderAddrGen = 0;\\n"
             "    static thread_local uint64_t g_iosLastRenderDescGen = 0;\\n"
+            "    static thread_local const MetalFramebuffer* g_iosActiveBindFb = nullptr;\\n"
             "    static thread_local const MTL::CommandEncoder* g_iosLastComputeEncoder = nullptr;\\n"
             "    static thread_local uint64_t g_iosLastComputeAddrGen = 0;\\n"
             "    static thread_local uint64_t g_iosLastComputeDescGen = 0;\\n"
@@ -8765,6 +8884,33 @@ if metal_cpp.exists():
             "            MarathonIOS_LogLine(\\"METAL_ERR\\", \\"Further GPU command buffer errors suppressed (limit 24 reached)\\");\\n"
             "        }\\n"
             "    }\\n"
+            "    // PASS 1 (Bug 3): Check whether a MTL::Texture (or its parentTexture) aliases an active color/depth attachment\\n"
+            "    // of the current render pass so useResources(..., ResourceUsageRead) NEVER creates a TBDR attachment feedback loop!\\n"
+            "    static inline bool matchesIOSActiveAttachmentTex(const MetalAttachment& att, MTL::Texture* tex) {\\n"
+            "        if (tex == nullptr || (att.texture == nullptr && att.textureView == nullptr)) return false;\\n"
+            "        MTL::Texture* attMtl = att.getTexture();\\n"
+            "        if (attMtl == nullptr) return false;\\n"
+            "        if (attMtl == tex) return true;\\n"
+            "        MTL::Texture* attParent = attMtl->parentTexture();\\n"
+            "        MTL::Texture* texParent = tex->parentTexture();\\n"
+            "        if (attParent != nullptr && (attParent == tex || attParent == texParent)) return true;\\n"
+            "        if (texParent != nullptr && texParent == attMtl) return true;\\n"
+            "        return false;\\n"
+            "    }\\n"
+            "    static inline bool isIOSActiveFramebufferMtlTexture(const MetalFramebuffer* fb, MTL::Texture* tex) {\\n"
+            "        if (fb == nullptr || tex == nullptr) return false;\\n"
+            "        for (const auto& att : fb->colorAttachments) {\\n"
+            "            if (matchesIOSActiveAttachmentTex(att, tex)) return true;\\n"
+            "        }\\n"
+            "        if (matchesIOSActiveAttachmentTex(fb->depthAttachment, tex)) return true;\\n"
+            "        return false;\\n"
+            "    }\\n"
+            "    static inline bool isIOSTextureDescriptorRange(RenderDescriptorRangeType type) {\\n"
+            "        return type == RenderDescriptorRangeType::TEXTURE ||\\n"
+            "               type == RenderDescriptorRangeType::READ_WRITE_TEXTURE ||\\n"
+            "               type == RenderDescriptorRangeType::FORMATTED_BUFFER ||\\n"
+            "               type == RenderDescriptorRangeType::READ_WRITE_FORMATTED_BUFFER;\\n"
+            "    }\\n"
             "    // Batched useResources() replaces N individual ObjC msgSend driver calls with 1-3 C-array calls per encoder!\\n"
             "    static inline void bindIOSAddressableResources(MTL::CommandEncoder* encoder, bool isCompute, MetalDevice* device) {\\n"
             "        if (encoder == nullptr || device == nullptr) return;\\n"
@@ -8788,22 +8934,46 @@ if metal_cpp.exists():
             "    }\\n"
             "    static inline void bindIOSDescriptorSetResources(MTL::CommandEncoder* encoder, bool isCompute, const MetalDescriptorSet* descriptorSet) {\\n"
             "        if (encoder == nullptr || descriptorSet == nullptr) return;\\n"
+            "        const MetalFramebuffer* activeFb = isCompute ? nullptr : g_iosActiveBindFb;\\n"
             "        static thread_local std::vector<const MTL::Resource*> s_readBatch;\\n"
             "        static thread_local std::vector<const MTL::Resource*> s_writeBatch;\\n"
             "        static thread_local std::vector<const MTL::Resource*> s_rwBatch;\\n"
             "        s_readBatch.clear();\\n"
             "        s_writeBatch.clear();\\n"
             "        s_rwBatch.clear();\\n"
+            "        auto pushToUsageBatch = [&](const MTL::Resource* res, MTL::ResourceUsage usage) {\\n"
+            "            if (res == nullptr) return;\\n"
+            "            if (usage == MTL::ResourceUsageRead) {\\n"
+            "                s_readBatch.push_back(res);\\n"
+            "            } else if (usage == MTL::ResourceUsageWrite) {\\n"
+            "                s_writeBatch.push_back(res);\\n"
+            "            } else {\\n"
+            "                s_rwBatch.push_back(res);\\n"
+            "            }\\n"
+            "        };\\n"
             "        std::lock_guard<std::mutex> lock(g_iosDescriptorSetMutex);\\n"
             "        for (const auto& entry : descriptorSet->resourceEntries) {\\n"
             "            if (entry.resource == nullptr) continue;\\n"
             "            const MTL::ResourceUsage usage = mapResourceUsage(entry.type);\\n"
-            "            if (usage == MTL::ResourceUsageRead) {\\n"
-            "                s_readBatch.push_back(entry.resource);\\n"
-            "            } else if (usage == MTL::ResourceUsageWrite) {\\n"
-            "                s_writeBatch.push_back(entry.resource);\\n"
+            "            if (isIOSTextureDescriptorRange(entry.type)) {\\n"
+            "                MTL::Texture* texRes = static_cast<MTL::Texture*>(entry.resource);\\n"
+            "                // Skip active render-pass attachments so Metal TBDR NEVER sees a sampled-vs-attachment feedback hazard!\\n"
+            "                if (activeFb != nullptr && isIOSActiveFramebufferMtlTexture(activeFb, texRes)) {\\n"
+            "                    continue;\\n"
+            "                }\\n"
+            "                pushToUsageBatch(texRes, usage);\\n"
+            "                // Also declare backing parentTexture() or buffer() for MetalTextureView / MetalBufferFormattedView\\n"
+            "                // so Apple5/Paravirtual GPUs (resSet=0) ALWAYS have complete residency for view-backed slots!\\n"
+            "                if (MTL::Texture* parentTex = texRes->parentTexture(); parentTex != nullptr && parentTex != texRes) {\\n"
+            "                    if (activeFb == nullptr || !isIOSActiveFramebufferMtlTexture(activeFb, parentTex)) {\\n"
+            "                        pushToUsageBatch(parentTex, usage);\\n"
+            "                    }\\n"
+            "                }\\n"
+            "                if (MTL::Buffer* backingBuf = texRes->buffer(); backingBuf != nullptr) {\\n"
+            "                    pushToUsageBatch(backingBuf, usage);\\n"
+            "                }\\n"
             "            } else {\\n"
-            "                s_rwBatch.push_back(entry.resource);\\n"
+            "                pushToUsageBatch(entry.resource, usage);\\n"
             "            }\\n"
             "        }\\n"
             "        auto flushBatch = [&](const std::vector<const MTL::Resource*>& batch, MTL::ResourceUsage usage) {\\n"
@@ -9241,10 +9411,8 @@ if metal_cpp.exists():
     }'''
         new_sc_resize = '''    bool MetalSwapChain::resize() {
         MetalAutoreleasePool releasePool;
-#if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
         const uint32_t prevW = width;
         const uint32_t prevH = height;
-#endif
         getWindowSize(width, height);
         if (width == 0 || height == 0) {
 #if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
@@ -9258,13 +9426,31 @@ if metal_cpp.exists():
         const CGSize drawableSize = CGSizeMake(width, height);
         const CGSize current = layer->drawableSize();
         const bool layerChanged = !CGSizeEqualToSize(current, drawableSize);
-        if (layerChanged) {
+        const bool sizeChanged = (width != prevW || height != prevH);
+        if (layerChanged || sizeChanged) {
+#if !PLUME_MACOS
+            // PASS 2 (Task 2): Release any retained stale-size drawables & drain completed deferred GPU textures
+            // BEFORE atomically resizing CAMetalLayer under layerPresentMutex (zero Fold<->Unfold UAF or size mismatch!).
+            for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
+                MetalDrawable &drawable = drawables[i];
+                if (drawable.mtl != nullptr) {
+                    drawable.mtl->release();
+                    drawable.mtl = nullptr;
+                }
+                drawable.desc.width = width;
+                drawable.desc.height = height;
+            }
+            currentAvailableDrawableIndex = 0;
+            MarathonIOS_MetalFXResizeLayerAtomically(layer, 0.0, width, height);
+            drainIOSDeferredReleases(false);
+#else
             layer->setDrawableSize(drawableSize);
             for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
                 MetalDrawable &drawable = drawables[i];
                 drawable.desc.width = width;
                 drawable.desc.height = height;
             }
+#endif
         }
 #if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
         {
@@ -9275,7 +9461,7 @@ if metal_cpp.exists():
                           prevW, prevH, width, height,
                           static_cast<double>(current.width), static_cast<double>(current.height),
                           static_cast<double>(after.width), static_cast<double>(after.height),
-                          layerChanged ? 1 : 0);
+                          (layerChanged || sizeChanged) ? 1 : 0);
             MarathonIOS_DuoDiagLog("SWAPCHAIN", scBuf, true);
             MarathonIOS_DuoDiagUpdateGuestAndSwap(0, 0, width, height);
         }
@@ -9301,8 +9487,17 @@ if metal_cpp.exists():
         device->removeResource(mtl, addressable);
         mtl->release();
     }'''
-        new_buf_ctor = '''        this->mtl = device->mtl->newBuffer(desc.size, mapResourceOption(desc.heapType));
+        new_buf_ctor = '''        const MTL::ResourceOptions bufOpts = mapResourceOption(desc.heapType);
+        this->mtl = device->mtl->newBuffer(desc.size, bufOpts);
 #if !PLUME_MACOS
+        if (this->mtl == nullptr) {
+            // Reclaim any completed deferred GPU allocations non-blockingly and retry once!
+            drainIOSDeferredReleases(false);
+            this->mtl = device->mtl->newBuffer(desc.size, bufOpts);
+            if (this->mtl == nullptr && desc.heapType != RenderHeapType::DEFAULT) {
+                this->mtl = device->mtl->newBuffer(desc.size, MTL::ResourceStorageModeShared);
+            }
+        }
         if (this->mtl == nullptr) {
             char errBuf[192];
             std::snprintf(errBuf, sizeof(errBuf), "newBuffer FAILED: size=%llu heap=%d flags=0x%x",
@@ -9317,13 +9512,53 @@ if metal_cpp.exists():
 
     MetalBuffer::~MetalBuffer() {
         MetalAutoreleasePool releasePool;
+#if !PLUME_MACOS
+        if (mtl != nullptr) {
+            deferIOSResourceRelease(device, mtl, true, addressable);
+            mtl = nullptr;
+        }
+#else
         device->removeResource(mtl, addressable);
         if (mtl != nullptr) {
             mtl->release();
         }
+#endif
     }'''
         assert old_buf_ctor in msrc, "Failed to locate MetalBuffer ctor/dtor in plume_metal.cpp"
         msrc = msrc.replace(old_buf_ctor, new_buf_ctor, 1)
+
+        # PASS 1 (Bug 1): Null-safe MetalBuffer::map / unmap / setName / getDeviceAddress (prevents SIGSEGV if newBuffer failed!)
+        old_buf_map = '''    void* MetalBuffer::map(uint32_t subresource, const RenderRange* readRange) {
+        MetalAutoreleasePool releasePool;
+        return mtl->contents();
+    }
+
+    void MetalBuffer::unmap(uint32_t subresource, const RenderRange* writtenRange) {
+        MetalAutoreleasePool releasePool;
+        if (mtl->storageMode() == MTL::StorageModeManaged) {'''
+        new_buf_map = '''    void* MetalBuffer::map(uint32_t subresource, const RenderRange* readRange) {
+        if (mtl == nullptr) return nullptr;
+        MetalAutoreleasePool releasePool;
+        return mtl->contents();
+    }
+
+    void MetalBuffer::unmap(uint32_t subresource, const RenderRange* writtenRange) {
+        if (mtl == nullptr) return;
+        MetalAutoreleasePool releasePool;
+        if (mtl->storageMode() == MTL::StorageModeManaged) {'''
+        assert old_buf_map in msrc, "Failed to locate MetalBuffer::map/unmap in plume_metal.cpp"
+        msrc = msrc.replace(old_buf_map, new_buf_map, 1)
+
+        msrc = msrc.replace(
+            "    void MetalBuffer::setName(const std::string &name) {\\n        MetalAutoreleasePool releasePool;\\n        const NS::String *label = NS::String::string(name.c_str(), NS::UTF8StringEncoding);\\n        mtl->setLabel(label);\\n    }",
+            "    void MetalBuffer::setName(const std::string &name) {\\n        if (mtl == nullptr) return;\\n        MetalAutoreleasePool releasePool;\\n        const NS::String *label = NS::String::string(name.c_str(), NS::UTF8StringEncoding);\\n        mtl->setLabel(label);\\n    }",
+            1
+        )
+        msrc = msrc.replace(
+            "        return mtl->gpuAddress();",
+            "        return (mtl != nullptr) ? mtl->gpuAddress() : 0ULL;",
+            1
+        )
 
         old_bfv = '''        // Create texture with configured descriptor and alignment
         MTL::TextureDescriptor *descriptor = MTL::TextureDescriptor::textureBufferDescriptor(pixelFormat, width, options, usage);
@@ -9338,7 +9573,9 @@ if metal_cpp.exists():
         MTL::TextureDescriptor *descriptor = MTL::TextureDescriptor::textureBufferDescriptor(pixelFormat, width, options, usage);
         this->texture = (buffer->mtl != nullptr) ? buffer->mtl->newTexture(descriptor, 0, bytesPerRow) : nullptr;
 #if !PLUME_MACOS
-        if (this->texture == nullptr) {
+        if (this->texture != nullptr && buffer->device != nullptr) {
+            buffer->device->addResource(this->texture, false);
+        } else if (this->texture == nullptr) {
             char errBuf[192];
             std::snprintf(errBuf, sizeof(errBuf), "MetalBufferFormattedView newTexture FAILED: fmt=%d w=%u bpr=%llu",
                 static_cast<int>(format), width, static_cast<unsigned long long>(bytesPerRow));
@@ -9349,9 +9586,16 @@ if metal_cpp.exists():
 
     MetalBufferFormattedView::~MetalBufferFormattedView() {
         MetalAutoreleasePool releasePool;
+#if !PLUME_MACOS
+        if (texture != nullptr) {
+            deferIOSResourceRelease(buffer ? buffer->device : nullptr, texture, true, false);
+            texture = nullptr;
+        }
+#else
         if (texture != nullptr) {
             texture->release();
         }
+#endif
     }'''
         assert old_bfv in msrc, "Failed to locate MetalBufferFormattedView in plume_metal.cpp"
         msrc = msrc.replace(old_bfv, new_bfv, 1)
@@ -9421,6 +9665,10 @@ if metal_cpp.exists():
         this->mtl = device->mtl->newTexture(descriptor);
 #if !PLUME_MACOS
         if (this->mtl == nullptr) {
+            drainIOSDeferredReleases(false);
+            this->mtl = device->mtl->newTexture(descriptor);
+        }
+        if (this->mtl == nullptr) {
             char errBuf[256];
             std::snprintf(errBuf, sizeof(errBuf),
                 "newTexture FAILED: fmt=%d mtlFmt=%lu %ux%ux%u mips=%u arr=%u samples=%u flags=0x%x usage=0x%lx",
@@ -9440,11 +9688,16 @@ if metal_cpp.exists():
         MetalAutoreleasePool releasePool;
 #if !PLUME_MACOS
         unmarkIOSModShadowTexCleared(mtl);
-#endif
+        if (mtl != nullptr) {
+            deferIOSResourceRelease(device, mtl, true, false);
+            mtl = nullptr;
+        }
+#else
         device->removeResource(mtl);
         if (mtl != nullptr) {
             mtl->release();
         }
+#endif
     }'''
         assert old_tex_ctor in msrc, "Failed to locate MetalTexture ctor/dtor in plume_metal.cpp"
         msrc = msrc.replace(old_tex_ctor, new_tex_ctor, 1)
@@ -9498,6 +9751,9 @@ if metal_cpp.exists():
         ) : nullptr;
 #endif
 #if !PLUME_MACOS
+        if (this->texture != nullptr && this->texture != texture->mtl && texture->device != nullptr) {
+            texture->device->addResource(this->texture, false);
+        }
         if (this->texture == nullptr) {
             char errBuf[256];
             std::snprintf(errBuf, sizeof(errBuf),
@@ -9511,9 +9767,21 @@ if metal_cpp.exists():
 
     MetalTextureView::~MetalTextureView() {
         MetalAutoreleasePool releasePool;
+#if !PLUME_MACOS
+        if (texture != nullptr) {
+            const bool isDistinctView = (parentTexture == nullptr || texture != parentTexture->mtl);
+            deferIOSResourceRelease(
+                (isDistinctView && parentTexture != nullptr) ? parentTexture->device : nullptr,
+                texture,
+                isDistinctView,
+                false);
+            texture = nullptr;
+        }
+#else
         if (texture != nullptr) {
             texture->release();
         }
+#endif
     }'''
         assert old_tex_view in msrc, "Failed to locate MetalTextureView ctor/dtor in plume_metal.cpp"
         msrc = msrc.replace(old_tex_view, new_tex_view, 1)
@@ -9576,17 +9844,19 @@ if metal_cpp.exists():
                 }
             } else
 #endif
-            activeBlitEncoder->copyFromBuffer(
-                srcBuffer->mtl,
-                srcLocation.placedFootprint.offset,
-                bytesPerRow,
-                bytesPerImage,
-                size,
-                dstTexture->mtl,
-                dstLocation.subresource.arrayIndex,
-                dstLocation.subresource.mipLevel,
-                dstOrigin
-            );
+            if (srcBuffer != nullptr && srcBuffer->mtl != nullptr && dstTexture != nullptr && dstTexture->mtl != nullptr) {
+                activeBlitEncoder->copyFromBuffer(
+                    srcBuffer->mtl,
+                    srcLocation.placedFootprint.offset,
+                    bytesPerRow,
+                    bytesPerImage,
+                    size,
+                    dstTexture->mtl,
+                    dstLocation.subresource.arrayIndex,
+                    dstLocation.subresource.mipLevel,
+                    dstOrigin
+                );
+            }
             activeBlitEncoder->popDebugGroup();'''
         assert old_copy_tex in msrc, "Failed to locate copyFromBuffer in MetalCommandList::copyTextureRegion"
         msrc = msrc.replace(old_copy_tex, new_copy_tex, 1)
@@ -9713,17 +9983,36 @@ if metal_cpp.exists():
             }
         }
         for (MTL::Resource* res : toRelease) {
+#if !PLUME_MACOS
+            deferIOSResourceRelease(nullptr, res, false, false);
+#else
             res->release();
+#endif
         }
 
         if (argumentBuffer.mtl != nullptr) {
+#if !PLUME_MACOS
+            deferIOSResourceRelease(nullptr, argumentBuffer.mtl, false, false);
+            argumentBuffer.mtl = nullptr;
+#else
             argumentBuffer.mtl->release();
+#endif
         }
     }'''
         assert old_ds_dtor in msrc, "Failed to locate MetalDescriptorSet::~MetalDescriptorSet in plume_metal.cpp"
         msrc = msrc.replace(old_ds_dtor, new_ds_dtor, 1)
 
-        old_ds_set = '''            switch (dtype) {
+        old_ds_set = '''        if (descriptor != nullptr) {
+            const uint32_t argumentIndex = descriptorIndex - indexBase + bindingIndex;
+            const uint32_t argumentOffset = argumentIndex * sizeof(uint64_t);
+
+            // For Tier 2, get pointer to argument buffer for direct writes
+            uint8_t *bufferPtr = nullptr;
+            if (device->useArgumentBuffersTier2) {
+                bufferPtr = static_cast<uint8_t*>(argumentBuffer.mtl->contents()) + argumentBuffer.offset;
+            }
+
+            switch (dtype) {
                 case MTL::DataTypeTexture: {
                     const TextureDescriptor *textureDescriptor = static_cast<const TextureDescriptor *>(descriptor);
                     nativeResource = textureDescriptor->texture;
@@ -9775,91 +10064,130 @@ if metal_cpp.exists():
 
         resourceEntries[descriptorIndex].resource = nativeResource;
         resourceEntries[descriptorIndex].type = descriptorType;'''
-        new_ds_set = '''            switch (dtype) {
-                case MTL::DataTypeTexture: {
-                    const TextureDescriptor *textureDescriptor = static_cast<const TextureDescriptor *>(descriptor);
-                    nativeResource = textureDescriptor->texture;
-                    MTL::Texture *nativeTexture = static_cast<MTL::Texture *>(nativeResource);
-                    if (nativeTexture != nullptr) {
-                        if (device->useArgumentBuffersTier2) {
-                            *reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset) = nativeTexture->gpuResourceID();
-                        } else {
-                            argumentBuffer.argumentEncoder->setTexture(nativeTexture, argumentIndex);
-                        }
-                        nativeTexture->retain();
-                    } else {
-#if !PLUME_MACOS
-                        MarathonIOS_LogLine("METAL_ERR", "setDescriptor received null MTL::Texture");
-#endif
-                    }
-                    break;
-                }
-                case MTL::DataTypePointer: {
-                    const BufferDescriptor *bufferDescriptor = static_cast<const BufferDescriptor *>(descriptor);
-                    nativeResource = bufferDescriptor->buffer;
-                    MTL::Buffer *nativeBuffer = static_cast<MTL::Buffer *>(nativeResource);
-                    if (nativeBuffer != nullptr) {
-                        if (device->useDirectBufferAddresses) {
-                            uint64_t gpuAddress = nativeBuffer->gpuAddress() + bufferDescriptor->offset;
-                            *reinterpret_cast<uint64_t*>(bufferPtr + argumentOffset) = gpuAddress;
-                        } else {
-                            argumentBuffer.argumentEncoder->setBuffer(nativeBuffer, bufferDescriptor->offset, argumentIndex);
-                        }
-                        nativeBuffer->retain();
-                    } else {
-#if !PLUME_MACOS
-                        MarathonIOS_LogLine("METAL_ERR", "setDescriptor received null MTL::Buffer");
-#endif
-                    }
-                    break;
-                }
-                case MTL::DataTypeSampler: {
-                    const SamplerDescriptor *samplerDescriptor = static_cast<const SamplerDescriptor *>(descriptor);
-                    if (samplerDescriptor->state != nullptr) {
-                        MTL::SamplerState *boundSampler = samplerDescriptor->state;
-#if !PLUME_MACOS
-                        if (MarathonIOS_IsModRuntimeActive()) {
-                            MTL::ResourceID *tier2SlotPtr = device->useArgumentBuffersTier2
-                                ? reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset)
-                                : nullptr;
-                            boundSampler = resolveAndTrackIOSModSampler(
-                                this, tier2SlotPtr, argumentIndex, samplerDescriptor->state, MarathonIOS_GetModPerfTier());
-                        }
-#endif
-                        if (device->useArgumentBuffersTier2) {
-                            *reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset) = boundSampler->gpuResourceID();
-                        } else {
-                            argumentBuffer.argumentEncoder->setSamplerState(boundSampler, argumentIndex);
-                        }
-                    }
-                    break;
-                }
-
-                default:
-                    assert(false && "Unsupported descriptor type.");
-            }
-        }
-
-        if (argumentBuffer.mtl->storageMode() == MTL::StorageModeManaged) {
-            argumentBuffer.mtl->didModifyRange(NS::Range(argumentBuffer.offset, argumentBuffer.mtl->length() - argumentBuffer.offset));
+        new_ds_set = '''        const uint32_t argumentIndex = descriptorIndex - indexBase + bindingIndex;
+        const uint32_t argumentOffset = argumentIndex * sizeof(uint64_t);
+        uint8_t *bufferPtr = nullptr;
+        if (device->useArgumentBuffersTier2 && argumentBuffer.mtl != nullptr) {
+            bufferPtr = static_cast<uint8_t*>(argumentBuffer.mtl->contents()) + argumentBuffer.offset;
         }
 
         MTL::Resource *oldResource = nullptr;
         {
 #if !PLUME_MACOS
+            // Atomic across argument buffer write + resourceEntries + generation bump so RenderThread NEVER
+            // observes a new gpuResourceID in argumentBuffer before bindIOSDescriptorSetResources sees it!
             std::lock_guard<std::mutex> lock(g_iosDescriptorSetMutex);
 #endif
+            if (descriptor != nullptr) {
+                switch (dtype) {
+                    case MTL::DataTypeTexture: {
+                        const TextureDescriptor *textureDescriptor = static_cast<const TextureDescriptor *>(descriptor);
+                        nativeResource = textureDescriptor->texture;
+                        MTL::Texture *nativeTexture = static_cast<MTL::Texture *>(nativeResource);
+                        if (nativeTexture != nullptr) {
+                            if (device->useArgumentBuffersTier2) {
+                                if (bufferPtr != nullptr) {
+                                    *reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset) = nativeTexture->gpuResourceID();
+                                }
+                            } else {
+                                argumentBuffer.argumentEncoder->setTexture(nativeTexture, argumentIndex);
+                            }
+                            nativeTexture->retain();
+                        } else {
+#if !PLUME_MACOS
+                            MarathonIOS_LogLine("METAL_ERR", "setDescriptor received null MTL::Texture");
+#endif
+                        }
+                        break;
+                    }
+                    case MTL::DataTypePointer: {
+                        const BufferDescriptor *bufferDescriptor = static_cast<const BufferDescriptor *>(descriptor);
+                        nativeResource = bufferDescriptor->buffer;
+                        MTL::Buffer *nativeBuffer = static_cast<MTL::Buffer *>(nativeResource);
+                        if (nativeBuffer != nullptr) {
+                            if (device->useDirectBufferAddresses) {
+                                if (bufferPtr != nullptr) {
+                                    uint64_t gpuAddress = nativeBuffer->gpuAddress() + bufferDescriptor->offset;
+                                    *reinterpret_cast<uint64_t*>(bufferPtr + argumentOffset) = gpuAddress;
+                                }
+                            } else {
+                                argumentBuffer.argumentEncoder->setBuffer(nativeBuffer, bufferDescriptor->offset, argumentIndex);
+                            }
+                            nativeBuffer->retain();
+                        } else {
+#if !PLUME_MACOS
+                            MarathonIOS_LogLine("METAL_ERR", "setDescriptor received null MTL::Buffer");
+#endif
+                        }
+                        break;
+                    }
+                    case MTL::DataTypeSampler: {
+                        const SamplerDescriptor *samplerDescriptor = static_cast<const SamplerDescriptor *>(descriptor);
+                        if (samplerDescriptor->state != nullptr) {
+                            MTL::SamplerState *boundSampler = samplerDescriptor->state;
+#if !PLUME_MACOS
+                            if (MarathonIOS_IsModRuntimeActive()) {
+                                MTL::ResourceID *tier2SlotPtr = (device->useArgumentBuffersTier2 && bufferPtr != nullptr)
+                                    ? reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset)
+                                    : nullptr;
+                                boundSampler = resolveAndTrackIOSModSampler(
+                                    this, tier2SlotPtr, argumentIndex, samplerDescriptor->state, MarathonIOS_GetModPerfTier());
+                            }
+#endif
+                            if (device->useArgumentBuffersTier2) {
+                                if (bufferPtr != nullptr) {
+                                    *reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset) = boundSampler->gpuResourceID();
+                                }
+                            } else {
+                                argumentBuffer.argumentEncoder->setSamplerState(boundSampler, argumentIndex);
+                            }
+                        }
+                        break;
+                    }
+
+                    default:
+                        assert(false && "Unsupported descriptor type.");
+                }
+            } else {
+                // Clear stale GPU resource ID / pointer in argument buffer when a descriptor slot is unbound!
+                if (dtype == MTL::DataTypeTexture) {
+                    if (device->useArgumentBuffersTier2) {
+                        if (bufferPtr != nullptr) {
+                            *reinterpret_cast<uint64_t*>(bufferPtr + argumentOffset) = 0ULL;
+                        }
+                    } else {
+                        argumentBuffer.argumentEncoder->setTexture(nullptr, argumentIndex);
+                    }
+                } else if (dtype == MTL::DataTypePointer) {
+                    if (device->useDirectBufferAddresses) {
+                        if (bufferPtr != nullptr) {
+                            *reinterpret_cast<uint64_t*>(bufferPtr + argumentOffset) = 0ULL;
+                        }
+                    } else {
+                        argumentBuffer.argumentEncoder->setBuffer(nullptr, 0, argumentIndex);
+                    }
+                }
+            }
+
+            if (argumentBuffer.mtl != nullptr && argumentBuffer.mtl->storageMode() == MTL::StorageModeManaged) {
+                argumentBuffer.mtl->didModifyRange(NS::Range(argumentBuffer.offset, argumentBuffer.mtl->length() - argumentBuffer.offset));
+            }
+
             oldResource = resourceEntries[descriptorIndex].resource;
             resourceEntries[descriptorIndex].resource = nativeResource;
             resourceEntries[descriptorIndex].type = descriptorType;
-        }
 #if !PLUME_MACOS
-        if (nativeResource != nullptr) {
-            g_iosDescriptorGen.fetch_add(1, std::memory_order_release);
-        }
+            if (nativeResource != nullptr) {
+                g_iosDescriptorGen.fetch_add(1, std::memory_order_release);
+            }
 #endif
+        }
         if (oldResource != nullptr) {
+#if !PLUME_MACOS
+            deferIOSResourceRelease(nullptr, oldResource, false, false);
+#else
             oldResource->release();
+#endif
         }'''
         assert old_ds_set in msrc, "Failed to locate MetalDescriptorSet::setDescriptor in plume_metal.cpp"
         msrc = msrc.replace(old_ds_set, new_ds_set, 1)
@@ -9886,6 +10214,22 @@ if metal_cpp.exists():
         new_present_drawable = '''        MetalDrawable &drawable = drawables[textureIndex];
         CA::MetalDrawable *drawableMtl = drawable.mtl;
         drawable.mtl = nullptr;
+#if !PLUME_MACOS
+        if (MarathonIOS_IsAppSuspended()) {
+            // PASS 2 (Task 1): NEVER commit a Present Command Buffer while app is backgrounded!
+            if (drawableMtl != nullptr) {
+                drawableMtl->release();
+                drawableMtl = nullptr;
+            }
+            const uint64_t presentId = ++currentPresentId;
+            {
+                std::lock_guard lock(lastPresentedIdMutex);
+                lastPresentedId = std::max(lastPresentedId, presentId);
+            }
+            lastPresentedIdCondVar.notify_all();
+            return false;
+        }
+#endif
         if (drawableMtl == nullptr) {
 #if !PLUME_MACOS
             // Single-owner deferred MetalFX FrameGen presentation: Plume held ZERO CAMetalDrawables
@@ -9907,6 +10251,7 @@ if metal_cpp.exists():
                 }
                 lastPresentedIdCondVar.notify_all();
             });
+            attachIOSDeferredCompletion(syncBuffer);
             syncBuffer->commit();
             return true;
 #else
@@ -9954,7 +10299,10 @@ if metal_cpp.exists():
         old_present_done = '''        presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
             currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
             drawableMtl->release();'''
-        new_present_done = '''        presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
+        new_present_done = '''#if !PLUME_MACOS
+        attachIOSDeferredCompletion(presentBuffer);
+#endif
+        presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
 #if !PLUME_MACOS
             logIOSMetalCmdBufferError("present", cmdBuffer);
 #endif
@@ -10017,6 +10365,7 @@ if metal_cpp.exists():
             const MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(signalSemaphore);
             acquireBuffer->enqueue();
             acquireBuffer->encodeSignalEvent(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue);
+            attachIOSDeferredCompletion(acquireBuffer);
             acquireBuffer->commit();
 
             *textureIndex = slotIndex;
@@ -10080,6 +10429,9 @@ if metal_cpp.exists():
         const MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(signalSemaphore);
         acquireBuffer->enqueue();
         acquireBuffer->encodeSignalEvent(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue);
+#if !PLUME_MACOS
+        attachIOSDeferredCompletion(acquireBuffer);
+#endif
         acquireBuffer->commit();
 
         // Set the texture index and drawable data, then advance round-robin index safely on render thread
@@ -10101,6 +10453,7 @@ if metal_cpp.exists():
         mtl = queue->mtl->commandBufferWithUnretainedReferences();'''
         new_cl_begin = '''        startedEncoding = false;
 #if !PLUME_MACOS
+        drainIOSDeferredReleases(false);
         resetIOSRenderEncoderStateCache();
         g_iosFrameDraws = 0;
         g_iosFramePasses = 0;
@@ -10134,6 +10487,30 @@ if metal_cpp.exists():
 #endif'''
         assert old_cl_begin in msrc, "Failed to locate MetalCommandList::begin commandBuffer in plume_metal.cpp"
         msrc = msrc.replace(old_cl_begin, new_cl_begin, 1)
+
+        old_cl_commit = '''    void MetalCommandList::commit() {
+        mtl->commit();
+        mtl->release();
+        mtl = nullptr;
+    }'''
+        new_cl_commit = '''    void MetalCommandList::commit() {
+#if !PLUME_MACOS
+        if (MarathonIOS_IsAppSuspended()) {
+            // PASS 2 (Task 1): NEVER submit GPU work while backgrounded (prevents gpus_ReturnNotPermittedKillClient!)
+            if (mtl != nullptr) {
+                mtl->release();
+                mtl = nullptr;
+            }
+            return;
+        }
+        attachIOSDeferredCompletion(mtl);
+#endif
+        mtl->commit();
+        mtl->release();
+        mtl = nullptr;
+    }'''
+        assert old_cl_commit in msrc, "Failed to locate MetalCommandList::commit in plume_metal.cpp"
+        msrc = msrc.replace(old_cl_commit, new_cl_commit, 1)
 
         old_cl_end = '''        for (uint32_t i = 0; i < MAX_VERTEX_BUFFER_BINDINGS; i++) {
             vertexBuffers[i] = nullptr;
@@ -10237,14 +10614,35 @@ if metal_cpp.exists():
 
         old_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
-        MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();'''
+        MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
+        cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
+        cmdBuffer->enqueue();
+
+        for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+            MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
+            cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
+        }
+
+        cmdBuffer->commit();'''
         new_wait_cb = '''        // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
 #if !PLUME_MACOS
         MTL::CommandBuffer* cmdBuffer = mtl->commandBuffer();
 #else
         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
-#endif'''
+#endif
+        cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
+        cmdBuffer->enqueue();
+
+        for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+            MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
+            cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
+        }
+
+#if !PLUME_MACOS
+        attachIOSDeferredCompletion(cmdBuffer);
+#endif
+        cmdBuffer->commit();'''
         assert old_wait_cb in msrc, "Failed to locate MetalCommandQueue::executeCommandLists wait cmdBuffer in plume_metal.cpp"
         msrc = msrc.replace(old_wait_cb, new_wait_cb, 1)
 
@@ -10612,7 +11010,10 @@ if metal_cpp.exists():
             dirtyGraphicsState.descriptorSets = 0;
             dirtyGraphicsState.descriptorSetDirtyIndex = MAX_DESCRIPTOR_SET_BINDINGS;
         }'''
-        new_render_ds = '''        // Descriptor sets
+        new_render_ds = '''#if !PLUME_MACOS
+        g_iosActiveBindFb = targetFramebuffer;
+#endif
+        // Descriptor sets
         if (dirtyGraphicsState.descriptorSets) {
             if (activeGraphicsPipelineLayout) {
                 activeGraphicsPipelineLayout->bindDescriptorSets(activeRenderEncoder, renderDescriptorSets, MAX_DESCRIPTOR_SET_BINDINGS, false, dirtyGraphicsState.descriptorSetDirtyIndex, currentEncoderDescriptorSets, device->residencySet != nullptr);
@@ -10635,6 +11036,11 @@ if metal_cpp.exists():
                     g_iosLastRenderAddrGen = addrGen;
                 }
                 if (descGen != g_iosLastRenderDescGen) {
+                    for (uint32_t s = 0; s < MAX_DESCRIPTOR_SET_BINDINGS; ++s) {
+                        if (renderDescriptorSets[s] != nullptr) {
+                            currentEncoderDescriptorSets.insert(renderDescriptorSets[s]);
+                        }
+                    }
                     for (const auto* descriptorSet : currentEncoderDescriptorSets) {
                         bindIOSDescriptorSetResources(activeRenderEncoder, false, descriptorSet);
                     }
@@ -10642,6 +11048,7 @@ if metal_cpp.exists():
                 }
             }
         }
+        g_iosActiveBindFb = nullptr;
 #endif'''
         assert old_render_ds in msrc, "Failed to locate graphics descriptorSets block in plume_metal.cpp"
         msrc = msrc.replace(old_render_ds, new_render_ds, 1)
@@ -10655,6 +11062,7 @@ if metal_cpp.exists():
             bindEncoderResources(activeRenderEncoder, false);
 #else
             g_iosLastRenderEncoder = nullptr;
+            g_iosActiveBindFb = nullptr;
             resetIOSRenderEncoderStateCache();
 #endif'''
         assert old_end_render in msrc, "Failed to locate endActiveRenderEncoder in plume_metal.cpp"
@@ -10705,10 +11113,25 @@ if metal_cpp.exists():
         }
 
 #if !PLUME_MACOS
+        g_iosActiveBindFb = isCompute ? nullptr : targetFramebuffer;
+        if (isCompute) {
+            for (uint32_t s = 0; s < MAX_DESCRIPTOR_SET_BINDINGS; ++s) {
+                if (computeDescriptorSets[s] != nullptr) {
+                    currentEncoderDescriptorSets.insert(computeDescriptorSets[s]);
+                }
+            }
+        } else {
+            for (uint32_t s = 0; s < MAX_DESCRIPTOR_SET_BINDINGS; ++s) {
+                if (renderDescriptorSets[s] != nullptr) {
+                    currentEncoderDescriptorSets.insert(renderDescriptorSets[s]);
+                }
+            }
+        }
         bindIOSAddressableResources(encoder, isCompute, device);
         for (const auto* descriptorSet : currentEncoderDescriptorSets) {
             bindIOSDescriptorSetResources(encoder, isCompute, descriptorSet);
         }
+        g_iosActiveBindFb = nullptr;
 #else
         if (isCompute) {
             auto* computeEncoder = static_cast<MTL::ComputeCommandEncoder*>(encoder);
@@ -10758,7 +11181,7 @@ if metal_cpp.exists():
                 // Track descriptor set and IMMEDIATELY declare its resources BEFORE draw/dispatch on iOS!
                 const bool inserted = encoderDescriptorSets.insert(const_cast<MetalDescriptorSet*>(descriptorSet)).second;
 #if !PLUME_MACOS
-                if (inserted) {
+                if (inserted && ((isCompute && g_iosLastComputeEncoder == encoder) || (!isCompute && g_iosLastRenderEncoder == encoder))) {
                     bindIOSDescriptorSetResources(encoder, isCompute, descriptorSet);
                 }
 #else
@@ -10843,14 +11266,16 @@ if metal_cpp.exists():
 #if !PLUME_MACOS
         {
             const bool bcSupported = getIOSDeviceSupportsBC(mtl);
+            const bool isApple6 = mtl->supportsFamily(MTL::GPUFamilyApple6);
             g_iosSupportsBC.store(bcSupported, std::memory_order_relaxed);
+            g_iosSkipBulkPipelinePrecompile.store(!isApple6 || residencySet == nullptr, std::memory_order_release);
             char gpuBuf[256];
             std::snprintf(gpuBuf, sizeof(gpuBuf),
                 "GPU=%s argTier2=%d directAddr=%d bda=%d metal3=%d apple6=%d uma=%d resSet=%d bc=%d",
                 description.name.c_str(), useArgumentBuffersTier2 ? 1 : 0, useDirectBufferAddresses ? 1 : 0,
                 capabilities.bufferDeviceAddress ? 1 : 0,
                 mtl->supportsFamily(MTL::GPUFamilyMetal3) ? 1 : 0,
-                mtl->supportsFamily(MTL::GPUFamilyApple6) ? 1 : 0,
+                isApple6 ? 1 : 0,
                 capabilities.uma ? 1 : 0,
                 residencySet != nullptr ? 1 : 0,
                 bcSupported ? 1 : 0);
@@ -10859,6 +11284,24 @@ if metal_cpp.exists():
 #endif'''
         assert old_res_create in msrc, "Failed to locate nullBuffer/residencySet creation in MetalDevice::MetalDevice"
         msrc = msrc.replace(old_res_create, new_res_create, 1)
+
+        old_dev_dtor = '''        nullBuffer.reset();
+
+        if (residencySet != nullptr) {
+            residencySet->endResidency();
+            residencySet->release();
+        }'''
+        new_dev_dtor = '''        nullBuffer.reset();
+#if !PLUME_MACOS
+        drainIOSDeferredReleasesForDevice(this);
+#endif
+
+        if (residencySet != nullptr) {
+            residencySet->endResidency();
+            residencySet->release();
+        }'''
+        assert old_dev_dtor in msrc, "Failed to locate MetalDevice::~MetalDevice in plume_metal.cpp"
+        msrc = msrc.replace(old_dev_dtor, new_dev_dtor, 1)
 
         # 2j. Defensive null-guards for MetalQueryPool, timestampCounterSet, and addResource/removeResource (+ addressable generation counter)
         old_qp = '''        MTL::CounterSampleBufferDescriptor *sampleBufferDesc = MTL::CounterSampleBufferDescriptor::alloc()->init();
@@ -11147,7 +11590,31 @@ if metal_cpp.exists():
         ++g_iosModShadowDrawsSkipped;
     }
 #endif
-}'''
+}
+#if !PLUME_MACOS
+extern "C" bool MarathonIOS_ShouldSkipBulkPipelinePrecompile(void) {
+    return plume::g_iosSkipBulkPipelinePrecompile.load(std::memory_order_acquire);
+}
+extern "C" void MarathonIOS_DrainPlumeInFlightGPU(void) {
+    // PASS 2 (Task 1): Called ONLY during UIApplicationWillResignActive / DidEnterBackground
+    // (NEVER per-frame!) to guarantee zero Metal command buffers remain in flight on iOS background entry.
+    MTL::CommandBuffer* cb = nullptr;
+    {
+        std::lock_guard<std::mutex> cbLock(plume::g_iosLastCbMutex);
+        if (plume::g_iosLastSubmittedCb != nullptr) {
+            cb = plume::g_iosLastSubmittedCb;
+            plume::g_iosLastSubmittedCb = nullptr;
+        }
+    }
+    if (cb != nullptr) {
+        if (cb->status() < MTL::CommandBufferStatusCompleted) {
+            cb->waitUntilCompleted();
+        }
+        cb->release();
+    }
+    plume::drainIOSDeferredReleases(false);
+}
+#endif'''
         assert old_tail in msrc, "Failed to locate CreateMetalInterface tail in plume_metal.cpp"
         msrc = msrc.replace(old_tail, new_tail, 1)
 
@@ -14224,13 +14691,23 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
         if (g_iosZeroSurveyBuffer == nullptr)
         {
             g_iosZeroSurveyBuffer = g_device->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(uint32_t)));
-            memset(g_iosZeroSurveyBuffer->map(), 0, sizeof(uint32_t));
-            g_iosZeroSurveyBuffer->unmap();
+            if (g_iosZeroSurveyBuffer != nullptr)
+            {
+                void* zeroMapped = g_iosZeroSurveyBuffer->map();
+                if (zeroMapped != nullptr)
+                {
+                    memset(zeroMapped, 0, sizeof(uint32_t));
+                    g_iosZeroSurveyBuffer->unmap();
+                }
+            }
         }
-        auto& commandList = g_commandLists[g_frame];
-        commandList->barriers(RenderBarrierStage::COPY, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::WRITE));
-        commandList->copyBufferRegion(g_conditionalSurveyBuffer->at(args.index * sizeof(uint32_t)), g_iosZeroSurveyBuffer->at(0), sizeof(uint32_t));
-        commandList->barriers(RenderBarrierStage::GRAPHICS, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
+        if (g_iosZeroSurveyBuffer != nullptr)
+        {
+            auto& commandList = g_commandLists[g_frame];
+            commandList->barriers(RenderBarrierStage::COPY, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::WRITE));
+            commandList->copyBufferRegion(g_conditionalSurveyBuffer->at(args.index * sizeof(uint32_t)), g_iosZeroSurveyBuffer->at(0), sizeof(uint32_t));
+            commandList->barriers(RenderBarrierStage::GRAPHICS, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
+        }
 #else
         // Clear previous survey result first.
         auto uploadBuffer = g_device->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(uint32_t)));
@@ -14247,6 +14724,97 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
     }'''
         assert old_cond_survey in vsrc, "Failed to locate ProcRenderCommand(SetConditionalSurvey) in gpu/video.cpp"
         vsrc = vsrc.replace(old_cond_survey, new_cond_survey, 1)
+
+        # PASS 1 (Bug 1): Null-safe ProcRenderCommand(UnlockTextureRect) so a failed UploadAllocator map NEVER SIGSEGVs in memcpy
+        old_unlock_tex = '''static void ProcRenderCommand(const RenderCommands::UnlockTextureRect& args)
+{
+    AddBarrier(args.texture, RenderTextureLayout::COPY_DEST);
+    FlushBarriers();
+
+    uint32_t pitch = ComputeTexturePitch(args.texture);
+    uint32_t slicePitch = pitch * args.texture->height;
+
+    auto allocation = g_uploadAllocators[g_frame].allocate(slicePitch, PLACEMENT_ALIGNMENT);
+    memcpy(allocation.memory, args.texture->mappedMemory, slicePitch);
+
+    g_commandLists[g_frame]->copyTextureRegion(
+        RenderTextureCopyLocation::Subresource(args.texture->texture, 0),
+        RenderTextureCopyLocation::PlacedFootprint(allocation.buffer, args.texture->format, args.texture->width, args.texture->height, 1, pitch / RenderFormatSize(args.texture->format), allocation.offset));
+}'''
+        new_unlock_tex = '''static void ProcRenderCommand(const RenderCommands::UnlockTextureRect& args)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (args.texture == nullptr || args.texture->texture == nullptr || args.texture->mappedMemory == nullptr)
+        return;
+#endif
+    AddBarrier(args.texture, RenderTextureLayout::COPY_DEST);
+    FlushBarriers();
+
+    uint32_t pitch = ComputeTexturePitch(args.texture);
+    uint32_t slicePitch = pitch * args.texture->height;
+
+    auto allocation = g_uploadAllocators[g_frame].allocate(slicePitch, PLACEMENT_ALIGNMENT);
+#if defined(MARATHON_IOS_PORT)
+    if (allocation.memory == nullptr || allocation.buffer == nullptr)
+    {
+        MarathonIOS_LogLine("METAL_ERR", "UnlockTextureRect: upload allocation mapped memory is NULL — skipping copy safely");
+        return;
+    }
+#endif
+    memcpy(allocation.memory, args.texture->mappedMemory, slicePitch);
+
+    g_commandLists[g_frame]->copyTextureRegion(
+        RenderTextureCopyLocation::Subresource(args.texture->texture, 0),
+        RenderTextureCopyLocation::PlacedFootprint(allocation.buffer, args.texture->format, args.texture->width, args.texture->height, 1, pitch / RenderFormatSize(args.texture->format), allocation.offset));
+}'''
+        assert old_unlock_tex in vsrc, "Failed to locate ProcRenderCommand(UnlockTextureRect) in gpu/video.cpp"
+        vsrc = vsrc.replace(old_unlock_tex, new_unlock_tex, 1)
+
+        # PASS 1 (Bug 3): Prevent TBDR active-attachment feedback loop if any stale texture slot still points at
+        # the currently bound renderTarget or depthStencil descriptor index after StretchRect/Resolve flushing.
+        old_set_fb_flush = '''    SetFramebuffer(renderTarget, depthStencil, false);
+    ApplyDeferredVariantClears(renderTarget, depthStencil);
+    FlushViewport();'''
+        new_set_fb_flush = '''    SetFramebuffer(renderTarget, depthStencil, false);
+    ApplyDeferredVariantClears(renderTarget, depthStencil);
+    FlushViewport();
+#if defined(MARATHON_IOS_PORT)
+    {
+        uint32_t activeRtDesc = 0u;
+        if (renderTarget != nullptr)
+        {
+            if (renderTarget == g_backBuffer && g_intermediaryBackBufferTextureDescriptorIndex != 0u)
+                activeRtDesc = g_intermediaryBackBufferTextureDescriptorIndex;
+            else if (renderTarget->variant != nullptr)
+                activeRtDesc = renderTarget->variant->descriptorIndex;
+            else
+                activeRtDesc = renderTarget->descriptorIndex;
+        }
+        uint32_t activeDsDesc = 0u;
+        if (depthStencil != nullptr)
+        {
+            activeDsDesc = (depthStencil->variant != nullptr) ? depthStencil->variant->descriptorIndex : depthStencil->descriptorIndex;
+        }
+        if (activeRtDesc != 0u || activeDsDesc != 0u)
+        {
+            for (size_t slot = 0; slot < 16; ++slot)
+            {
+                const uint32_t idx2d = g_sharedConstants.texture2DIndices[slot];
+                if ((activeRtDesc != 0u && idx2d == activeRtDesc) || (activeDsDesc != 0u && idx2d == activeDsDesc))
+                {
+                    SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DIndices[slot], static_cast<uint32_t>(TEXTURE_DESCRIPTOR_NULL_TEXTURE_2D));
+                }
+                const uint32_t idxArr = g_sharedConstants.texture2DArrayIndices[slot];
+                if ((activeRtDesc != 0u && idxArr == activeRtDesc) || (activeDsDesc != 0u && idxArr == activeDsDesc))
+                {
+                    SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DArrayIndices[slot], static_cast<uint32_t>(TEXTURE_DESCRIPTOR_NULL_TEXTURE_2D_ARRAY));
+                }
+            }
+        }
+    }
+#endif'''
+        assert old_set_fb_flush in vsrc, "Failed to locate SetFramebuffer/ApplyDeferredVariantClears in FlushRenderStateForRenderThread in gpu/video.cpp"
+        vsrc = vsrc.replace(old_set_fb_flush, new_set_fb_flush, 1)
 
         # Export exact 0-frame-lag touch coordinate mapper for InstallerWizard & MessageWindow
         vsrc += '''
@@ -14949,6 +15517,204 @@ void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
         wsrc = wsrc.replace(old_show, new_show, 1)
         sdl_window.write_text(wsrc, encoding="utf-8")
         print("Patched SDL_uikitwindow.m with iOS 16+ Landscape geometry request + UIWindow frame sync.")
+
+# 10. MarathonRecomp/gpu/texture_loader.cpp: PASS 1 (Bug 1) — Null-safe LoadTexture (DDS + STB) with fallback retry & bounds checks
+#     Prevents SIGSEGV (_platform_memmove dst=0x0, size=131072) when uploadBuffer->map() returns nullptr under memory pressure!
+if tex_loader_cpp.exists():
+    tlsrc = tex_loader_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_LOADTEXTURE_NULL_GUARD" not in tlsrc:
+        old_tl_head = '''static bool LoadTexture(GuestTexture& texture, const uint8_t* data, size_t dataSize, RenderComponentMapping componentMapping)
+{
+    ddspp::Descriptor ddsDesc;
+    if (ddspp::decode_header((unsigned char *)(data), ddsDesc) != ddspp::Error)'''
+        new_tl_head = '''#if defined(MARATHON_IOS_PORT)
+#include <cstdio>
+extern "C" void MarathonIOS_LogLine(const char* tag, const char* msg);
+#endif
+// MARATHON_IOS_LOADTEXTURE_NULL_GUARD
+static bool LoadTexture(GuestTexture& texture, const uint8_t* data, size_t dataSize, RenderComponentMapping componentMapping)
+{
+#if defined(MARATHON_IOS_PORT)
+    if (data == nullptr || dataSize == 0)
+    {
+        MarathonIOS_LogLine("METAL_WARN", "LoadTexture: null or empty source buffer — skipping safely");
+        return false;
+    }
+#endif
+    ddspp::Descriptor ddsDesc;
+    if (dataSize >= 128 && ddspp::decode_header((unsigned char *)(data), ddsDesc) != ddspp::Error)'''
+        assert old_tl_head in tlsrc, "Failed to locate LoadTexture entry in gpu/texture_loader.cpp"
+        tlsrc = tlsrc.replace(old_tl_head, new_tl_head, 1)
+
+        old_tl_dds_upload = '''        auto uploadBuffer = Video::GetRenderDevice()->createBuffer(RenderBufferDesc::UploadBuffer(curDstOffset));
+        auto mappedMemory = static_cast<uint8_t*>(uploadBuffer->map());
+
+        for (auto& slice : slices)
+        {
+            const uint8_t* srcData = data + ddsDesc.headerSize + slice.srcOffset;
+            uint8_t* dstData = mappedMemory + slice.dstOffset;
+
+            if (slice.srcRowPitch == slice.dstRowPitch)
+            {
+                memcpy(dstData, srcData, slice.srcRowPitch * slice.rowCount * slice.depth);
+            }
+            else
+            {
+                for (size_t i = 0; i < slice.rowCount * slice.depth; i++)
+                {
+                    memcpy(dstData, srcData, slice.srcRowPitch);
+                    srcData += slice.srcRowPitch;
+                    dstData += slice.dstRowPitch;
+                }
+            }
+        }'''
+        new_tl_dds_upload = '''#if defined(MARATHON_IOS_PORT)
+        if (texture.texture == nullptr || curDstOffset == 0)
+        {
+            MarathonIOS_LogLine("METAL_ERR", "LoadTexture(DDS): texture allocation failed or curDstOffset==0 — skipping safely");
+            return false;
+        }
+#endif
+        auto uploadBuffer = Video::GetRenderDevice()->createBuffer(RenderBufferDesc::UploadBuffer(curDstOffset));
+        uint8_t* mappedMemory = (uploadBuffer != nullptr) ? static_cast<uint8_t*>(uploadBuffer->map()) : nullptr;
+#if defined(MARATHON_IOS_PORT)
+        if (mappedMemory == nullptr)
+        {
+            // Retry once with a fresh shared UploadBuffer (MetalBuffer ctor drains completed GPU releases on retry)
+            uploadBuffer = Video::GetRenderDevice()->createBuffer(RenderBufferDesc::UploadBuffer(curDstOffset));
+            mappedMemory = (uploadBuffer != nullptr) ? static_cast<uint8_t*>(uploadBuffer->map()) : nullptr;
+        }
+        if (mappedMemory == nullptr)
+        {
+            char errBuf[192];
+            std::snprintf(errBuf, sizeof(errBuf),
+                          "LoadTexture(DDS): uploadBuffer->map() returned NULL (bytes=%u, %ux%u) — skipping safely",
+                          curDstOffset, ddsDesc.width, ddsDesc.height);
+            MarathonIOS_LogLine("METAL_ERR", errBuf);
+            return false;
+        }
+#endif
+
+        for (auto& slice : slices)
+        {
+            const size_t srcBegin = static_cast<size_t>(ddsDesc.headerSize) + static_cast<size_t>(slice.srcOffset);
+            const size_t sliceSrcBytes = static_cast<size_t>(slice.srcRowPitch) * static_cast<size_t>(slice.rowCount) * static_cast<size_t>(slice.depth);
+            if (srcBegin > dataSize || sliceSrcBytes > (dataSize - srcBegin))
+            {
+#if defined(MARATHON_IOS_PORT)
+                MarathonIOS_LogLine("METAL_WARN", "LoadTexture(DDS): truncated DDS slice exceeds dataSize — clamping safely");
+#endif
+                continue;
+            }
+            const uint8_t* srcData = data + srcBegin;
+            uint8_t* dstData = mappedMemory + slice.dstOffset;
+
+            if (slice.srcRowPitch == slice.dstRowPitch)
+            {
+                memcpy(dstData, srcData, sliceSrcBytes);
+            }
+            else
+            {
+                for (size_t i = 0; i < slice.rowCount * slice.depth; i++)
+                {
+                    memcpy(dstData, srcData, slice.srcRowPitch);
+                    srcData += slice.srcRowPitch;
+                    dstData += slice.dstRowPitch;
+                }
+            }
+        }'''
+        assert old_tl_dds_upload in tlsrc, "Failed to locate DDS uploadBuffer->map() in gpu/texture_loader.cpp"
+        tlsrc = tlsrc.replace(old_tl_dds_upload, new_tl_dds_upload, 1)
+
+        old_tl_stb_upload = '''        auto uploadBuffer = Video::GetRenderDevice()->createBuffer(RenderBufferDesc::UploadBuffer(slicePitch));
+        auto mappedMemory = static_cast<uint8_t*>(uploadBuffer->map());
+
+        if (rowPitch == (width * 4))'''
+        new_tl_stb_upload = '''#if defined(MARATHON_IOS_PORT)
+        if (texture.texture == nullptr || slicePitch == 0)
+        {
+            stbi_image_free(stbImage);
+            MarathonIOS_LogLine("METAL_ERR", "LoadTexture(STB): texture allocation failed — skipping safely");
+            return false;
+        }
+#endif
+        auto uploadBuffer = Video::GetRenderDevice()->createBuffer(RenderBufferDesc::UploadBuffer(slicePitch));
+        uint8_t* mappedMemory = (uploadBuffer != nullptr) ? static_cast<uint8_t*>(uploadBuffer->map()) : nullptr;
+#if defined(MARATHON_IOS_PORT)
+        if (mappedMemory == nullptr)
+        {
+            uploadBuffer = Video::GetRenderDevice()->createBuffer(RenderBufferDesc::UploadBuffer(slicePitch));
+            mappedMemory = (uploadBuffer != nullptr) ? static_cast<uint8_t*>(uploadBuffer->map()) : nullptr;
+        }
+        if (mappedMemory == nullptr)
+        {
+            stbi_image_free(stbImage);
+            char errBuf[192];
+            std::snprintf(errBuf, sizeof(errBuf),
+                          "LoadTexture(STB): uploadBuffer->map() returned NULL (bytes=%u, %dx%d) — skipping safely",
+                          slicePitch, width, height);
+            MarathonIOS_LogLine("METAL_ERR", errBuf);
+            return false;
+        }
+#endif
+
+        if (rowPitch == (width * 4))'''
+        assert old_tl_stb_upload in tlsrc, "Failed to locate STB uploadBuffer->map() in gpu/texture_loader.cpp"
+        tlsrc = tlsrc.replace(old_tl_stb_upload, new_tl_stb_upload, 1)
+
+        tex_loader_cpp.write_text(tlsrc, encoding="utf-8")
+        print("Patched MarathonRecomp/gpu/texture_loader.cpp with null-safe LoadTexture upload guards & retry.")
+
+# 11. MarathonRecomp/gpu/pipeline_precompile.cpp: PASS 1 (Bug 4) — Eliminate 1077 MB/44s cold-boot diskwrites_resource burst
+#     Cap background PSO compiler threads to 2 on iOS, skip bulk 1,487-PSO precompile on paravirtual/non-Apple6 GPUs
+#     (on-demand compiles only used pipelines), and pace Apple6+ precompile during logos to avoid Metal shader cache write spikes.
+if pipe_precompile_cpp.exists():
+    ppsrc = pipe_precompile_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_PSO_DISKWRITE_GUARD" not in ppsrc:
+        old_pp_threads = '''static std::vector<std::unique_ptr<HostThread>> g_pipelineCompilerThreads = []()
+    {
+        size_t threadCount = std::max(2u, (std::thread::hardware_concurrency() * 2) / 3);'''
+        new_pp_threads = '''// MARATHON_IOS_PSO_DISKWRITE_GUARD
+#if defined(MARATHON_IOS_PORT)
+#include <chrono>
+extern "C" bool MarathonIOS_ShouldSkipBulkPipelinePrecompile(void);
+extern "C" void MarathonIOS_LogLine(const char* tag, const char* msg);
+#endif
+static std::vector<std::unique_ptr<HostThread>> g_pipelineCompilerThreads = []()
+    {
+#if defined(MARATHON_IOS_PORT)
+        size_t threadCount = 2u;
+#else
+        size_t threadCount = std::max(2u, (std::thread::hardware_concurrency() * 2) / 3);
+#endif'''
+        assert old_pp_threads in ppsrc, "Failed to locate g_pipelineCompilerThreads in gpu/pipeline_precompile.cpp"
+        ppsrc = ppsrc.replace(old_pp_threads, new_pp_threads, 1)
+
+        old_pp_loop = '''                for (auto pipelineState : g_pipelineStateCache)
+                {'''
+        new_pp_loop = '''#if defined(MARATHON_IOS_PORT)
+                if (MarathonIOS_ShouldSkipBulkPipelinePrecompile())
+                {
+                    MarathonIOS_LogLine("METAL_INFO", "Skipping bulk 1487-PSO precompile on non-Apple6/Paravirtual GPU (on-demand PSOs active; avoids 1GB Metal cache diskwrite burst)");
+                    type = PipelineTaskType::Null;
+                    --g_pendingPipelineTaskCount;
+                    break;
+                }
+                uint32_t iosPrecompileCount = 0u;
+#endif
+                for (auto pipelineState : g_pipelineStateCache)
+                {
+#if defined(MARATHON_IOS_PORT)
+                    if (!AppMarathonRecomp::ms_IsLoading && (++iosPrecompileCount & 3u) == 0u)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+#endif'''
+        assert old_pp_loop in ppsrc, "Failed to locate PrecompilePipelines loop in gpu/pipeline_precompile.cpp"
+        ppsrc = ppsrc.replace(old_pp_loop, new_pp_loop, 1)
+
+        pipe_precompile_cpp.write_text(ppsrc, encoding="utf-8")
+        print("Patched MarathonRecomp/gpu/pipeline_precompile.cpp with iOS PSO disk-write burst & concurrency guard.")
 PY_PLUME
 
 echo "==> [8/8] Integrazione CMake iOS (FreeType/FFmpeg/NFD/CURL, Host Tools Override, Metal iOS SDK, SDL_main)..."

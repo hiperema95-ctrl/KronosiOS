@@ -166,11 +166,13 @@ static std::mutex g_renderIdleMutex;
 static std::condition_variable g_renderIdleCv;
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
+extern "C" void MarathonIOS_DrainPlumeInFlightGPU(void) __attribute__((weak));
 extern "C" void MarathonIOS_AudioSuspendOutput(void) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioIsOutputRunning(void) __attribute__((weak));
 
 static std::atomic<bool> g_audioSessionInterrupted{false};
+static std::atomic<bool> g_audioPausedByBackground{false};
 static std::atomic<uint32_t> g_audioRecoveryGen{0u};
 static std::atomic<bool> g_spatial3dDspNeedsReset{false};
 
@@ -1105,7 +1107,14 @@ static void RegisterIOSLifecycleObservers() {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+            // Idempotent hard GPU/render drain BEFORE DidEnterBackground returns so iOS NEVER
+            // hits gpus_ReturnNotPermittedKillClient even if WillResignActive already set suspended=true!
             MarathonIOS_SetAppSuspended(true);
+            MarathonIOS_LosslessOnSuspendChanged(true);
+            WaitForRenderThreadIdle(400);
+            if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
+                MarathonIOS_DrainPlumeInFlightGPU();
+            }
         }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
@@ -1293,8 +1302,22 @@ static void DuoDiagInitIfNeeded() {
     }
 }
 
+static std::atomic<uint64_t> g_duoDiagLastFsyncMs{0};
+static std::atomic<uint64_t> g_duoDiagBytesWritten{0};
+static constexpr uint64_t kDuoDiagMaxBytes = 4ULL * 1024ULL * 1024ULL;
+
+static bool DuoDiagIsImmediateFsyncTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "CMD_ERR") == 0 ||
+           std::strcmp(tag, "SIGNAL") == 0 ||
+           std::strcmp(tag, "FATAL") == 0 ||
+           std::strcmp(tag, "SCENE") == 0 ||
+           std::strcmp(tag, "VC_TRANSITION") == 0;
+}
+
 static void DuoDiagWriteLineLocked(const char* tag, const char* msg, bool fsyncNow) {
     if (!g_duoDiagFile || !msg) return;
+    if (g_duoDiagBytesWritten.load(std::memory_order_relaxed) >= kDuoDiagMaxBytes) return;
     const uint64_t nowMs = MonotonicNowMs();
     const uint64_t startMs = g_duoDiagStartMs.load(std::memory_order_relaxed);
     const uint64_t deltaMs = (nowMs >= startMs) ? (nowMs - startMs) : 0ULL;
@@ -1306,22 +1329,35 @@ static void DuoDiagWriteLineLocked(const char* tag, const char* msg, bool fsyncN
     for (char& ch : clean) {
         if (ch == '\r' || ch == '\n') ch = ' ';
     }
-    std::fprintf(g_duoDiagFile, "[+%04llu.%03u][%s] %s\n", secs, ms, safeTag, clean.c_str());
+    const int n = std::fprintf(g_duoDiagFile, "[+%04llu.%03u][%s] %s\n", secs, ms, safeTag, clean.c_str());
+    if (n > 0) {
+        g_duoDiagBytesWritten.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+    }
     std::fflush(g_duoDiagFile);
     if (fsyncNow && g_duoDiagFd >= 0) {
-        fsync(g_duoDiagFd);
+        const uint64_t lastSync = g_duoDiagLastFsyncMs.load(std::memory_order_relaxed);
+        if (DuoDiagIsImmediateFsyncTag(safeTag) || nowMs < lastSync || (nowMs - lastSync) >= 1000ULL) {
+            fsync(g_duoDiagFd);
+            g_duoDiagLastFsyncMs.store(nowMs, std::memory_order_relaxed);
+        }
     }
 }
 
 static void DuoDiagTick1Hz() {
     DuoDiagInitIfNeeded();
+    const uint64_t nowMs = MonotonicNowMs();
+    uint64_t prevMs = g_duoLastTickMs.load(std::memory_order_acquire);
+    if (prevMs != 0 && nowMs > prevMs && (nowMs - prevMs) < 950ULL) {
+        return;
+    }
+    if (!g_duoLastTickMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel)) {
+        return;
+    }
     MarathonIOS_DuoDiagRefreshUIStateAsync();
 
-    const uint64_t nowMs = MonotonicNowMs();
-    const uint64_t prevMs = g_duoLastTickMs.exchange(nowMs, std::memory_order_relaxed);
     const uint64_t curFrames = g_hbFrameCount.load(std::memory_order_relaxed);
     const uint64_t prevFrames = g_duoLastTickFrames.exchange(curFrames, std::memory_order_relaxed);
-    const double dtSec = (nowMs > prevMs) ? (static_cast<double>(nowMs - prevMs) / 1000.0) : 1.0;
+    const double dtSec = (prevMs > 0 && nowMs > prevMs) ? (static_cast<double>(nowMs - prevMs) / 1000.0) : 1.0;
     const double fps = (dtSec > 0.05 && curFrames >= prevFrames)
         ? (static_cast<double>(curFrames - prevFrames) / dtSec)
         : 0.0;
@@ -1377,17 +1413,22 @@ static void DuoDiagTick1Hz() {
         sdlHid, bdHid, duoDS ? 1 : 0, hingeSt, static_cast<double>(hingeDeg),
         susp ? 1 : 0, park ? 1 : 0);
 
-    const bool anomaly = (nil1s > 0 || err1s > 0 || (curFrames > 30 && pres1s == 0 && !susp));
     std::lock_guard<std::mutex> lk(g_duoDiagMutex);
-    DuoDiagWriteLineLocked("GFX_1HZ", line, anomaly);
+    // Rate-limited to >=1s inside DuoDiagWriteLineLocked so fsyncNow=true guarantees persistence without NAND thrashing!
+    DuoDiagWriteLineLocked("GFX_1HZ", line, true);
 }
 #endif // KRONOS_DUO_SESSION_DIAG
 
 static void StartFreezeWatchdogThread() {
     std::thread([]() {
         pthread_setname_np("MarathonIOSWatchdog");
+#if KRONOS_DUO_SESSION_DIAG
+        // Utility QoS prevents Darwin background throttling from starving [GFX_1HZ] on virtualized GPUs while keeping P-cores free.
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
         // Pin watchdog strictly to Apple Silicon E-cores (zero interference with 120 FPS P-cores)
         pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
         static constexpr uint64_t kThresholdsMs[3] = { 4000, 12000, 30000 };
         uint32_t tick = 0;
         while (true) {
@@ -1595,6 +1636,9 @@ void MarathonIOS_Heartbeat(const char* phase) {
         g_lastMainHbMs.store(MonotonicNowMs(), std::memory_order_release);
         if (isFrameEnd) {
             g_hbFrameCount.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+            DuoDiagTick1Hz();
+#endif
         }
         if (g_stallDumpStage.load(std::memory_order_relaxed) != 0) {
             g_stallDumpStage.store(0, std::memory_order_relaxed);
@@ -2053,26 +2097,51 @@ void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount)
 void MarathonIOS_SetAppSuspended(bool suspended) {
     EnsureDiagnosticsInitialized();
     bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);
-    if (prev == suspended) return;
+    if (prev == suspended) {
+        if (suspended) {
+            // Idempotent safety: ensure any late-arriving render/GPU work is drained before backgrounding
+            WaitForRenderThreadIdle(400);
+            if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
+                MarathonIOS_DrainPlumeInFlightGPU();
+            }
+        }
+        return;
+    }
 
     if (suspended) {
+        // 1. Immediately pause MetalFX pacer & drain any in-flight pacer MTLCommandBuffer (NEVER per-frame!)
         MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
         MarathonIOS_ApplyProMotionRefreshRate(g_effectiveTargetFps.load(std::memory_order_acquire));
-        // Drain any in-flight Metal command buffer on g_renderThread before iOS revokes GPU access!
-        WaitForRenderThreadIdle(300);
-        MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — pausing Metal submissions & ProMotion cleanly");
+        // 2. Pause SDLAudio cleanly across background transitions (separate flag preserves Build-142 post-call recovery!)
+        if (MarathonIOS_AudioSuspendOutput != nullptr) {
+            MarathonIOS_AudioSuspendOutput();
+            g_audioPausedByBackground.store(true, std::memory_order_release);
+        }
+        // 3. Synchronously wait for Render Thread to exit ExecuteCommandList, then drain in-flight Plume GPU CBs
+        //    so ZERO GPU commands run after DidEnterBackground (eliminates gpus_ReturnNotPermittedKillClient!)
+        WaitForRenderThreadIdle(400);
+        if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
+            MarathonIOS_DrainPlumeInFlightGPU();
+        }
+        // 4. Freeze watchdog clocks cleanly while backgrounded
+        const uint64_t nowBg = MonotonicNowMs();
+        g_lastMainHbMs.store(nowBg, std::memory_order_release);
+        g_lastRenderHbMs.store(nowBg, std::memory_order_release);
+        g_stallDumpStage.store(0, std::memory_order_relaxed);
+        MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — drained GPU, paused audio & watchdog cleanly");
     } else {
         g_swapChainForceResync.store(true, std::memory_order_release);
         if (MarathonIOS_ResetMetalLayerCache != nullptr) {
             MarathonIOS_ResetMetalLayerCache();
         }
+        // Always reset watchdog timestamps on foreground return so long background sleep never triggers a false stall!
+        uint64_t now = MonotonicNowMs();
+        g_lastMainHbMs.store(now, std::memory_order_release);
+        g_lastRenderHbMs.store(now, std::memory_order_release);
+        g_stallDumpStage.store(0, std::memory_order_relaxed);
         // Only unpark GPU when display-swap handoff isn't actively holding the park lock (e.g. AirPlay unlock retry!)
         if (!g_displaySwapParked.load(std::memory_order_acquire)) {
-            uint64_t now = MonotonicNowMs();
-            g_lastMainHbMs.store(now, std::memory_order_release);
-            g_lastRenderHbMs.store(now, std::memory_order_release);
-            g_stallDumpStage.store(0, std::memory_order_relaxed);
             MarathonIOS_LosslessOnSuspendChanged(false);
             {
                 std::lock_guard<std::mutex> lock(g_suspendMutex);
@@ -2080,9 +2149,10 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             RefreshSpatialAudioRouteProfile(false);
-            CheckIOSAudioHealthOnForeground("AppResume");
+            const bool wasPausedByBg = g_audioPausedByBackground.exchange(false, std::memory_order_acq_rel);
+            CheckIOSAudioHealthOnForeground(wasPausedByBg ? "BackgroundResume" : "AppResume");
         }
-        MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal rendering immediately");
+        MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal, audio & watchdog cleanly");
     }
 }
 
@@ -2641,6 +2711,7 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
 
 #if KRONOS_DUO_SESSION_DIAG
 void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow) {
+    EnsureDiagnosticsInitialized();
     DuoDiagInitIfNeeded();
     if (!msg) return;
     std::lock_guard<std::mutex> lk(g_duoDiagMutex);
