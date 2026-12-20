@@ -1092,6 +1092,11 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
 
         if (!drawable || !drawable.texture) {
             g_perf.pacerNoDrawable.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+            MarathonIOS_DuoDiagRecordNilDrawable("pacer",
+                static_cast<uint32_t>(std::lround(layer.drawableSize.width)),
+                static_cast<uint32_t>(std::lround(layer.drawableSize.height)));
+#endif
             if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
                 char msg[160];
                 std::snprintf(msg, sizeof(msg), "pacer nextDrawable returned nil after %.2fms (layerMaxDrw=%lu)",
@@ -1103,6 +1108,16 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
         const bool sizeMismatch = (drawable.texture.width != pair.expectedW || drawable.texture.height != pair.expectedH);
         if (sizeMismatch) {
             g_perf.pacerSizeMismatch.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+            {
+                char smBuf[208];
+                std::snprintf(smBuf, sizeof(smBuf), "pacer sizeMismatch drw=%lux%lu vs exp=%ux%u layerDrw=%.0fx%.0f scale=%.2f",
+                              (unsigned long)drawable.texture.width, (unsigned long)drawable.texture.height,
+                              pair.expectedW, pair.expectedH,
+                              (double)layer.drawableSize.width, (double)layer.drawableSize.height, (double)layer.contentsScale);
+                MarathonIOS_DuoDiagLog("METAL_DRW", smBuf, true);
+            }
+#endif
             if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
                 char msg[208];
                 std::snprintf(msg, sizeof(msg), "pacer sizeMismatch (scaled fallback, zero black flash): drw=%lux%lu vs exp=%ux%u (layerSize=%.0fx%.0f scale=%.2f)",
@@ -1184,6 +1199,11 @@ static bool PresentSingleFrameToLayer(const PacerFramePair& pair, bool isFrameB)
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cmdBuf) {
             if (cmdBuf.status == MTLCommandBufferStatusError) {
                 g_perf.pacerCbErr.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+                const char* dErr = cmdBuf.error && cmdBuf.error.localizedDescription
+                    ? cmdBuf.error.localizedDescription.UTF8String : "unknown";
+                MarathonIOS_DuoDiagRecordCmdBufError("pacer", dErr);
+#endif
                 if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
                     const char* err = cmdBuf.error && cmdBuf.error.localizedDescription
                         ? cmdBuf.error.localizedDescription.UTF8String : "unknown";
@@ -1697,6 +1717,13 @@ static void EnsureModSpatialScalerLocked(id<MTLDevice> dev, uint32_t outW, uint3
         g_mfx.modSpatialOutW = outW;
         g_mfx.modSpatialOutH = outH;
         g_mfx.spatialResourcesReady = true;
+#if KRONOS_DUO_SESSION_DIAG
+        {
+            char sBuf[144];
+            std::snprintf(sBuf, sizeof(sBuf), "EnsureModSpatialScaler ready out=%ux%u", outW, outH);
+            MarathonIOS_DuoDiagLog("METALFX", sBuf, true);
+        }
+#endif
     }
 #else
     (void)dev;
@@ -1812,6 +1839,9 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
                       inW, inH, outW, outH);
         MarathonIOS_LogLine("METAL_INFO", buf);
         MarathonIOS_PerfLogEvent("METALFX", buf);
+#if KRONOS_DUO_SESSION_DIAG
+        MarathonIOS_DuoDiagLog("METALFX", buf, true);
+#endif
         return true;
     }
 
@@ -1942,6 +1972,9 @@ static bool EnsureMetalFXResourcesLocked(id<MTLDevice> dev, uint32_t reqInW, uin
                   g_mfx.pacerQueue != nil ? 1 : 0);
     MarathonIOS_LogLine("METAL_INFO", buf);
     MarathonIOS_PerfLogEvent("METALFX", buf);
+#if KRONOS_DUO_SESSION_DIAG
+    MarathonIOS_DuoDiagLog("METALFX", buf, true);
+#endif
     return true;
 }
 
@@ -3471,6 +3504,9 @@ void MarathonIOS_LosslessRecordPresentedFrame(void) {
         g_measuredOutFps.store(static_cast<double>(inWindow - 1u) / span, std::memory_order_relaxed);
     }
     os_unfair_lock_unlock(&g_fpsLock);
+#if KRONOS_DUO_SESSION_DIAG
+    MarathonIOS_DuoDiagRecordPresent();
+#endif
 }
 
 double MarathonIOS_GetMeasuredOutputFPS(void) {
@@ -3647,6 +3683,9 @@ void MarathonIOS_PerfRecordBaseFrame(double frameMs, double paceSleepMs, double 
     }
     g_perf.resScale.store(resScale, std::memory_order_relaxed);
     g_perf.vsync.store(vsync ? 1 : 0, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+    MarathonIOS_DuoDiagUpdateGuestAndSwap(intW, intH, swapW, swapH);
+#endif
 }
 
 void MarathonIOS_PerfRecordPlumePresent(void) {
@@ -4042,9 +4081,13 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
         }
     }
     bool sizeChanged = false;
+    CGSize prevLayerSize = CGSizeZero;
+    CGFloat prevLayerScale = 0.0;
     {
         std::lock_guard<std::mutex> presentLk(g_mfx.layerPresentMutex);
-        sizeChanged = !CGSizeEqualToSize(layer.drawableSize, expected);
+        prevLayerSize = layer.drawableSize;
+        prevLayerScale = layer.contentsScale;
+        sizeChanged = !CGSizeEqualToSize(prevLayerSize, expected);
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         if (layer.presentsWithTransaction) {
@@ -4058,6 +4101,18 @@ bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double conten
         }
         [CATransaction commit];
     }
+#if KRONOS_DUO_SESSION_DIAG
+    if (sizeChanged || std::fabs(static_cast<double>(prevLayerScale - scale)) > 0.001) {
+        char rBuf[224];
+        std::snprintf(rBuf, sizeof(rBuf),
+                      "MetalFXResizeLayerAtomically drw(%.0fx%.0f -> %ux%u) scale(%.2f -> %.2f) frame=(%.0f,%.0f,%.0f,%.0f)",
+                      (double)prevLayerSize.width, (double)prevLayerSize.height, width, height,
+                      (double)prevLayerScale, (double)scale,
+                      (double)layer.frame.origin.x, (double)layer.frame.origin.y,
+                      (double)layer.frame.size.width, (double)layer.frame.size.height);
+        MarathonIOS_DuoDiagLog("METAL_LAYER", rBuf, true);
+    }
+#endif
     if (sizeChanged) {
         std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
         FlushPacerQueueLocked();
@@ -4141,6 +4196,14 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
         }];
     }
     if (!resReady) {
+#if KRONOS_DUO_SESSION_DIAG
+        {
+            char eBuf[192];
+            std::snprintf(eBuf, sizeof(eBuf), "MetalFXEncodeFrame resReady=0 fallback reqIn=%ux%u out=%ux%u drw=%ux%u",
+                          reqInW, reqInH, outW, outH, drwW, drwH);
+            MarathonIOS_DuoDiagLog("METALFX", eBuf, true);
+        }
+#endif
         id<MTLRenderPipelineState> compPSO = g_mfx.compositePSO;
         os_unfair_lock_unlock(&g_mfx.lock);
         MfxCompositeParams cp{};
@@ -4290,7 +4353,13 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
                       tryAppleFI ? "AppleMTLFXFrameInterpolator(2x)" : (fgEnabled ? "FusedMetal3BidirFG(2x-ZeroWrite)" : (fgAutoPaused ? "AutoPaused" : "Off")),
                       deferredPresent ? (fgEnabled ? "SingleOwnerDeferredFIFO" : "LateAcquireDirect") : "PlumeDirect");
         MarathonIOS_LogLine("METAL_INFO", buf);
+#if KRONOS_DUO_SESSION_DIAG
+        MarathonIOS_DuoDiagLog("METALFX", buf, true);
+#endif
     }
+#if KRONOS_DUO_SESSION_DIAG
+    MarathonIOS_DuoDiagUpdateMetalFX(inW, inH, outW, outH, fgEnabled);
+#endif
 
     g_mfx.slotWritten[currSlot] = (useTemporal || fgEnabled);
     g_mfx.ringPrev = currSlot;
@@ -4357,6 +4426,13 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
             // Completion safety net: guarantees pacerCv ALWAYS wakes and sharedEvent NEVER deadlocks on CB error!
             id<MTLSharedEvent> evRef = sharedEvent;
             [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCb) {
+#if KRONOS_DUO_SESSION_DIAG
+                if (completedCb.status == MTLCommandBufferStatusError) {
+                    const char* dErr = completedCb.error && completedCb.error.localizedDescription
+                        ? completedCb.error.localizedDescription.UTF8String : "unknown";
+                    MarathonIOS_DuoDiagRecordCmdBufError("mfx_deferred", dErr);
+                }
+#endif
                 if (completedCb.status == MTLCommandBufferStatusError && evRef && evRef.signaledValue < signalVal) {
                     evRef.signaledValue = signalVal;
                 }
@@ -4433,6 +4509,11 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 
             if (!lateDrawable || !lateDrawable.texture) {
                 g_perf.pacerNoDrawable.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+                MarathonIOS_DuoDiagRecordNilDrawable("late_direct",
+                    static_cast<uint32_t>(std::lround(layer.drawableSize.width)),
+                    static_cast<uint32_t>(std::lround(layer.drawableSize.height)));
+#endif
                 if (g_perf.diagEventBudget.fetch_add(1, std::memory_order_relaxed) < 16) {
                     char msg[160];
                     std::snprintf(msg, sizeof(msg), "late-acquire nextDrawable returned nil after %.2fms (layerMaxDrw=%lu)",
@@ -4447,6 +4528,16 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
             const bool sizeMismatch = (lateDrawable.texture.width != drwW || lateDrawable.texture.height != drwH);
             if (sizeMismatch) {
                 g_perf.pacerSizeMismatch.fetch_add(1, std::memory_order_relaxed);
+#if KRONOS_DUO_SESSION_DIAG
+                {
+                    char smBuf[208];
+                    std::snprintf(smBuf, sizeof(smBuf), "late_direct sizeMismatch drw=%lux%lu vs exp=%ux%u layerDrw=%.0fx%.0f",
+                                  (unsigned long)lateDrawable.texture.width, (unsigned long)lateDrawable.texture.height,
+                                  drwW, drwH,
+                                  (double)layer.drawableSize.width, (double)layer.drawableSize.height);
+                    MarathonIOS_DuoDiagLog("METAL_DRW", smBuf, true);
+                }
+#endif
                 localCp.vpOffsetX = 0.0f;
                 localCp.vpOffsetY = 0.0f;
                 localCp.vpScaleX = 1.0f;

@@ -3867,6 +3867,72 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   }
 });
 
+test('Temporary KRONOS_DUO_SESSION_DIAG pure-observability instrumentation (duo_session_diag.log, 1Hz heartbeat, scene/hinge/hierarchy, swapchain/MetalFX, and layout overlap check)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Single macro guard & clean API surface
+  assert.match(vcHeader, /#define KRONOS_DUO_SESSION_DIAG 1/);
+  assert.match(vcHeader, /void MarathonIOS_DuoDiagLog\(const char\* tag, const char\* msg, bool fsyncNow\);/);
+  assert.match(vcHeader, /void MarathonIOS_DuoDiagRecordPresent\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_DuoDiagRecordNilDrawable\(const char\* source, uint32_t layerW, uint32_t layerH\);/);
+  assert.match(vcHeader, /void MarathonIOS_DuoDiagRecordCmdBufError\(const char\* source, const char\* desc\);/);
+  assert.match(vcHeader, /void MarathonIOS_DuoDiagLogHierarchySnapshot\(const char\* reason, void\* scenePtr, bool fsyncNow\);/);
+
+  // 2. Continuous panic-safe writer (duo_session_diag.log, fflush + fsync, 1Hz watchdog heartbeat)
+  assert.match(platformMm, /duo_session_diag\.log/);
+  assert.match(platformMm, /std::fflush\(g_duoDiagFile\)/);
+  assert.match(platformMm, /fsync\(g_duoDiagFd\)/);
+  assert.match(platformMm, /DuoDiagTick1Hz\(\)/);
+  assert.match(platformMm, /DuoDiagWriteLineLocked\("GFX_1HZ"/);
+  assert.match(platformMm, /nilDrawables1s=%u cmdBufErrors1s=%u presented1s=%u/);
+
+  // 3. UIKit scene/hinge/DuoDS/hierarchy + z-order + [LAYOUT] & [LAYOUT_OVERLAP] pairwise detector
+  assert.match(vcMm, /MarathonIOS_DuoDiagLogHierarchySnapshot\(/);
+  assert.match(vcMm, /zOrder\(sdlZ=%ld,ovZ=%ld,bdZ=%ld,ovInSdl=%d,sameSuper=%d\)/);
+  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("HINGE"/);
+  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("DUO_DS"/);
+  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("LAYOUT", layoutLine, true\)/);
+  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("LAYOUT_OVERLAP", ovBuf, true\)/);
+  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("LAYOUT_OVERLAP", "NONE", true\)/);
+
+  // 4. Metal/MetalFX/SwapChain/SDL resize & drawable diagnostics (no CGSizeZero in pure C++ metal-cpp)
+  assert.match(lsMm, /MarathonIOS_DuoDiagRecordPresent\(\);/);
+  assert.match(lsMm, /MarathonIOS_DuoDiagRecordNilDrawable\(/);
+  assert.match(lsMm, /MarathonIOS_DuoDiagRecordCmdBufError\(/);
+  assert.match(lsMm, /MarathonIOS_DuoDiagLog\("METALFX"/);
+  assert.match(lsMm, /MarathonIOS_DuoDiagLog\("METAL_LAYER"/);
+  assert.match(patcher, /MetalSwapChain::create size=%ux%u layerDrw=%\.0fx%\.0f/);
+  assert.match(patcher, /MetalSwapChain::resize OK prev=%ux%u -> new=%ux%u/);
+  assert.match(patcher, /acquireTexture sizeMismatch #%u/);
+  assert.match(patcher, /CheckSwapChain resize prev=%ux%u -> new=%ux%u/);
+  assert.match(patcher, /CheckSwapChain acquireTexture FAILED #%u/);
+  assert.match(patcher, /SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED/);
+  assert.match(patcher, /windowScene:didUpdateCoordinateSpace role=%s/);
+  assert.match(patcher, /viewWillTransition_begin/);
+  assert.match(patcher, /MarathonIOS_DuoDiagLog\("SDL_METAL_VIEW"/);
+  assert.doesNotMatch(patcher, /layer \? layer->drawableSize\(\) : CGSizeZero/);
+
+  // 5. Strict 23-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 test('Fix non-4GiB-aligned g_memory.base SIGBUS in sub_828B5050 (MmGetHostAddress/MapVirtual/ArgTranslator/GetRenderWorldFBO) and upgrade SignalCrashHandler to SA_SIGINFO', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);

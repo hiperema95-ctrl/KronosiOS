@@ -1210,6 +1210,179 @@ static void RegisterIOSLifecycleObservers() {
     }
 }
 
+#if KRONOS_DUO_SESSION_DIAG
+// ============================================================================
+// KRONOS_DUO_SESSION_DIAG: TEMPORARY FULL-SESSION CONTINUOUS DIAGNOSTIC LOGGER
+// Pure observability only (zero behavioral changes). Easy clean removal via #if KRONOS_DUO_SESSION_DIAG.
+// ============================================================================
+static std::mutex g_duoDiagMutex;
+static FILE* g_duoDiagFile = nullptr;
+static int g_duoDiagFd = -1;
+static std::atomic<bool> g_duoDiagOpened{false};
+static std::atomic<uint64_t> g_duoDiagStartMs{0};
+
+static std::atomic<uint32_t> g_duoGuestW{0};
+static std::atomic<uint32_t> g_duoGuestH{0};
+static std::atomic<uint32_t> g_duoSwapW{0};
+static std::atomic<uint32_t> g_duoSwapH{0};
+static std::atomic<uint32_t> g_duoMfxInW{0};
+static std::atomic<uint32_t> g_duoMfxInH{0};
+static std::atomic<uint32_t> g_duoMfxOutW{0};
+static std::atomic<uint32_t> g_duoMfxOutH{0};
+static std::atomic<bool> g_duoFgActive{false};
+static std::atomic<uint32_t> g_duoLayerDrwW{0};
+static std::atomic<uint32_t> g_duoLayerDrwH{0};
+static std::atomic<float> g_duoLayerScale{0.0f};
+static std::atomic<float> g_duoLayerFrameX{0.0f};
+static std::atomic<float> g_duoLayerFrameY{0.0f};
+static std::atomic<float> g_duoLayerFrameW{0.0f};
+static std::atomic<float> g_duoLayerFrameH{0.0f};
+static std::atomic<int> g_duoSdlHidden{-1};
+static std::atomic<int> g_duoBackdropHidden{-1};
+
+static std::atomic<uint32_t> g_duoPresented1s{0};
+static std::atomic<uint32_t> g_duoNilDrawables1s{0};
+static std::atomic<uint32_t> g_duoCmdBufErrors1s{0};
+static std::atomic<uint32_t> g_duoNilStreak{0};
+static std::atomic<uint64_t> g_duoLastTickFrames{0};
+static std::atomic<uint64_t> g_duoLastTickMs{0};
+
+static void DuoDiagInitIfNeeded() {
+    if (g_duoDiagOpened.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_duoDiagMutex);
+    if (g_duoDiagOpened.load(std::memory_order_relaxed)) return;
+
+    const uint64_t nowMs = MonotonicNowMs();
+    if (g_duoDiagStartMs.load(std::memory_order_relaxed) == 0) {
+        g_duoDiagStartMs.store(nowMs, std::memory_order_relaxed);
+    }
+    g_duoLastTickMs.store(nowMs, std::memory_order_relaxed);
+
+    std::filesystem::path root = os::process::GetExecutableRoot();
+    std::filesystem::path diagPath = root / "duo_session_diag.log";
+    g_duoDiagFile = std::fopen(diagPath.c_str(), "wb");
+    if (g_duoDiagFile) {
+        g_duoDiagFd = fileno(g_duoDiagFile);
+        char hwModel[64] = "unknown";
+        size_t hwLen = sizeof(hwModel) - 1;
+        sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0);
+        NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+        unsigned long long ramMiB = [[NSProcessInfo processInfo] physicalMemory] / (1024ULL * 1024ULL);
+        NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
+        NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
+        UIScreen *scr = [UIScreen mainScreen];
+        const CGRect sb = scr ? scr.bounds : CGRectZero;
+        const CGRect nb = scr ? scr.nativeBounds : CGRectZero;
+        const double sc = scr ? static_cast<double>(scr.scale) : 0.0;
+        std::fprintf(g_duoDiagFile,
+                     "=== KRONOSIOS FULL-SESSION DUO DIAGNOSTIC LOG (KRONOS_DUO_SESSION_DIAG=1) ===\n"
+                     "App=v%s (build %s) | Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB\n"
+                     "MainScreen bounds=(%.0f,%.0f,%.0f,%.0f) nativeBounds=(%.0f,%.0f,%.0f,%.0f) scale=%.2f\n"
+                     "LogPath=%s\n"
+                     "=============================================================================\n",
+                     appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                     static_cast<long>(osVer.majorVersion), static_cast<long>(osVer.minorVersion), static_cast<long>(osVer.patchVersion),
+                     ramMiB,
+                     (double)sb.origin.x, (double)sb.origin.y, (double)sb.size.width, (double)sb.size.height,
+                     (double)nb.origin.x, (double)nb.origin.y, (double)nb.size.width, (double)nb.size.height,
+                     sc,
+                     diagPath.c_str());
+        std::fflush(g_duoDiagFile);
+        if (g_duoDiagFd >= 0) fsync(g_duoDiagFd);
+        g_duoDiagOpened.store(true, std::memory_order_release);
+    }
+}
+
+static void DuoDiagWriteLineLocked(const char* tag, const char* msg, bool fsyncNow) {
+    if (!g_duoDiagFile || !msg) return;
+    const uint64_t nowMs = MonotonicNowMs();
+    const uint64_t startMs = g_duoDiagStartMs.load(std::memory_order_relaxed);
+    const uint64_t deltaMs = (nowMs >= startMs) ? (nowMs - startMs) : 0ULL;
+    const unsigned long long secs = static_cast<unsigned long long>(deltaMs / 1000ULL);
+    const unsigned int ms = static_cast<unsigned int>(deltaMs % 1000ULL);
+    const char* safeTag = (tag && tag[0]) ? tag : "INFO";
+
+    std::string clean(msg);
+    for (char& ch : clean) {
+        if (ch == '\r' || ch == '\n') ch = ' ';
+    }
+    std::fprintf(g_duoDiagFile, "[+%04llu.%03u][%s] %s\n", secs, ms, safeTag, clean.c_str());
+    std::fflush(g_duoDiagFile);
+    if (fsyncNow && g_duoDiagFd >= 0) {
+        fsync(g_duoDiagFd);
+    }
+}
+
+static void DuoDiagTick1Hz() {
+    DuoDiagInitIfNeeded();
+    MarathonIOS_DuoDiagRefreshUIStateAsync();
+
+    const uint64_t nowMs = MonotonicNowMs();
+    const uint64_t prevMs = g_duoLastTickMs.exchange(nowMs, std::memory_order_relaxed);
+    const uint64_t curFrames = g_hbFrameCount.load(std::memory_order_relaxed);
+    const uint64_t prevFrames = g_duoLastTickFrames.exchange(curFrames, std::memory_order_relaxed);
+    const double dtSec = (nowMs > prevMs) ? (static_cast<double>(nowMs - prevMs) / 1000.0) : 1.0;
+    const double fps = (dtSec > 0.05 && curFrames >= prevFrames)
+        ? (static_cast<double>(curFrames - prevFrames) / dtSec)
+        : 0.0;
+
+    const uint32_t pres1s = g_duoPresented1s.exchange(0, std::memory_order_relaxed);
+    const uint32_t nil1s = g_duoNilDrawables1s.exchange(0, std::memory_order_relaxed);
+    const uint32_t err1s = g_duoCmdBufErrors1s.exchange(0, std::memory_order_relaxed);
+
+    const char* mainPh = g_lastMainPhase.load(std::memory_order_relaxed);
+    const char* rendPh = g_lastRenderPhase.load(std::memory_order_relaxed);
+    const uint32_t gw = g_duoGuestW.load(std::memory_order_relaxed);
+    const uint32_t gh = g_duoGuestH.load(std::memory_order_relaxed);
+    const uint32_t sw = g_duoSwapW.load(std::memory_order_relaxed);
+    const uint32_t sh = g_duoSwapH.load(std::memory_order_relaxed);
+    const uint32_t ldw = g_duoLayerDrwW.load(std::memory_order_relaxed);
+    const uint32_t ldh = g_duoLayerDrwH.load(std::memory_order_relaxed);
+    const float lsc = g_duoLayerScale.load(std::memory_order_relaxed);
+    const float lfx = g_duoLayerFrameX.load(std::memory_order_relaxed);
+    const float lfy = g_duoLayerFrameY.load(std::memory_order_relaxed);
+    const float lfw = g_duoLayerFrameW.load(std::memory_order_relaxed);
+    const float lfh = g_duoLayerFrameH.load(std::memory_order_relaxed);
+    const uint32_t miw = g_duoMfxInW.load(std::memory_order_relaxed);
+    const uint32_t mih = g_duoMfxInH.load(std::memory_order_relaxed);
+    const uint32_t mow = g_duoMfxOutW.load(std::memory_order_relaxed);
+    const uint32_t moh = g_duoMfxOutH.load(std::memory_order_relaxed);
+    const bool fgAct = g_duoFgActive.load(std::memory_order_relaxed);
+    const int sdlHid = g_duoSdlHidden.load(std::memory_order_relaxed);
+    const int bdHid = g_duoBackdropHidden.load(std::memory_order_relaxed);
+    const bool susp = g_appSuspended.load(std::memory_order_acquire);
+    const bool park = g_displaySwapParked.load(std::memory_order_acquire);
+
+    bool foldable = false;
+    int hingeSt = 0;
+    float hingeDeg = 0.0f;
+    bool duoDS = false;
+    MarathonIOS_GetDuoHingeTelemetry(&foldable, &hingeSt, &hingeDeg, &duoDS);
+
+    char line[512];
+    std::snprintf(
+        line, sizeof(line),
+        "frames=%llu fps=%.1f mainPhase=%s renderPhase=%s guestRes=%ux%u swapchainSize=%ux%u "
+        "layerDrawableSize=%ux%u layerScale=%.2f layerFrame=(%.0f,%.0f,%.0f,%.0f) "
+        "mfxInSize=%ux%u mfxOutSize=%ux%u fgActive=%d "
+        "nilDrawables1s=%u cmdBufErrors1s=%u presented1s=%u "
+        "sdlHidden=%d backdropHidden=%d duoDS=%d hingeSt=%d hingeDeg=%.0f susp=%d park=%d",
+        static_cast<unsigned long long>(curFrames), fps,
+        mainPh ? mainPh : "?", rendPh ? rendPh : "?",
+        gw, gh, sw, sh,
+        ldw, ldh, static_cast<double>(lsc),
+        static_cast<double>(lfx), static_cast<double>(lfy), static_cast<double>(lfw), static_cast<double>(lfh),
+        miw, mih, mow, moh, fgAct ? 1 : 0,
+        nil1s, err1s, pres1s,
+        sdlHid, bdHid, duoDS ? 1 : 0, hingeSt, static_cast<double>(hingeDeg),
+        susp ? 1 : 0, park ? 1 : 0);
+
+    const bool anomaly = (nil1s > 0 || err1s > 0 || (curFrames > 30 && pres1s == 0 && !susp));
+    std::lock_guard<std::mutex> lk(g_duoDiagMutex);
+    DuoDiagWriteLineLocked("GFX_1HZ", line, anomaly);
+}
+#endif // KRONOS_DUO_SESSION_DIAG
+
 static void StartFreezeWatchdogThread() {
     std::thread([]() {
         pthread_setname_np("MarathonIOSWatchdog");
@@ -1224,6 +1397,9 @@ static void StartFreezeWatchdogThread() {
                 std::lock_guard<std::mutex> lock(g_logFileMutex);
                 if (g_logFile) std::fflush(g_logFile);
             }
+#if KRONOS_DUO_SESSION_DIAG
+            DuoDiagTick1Hz();
+#endif
             if (!g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
                 MarathonIOS_PerfLogTick1Hz();
             }
@@ -1376,6 +1552,9 @@ static void EnsureDiagnosticsInitialized() {
         if (g_logFd >= 0) fsync(g_logFd);
     });
 
+#if KRONOS_DUO_SESSION_DIAG
+    DuoDiagInitIfNeeded();
+#endif
     RegisterIOSLifecycleObservers();
     StartFreezeWatchdogThread();
 }
@@ -2459,6 +2638,77 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
     MarathonIOS_LogLine("DIAG", doneMsg);
     return true;
 }
+
+#if KRONOS_DUO_SESSION_DIAG
+void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow) {
+    DuoDiagInitIfNeeded();
+    if (!msg) return;
+    std::lock_guard<std::mutex> lk(g_duoDiagMutex);
+    DuoDiagWriteLineLocked(tag, msg, fsyncNow);
+}
+
+void MarathonIOS_DuoDiagRecordPresent(void) {
+    g_duoPresented1s.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t prevNil = g_duoNilStreak.exchange(0, std::memory_order_relaxed);
+    if (prevNil > 0) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "nextDrawable RECOVERED after %u consecutive nil calls", prevNil);
+        MarathonIOS_DuoDiagLog("METAL_DRW", buf, true);
+    }
+}
+
+void MarathonIOS_DuoDiagRecordNilDrawable(const char* source, uint32_t layerW, uint32_t layerH) {
+    g_duoNilDrawables1s.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t streak = g_duoNilStreak.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (streak == 1u || (streak % 60u) == 0u) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "nextDrawable returned NIL src=%s streak=%u layerDrw=%ux%u",
+                      source ? source : "?", streak, layerW, layerH);
+        MarathonIOS_DuoDiagLog("METAL_DRW", buf, true);
+    }
+}
+
+void MarathonIOS_DuoDiagRecordCmdBufError(const char* source, const char* desc) {
+    g_duoCmdBufErrors1s.fetch_add(1, std::memory_order_relaxed);
+    char buf[384];
+    std::snprintf(buf, sizeof(buf), "MTLCommandBufferStatusError src=%s err=%s",
+                  source ? source : "?", desc ? desc : "unknown");
+    MarathonIOS_DuoDiagLog("METAL_ERR", buf, true);
+}
+
+void MarathonIOS_DuoDiagUpdateGuestAndSwap(uint32_t guestW, uint32_t guestH, uint32_t swapW, uint32_t swapH) {
+    if (guestW > 0 && guestH > 0) {
+        g_duoGuestW.store(guestW, std::memory_order_relaxed);
+        g_duoGuestH.store(guestH, std::memory_order_relaxed);
+    }
+    if (swapW > 0 && swapH > 0) {
+        g_duoSwapW.store(swapW, std::memory_order_relaxed);
+        g_duoSwapH.store(swapH, std::memory_order_relaxed);
+    }
+}
+
+void MarathonIOS_DuoDiagUpdateMetalFX(uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, bool fgActive) {
+    g_duoMfxInW.store(inW, std::memory_order_relaxed);
+    g_duoMfxInH.store(inH, std::memory_order_relaxed);
+    g_duoMfxOutW.store(outW, std::memory_order_relaxed);
+    g_duoMfxOutH.store(outH, std::memory_order_relaxed);
+    g_duoFgActive.store(fgActive, std::memory_order_relaxed);
+}
+
+void MarathonIOS_DuoDiagUpdateLayerState(uint32_t drwW, uint32_t drwH, float scale,
+                                         float frameX, float frameY, float frameW, float frameH,
+                                         int sdlHidden, int backdropHidden) {
+    g_duoLayerDrwW.store(drwW, std::memory_order_relaxed);
+    g_duoLayerDrwH.store(drwH, std::memory_order_relaxed);
+    g_duoLayerScale.store(scale, std::memory_order_relaxed);
+    g_duoLayerFrameX.store(frameX, std::memory_order_relaxed);
+    g_duoLayerFrameY.store(frameY, std::memory_order_relaxed);
+    g_duoLayerFrameW.store(frameW, std::memory_order_relaxed);
+    g_duoLayerFrameH.store(frameH, std::memory_order_relaxed);
+    if (sdlHidden >= 0) g_duoSdlHidden.store(sdlHidden, std::memory_order_relaxed);
+    if (backdropHidden >= 0) g_duoBackdropHidden.store(backdropHidden, std::memory_order_relaxed);
+}
+#endif // KRONOS_DUO_SESSION_DIAG
 
 } // extern "C"
 
