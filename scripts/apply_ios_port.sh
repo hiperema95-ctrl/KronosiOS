@@ -8285,6 +8285,7 @@ if metal_cpp.exists():
         old_sc_resize = '''    bool MetalSwapChain::resize() {
         MetalAutoreleasePool releasePool;
         getWindowSize(width, height);
+
         if (width == 0 || height == 0) {
             return false;
         }
@@ -8292,6 +8293,7 @@ if metal_cpp.exists():
         const CGSize drawableSize = CGSizeMake(width, height);
         if (const CGSize current = layer->drawableSize(); !CGSizeEqualToSize(current, drawableSize)) {
             layer->setDrawableSize(drawableSize);
+
             for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
                 MetalDrawable &drawable = drawables[i];
                 drawable.desc.width = width;
@@ -10806,8 +10808,10 @@ static void DrawFPS()
 
         # Pure observability: log CheckSwapChain resize & acquireTexture failure in KRONOS_DUO_SESSION_DIAG
         old_check_sc_body = '''        g_swapChainValid = g_swapChain->resize();
+
         Video::s_needsResize |= g_swapChainValid && (g_swapChain->getWidth() != previousWidth || g_swapChain->getHeight() != previousHeight);'''
         new_check_sc_body = '''        g_swapChainValid = g_swapChain->resize();
+
         Video::s_needsResize |= g_swapChainValid && (g_swapChain->getWidth() != previousWidth || g_swapChain->getHeight() != previousHeight);
 #if defined(MARATHON_IOS_PORT) && KRONOS_DUO_SESSION_DIAG
         {
