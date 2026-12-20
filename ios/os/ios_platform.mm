@@ -170,6 +170,7 @@ extern "C" void MarathonIOS_DrainPlumeInFlightGPU(void) __attribute__((weak));
 extern "C" void MarathonIOS_AudioSuspendOutput(void) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioIsOutputRunning(void) __attribute__((weak));
+static void WaitForRenderThreadIdle(int timeoutMs);
 
 static std::atomic<bool> g_audioSessionInterrupted{false};
 static std::atomic<bool> g_audioPausedByBackground{false};
