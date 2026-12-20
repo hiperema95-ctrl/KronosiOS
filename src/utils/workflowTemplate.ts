@@ -15764,7 +15764,7 @@ static std::vector<std::unique_ptr<HostThread>> g_pipelineCompilerThreads = []()
                 for (auto pipelineState : g_pipelineStateCache)
                 {
 #if defined(MARATHON_IOS_PORT)
-                    if (!AppMarathonRecomp::ms_IsLoading && (++iosPrecompileCount & 3u) == 0u)
+                    if (!App::s_isLoading && (++iosPrecompileCount & 3u) == 0u)
                     {
                         std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     }
