@@ -8267,15 +8267,6 @@ extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, do
 extern "C" bool MarathonIOS_IsTVModeActive(void);
 extern "C" bool MarathonIOS_IsFoldableDevice(void);
 extern "C" bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH);
-#ifndef KRONOS_DUO_SESSION_DIAG
-#define KRONOS_DUO_SESSION_DIAG 1
-#endif
-#if KRONOS_DUO_SESSION_DIAG
-extern "C" void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow);
-extern "C" void MarathonIOS_DuoDiagUpdateLayerState(uint32_t drwW, uint32_t drwH, float scale,
-                                                    float frameX, float frameY, float frameW, float frameH,
-                                                    int sdlHidden, int backdropHidden);
-#endif
 
 namespace plume {
 
@@ -8467,21 +8458,8 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
                               (unsigned long)metalLayer.maximumDrawableCount,
                               bridged ? 1 : 0);
                 MarathonIOS_PerfLogEvent("SWAPCHAIN", msg);
-#if KRONOS_DUO_SESSION_DIAG
-                MarathonIOS_DuoDiagLog("METAL_LAYER", msg, true);
-#endif
             }
         }
-#if KRONOS_DUO_SESSION_DIAG
-        {
-            const CGRect lf = metalLayer.frame;
-            MarathonIOS_DuoDiagUpdateLayerState(
-                w, h, static_cast<float>(metalLayer.contentsScale),
-                static_cast<float>(lf.origin.x), static_cast<float>(lf.origin.y),
-                static_cast<float>(lf.size.width), static_cast<float>(lf.size.height),
-                metalView ? (metalView.hidden ? 1 : 0) : -1, -1);
-        }
-#endif
         g_iosMetalCachedW.store(w, std::memory_order_release);
         g_iosMetalCachedH.store(h, std::memory_order_release);
     }
@@ -8731,15 +8709,6 @@ if metal_cpp.exists():
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\\n'
             'extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);\\n'
-            "#ifndef KRONOS_DUO_SESSION_DIAG\\n"
-            "#define KRONOS_DUO_SESSION_DIAG 1\\n"
-            "#endif\\n"
-            "#if KRONOS_DUO_SESSION_DIAG\\n"
-            'extern "C" void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow);\\n'
-            'extern "C" void MarathonIOS_DuoDiagRecordNilDrawable(const char* source, uint32_t layerW, uint32_t layerH);\\n'
-            'extern "C" void MarathonIOS_DuoDiagRecordCmdBufError(const char* source, const char* desc);\\n'
-            'extern "C" void MarathonIOS_DuoDiagUpdateGuestAndSwap(uint32_t guestW, uint32_t guestH, uint32_t swapW, uint32_t swapH);\\n'
-            "#endif\\n"
             "#endif\\n"
             "namespace plume {\\n"
             "#if !PLUME_MACOS\\n"
@@ -8927,13 +8896,6 @@ if metal_cpp.exists():
             "        const char* lbl = (cmdBuffer->label() && cmdBuffer->label()->utf8String()) ? cmdBuffer->label()->utf8String() : \\"(unlabeled)\\";\\n"
             "        const char* errDesc = (cmdBuffer->error() && cmdBuffer->error()->localizedDescription())\\n"
             "            ? cmdBuffer->error()->localizedDescription()->utf8String() : \\"unknown GPU command buffer error\\";\\n"
-            "#if KRONOS_DUO_SESSION_DIAG\\n"
-            "        {\\n"
-            "            char dSrc[96];\\n"
-            "            std::snprintf(dSrc, sizeof(dSrc), \\"%s:%s\\", stage ? stage : \\"?\\", lbl);\\n"
-            "            MarathonIOS_DuoDiagRecordCmdBufError(dSrc, errDesc);\\n"
-            "        }\\n"
-            "#endif\\n"
             "        const uint32_t n = g_iosMetalCmdErrCount.fetch_add(1, std::memory_order_relaxed);\\n"
             "        if (n >= 24) return;\\n"
             "        char buf[512];\\n"
@@ -9425,28 +9387,6 @@ if metal_cpp.exists():
         assert old_needs_resize in msrc, "Failed to locate MetalSwapChain::needsResize in plume_metal.cpp"
         msrc = msrc.replace(old_needs_resize, new_needs_resize, 1)
 
-        # Pure observability: log MetalSwapChain create & resize in KRONOS_DUO_SESSION_DIAG
-        old_sc_ctor_set = '''        // Set the layer's drawable size to match the window size
-        if (width > 0 && height > 0) {
-            layer->setDrawableSize(CGSizeMake(width, height));
-        }'''
-        new_sc_ctor_set = '''        // Set the layer's drawable size to match the window size
-        if (width > 0 && height > 0) {
-            layer->setDrawableSize(CGSizeMake(width, height));
-        }
-#if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
-        {
-            const CGSize lds = layer ? layer->drawableSize() : CGSizeMake(0, 0);
-            char scBuf[192];
-            std::snprintf(scBuf, sizeof(scBuf), "MetalSwapChain::create size=%ux%u layerDrw=%.0fx%.0f",
-                          width, height, static_cast<double>(lds.width), static_cast<double>(lds.height));
-            MarathonIOS_DuoDiagLog("SWAPCHAIN", scBuf, true);
-            MarathonIOS_DuoDiagUpdateGuestAndSwap(0, 0, width, height);
-        }
-#endif'''
-        assert old_sc_ctor_set in msrc, "Failed to locate MetalSwapChain ctor setDrawableSize in plume_metal.cpp"
-        msrc = msrc.replace(old_sc_ctor_set, new_sc_ctor_set, 1)
-
         old_sc_resize = '''    bool MetalSwapChain::resize() {
         MetalAutoreleasePool releasePool;
         getWindowSize(width, height);
@@ -9474,11 +9414,6 @@ if metal_cpp.exists():
         const uint32_t prevH = height;
         getWindowSize(width, height);
         if (width == 0 || height == 0) {
-#if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
-            char scErr[160];
-            std::snprintf(scErr, sizeof(scErr), "MetalSwapChain::resize FAILED (0x0) prev=%ux%u got=%ux%u", prevW, prevH, width, height);
-            MarathonIOS_DuoDiagLog("SWAPCHAIN", scErr, true);
-#endif
             return false;
         }
 
@@ -9511,20 +9446,6 @@ if metal_cpp.exists():
             }
 #endif
         }
-#if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
-        {
-            const CGSize after = layer->drawableSize();
-            char scBuf[224];
-            std::snprintf(scBuf, sizeof(scBuf),
-                          "MetalSwapChain::resize OK prev=%ux%u -> new=%ux%u layerDrw(%.0fx%.0f -> %.0fx%.0f) changed=%d",
-                          prevW, prevH, width, height,
-                          static_cast<double>(current.width), static_cast<double>(current.height),
-                          static_cast<double>(after.width), static_cast<double>(after.height),
-                          (layerChanged || sizeChanged) ? 1 : 0);
-            MarathonIOS_DuoDiagLog("SWAPCHAIN", scBuf, true);
-            MarathonIOS_DuoDiagUpdateGuestAndSwap(0, 0, width, height);
-        }
-#endif
 
         return true;
     }'''
@@ -10448,11 +10369,6 @@ if metal_cpp.exists():
         CA::MetalDrawable *nextDrawable = layer->nextDrawable();
 #endif
         if (nextDrawable == nullptr) {
-#if !PLUME_MACOS && KRONOS_DUO_SESSION_DIAG
-            const CGSize lds = layer ? layer->drawableSize() : CGSizeMake(0, 0);
-            MarathonIOS_DuoDiagRecordNilDrawable("plume_acquire",
-                static_cast<uint32_t>(lds.width + 0.5), static_cast<uint32_t>(lds.height + 0.5));
-#endif
             fprintf(stderr, "No more drawables available for rendering.\\\\n");
             return false;
         }
@@ -10461,19 +10377,6 @@ if metal_cpp.exists():
             const uint32_t texW = static_cast<uint32_t>(nextDrawable->texture()->width());
             const uint32_t texH = static_cast<uint32_t>(nextDrawable->texture()->height());
             if (texW != width || texH != height) {
-#if KRONOS_DUO_SESSION_DIAG
-                static std::atomic<uint32_t> s_duoAcqMismatch{0};
-                const uint32_t cnt = s_duoAcqMismatch.fetch_add(1, std::memory_order_relaxed) + 1u;
-                if (cnt <= 16u || (cnt % 60u) == 0u) {
-                    const CGSize lds = layer ? layer->drawableSize() : CGSizeMake(0, 0);
-                    char mBuf[224];
-                    std::snprintf(mBuf, sizeof(mBuf),
-                                  "acquireTexture sizeMismatch #%u tex=%ux%u vs sc=%ux%u layerDrw=%.0fx%.0f -> returning false",
-                                  cnt, texW, texH, width, height,
-                                  static_cast<double>(lds.width), static_cast<double>(lds.height));
-                    MarathonIOS_DuoDiagLog("SWAPCHAIN", mBuf, true);
-                }
-#endif
                 return false;
             }
         }
@@ -11743,7 +11646,7 @@ if gw_cpp.exists():
         # 4e. Also handle SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED on iOS rotation + iOS background/foreground lifecycle events
         gsrc = gsrc.replace(
             "        case SDL_EVENT_WINDOW_RESIZED:\\n            g_isResizing = true;\\n            Config::WindowSize = -1;\\n            GameWindow::s_width = event->window.data1;\\n            GameWindow::s_height = event->window.data2;",
-            "        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:\\n        case SDL_EVENT_WINDOW_RESIZED:\\n            g_isResizing = true;\\n            Config::WindowSize = -1;\\n            SDL_GetWindowSize(GameWindow::s_pWindow, &GameWindow::s_width, &GameWindow::s_height);\\n#if defined(MARATHON_IOS_PORT) && KRONOS_DUO_SESSION_DIAG\\n            {\\n                int pxW = 0, pxH = 0;\\n                SDL_GetWindowSizeInPixels(GameWindow::s_pWindow, &pxW, &pxH);\\n                char wBuf[192];\\n                std::snprintf(wBuf, sizeof(wBuf), \\"%s data=%dx%d winPt=%dx%d winPx=%dx%d\\",\\n                              (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) ? \\"SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED\\" : \\"SDL_EVENT_WINDOW_RESIZED\\",\\n                              event->window.data1, event->window.data2, GameWindow::s_width, GameWindow::s_height, pxW, pxH);\\n                MarathonIOS_DuoDiagLog(\\"SDL_WIN\\", wBuf, true);\\n            }\\n#endif",
+            "        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:\\n        case SDL_EVENT_WINDOW_RESIZED:\\n            g_isResizing = true;\\n            Config::WindowSize = -1;\\n            SDL_GetWindowSize(GameWindow::s_pWindow, &GameWindow::s_width, &GameWindow::s_height);",
             1
         )
         old_focus_lost = '''        case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -12267,44 +12170,6 @@ static void DrawFPS()
 #endif'''
         assert old_present_chk in vsrc, "Failed to locate Video::Present CheckSwapChain in gpu/video.cpp"
         vsrc = vsrc.replace(old_present_chk, new_present_chk, 1)
-
-        # Pure observability: log CheckSwapChain resize & acquireTexture failure in KRONOS_DUO_SESSION_DIAG
-        old_check_sc_body = '''        g_swapChainValid = g_swapChain->resize();
-
-        Video::s_needsResize |= g_swapChainValid && (g_swapChain->getWidth() != previousWidth || g_swapChain->getHeight() != previousHeight);'''
-        new_check_sc_body = '''        g_swapChainValid = g_swapChain->resize();
-
-        Video::s_needsResize |= g_swapChainValid && (g_swapChain->getWidth() != previousWidth || g_swapChain->getHeight() != previousHeight);
-#if defined(MARATHON_IOS_PORT) && KRONOS_DUO_SESSION_DIAG
-        {
-            char cBuf[192];
-            std::snprintf(cBuf, sizeof(cBuf), "CheckSwapChain resize prev=%ux%u -> new=%ux%u valid=%d s_needsResize=%d",
-                          previousWidth, previousHeight, g_swapChain->getWidth(), g_swapChain->getHeight(),
-                          g_swapChainValid ? 1 : 0, Video::s_needsResize ? 1 : 0);
-            MarathonIOS_DuoDiagLog("SWAPCHAIN", cBuf, true);
-        }
-#endif'''
-        assert old_check_sc_body in vsrc, "Failed to locate CheckSwapChain resize in gpu/video.cpp"
-        vsrc = vsrc.replace(old_check_sc_body, new_check_sc_body, 1)
-
-        old_check_acq = '''        g_swapChainValid = g_swapChain->acquireTexture(g_acquireSemaphores[g_frame].get(), &g_backBufferIndex);'''
-        new_check_acq = '''        g_swapChainValid = g_swapChain->acquireTexture(g_acquireSemaphores[g_frame].get(), &g_backBufferIndex);
-#if defined(MARATHON_IOS_PORT) && KRONOS_DUO_SESSION_DIAG
-        if (!g_swapChainValid)
-        {
-            static uint32_t s_duoCheckAcqFail = 0;
-            const uint32_t cnt = ++s_duoCheckAcqFail;
-            if (cnt <= 16u || (cnt % 60u) == 0u)
-            {
-                char aBuf[160];
-                std::snprintf(aBuf, sizeof(aBuf), "CheckSwapChain acquireTexture FAILED #%u swap=%ux%u",
-                              cnt, g_swapChain->getWidth(), g_swapChain->getHeight());
-                MarathonIOS_DuoDiagLog("SWAPCHAIN", aBuf, true);
-            }
-        }
-#endif'''
-        assert old_check_acq in vsrc, "Failed to locate CheckSwapChain acquireTexture in gpu/video.cpp"
-        vsrc = vsrc.replace(old_check_acq, new_check_acq, 1)
 
         # Trigger live internal/output resolution resize whenever PerformanceMode, ThermalScaling, MetalFXUpscaling or OutputResolutionScale changes in Video Options
         old_vid_cfg_cb = '''    Video::s_needsResize |=
@@ -15038,21 +14903,6 @@ if sdl_appdel.exists():
         new_conn = '''    if (![scene isKindOfClass:[UIWindowScene class]]) {
         return;
     }
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        CGRect sb = ws.coordinateSpace.bounds;
-        char cBuf[224];
-        snprintf(cBuf, sizeof(cBuf), "scene:willConnectToSession role=%s bounds=(%.0f,%.0f,%.0f,%.0f) orient=%ld",
-                 session.role ? session.role.UTF8String : "nil",
-                 (double)sb.origin.x, (double)sb.origin.y, (double)sb.size.width, (double)sb.size.height,
-                 (long)ws.interfaceOrientation);
-        MarathonIOS_DuoDiagLog("SCENE", cBuf, true);
-    }
-    if (MarathonIOS_DuoDiagLogHierarchySnapshot != NULL) {
-        MarathonIOS_DuoDiagLogHierarchySnapshot("sceneWillConnect", (__bridge void *)scene, true);
-    }
-#endif
     if (![session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
         /* Notify virtual controller overlay that AirPlay/HDMI external display is ready for TV Mode */
         [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil];
@@ -15092,55 +14942,24 @@ if sdl_appdel.exists():
 }'''
         new_fg = '''- (void)sceneDidBecomeActive:(UIScene *)scene
 {
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        char sBuf[128];
-        snprintf(sBuf, sizeof(sBuf), "sceneDidBecomeActive role=%s", scene.session.role ? scene.session.role.UTF8String : "nil");
-        MarathonIOS_DuoDiagLog("SCENE", sBuf, true);
-    }
-    if (MarathonIOS_DuoDiagLogHierarchySnapshot != NULL && [scene isKindOfClass:[UIWindowScene class]]) {
-        MarathonIOS_DuoDiagLogHierarchySnapshot("sceneDidBecomeActive", (__bridge void *)scene, true);
-    }
-#endif
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationDidEnterForeground();
 }
 
 - (void)sceneWillResignActive:(UIScene *)scene
 {
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        char sBuf[128];
-        snprintf(sBuf, sizeof(sBuf), "sceneWillResignActive role=%s", scene.session.role ? scene.session.role.UTF8String : "nil");
-        MarathonIOS_DuoDiagLog("SCENE", sBuf, true);
-    }
-#endif
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationWillEnterBackground();
 }
 
 - (void)sceneWillEnterForeground:(UIScene *)scene
 {
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        char sBuf[128];
-        snprintf(sBuf, sizeof(sBuf), "sceneWillEnterForeground role=%s", scene.session.role ? scene.session.role.UTF8String : "nil");
-        MarathonIOS_DuoDiagLog("SCENE", sBuf, true);
-    }
-#endif
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationWillEnterForeground();
 }
 
 - (void)sceneDidEnterBackground:(UIScene *)scene
 {
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        char sBuf[128];
-        snprintf(sBuf, sizeof(sBuf), "sceneDidEnterBackground role=%s", scene.session.role ? scene.session.role.UTF8String : "nil");
-        MarathonIOS_DuoDiagLog("SCENE", sBuf, true);
-    }
-#endif
     if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
     SDL_OnApplicationDidEnterBackground();
 }'''
@@ -15182,39 +15001,13 @@ API_AVAILABLE(ios(13.0))
     return UIInterfaceOrientationMaskLandscape;
 }
 
-#if KRONOS_DUO_SESSION_DIAG
-- (void)sceneDidDisconnect:(UIScene *)scene
-{
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        char sBuf[128];
-        snprintf(sBuf, sizeof(sBuf), "sceneDidDisconnect role=%s", scene.session.role ? scene.session.role.UTF8String : "nil");
-        MarathonIOS_DuoDiagLog("SCENE", sBuf, true);
-    }
-}
-#endif
-
 - (void)windowScene:(UIWindowScene *)windowScene
     didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
     interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
     traitCollection:(UITraitCollection *)previousTraitCollection
 {
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL && windowScene) {
-        CGRect prevB = previousCoordinateSpace ? previousCoordinateSpace.bounds : CGRectZero;
-        CGRect newB = windowScene.coordinateSpace.bounds;
-        char sBuf[280];
-        snprintf(sBuf, sizeof(sBuf),
-                 "windowScene:didUpdateCoordinateSpace role=%s prev=(%.0f,%.0f,%.0f,%.0f) -> new=(%.0f,%.0f,%.0f,%.0f) orient %ld->%ld",
-                 windowScene.session.role ? windowScene.session.role.UTF8String : "nil",
-                 (double)prevB.origin.x, (double)prevB.origin.y, (double)prevB.size.width, (double)prevB.size.height,
-                 (double)newB.origin.x, (double)newB.origin.y, (double)newB.size.width, (double)newB.size.height,
-                 (long)previousInterfaceOrientation, (long)windowScene.interfaceOrientation);
-        MarathonIOS_DuoDiagLog("SCENE", sBuf, true);
-    }
-#else
     (void)previousCoordinateSpace;
     (void)previousInterfaceOrientation;
-#endif
     (void)previousTraitCollection;
     if (!windowScene || ![windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
         return;
@@ -15229,29 +15022,11 @@ API_AVAILABLE(ios(13.0))
             }
         }
     }
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLogHierarchySnapshot != NULL) {
-        MarathonIOS_DuoDiagLogHierarchySnapshot("windowSceneDidUpdate", (__bridge void *)windowScene, true);
-    }
-#endif
     [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:windowScene];
 }
 @end
 #endif'''
         if old_cfg in adsrc and old_conn in adsrc and old_post in adsrc and old_fg in adsrc:
-            duo_diag_decls = (
-                "#ifndef KRONOS_DUO_SESSION_DIAG\\n"
-                "#define KRONOS_DUO_SESSION_DIAG 1\\n"
-                "#endif\\n"
-                "#if KRONOS_DUO_SESSION_DIAG\\n"
-                "#include <stdbool.h>\\n"
-                "#include <stdio.h>\\n"
-                "extern void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow) __attribute__((weak));\\n"
-                "extern void MarathonIOS_DuoDiagLogHierarchySnapshot(const char* reason, void* scenePtr, bool fsyncNow) __attribute__((weak));\\n"
-                "#endif\\n\\n"
-                "@implementation SDLUIKitSceneDelegate"
-            )
-            adsrc = adsrc.replace("@implementation SDLUIKitSceneDelegate", duo_diag_decls, 1)
             adsrc = (adsrc
                      .replace(old_cfg, new_cfg, 1)
                      .replace(old_conn, new_conn, 1)
@@ -15301,7 +15076,7 @@ if sdl_vc.exists():
         if old_vc_ret in vcsrc and "@implementation SDL_uikitviewcontroller" in vcsrc:
             vcsrc = vcsrc.replace(
                 "@implementation SDL_uikitviewcontroller",
-                "#include <stdbool.h>\\n#include <stdio.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n#ifndef KRONOS_DUO_SESSION_DIAG\\n#define KRONOS_DUO_SESSION_DIAG 1\\n#endif\\n#if KRONOS_DUO_SESSION_DIAG\\nextern void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow) __attribute__((weak));\\nextern void MarathonIOS_DuoDiagLogHierarchySnapshot(const char* reason, void* scenePtr, bool fsyncNow) __attribute__((weak));\\n#endif\\n\\n@implementation SDL_uikitviewcontroller",
+                "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
                 1
             )
             vcsrc = vcsrc.replace(old_vc_ret, new_vc_ret, 1)
@@ -15327,18 +15102,6 @@ if sdl_vc.exists():
             if "viewWillTransitionToSize:" not in vcsrc:
                 extra_vc_methods += '''- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
 {
-#if KRONOS_DUO_SESSION_DIAG
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        char tBuf[160];
-        snprintf(tBuf, sizeof(tBuf), "viewWillTransitionToSize:(%.0f,%.0f) curViewBounds=(%.0f,%.0f)",
-                 (double)size.width, (double)size.height,
-                 (double)self.view.bounds.size.width, (double)self.view.bounds.size.height);
-        MarathonIOS_DuoDiagLog("VC_TRANSITION", tBuf, true);
-    }
-    if (MarathonIOS_DuoDiagLogHierarchySnapshot != NULL) {
-        MarathonIOS_DuoDiagLogHierarchySnapshot("viewWillTransition_begin", (__bridge void *)self.view.window.windowScene, true);
-    }
-#endif
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
@@ -15357,11 +15120,6 @@ if sdl_vc.exists():
         [self.view layoutIfNeeded];
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
-#if KRONOS_DUO_SESSION_DIAG
-        if (MarathonIOS_DuoDiagLogHierarchySnapshot != NULL) {
-            MarathonIOS_DuoDiagLogHierarchySnapshot("viewWillTransition_end", (__bridge void *)self.view.window.windowScene, true);
-        }
-#endif
         if (@available(iOS 13.0, *)) {
             [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:self.view.window.windowScene];
         }
@@ -15404,7 +15162,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\n#include <stdbool.h>\\n#include <stdio.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\\nextern bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));\\n#ifndef KRONOS_DUO_SESSION_DIAG\\n#define KRONOS_DUO_SESSION_DIAG 1\\n#endif\\n#if KRONOS_DUO_SESSION_DIAG\\nextern void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow) __attribute__((weak));\\nextern void MarathonIOS_DuoDiagLogHierarchySnapshot(const char* reason, void* scenePtr, bool fsyncNow) __attribute__((weak));\\n#endif',
+            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\n#include <stdbool.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\\nextern bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -15445,39 +15203,6 @@ if sdl_metalview.exists():
     }
 #endif
     [self updateDrawableSize];
-#if KRONOS_DUO_SESSION_DIAG && !defined(SDL_PLATFORM_VISIONOS)
-    if (MarathonIOS_DuoDiagLog != NULL) {
-        static CGRect s_prevMvFrame = { { -1, -1 }, { -1, -1 } };
-        static CGSize s_prevMvDrw = { -1, -1 };
-        static CGFloat s_prevMvScale = -1.0;
-        static UIEdgeInsets s_prevMvSafe = { -1, -1, -1, -1 };
-        CAMetalLayer *ml = [self.layer isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer *)self.layer : nil;
-        CGSize drw = ml ? ml.drawableSize : CGSizeZero;
-        CGFloat sc = self.layer.contentsScale;
-        UIEdgeInsets sa = self.safeAreaInsets;
-        const BOOL changed = !CGRectEqualToRect(self.frame, s_prevMvFrame) ||
-                             !CGSizeEqualToSize(drw, s_prevMvDrw) ||
-                             fabs((double)(sc - s_prevMvScale)) > 0.001 ||
-                             !UIEdgeInsetsEqualToEdgeInsets(sa, s_prevMvSafe);
-        if (changed) {
-            s_prevMvFrame = self.frame;
-            s_prevMvDrw = drw;
-            s_prevMvScale = sc;
-            s_prevMvSafe = sa;
-            char mvBuf[256];
-            snprintf(mvBuf, sizeof(mvBuf),
-                     "SDL_uikitmetalview layoutSubviews frame=(%.0f,%.0f,%.0f,%.0f) scale=%.2f drw=%.0fx%.0f safe=(t=%.0f,l=%.0f,b=%.0f,r=%.0f)",
-                     (double)self.frame.origin.x, (double)self.frame.origin.y,
-                     (double)self.frame.size.width, (double)self.frame.size.height,
-                     (double)sc, (double)drw.width, (double)drw.height,
-                     (double)sa.top, (double)sa.left, (double)sa.bottom, (double)sa.right);
-            MarathonIOS_DuoDiagLog("SDL_METAL_VIEW", mvBuf, true);
-            if (MarathonIOS_DuoDiagLogHierarchySnapshot != NULL) {
-                MarathonIOS_DuoDiagLogHierarchySnapshot("sdlMetalViewLayout", (__bridge void *)self.window.windowScene, false);
-            }
-        }
-    }
-#endif
 }'''
         assert old_layout in mvsrc, "Failed to locate layoutSubviews in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(old_layout, new_layout, 1)

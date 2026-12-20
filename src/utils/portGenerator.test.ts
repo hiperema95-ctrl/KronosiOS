@@ -3867,59 +3867,34 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   }
 });
 
-test('Temporary KRONOS_DUO_SESSION_DIAG pure-observability instrumentation (duo_session_diag.log, 1Hz heartbeat, scene/hinge/hierarchy, swapchain/MetalFX, and layout overlap check)', () => {
+test('Final Polish: Clean removal of temporary KRONOS_DUO_SESSION_DIAG and startup cleanup of stale duo_session_diag.log', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 23);
 
-  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
-  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
-  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
-  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Single macro guard & clean API surface
-  assert.match(vcHeader, /#define KRONOS_DUO_SESSION_DIAG 1/);
-  assert.match(vcHeader, /void MarathonIOS_DuoDiagLog\(const char\* tag, const char\* msg, bool fsyncNow\);/);
-  assert.match(vcHeader, /void MarathonIOS_DuoDiagRecordPresent\(void\);/);
-  assert.match(vcHeader, /void MarathonIOS_DuoDiagRecordNilDrawable\(const char\* source, uint32_t layerW, uint32_t layerH\);/);
-  assert.match(vcHeader, /void MarathonIOS_DuoDiagRecordCmdBufError\(const char\* source, const char\* desc\);/);
-  assert.match(vcHeader, /void MarathonIOS_DuoDiagLogHierarchySnapshot\(const char\* reason, void\* scenePtr, bool fsyncNow\);/);
+  // 1. Zero leftover KRONOS_DUO_SESSION_DIAG / DuoDiag / GFX_1HZ / LAYOUT_OVERLAP hooks anywhere in generated repo
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /KRONOS_DUO_SESSION_DIAG|MarathonIOS_DuoDiag|DuoDiagTick1Hz|DuoDiagWriteLineLocked|GFX_1HZ|LAYOUT_OVERLAP/,
+      `Temporary Duo diagnostic code still present in ${file.path}`
+    );
+    if (file.path !== 'ios/os/ios_platform.mm') {
+      assert.doesNotMatch(file.content, /duo_session_diag\.log/, `Unexpected duo_session_diag.log reference in ${file.path}`);
+    }
+  }
 
-  // 2. Continuous panic-safe writer (duo_session_diag.log, fflush + fsync, 1Hz watchdog heartbeat)
-  assert.match(platformMm, /duo_session_diag\.log/);
-  assert.match(platformMm, /std::fflush\(g_duoDiagFile\)/);
-  assert.match(platformMm, /fsync\(g_duoDiagFd\)/);
-  assert.match(platformMm, /DuoDiagTick1Hz\(\)/);
-  assert.match(platformMm, /DuoDiagWriteLineLocked\("GFX_1HZ"/);
-  assert.match(platformMm, /nilDrawables1s=%u cmdBufErrors1s=%u presented1s=%u/);
+  // 2. Startup one-time cleanup of stale Documents/MarathonRecomp/duo_session_diag.log inside EnsureDiagnosticsInitialized()
+  assert.match(platformMm, /std::filesystem::path staleDuoDiagPath = root \/ "duo_session_diag\.log";/);
+  assert.match(platformMm, /::unlink\(staleDuoDiagPath\.c_str\(\)\);/);
 
-  // 3. UIKit scene/hinge/DuoDS/hierarchy + z-order + [LAYOUT] & [LAYOUT_OVERLAP] pairwise detector
-  assert.match(vcMm, /MarathonIOS_DuoDiagLogHierarchySnapshot\(/);
-  assert.match(vcMm, /zOrder\(sdlZ=%ld,ovZ=%ld,bdZ=%ld,ovInSdl=%d,sameSuper=%d\)/);
-  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("HINGE"/);
-  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("DUO_DS"/);
-  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("LAYOUT", layoutLine, true\)/);
-  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("LAYOUT_OVERLAP", ovBuf, true\)/);
-  assert.match(vcMm, /MarathonIOS_DuoDiagLog\("LAYOUT_OVERLAP", "NONE", true\)/);
+  // 3. Standard ios_debug.log, Watchdog QOS_CLASS_BACKGROUND, and SA_SIGINFO crash handler remain intact
+  assert.match(platformMm, /ios_debug\.log/);
+  assert.match(platformMm, /QOS_CLASS_BACKGROUND/);
+  assert.match(platformMm, /sa\.sa_flags = SA_SIGINFO \| SA_RESETHAND;/);
 
-  // 4. Metal/MetalFX/SwapChain/SDL resize & drawable diagnostics (no CGSizeZero in pure C++ metal-cpp)
-  assert.match(lsMm, /MarathonIOS_DuoDiagRecordPresent\(\);/);
-  assert.match(lsMm, /MarathonIOS_DuoDiagRecordNilDrawable\(/);
-  assert.match(lsMm, /MarathonIOS_DuoDiagRecordCmdBufError\(/);
-  assert.match(lsMm, /MarathonIOS_DuoDiagLog\("METALFX"/);
-  assert.match(lsMm, /MarathonIOS_DuoDiagLog\("METAL_LAYER"/);
-  assert.match(patcher, /MetalSwapChain::create size=%ux%u layerDrw=%\.0fx%\.0f/);
-  assert.match(patcher, /MetalSwapChain::resize OK prev=%ux%u -> new=%ux%u/);
-  assert.match(patcher, /acquireTexture sizeMismatch #%u/);
-  assert.match(patcher, /CheckSwapChain resize prev=%ux%u -> new=%ux%u/);
-  assert.match(patcher, /CheckSwapChain acquireTexture FAILED #%u/);
-  assert.match(patcher, /SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED/);
-  assert.match(patcher, /windowScene:didUpdateCoordinateSpace role=%s/);
-  assert.match(patcher, /viewWillTransition_begin/);
-  assert.match(patcher, /MarathonIOS_DuoDiagLog\("SDL_METAL_VIEW"/);
-  assert.doesNotMatch(patcher, /layer \? layer->drawableSize\(\) : CGSizeZero/);
-
-  // 5. Strict 23-file byte-for-byte parity + hygiene
+  // 4. Strict 23-file byte-for-byte parity + hygiene
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
     assert.doesNotMatch(
@@ -4017,16 +3992,11 @@ test('Pass 1: Fix LoadTexture NULL SIGSEGV, Metal GPU UAF/residency 00000003 han
   assert.match(patcher, /uint32_t activeDsDesc = 0u;/);
   assert.match(patcher, /TEXTURE_DESCRIPTOR_NULL_TEXTURE_2D_ARRAY/);
 
-  // 4. Bug 4: diskwrites_resource guard (PSO precompile thread cap + skip bulk 1487-PSO blast on non-Apple6 + fsync throttling)
+  // 4. Bug 4: diskwrites_resource guard (PSO precompile thread cap + skip bulk 1487-PSO blast on non-Apple6)
   assert.match(patcher, /MARATHON_IOS_PSO_DISKWRITE_GUARD/);
   assert.match(patcher, /MarathonIOS_ShouldSkipBulkPipelinePrecompile/);
-  assert.match(platformMm, /DuoDiagIsImmediateFsyncTag/);
-  assert.match(platformMm, /kDuoDiagMaxBytes/);
 
-  // 5. KRONOS_DUO_SESSION_DIAG kept intact for Pass 1 verification run
-  assert.match(vcHeader, /#define KRONOS_DUO_SESSION_DIAG 1/);
-
-  // 6. Strict 23-file byte-for-byte parity + hygiene
+  // 5. Strict 23-file byte-for-byte parity + hygiene
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
     assert.doesNotMatch(
@@ -4074,13 +4044,9 @@ test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hiera
   assert.match(lsMm, /g_mfx\.hasHistory = false;\s*g_mfx\.forceResetNext = true;/);
   assert.match(patcher, /MarathonIOS_MetalFXResizeLayerAtomically\(layer, 0\.0, width, height\)/);
   assert.match(patcher, /drawable\.mtl->release\(\);/);
-  // GFX_1HZ reliability fix
-  assert.match(platformMm, /QOS_CLASS_UTILITY/);
-  assert.match(platformMm, /g_duoLastTickMs\.compare_exchange_strong\(prevMs, nowMs, std::memory_order_acq_rel\)/);
-  assert.match(platformMm, /DuoDiagWriteLineLocked\("GFX_1HZ", line, true\);/);
   assert.match(platformMm, /EnsureDiagnosticsInitialized\(\);/);
 
-  // 3. TASK 3: Dynamic Collision-Free Controller Layout Math (source markers + exact 1-to-1 numerical verification across 5 geometries)
+  // 3. TASK 3: Dynamic Collision-Free Controller Layout Math (source markers + exact 1-to-1 numerical verification across standard/compact/DS geometries)
   assert.match(vcMm, /const CGFloat usableW = MAX\(280\.0, w - safe\.left - safe\.right\);/);
   assert.match(vcMm, /const BOOL isCompact = \(usableW < 720\.0 \|\| usableH < 430\.0\);/);
   assert.match(vcMm, /const CGFloat topCenterX = leftEdge \+ topSpanW \* 0\.5;/);
@@ -4214,7 +4180,6 @@ test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hiera
 
   const cases: DeviceCase[] = [
     { label: 'Folded iPhone Duo', bw: 678, bh: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, duoDS: false, expectCompact: true },
-    { label: 'Unfolded iPhone Duo', bw: 951, bh: 669, safe: { t: 24, l: 0, b: 20, r: 0 }, duoDS: false, expectCompact: false },
     { label: 'Duo DS Half-Screen', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
     { label: 'Duo DS Compact Split', bw: 466, bh: 330, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
     { label: 'iPhone 16 Pro Landscape', bw: 874, bh: 402, safe: { t: 0, l: 62, b: 21, r: 62 }, duoDS: false, expectCompact: true },
@@ -4242,10 +4207,7 @@ test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hiera
     }
   }
 
-  // 4. KRONOS_DUO_SESSION_DIAG kept intact for Pass 2 verification test
-  assert.match(vcHeader, /#define KRONOS_DUO_SESSION_DIAG 1/);
-
-  // 5. Strict 23-file byte-for-byte parity + hygiene
+  // 4. Strict 23-file byte-for-byte parity + hygiene
   for (const file of files) {
     assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
     assert.doesNotMatch(
@@ -4257,5 +4219,187 @@ test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hiera
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Final Polish: Ergonomic Thumb Arc shoulder/trigger layout for tall landscape displays (Unfolded iPhone Duo & iPad) with zero regressions', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 23);
+
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Sonic06PadButton preserves baseRotationRadians across press/release animations
+  assert.match(vcMm, /@property \(nonatomic, assign\) CGFloat baseRotationRadians;/);
+  assert.match(vcMm, /- \(CGAffineTransform\)restTransform \{/);
+  assert.match(vcMm, /CGAffineTransformScale\(baseT, 0\.91, 0\.91\)/);
+
+  // 2. Strict activation condition ONLY for tall landscape screens (leaves standard iPhones, Folded Duo, Duo DS Mode, TV Mode untouched)
+  assert.match(vcMm, /const BOOL thumbArcMode = \(!tvMode && !duoMode && usableW > usableH && usableH >= 500\.0\);/);
+  assert.match(vcMm, /self\.isThumbArcLayout = thumbArcMode;/);
+
+  // 3. Explicit transform + baseRotationRadians reset BEFORE setting any frames
+  assert.match(vcMm, /self\.btnLB\.baseRotationRadians = 0\.0;\s*self\.btnLT\.baseRotationRadians = 0\.0;\s*self\.btnRB\.baseRotationRadians = 0\.0;\s*self\.btnRT\.baseRotationRadians = 0\.0;/);
+  assert.match(vcMm, /self\.btnLB\.transform = CGAffineTransformIdentity;\s*self\.btnLT\.transform = CGAffineTransformIdentity;\s*self\.btnRB\.transform = CGAffineTransformIdentity;\s*self\.btnRT\.transform = CGAffineTransformIdentity;/);
+
+  // 4. Symmetrical ±14 deg triggers, local-space hit-testing, and top-left FPS anchor in Thumb Arc mode
+  assert.match(vcMm, /const CGFloat arcDeg\s*=\s*14\.0;/);
+  assert.match(vcMm, /self\.btnLT\.baseRotationRadians = arcRad;/);
+  assert.match(vcMm, /self\.btnRT\.baseRotationRadians = -arcRad;/);
+  assert.match(vcMm, /if \(self\.isThumbArcLayout\) \{/);
+  assert.match(vcMm, /CGPoint localPt = \[btn convertPoint:pt fromView:self\];/);
+  assert.match(vcMm, /CGRectContainsPoint\(CGRectInset\(btn\.bounds, -6\.0, -6\.0\), localPt\)/);
+  assert.match(vcMm, /if \(touchVisible && !self\.isThumbArcLayout && self\.btnLB && CGRectGetHeight\(self\.btnLB\.frame\) > 1\.0\)/);
+
+  // 5. Exact 1-to-1 numerical geometry & rotated-AABB clearance verification across tall landscape & non-Thumb-Arc displays
+  type Box = { name: string; x: number; y: number; w: number; h: number };
+  const clampF = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+  const rotatedAABB = (cx: number, cy: number, w: number, h: number, rad: number, name: string): Box => {
+    const c = Math.abs(Math.cos(rad));
+    const s = Math.abs(Math.sin(rad));
+    const aw = w * c + h * s;
+    const ah = w * s + h * c;
+    return { name, x: cx - aw * 0.5, y: cy - ah * 0.5, w: aw, h: ah };
+  };
+
+  const tallCases = [
+    { label: 'Unfolded iPhone Duo', bw: 951, bh: 669, safe: { t: 24, l: 0, b: 20, r: 0 } },
+    { label: 'iPad mini / Air Landscape', bw: 1024, bh: 768, safe: { t: 24, l: 0, b: 20, r: 0 } },
+    { label: 'iPad Pro 12.9 Landscape', bw: 1366, bh: 1024, safe: { t: 24, l: 0, b: 20, r: 0 } },
+    { label: 'Borderline Tall Landscape', bw: 800, bh: 534, safe: { t: 16, l: 0, b: 16, r: 0 } },
+  ];
+
+  const nonTallCases = [
+    { label: 'Folded iPhone Duo', bw: 678, bh: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, duoMode: false },
+    { label: 'iPhone 16 Pro Landscape', bw: 874, bh: 402, safe: { t: 0, l: 62, b: 21, r: 62 }, duoMode: false },
+    { label: 'Duo DS Mode Bottom Deck', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoMode: true },
+  ];
+
+  for (const c of nonTallCases) {
+    const usableW = Math.max(280, c.bw - c.safe.l - c.safe.r);
+    const usableH = Math.max(200, c.bh - c.safe.t - c.safe.b);
+    const thumbArcMode = !c.duoMode && usableW > usableH && usableH >= 500;
+    assert.equal(thumbArcMode, false, `${c.label}: must NOT activate Thumb Arc mode`);
+  }
+
+  for (const c of tallCases) {
+    const w = c.bw;
+    const h = c.bh;
+    const safe = c.safe;
+    const usableW = Math.max(280, w - safe.l - safe.r);
+    const usableH = Math.max(200, h - safe.t - safe.b);
+    const thumbArcMode = usableW > usableH && usableH >= 500;
+    assert.equal(thumbArcMode, true, `${c.label}: must activate Thumb Arc mode`);
+
+    const isCompact = usableW < 720 || usableH < 430;
+    const leftEdge = Math.max(safe.l, 16) + 6;
+    const rightEdge = w - (Math.max(safe.r, 16) + 6);
+    const topSpanW = Math.max(260, rightEdge - leftEdge);
+    const topCenterX = leftEdge + topSpanW * 0.5;
+    const topPad = Math.max(safe.t, 12) + 6;
+    const bottomPad = Math.max(safe.b, 12) + 8;
+
+    const shW = Math.round(clampF(topSpanW * 0.098, 48, isCompact ? 68 : 78));
+    const shH = Math.round(clampF(usableH * 0.095, 32, isCompact ? 36 : 42));
+    const menuW = Math.round(clampF(topSpanW * 0.092, 46, isCompact ? 64 : 74));
+    const menuH = isCompact ? 30 : 34;
+    const gearSize = Math.round(clampF(topSpanW * 0.064, 38, isCompact ? 44 : 48));
+    const gearGap = Math.round(clampF(topSpanW * 0.015, 8, 14));
+    const gearX = Math.round(topCenterX - gearSize * 0.5);
+    const gearY = Math.max(topPad - 2, topPad + 2 + (menuH - gearSize) * 0.5);
+    const back: Box = { name: 'BACK', x: gearX - gearGap - menuW, y: topPad + 2, w: menuW, h: menuH };
+    const gear: Box = { name: 'Gear', x: gearX, y: gearY, w: gearSize, h: gearSize };
+    const start: Box = { name: 'START', x: gearX + gearSize + gearGap, y: topPad + 2, w: menuW, h: menuH };
+
+    const topBarMaxY = Math.max(back.y + back.h, gear.y + gear.h);
+    const bottomBandH = Math.max(130, h - bottomPad - topBarMaxY - 10);
+
+    let stickSize = Math.round(clampF(Math.min(usableW * 0.195, usableH * 0.355), 108, isCompact ? 134 : 158));
+    let dpadSize = Math.round(clampF(Math.min(usableW * 0.128, usableH * 0.230), 74, isCompact ? 88 : 102));
+    let dpadGap = Math.round(clampF(usableW * 0.024, 12, isCompact ? 18 : 28));
+    let abxyBtn = Math.round(clampF(Math.min(usableW * 0.080, usableH * 0.148), 46, isCompact ? 56 : 64));
+    let abxyStep = abxyBtn + 2;
+
+    if (stickSize + 8 > bottomBandH) stickSize = Math.floor(Math.max(80, bottomBandH - 8));
+    if (dpadSize + 6 > bottomBandH) dpadSize = Math.floor(Math.max(56, bottomBandH - 6));
+    const abxySpanV = 2 * abxyStep + abxyBtn;
+    if (abxySpanV + 10 > bottomBandH) {
+      const vsc = Math.max(0.55, (bottomBandH - 10) / abxySpanV);
+      abxyBtn = Math.floor(abxyBtn * vsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * vsc));
+    }
+
+    const leftInset = 10;
+    const rightInset = 8;
+    const clusterCX = rightEdge - abxyStep - abxyBtn * 0.5 - rightInset;
+    const clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - 10;
+    const stickX = leftEdge + leftInset;
+    const stickY = Math.round(clusterCY - stickSize * 0.5);
+    const stick: Box = { name: 'LeftStick', x: stickX, y: stickY, w: stickSize, h: stickSize };
+    const dpadY = h - bottomPad - dpadSize - 4;
+    const dpad: Box = { name: 'DPad', x: stickX + stickSize + dpadGap, y: dpadY, w: dpadSize, h: dpadSize };
+
+    const btnA: Box = { name: 'A', x: clusterCX - abxyBtn * 0.5, y: clusterCY + abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnB: Box = { name: 'B', x: clusterCX + abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnX: Box = { name: 'X', x: clusterCX - abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnY: Box = { name: 'Y', x: clusterCX - abxyBtn * 0.5, y: clusterCY - abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+
+    const arcRad = (14.0 * Math.PI) / 180.0;
+    const rotW = shW * Math.cos(arcRad) + shH * Math.sin(arcRad);
+    const rotH = shW * Math.sin(arcRad) + shH * Math.cos(arcRad);
+    const arcHorizGap = Math.round(clampF(usableW * 0.016, 14, 20));
+    const arcDropY = Math.round(clampF(usableH * 0.022, 13, 16));
+
+    const lbX = stickX + 4;
+    const ltCenterX = lbX + shW + arcHorizGap + rotW * 0.5;
+    const rbX = btnB.x + btnB.w - shW - 4;
+    const rtCenterX = rbX - arcHorizGap - rotW * 0.5;
+
+    const triggerHalfExtent = shH * 0.5 + arcDropY + rotH * 0.5;
+    let arcTopY = stickY - 22 - shH;
+    arcTopY = Math.min(arcTopY, stickY - 14 - triggerHalfExtent);
+    arcTopY = Math.min(arcTopY, dpadY - 14 - triggerHalfExtent);
+    arcTopY = Math.min(arcTopY, btnY.y - 18 - shH);
+    arcTopY = Math.min(arcTopY, btnY.y - 14 - triggerHalfExtent);
+    arcTopY = Math.min(arcTopY, btnX.y - 14 - triggerHalfExtent);
+    arcTopY = Math.max(topBarMaxY + 14, Math.floor(arcTopY));
+
+    const ltCenterY = arcTopY + shH * 0.5 + arcDropY;
+    const rtCenterY = ltCenterY;
+
+    const lb: Box = { name: 'LB', x: lbX, y: arcTopY, w: shW, h: shH };
+    const rb: Box = { name: 'RB', x: rbX, y: arcTopY, w: shW, h: shH };
+    const lt = rotatedAABB(ltCenterX, ltCenterY, shW, shH, arcRad, 'LT');
+    const rt = rotatedAABB(rtCenterX, rtCenterY, shW, shH, -arcRad, 'RT');
+
+    // Top corners completely clear of shoulders/triggers (LB/LT/RT/RB live in lower thumb arc)
+    assert.ok(lb.y >= topBarMaxY + 14, `${c.label}: LB encroaches on top HUD`);
+    assert.ok(lt.y >= topBarMaxY + 14, `${c.label}: LT encroaches on top HUD`);
+    // Symmetrical trigger-to-Y & LB-to-LeftStick vertical AABB clearance >= 14pt
+    assert.ok(btnY.y - (rt.y + rt.h) >= 13.5, `${c.label}: RT AABB too close to Y button`);
+    assert.ok(stick.y - (lb.y + lb.h) >= 14, `${c.label}: LB too close to LeftStick`);
+
+    const allBoxes: Box[] = [back, gear, start, lb, lt, rt, rb, stick, dpad, btnA, btnB, btnX, btnY];
+    for (let i = 0; i < allBoxes.length; i++) {
+      for (let j = i + 1; j < allBoxes.length; j++) {
+        const a = allBoxes[i];
+        const b = allBoxes[j];
+        const ix = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const iy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        assert.ok(!(ix > 0.5 && iy > 0.5), `${c.label}: ${a.name} intersects ${b.name} (${ix}x${iy})`);
+      }
+    }
+  }
+
+  // 6. Strict 23-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 

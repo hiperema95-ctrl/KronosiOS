@@ -178,26 +178,6 @@ void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* 
 // Register 4GB guest memory arena base pointer for SA_SIGINFO signal crash diagnostics
 void MarathonIOS_SetGuestMemoryBase(const void* basePtr);
 
-// TEMPORARY DIAGNOSTIC INSTRUMENTATION — FULL-SESSION GRAPHICS, FOLD/UNFOLD & LAYOUT LOGGER
-// Pure observability only (zero behavioral changes). Flip to 0 or delete all #if KRONOS_DUO_SESSION_DIAG blocks for clean removal.
-#ifndef KRONOS_DUO_SESSION_DIAG
-#define KRONOS_DUO_SESSION_DIAG 1
-#endif
-
-#if KRONOS_DUO_SESSION_DIAG
-void MarathonIOS_DuoDiagLog(const char* tag, const char* msg, bool fsyncNow);
-void MarathonIOS_DuoDiagRecordPresent(void);
-void MarathonIOS_DuoDiagRecordNilDrawable(const char* source, uint32_t layerW, uint32_t layerH);
-void MarathonIOS_DuoDiagRecordCmdBufError(const char* source, const char* desc);
-void MarathonIOS_DuoDiagUpdateGuestAndSwap(uint32_t guestW, uint32_t guestH, uint32_t swapW, uint32_t swapH);
-void MarathonIOS_DuoDiagUpdateMetalFX(uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, bool fgActive);
-void MarathonIOS_DuoDiagUpdateLayerState(uint32_t drwW, uint32_t drwH, float scale,
-                                         float frameX, float frameY, float frameW, float frameH,
-                                         int sdlHidden, int backdropHidden);
-void MarathonIOS_DuoDiagLogHierarchySnapshot(const char* reason, void* scenePtr, bool fsyncNow);
-void MarathonIOS_DuoDiagRefreshUIStateAsync(void);
-#endif
-
 #ifdef __cplusplus
 }
 #endif
