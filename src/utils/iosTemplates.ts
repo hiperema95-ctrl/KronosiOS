@@ -1018,7 +1018,13 @@ extern "C" void MarathonIOS_DrainPlumeInFlightGPU(void) __attribute__((weak));
 extern "C" void MarathonIOS_AudioSuspendOutput(void) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioRestartOutput(bool forceReopen) __attribute__((weak));
 extern "C" bool MarathonIOS_AudioIsOutputRunning(void) __attribute__((weak));
-static void WaitForRenderThreadIdle(int timeoutMs);
+static void WaitForRenderThreadIdle(int timeoutMs) {
+    if (!g_renderThreadInFlight.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lock(g_renderIdleMutex);
+    g_renderIdleCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), []() {
+        return !g_renderThreadInFlight.load(std::memory_order_acquire);
+    });
+}
 
 static std::atomic<bool> g_audioSessionInterrupted{false};
 static std::atomic<bool> g_audioPausedByBackground{false};
@@ -2512,13 +2518,6 @@ static inline bool IsRenderingPaused() {
            g_displaySwapParked.load(std::memory_order_acquire);
 }
 
-static void WaitForRenderThreadIdle(int timeoutMs) {
-    if (!g_renderThreadInFlight.load(std::memory_order_acquire)) return;
-    std::unique_lock<std::mutex> lock(g_renderIdleMutex);
-    g_renderIdleCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), []() {
-        return !g_renderThreadInFlight.load(std::memory_order_acquire);
-    });
-}
 
 bool MarathonIOS_IsAppSuspended(void) {
     return IsRenderingPaused();
