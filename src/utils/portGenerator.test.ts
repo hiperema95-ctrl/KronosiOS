@@ -1080,7 +1080,7 @@ test('Open-source algorithmic 3D Audio in-game Audio settings (iPhone / TV / Hea
 
 test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR pairing modal, P2 HID hook, and Metal live MJPEG video stream', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const p2Header = files.find((f) => f.path === 'ios/include/ios_p2_server.h')!.content;
   const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
@@ -1150,7 +1150,7 @@ test('Local 2-Player Multiplayer ("due omini"): LAN/Hotspot HTTP+WS server, QR p
 
 test('P2 gear button matches P1 exact 12-tooth cogwheel & Sonic/Shadow/Silver emblems + P1/P2 virtual joystick responsiveness fixes', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -1203,7 +1203,7 @@ test('P2 gear button matches P1 exact 12-tooth cogwheel & Sonic/Shadow/Silver em
 
 test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller-Only lockout & Mandatory 60 FPS Eco lock', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const p2Header = files.find((f) => f.path === 'ios/include/ios_p2_server.h')!.content;
   const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
@@ -1295,7 +1295,7 @@ test('Dedicated Fullscreen 2P, Hotspot Stream Quality, strict TV Mode Controller
 
 test('TV Mode + 2P crash fixes, P1-identical elevated P2 controller, dynamic P2 character theme, and iOS Safari anti-zoom', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const p2Mm = files.find((f) => f.path === 'ios/ios_p2_server.mm')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -1418,7 +1418,7 @@ test('v1.0.0 full multi-language localization audit: 6-language in-game options 
 
 test('Multi-Device Input System: Touch P1 + auto Physical P2, KB+M/Xbox/PS/Generic selector, custom Generic remapper, and per-player controller icons', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -1568,7 +1568,7 @@ test('Zero video freeze on 60->120Hz Ultra switch + locked 60 FPS with visible T
 
 test('Universal HD Tactile & Vibration Engine: unlocked Xbox 360 rumble, playsHapticsOnly=YES, all-controller stereo/trigger motors, 5.1 Audio-to-Haptics DSP, and Sonic/Shadow/Silver action feedback', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
@@ -1626,7 +1626,7 @@ test('Universal HD Tactile & Vibration Engine: unlocked Xbox 360 rumble, playsHa
 
 test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-counter LED tracking (zero buddy hijack), and voice-immune zero-BGM-buzz haptics DSP', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
@@ -1690,7 +1690,7 @@ test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-cou
 
 test('Fix Sonic Story SIGBUS crash (restore 14 deleted D3D9 stubs incl. sub_82559928), fix Silver LED (+0x00 HUDMainDisplay* & loading LED), and restore xboxkrnl.cpp CAS + memory.cpp Jetsam MADV_FREE', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
@@ -1748,7 +1748,7 @@ test('Pin upstream MarathonRecomp to stable pre-refactor commit 048de7b (prevent
   assert.equal(DEFAULT_BUILD_CONFIG.upstreamRef, '048de7b788f575286277352c7c51b337dc24a68c');
 
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
   const readme = files.find((f) => f.path === 'README.md')!.content;
@@ -1770,7 +1770,7 @@ test('Pin upstream MarathonRecomp to stable pre-refactor commit 048de7b (prevent
 
 test('Fix live InputDevice switch + OptionsMenuState::Closing total input lockout (DualSense + Touch)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -1817,7 +1817,7 @@ test('Fix live InputDevice switch + OptionsMenuState::Closing total input lockou
 
 test('Independent per-player DS4/DualSense LED colors, adaptive triggers, and action haptics in 2P multiplayer', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -1855,7 +1855,7 @@ test('Independent per-player DS4/DualSense LED colors, adaptive triggers, and ac
 
 test('TV Mode Virtual/Physical Controller switch with 4s OLED blackout, tap-to-wake Gear, disconnect fallback, MainMenu rapid-return freeze watchdog, and DualSense PS auto-icons', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -1914,7 +1914,7 @@ test('TV Mode Virtual/Physical Controller switch with 4s OLED blackout, tap-to-w
 
 test('Handheld Physical Controller mode hides virtual joystick while keeping Clockwork Gear accessible with auto-fade and tap-to-wake', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
 
@@ -1955,7 +1955,7 @@ test('Handheld Physical Controller mode hides virtual joystick while keeping Clo
 
 test('Input Options Vibration On/Off toggle, engine-state driven haptics (zero blind button/jump/NPC-talk rumble), gradual Spin Dash, and Silver R2 kinetic power simulation', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -2010,7 +2010,7 @@ test('Input Options Vibration On/Off toggle, engine-state driven haptics (zero b
 
 test('10-second compact diagnostic LOG button + native iOS Share Sheet, 15-language Gear localization, showcase README.md, and comprehensive LEGAL.md', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -2089,7 +2089,7 @@ test('10-second compact diagnostic LOG button + native iOS Share Sheet, 15-langu
 
 test('Fix fresh-install Frame-0 SIGSEGV in Heap::AllocPhysical during InstallerWizard on Feather & LiveContainer (048de7b)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
@@ -2117,7 +2117,7 @@ test('Fix fresh-install Frame-0 SIGSEGV in Heap::AllocPhysical during InstallerW
 
 test('Headless ChaosLoaderiOS mods/ folder integration (zero in-app UIKit Mod Manager, ModLoader::Init enabled, O(1) case-insensitive APFS index)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const modH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
   const modMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
@@ -2166,7 +2166,7 @@ test('Headless ChaosLoaderiOS mods/ folder integration (zero in-app UIKit Mod Ma
 
 test('Zero-Brew GitHub Actions workflow eliminates 45-min Homebrew source-build hangs on macos-15/26 & Intel runners', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const wf = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
 
@@ -2201,7 +2201,7 @@ test('Zero-Brew GitHub Actions workflow eliminates 45-min Homebrew source-build 
 
 test('Remove unsupported Add Folder button from iOS InstallerWizard (both SelectGame ISO and SelectDLC)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
@@ -2228,7 +2228,7 @@ test('Remove unsupported Add Folder button from iOS InstallerWizard (both Select
 
 test('Native streaming Sonic 06 U8 .arc archive merger for ChaosLoaderiOS partial delta mods (Cyberspace 1-1 compatibility)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
@@ -2262,7 +2262,7 @@ test('Native streaming Sonic 06 U8 .arc archive merger for ChaosLoaderiOS partia
 
 test('Bit-exact Metal & shader constant cache optimizations for high-draw-call mods (reverts unsafe texture/barrier hacks)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
@@ -2314,7 +2314,7 @@ test('Bit-exact Metal & shader constant cache optimizations for high-draw-call m
 
 test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overhead pass classifier, and non-truncated MOD1Hz diagnostics', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const modMgrH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
   const modMgrMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
@@ -2384,7 +2384,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
 
 test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Single-Jump Dual DRS, and uncorrupted Config::Save', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -2438,7 +2438,7 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
 
 test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cache, bounded VFS negative cache, and Guest Thread log suppression', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -2497,7 +2497,7 @@ test('Phase 2: Tier-gated Mod shadow cascade skipping, 8x 4-way Mod constant cac
 
 test('Phase 3: Clean stage-transition Mod Tier 0 reset (strictly Mod-gated)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -2526,7 +2526,7 @@ test('Phase 3: Clean stage-transition Mod Tier 0 reset (strictly Mod-gated)', ()
 
 test('Phase 3.5: Active-gameplay atomic, 3D mipmap lodMinClamp, per-encoder state dedup, and Cascade-0 shadow micro-caster culling', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const modMgrH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
   const modMgrMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
@@ -2579,7 +2579,7 @@ test('Phase 3.5: Active-gameplay atomic, 3D mipmap lodMinClamp, per-encoder stat
 
 test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibility=hidden + Game Mode + Mod QoS, and Mod-gated TBDR barrier keeper/unretained CB/540p floor/direct gamma blit', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const targetCmake = files.find((f) => f.path === 'cmake/iOSPortTarget.cmake')!.content;
@@ -2654,7 +2654,7 @@ test('Step A: Strip rSkip/HalfRateShadow, fix Mod const cache, enable -fvisibili
 
 test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 60Hz CADisplayLink pause, GRAPHICS|COPY TBDR keeper + tbdrKeep telemetry, and adaptive <25% Mod constant cache bypass', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
@@ -2711,7 +2711,7 @@ test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 6
 
 test('Step C: Clean LPM->Eco routing, strictly reactive <60 FPS Backend=NATIVE fallback, GPU-free 600p preservation, real Host e= timing, and early skipped-shadow CPU short-circuit', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -2772,7 +2772,7 @@ test('Step C: Clean LPM->Eco routing, strictly reactive <60 FPS Backend=NATIVE f
 
 test('Step D (retained D2/D3): menu drw>=150 guard and PS/Shared constant dedup preservation (dead D1 .lub clamper removed in Step E1)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
@@ -2809,7 +2809,7 @@ test('Step D (retained D2/D3): menu drw>=150 guard and PS/Shared constant dedup 
 
 test('Vanilla Restore & Live MetalFX Crash Hotfix: strict mod=0 ReactiveNative lock, Mod-only <52 baseFPS fallback, epoch-drained MetalFX pool/pacer safety, 4-slot deferred UI overlay retirement, and Info.plist thermal key revert', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -2877,7 +2877,7 @@ test('Vanilla Restore & Live MetalFX Crash Hotfix: strict mod=0 ReactiveNative l
 
 test('Step E: Universal Dynamic Mod Draw-Distance Controller (CameraImp::SetFar), dead .lub clamper removal, strict Vanilla freeze, and MODCAM1Hz farCap/camFar/camOver telemetry', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
@@ -2946,7 +2946,7 @@ test('Step E: Universal Dynamic Mod Draw-Distance Controller (CameraImp::SetFar)
 
 test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted ModCameras summary, 7000.0f emergency rung, Vanilla freeze, and 23-file parity', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
@@ -3015,7 +3015,7 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
 
 test('Step G: Universal Shadow CPU Cut (video_patches.cpp FurtherObjectShadows + GetRenderWorldFBO Light0..Light3), Reflection0 Tier>=3 clamp, midasm_hook safety, Vanilla freeze, and 23-file parity', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
@@ -3088,7 +3088,7 @@ test('Step G: Universal Shadow CPU Cut (video_patches.cpp FurtherObjectShadows +
 
 test('Step H: Fix stage-load timing of FurtherObjectShadows (unconditional Mod early-return, Vanilla untouched, persistent shLoad/shOrig & ModFBOs telemetry, 23-file parity)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
@@ -3152,7 +3152,7 @@ test('Step H: Fix stage-load timing of FurtherObjectShadows (unconditional Mod e
 
 test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypass, proactive anti-cook tier escalation, realCpu (cpu-wf-acq), 9-rung farCap ladder, Vanilla freeze, and 23-file parity', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -3240,7 +3240,7 @@ test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypas
 
 test('Step J: Remove temporary build-137 flight recorder (100% clean Vanilla) + Universal Mod-only Pre-Metal Frustum & Distance Culling', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const modMgrH = files.find((f) => f.path === 'ios/include/ios_mod_manager.h')!.content;
   const modMgrMm = files.find((f) => f.path === 'ios/ios_mod_manager.mm')!.content;
@@ -3353,7 +3353,7 @@ test('Step J: Remove temporary build-137 flight recorder (100% clean Vanilla) + 
 
 test('Build 1: Post-call iOS audio recovery (AVAudioSession + SDL3 CoreAudio reopen) and zero-flash stable swapchain + ProMotion dedup', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
   const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
@@ -3408,7 +3408,7 @@ test('Build 1: Post-call iOS audio recovery (AVAudioSession + SDL3 CoreAudio reo
 
 test('Build 2: Tight IB AABB ModCull, zero-flash MTLFXSpatialScaler DRS + loading-only outScale, TVMODE dedup, multi-FPS FG2x auto-recovery, and Advanced Ottimizzazione Mod UI', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const lsHeader = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
@@ -3724,7 +3724,7 @@ test('True ultrawide loading screens (aspect-fill backdrops, 1:1 foreground UI &
 
 test('Native iPhone Duo DS / Seated dual-screen mode: runtime-safe iOS 27.1+ hinge observer, strict 4-condition gating + 250ms debounce, foldable-only Portrait orientation, clean split-screen deck, settings, and telemetry', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
@@ -3806,7 +3806,7 @@ test('Native iPhone Duo DS / Seated dual-screen mode: runtime-safe iOS 27.1+ hin
 
 test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool verification, UIScene manifest, UIRequiresFullScreen=false, SDL3 scene & root VC hooks, and UIWindowScene bounds sync', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const wf = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
   const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
@@ -3869,7 +3869,7 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
 
 test('Final Polish: Clean removal of temporary KRONOS_DUO_SESSION_DIAG and startup cleanup of stale duo_session_diag.log', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
 
@@ -3910,7 +3910,7 @@ test('Final Polish: Clean removal of temporary KRONOS_DUO_SESSION_DIAG and start
 
 test('Fix non-4GiB-aligned g_memory.base SIGBUS in sub_828B5050 (MmGetHostAddress/MapVirtual/ArgTranslator/GetRenderWorldFBO) and upgrade SignalCrashHandler to SA_SIGINFO', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
@@ -3954,7 +3954,7 @@ test('Fix non-4GiB-aligned g_memory.base SIGBUS in sub_828B5050 (MmGetHostAddres
 
 test('Pass 1: Fix LoadTexture NULL SIGSEGV, Metal GPU UAF/residency 00000003 hang, TBDR attachment feedback loop, and 1GB diskwrites_resource burst', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
@@ -4011,7 +4011,7 @@ test('Pass 1: Fix LoadTexture NULL SIGSEGV, Metal GPU UAF/residency 00000003 han
 
 test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hierarchy, atomic Duo resize, GFX_1HZ fix, and dynamic collision-free controller layout', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
@@ -4222,7 +4222,7 @@ test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hiera
 
 test('Final Polish: Ergonomic Thumb Arc shoulder/trigger layout for tall landscape displays (Unfolded iPhone Duo & iPad) with zero regressions', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
 
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
 
@@ -4400,6 +4400,88 @@ test('Final Polish: Ergonomic Thumb Arc shoulder/trigger layout for tall landsca
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Zero-Lag Google Drive Cloud Saves: native PKCE engine, Keychain/0600 fallback, NWPathMonitor, Options SaveData under Video, Native Sonic 06 Conflict Dialog, and 25-file parity', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const cloudH = files.find((f) => f.path === 'ios/include/ios_cloud_save.h')!.content;
+  const cloudMm = files.find((f) => f.path === 'ios/ios_cloud_save.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const cmake = files.find((f) => f.path === 'cmake/MarathonRecompIOS.cmake')!.content;
+  const wf = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Native zero-SDK OAuth 2.0 PKCE + minimal drive.file scope + Keychain & 0600 sideloader fallback
+  assert.match(cloudH, /MarathonCloudSaveStatusSnapshot/);
+  assert.match(cloudH, /MARATHON_CLOUD_CONFLICT_USE_CLOUD/);
+  assert.match(cloudH, /MarathonIOS_CloudSaveNotifyLocalSaveWritten/);
+  assert.match(cloudMm, /#import <AuthenticationServices\/AuthenticationServices\.h>/);
+  assert.match(cloudMm, /#import <Network\/Network\.h>/);
+  assert.match(cloudMm, /#import <Security\/Security\.h>/);
+  assert.match(cloudMm, /code_challenge_method=S256/);
+  assert.match(cloudMm, /https:\/\/www\.googleapis\.com\/auth\/drive\.file/);
+  assert.match(cloudMm, /SecRandomCopyBytes/);
+  assert.match(cloudMm, /ASWebAuthenticationSession/);
+  assert.match(cloudMm, /kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly/);
+  assert.match(cloudMm, /NSFilePosixPermissions:\s*@\(0600\)/);
+  assert.match(cloudMm, /https:\/\/oauth2\.googleapis\.com\/token/);
+  assert.match(cloudMm, /https:\/\/www\.googleapis\.com\/drive\/v3\/about\?fields=user\(emailAddress\)/);
+
+  // 2. Zero-lag offline-first background sync + Zip Slip / symlink / 64 MiB cap + atomic rollback
+  assert.match(cloudMm, /QOS_CLASS_UTILITY/);
+  assert.match(cloudMm, /nw_path_monitor_create/);
+  assert.match(cloudMm, /kMaxZipUncompressed\s*=\s*64ULL \* 1024ULL \* 1024ULL/);
+  assert.match(cloudMm, /0120000/);
+  assert.match(cloudMm, /save_pre_cloud_backup/);
+  assert.match(cloudMm, /sysctlbyname\("hw\.machine"/);
+  assert.doesNotMatch(cloudMm, /dispatch_sync\(dispatch_get_main_queue\(\)/);
+  assert.doesNotMatch(cloudMm, /(?:CloudLog|os_log|NSLog|fprintf|printf)\([^)]*(?:access_token|refresh_token|code_verifier|Authorization)/i);
+
+  // 3. CMake + GitHub Actions secret wiring (AuthenticationServices + KRONOS_GDRIVE_CLIENT_ID + Info.plist scheme)
+  assert.match(cmake, /"-framework AuthenticationServices"/);
+  assert.match(cmake, /KRONOS_GDRIVE_CLIENT_ID="\$\{_KRONOS_GDRIVE_CLIENT_ID_CLEAN\}"/);
+  assert.match(wf, /KRONOS_GDRIVE_CLIENT_ID:\s*\$\{\{\s*secrets\.KRONOS_GDRIVE_CLIENT_ID\s*\}\}/);
+  assert.match(wf, /-DKRONOS_GDRIVE_CLIENT_ID="\$\{KRONOS_GDRIVE_CLIENT_ID:-\}"/);
+  assert.match(wf, /com\.googleusercontent\.apps\./);
+
+  // 4. Lifecycle wiring in ios_platform.mm + zero-lag ~FileHandle() write hook in file_system.cpp
+  assert.match(platformMm, /#include <ios_cloud_save\.h>/);
+  assert.match(platformMm, /MarathonIOS_CloudSaveInit\(\);/);
+  assert.match(platformMm, /MarathonIOS_CloudSaveOnAppForeground\(\);/);
+  assert.match(patcher, /#include <cctype>\n#include <ios_cloud_save\.h>/);
+  assert.match(patcher, /if \(stream\.is_open\(\)\)\s*stream\.close\(\);\s*if \(isSaveWrite\)\s*MarathonIOS_CloudSaveNotifyLocalSaveWritten\(\);/);
+
+  // 5. Options Menu SaveData category directly under Video + 6 languages + Native Sonic '06 Conflict Dialog
+  assert.match(patcher, /Video,\n#if defined\(MARATHON_IOS_PORT\)\n    SaveData,\n#endif\n    Debug,/);
+  assert.match(patcher, /case OptionsMenuCategory::SaveData:/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveAccount/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveAutoSync/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveSyncNow/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveUpload/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveDownload/);
+  assert.match(patcher, /s_commonMenu\.IsOpen\(\) && !MessageWindow::s_isVisible/);
+  assert.match(patcher, /g_buttons\.size\(\) >= 3 \? 166 : 128/);
+  assert.match(patcher, /static void DrawIOSCloudSaveDialogs\(\)/);
+  assert.match(patcher, /CloudSave_Conflict_UseCloud/);
+  assert.match(patcher, /CloudSave_Conflict_KeepLocal/);
+  assert.match(patcher, /CloudSave_Conflict_Cancel/);
+  assert.match(patcher, /CloudSave_Downloaded_Restart/);
+  assert.match(patcher, /Options_Category_SaveData/);
+
+  // 6. Strict 25-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

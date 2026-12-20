@@ -785,6 +785,7 @@ ${secretSection}
         working-directory: MarathonRecomp-Upstream
         env:
           VCPKG_ROOT: \${{ github.workspace }}/ios-deps/vcpkg-ios-stub
+          KRONOS_GDRIVE_CLIENT_ID: \${{ secrets.KRONOS_GDRIVE_CLIENT_ID }}
         run: |
           CONFIG="\${{ inputs.build_configuration || '${p.buildConfiguration}' }}"
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -848,12 +849,15 @@ ${secretSection}
             -DMARATHON_HOST_XEXSHADEREXTRACT="\${HOST_XEXSHADER}" \\
             -DMARATHON_IOS_FFMPEG_ROOT="\${FFMPEG_ROOT}" \\
             -DMARATHON_IOS_FREETYPE_ROOT="\${FREETYPE_ROOT}" \\
+            -DKRONOS_GDRIVE_CLIENT_ID="\${KRONOS_GDRIVE_CLIENT_ID:-}" \\
             -DCMAKE_PREFIX_PATH="\${FREETYPE_ROOT};\${FFMPEG_ROOT}"
 
           cmake --build "\${GITHUB_WORKSPACE}/build-ios" --target MarathonRecomp --parallel
           ccache --show-stats || true
 
       - name: 10. Impacchetta .ipa (Feather + LiveContainer) & Firma Ad-Hoc (ldid)
+        env:
+          KRONOS_GDRIVE_CLIENT_ID: \${{ secrets.KRONOS_GDRIVE_CLIENT_ID }}
         run: |
           OUT_DIR="\${GITHUB_WORKSPACE}/dist-ipa"
           APP_DIR="\${OUT_DIR}/Payload/\${APP_DISPLAY_NAME}.app"
@@ -872,6 +876,29 @@ ${secretSection}
           plutil -replace CFBundleName -string "\${APP_DISPLAY_NAME}" "\${APP_DIR}/Info.plist"
           plutil -replace CFBundleShortVersionString -string "\${APP_VERSION}" "\${APP_DIR}/Info.plist"
           plutil -replace CFBundleVersion -string "\${GITHUB_RUN_NUMBER:-1}" "\${APP_DIR}/Info.plist"
+
+          # Registra schema callback OAuth Google Drive (com.googleusercontent.apps.<CLIENT_ID_PREFIX>) in Info.plist se il secret è configurato
+          if [ -n "\${KRONOS_GDRIVE_CLIENT_ID:-}" ]; then
+            python3 - "\${APP_DIR}/Info.plist" "\${KRONOS_GDRIVE_CLIENT_ID}" << 'PY_GDRIVE_PLIST'
+          import plistlib, sys
+          plist_path, client_id = sys.argv[1], sys.argv[2].strip()
+          suffix = ".apps.googleusercontent.com"
+          if client_id.endswith(suffix) and len(client_id) > len(suffix):
+              scheme = "com.googleusercontent.apps." + client_id[:-len(suffix)]
+              with open(plist_path, "rb") as f:
+                  data = plistlib.load(f)
+              url_types = list(data.get("CFBundleURLTypes") or [])
+              url_types.append({
+                  "CFBundleTypeRole": "Editor",
+                  "CFBundleURLName": "com.hiperema.kronos06.gdrive",
+                  "CFBundleURLSchemes": [scheme],
+              })
+              data["CFBundleURLTypes"] = url_types
+              with open(plist_path, "wb") as f:
+                  plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+              print("Registered Google Drive OAuth callback URL scheme in Info.plist.")
+          PY_GDRIVE_PLIST
+          fi
 
           # Genera icone iOS PNG + Assets.car (richiesto da Feather / SpringBoard per risoluzione nativa)
           ICON_SRC=""
@@ -1026,6 +1053,7 @@ cp "\${PORT_DIR}/ios/ios_virtual_controller.mm" "\${UPSTREAM_DIR}/MarathonRecomp
 cp "\${PORT_DIR}/ios/ios_mod_manager.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_mod_manager.mm"
 cp "\${PORT_DIR}/ios/ios_lossless_scaler.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_lossless_scaler.mm"
 cp "\${PORT_DIR}/ios/ios_p2_server.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_p2_server.mm"
+cp "\${PORT_DIR}/ios/ios_cloud_save.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_cloud_save.mm"
 
 cp "\${PORT_DIR}/ios/include/nfd.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/nfd.h"
 cp "\${PORT_DIR}/ios/include/curl/curl.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/curl/curl.h"
@@ -1033,6 +1061,7 @@ cp "\${PORT_DIR}/ios/include/ios_virtual_controller.h" "\${UPSTREAM_DIR}/Maratho
 cp "\${PORT_DIR}/ios/include/ios_mod_manager.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_mod_manager.h"
 cp "\${PORT_DIR}/ios/include/ios_lossless_scaler.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_lossless_scaler.h"
 cp "\${PORT_DIR}/ios/include/ios_p2_server.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_p2_server.h"
+cp "\${PORT_DIR}/ios/include/ios_cloud_save.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_cloud_save.h"
 cp "\${PORT_DIR}/ios/include/ios_bc_decode.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_bc_decode.h"
 if [ -d "\${UPSTREAM_DIR}/thirdparty/plume" ]; then
     cp "\${PORT_DIR}/ios/include/ios_bc_decode.h" "\${UPSTREAM_DIR}/thirdparty/plume/ios_bc_decode.h"
@@ -1580,7 +1609,7 @@ if wiz_p.exists():
         wiz_p.write_text(src, encoding="utf-8")
         print("Patched installer_wizard.cpp: direct 1-tap touch options, tappable Back button, instant iOS XISO picker, removed Add Folder button.")
 
-# 5c. ui/message_window.cpp: tap diretto 1-touch sui pulsanti OK / Sì / No dei dialoghi
+# 5c. ui/message_window.cpp: tap diretto 1-touch sui pulsanti OK / Sì / No / Conflitto Cloud (anche in-game!) + supporto 3 pulsanti + SFX window_open
 if mw_c.exists():
     msrc = mw_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_MSG_TOUCH" not in msrc:
@@ -1590,8 +1619,24 @@ if mw_c.exists():
             "#include <ui/button_window.h>\\n"
             'extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float* outX, float* outY);\\n'
             "static std::vector<std::pair<ImVec2, ImVec2>> g_iosMsgButtonRects{};\\n"
+            "static bool g_iosMsgTouchAccepted = false;\\n"
+            "static bool g_iosMsgTouchDeclined = false;\\n"
             "#endif\\n" + msrc
         )
+        old_mw_guard = '''        if (App::s_isInit || !MessageWindow::s_isVisible || !HID::IsInputAllowed())
+            return false;'''
+        new_mw_guard = '''        if (!MessageWindow::s_isVisible || !HID::IsInputAllowed())
+            return false;
+#if defined(MARATHON_IOS_PORT)
+        if (App::s_isInit && event->type != SDL_EVENT_MOUSE_BUTTON_DOWN)
+            return false;
+#else
+        if (App::s_isInit)
+            return false;
+#endif'''
+        assert old_mw_guard in msrc, "Failed to locate OnSDLEvent guard in message_window.cpp"
+        msrc = msrc.replace(old_mw_guard, new_mw_guard, 1)
+
         old_mw_click = '''            case SDL_EVENT_MOUSE_BUTTON_DOWN:
             {
                 // Only accept left mouse button.
@@ -1623,6 +1668,7 @@ if mw_c.exists():
                     {
                         g_selectedRowIndex = int(i);
                         g_isAccepted = true;
+                        g_iosMsgTouchAccepted = true;
                         hit = true;
                         break;
                     }
@@ -1630,6 +1676,7 @@ if mw_c.exists():
                 if (!hit && ButtonWindow::HitTest(tapX, tapY))
                 {
                     g_isDeclined = true;
+                    g_iosMsgTouchDeclined = true;
                 }
 #else
                 if (g_selectedRowIndex == -1)
@@ -1641,6 +1688,50 @@ if mw_c.exists():
             }'''
         assert old_mw_click in msrc, "Failed to locate SDL_EVENT_MOUSE_BUTTON_DOWN in message_window.cpp"
         msrc = msrc.replace(old_mw_click, new_mw_click, 1)
+
+        old_mw_pad = '''            if (peripheralType == HID::PeripheralType::Keyboard)
+                g_isAccepted = g_isAccepted || rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_Start);
+        }
+    }'''
+        new_mw_pad = '''            if (peripheralType == HID::PeripheralType::Keyboard)
+                g_isAccepted = g_isAccepted || rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_Start);
+        }
+#if defined(MARATHON_IOS_PORT)
+        if (g_iosMsgTouchAccepted)
+        {
+            g_isAccepted = true;
+            g_iosMsgTouchAccepted = false;
+        }
+        if (g_iosMsgTouchDeclined)
+        {
+            g_isDeclined = true;
+            g_iosMsgTouchDeclined = false;
+        }
+#endif
+    }'''
+        assert old_mw_pad in msrc, "Failed to locate App::s_isInit input block in message_window.cpp"
+        msrc = msrc.replace(old_mw_pad, new_mw_pad, 1)
+
+        old_sel_max = '''    ImVec2 selMax = { msgMax.x, selMin.y + Scale(128, true) };'''
+        new_sel_max = '''    ImVec2 selMax = { msgMax.x, selMin.y + Scale(g_buttons.size() >= 3 ? 166 : 128, true) };'''
+        assert old_sel_max in msrc, "Failed to locate selMax in message_window.cpp"
+        msrc = msrc.replace(old_sel_max, new_sel_max, 1)
+
+        old_mw_open = '''        ResetSelection();
+
+        g_isAwaitingResult = true;'''
+        new_mw_open = '''        ResetSelection();
+        g_result = -1;
+#if defined(MARATHON_IOS_PORT)
+        g_iosMsgTouchAccepted = false;
+        g_iosMsgTouchDeclined = false;
+        if (App::s_isInit)
+            Game_PlaySound("window_open");
+#endif
+
+        g_isAwaitingResult = true;'''
+        assert old_mw_open in msrc, "Failed to locate ResetSelection() in MessageWindow::Open"
+        msrc = msrc.replace(old_mw_open, new_mw_open, 1)
 
         old_mw_loop = '''    for (auto& button : g_buttons)
         DrawButton(rowCount++, windowMarginY, itemPadding, itemWidth, itemHeight, button);'''
@@ -1668,7 +1759,7 @@ if mw_c.exists():
             1
         )
         mw_c.write_text(msrc, encoding="utf-8")
-        print("Patched message_window.cpp for direct 1-tap smartphone dialog confirmation.")
+        print("Patched message_window.cpp for direct 1-tap smartphone dialog confirmation (installer + in-game 3-button dialogs).")
 
 # 5d. hid/hid.cpp: cabla il virtual controller Sonic '06 (P1 + P2 LAN) + rumble CoreHaptics/WS e non blocca mai l'input su iOS
 if hid_c.exists():
@@ -2264,8 +2355,323 @@ if loc_c.exists():
     },'''
         assert old_credits_locale in lsrc, "Failed to locate Installer_Page_InstallSucceeded in locale/locale.cpp"
         lsrc = lsrc.replace(old_credits_locale, new_credits_locale, 1)
+
+        # Full 6-language localization for Save Data / Google Drive Cloud Saves & Sonic '06 Conflict Dialog
+        cloud_locale_entries = r'''    // MARATHON_IOS_CLOUD_SAVE_LOCALE
+    {
+        "Options_Category_SaveData",
+        {
+            { ELanguage::English,  "Cloud saves" },
+            { ELanguage::Japanese, "クラウドセーブ" },
+            { ELanguage::German,   "Cloud-Speicher" },
+            { ELanguage::French,   "Sauvegarde Cloud" },
+            { ELanguage::Spanish,  "Guardado en la nube" },
+            { ELanguage::Italian,  "Salvataggi Cloud" }
+        }
+    },
+    {
+        "Options_Desc_Category_SaveData",
+        {
+            { ELanguage::English,  "Sync your Sonic '06 save data seamlessly with Google Drive." },
+            { ELanguage::Japanese, "Google ドライブとセーブデータを自動的に同期します。" },
+            { ELanguage::German,   "Synchronisiere deine Spielstände nahtlos mit Google Drive." },
+            { ELanguage::French,   "Synchronisez vos sauvegardes avec Google Drive sans ralentissement." },
+            { ELanguage::Spanish,  "Sincroniza tus datos guardados con Google Drive sin pausas." },
+            { ELanguage::Italian,  "Sincronizza i tuoi salvataggi con Google Drive senza rallentamenti." }
+        }
+    },
+    {
+        "CloudSave_Status_NotConfigured",
+        {
+            { ELanguage::English,  "Not Configured" },
+            { ELanguage::Japanese, "未設定" },
+            { ELanguage::German,   "Nicht konfiguriert" },
+            { ELanguage::French,   "Non configuré" },
+            { ELanguage::Spanish,  "Sin configurar" },
+            { ELanguage::Italian,  "Non configurato" }
+        }
+    },
+    {
+        "CloudSave_Status_NotConnected",
+        {
+            { ELanguage::English,  "Sign in with Google" },
+            { ELanguage::Japanese, "Google でログイン" },
+            { ELanguage::German,   "Mit Google anmelden" },
+            { ELanguage::French,   "Connexion Google" },
+            { ELanguage::Spanish,  "Iniciar sesión" },
+            { ELanguage::Italian,  "Accedi con Google" }
+        }
+    },
+    {
+        "CloudSave_Status_SigningIn",
+        {
+            { ELanguage::English,  "Signing in..." },
+            { ELanguage::Japanese, "ログイン中..." },
+            { ELanguage::German,   "Anmeldung..." },
+            { ELanguage::French,   "Connexion..." },
+            { ELanguage::Spanish,  "Iniciando sesión..." },
+            { ELanguage::Italian,  "Accesso in corso..." }
+        }
+    },
+    {
+        "CloudSave_Status_Syncing",
+        {
+            { ELanguage::English,  "Syncing..." },
+            { ELanguage::Japanese, "同期中..." },
+            { ELanguage::German,   "Synchronisiere..." },
+            { ELanguage::French,   "Synchronisation..." },
+            { ELanguage::Spanish,  "Sincronizando..." },
+            { ELanguage::Italian,  "Sincronizzazione..." }
+        }
+    },
+    {
+        "CloudSave_Status_Uploading",
+        {
+            { ELanguage::English,  "Uploading..." },
+            { ELanguage::Japanese, "アップロード中..." },
+            { ELanguage::German,   "Hochladen..." },
+            { ELanguage::French,   "Envoi en cours..." },
+            { ELanguage::Spanish,  "Subiendo..." },
+            { ELanguage::Italian,  "Caricamento..." }
+        }
+    },
+    {
+        "CloudSave_Status_Downloading",
+        {
+            { ELanguage::English,  "Downloading..." },
+            { ELanguage::Japanese, "ダウンロード中..." },
+            { ELanguage::German,   "Herunterladen..." },
+            { ELanguage::French,   "Téléchargement..." },
+            { ELanguage::Spanish,  "Descargando..." },
+            { ELanguage::Italian,  "Download..." }
+        }
+    },
+    {
+        "CloudSave_Status_Synced",
+        {
+            { ELanguage::English,  "Up to date" },
+            { ELanguage::Japanese, "最新です" },
+            { ELanguage::German,   "Aktuell" },
+            { ELanguage::French,   "À jour" },
+            { ELanguage::Spanish,  "Actualizado" },
+            { ELanguage::Italian,  "Aggiornato" }
+        }
+    },
+    {
+        "CloudSave_Status_OfflineQueued",
+        {
+            { ELanguage::English,  "Offline (Queued)" },
+            { ELanguage::Japanese, "オフライン (待機中)" },
+            { ELanguage::German,   "Offline (Wartend)" },
+            { ELanguage::French,   "Hors ligne (En attente)" },
+            { ELanguage::Spanish,  "Sin conexión (En cola)" },
+            { ELanguage::Italian,  "Offline (In coda)" }
+        }
+    },
+    {
+        "CloudSave_Status_Conflict",
+        {
+            { ELanguage::English,  "Conflict! Resolve" },
+            { ELanguage::Japanese, "競合あり・解決する" },
+            { ELanguage::German,   "Konflikt! Lösen" },
+            { ELanguage::French,   "Conflit ! Résoudre" },
+            { ELanguage::Spanish,  "¡Conflicto! Resolver" },
+            { ELanguage::Italian,  "Conflitto! Risolvi" }
+        }
+    },
+    {
+        "CloudSave_Status_Error",
+        {
+            { ELanguage::English,  "Sync Error (Retry)" },
+            { ELanguage::Japanese, "同期エラー (再試行)" },
+            { ELanguage::German,   "Sync-Fehler (Neu)" },
+            { ELanguage::French,   "Erreur (Réessayer)" },
+            { ELanguage::Spanish,  "Error (Reintentar)" },
+            { ELanguage::Italian,  "Errore (Riprova)" }
+        }
+    },
+    {
+        "CloudSave_Status_Ready",
+        {
+            { ELanguage::English,  "Sync Now" },
+            { ELanguage::Japanese, "今すぐ同期" },
+            { ELanguage::German,   "Jetzt syncen" },
+            { ELanguage::French,   "Synchroniser" },
+            { ELanguage::Spanish,  "Sincronizar ahora" },
+            { ELanguage::Italian,  "Sincronizza ora" }
+        }
+    },
+    {
+        "CloudSave_Action_Upload",
+        {
+            { ELanguage::English,  "Upload" },
+            { ELanguage::Japanese, "アップロード" },
+            { ELanguage::German,   "Hochladen" },
+            { ELanguage::French,   "Envoyer" },
+            { ELanguage::Spanish,  "Subir" },
+            { ELanguage::Italian,  "Carica" }
+        }
+    },
+    {
+        "CloudSave_Action_Download",
+        {
+            { ELanguage::English,  "Download" },
+            { ELanguage::Japanese, "ダウンロード" },
+            { ELanguage::German,   "Herunterladen" },
+            { ELanguage::French,   "Télécharger" },
+            { ELanguage::Spanish,  "Descargar" },
+            { ELanguage::Italian,  "Scarica" }
+        }
+    },
+    {
+        "CloudSave_NotConfigured_Msg",
+        {
+            { ELanguage::English,  "Google Drive Cloud Saves are not configured in this build.\\nSet the KRONOS_GDRIVE_CLIENT_ID secret in GitHub Actions to enable sign-in." },
+            { ELanguage::Japanese, "このビルドでは Google ドライブ連携が未設定です。\\nGitHub Actions に KRONOS_GDRIVE_CLIENT_ID シークレットを設定してください。" },
+            { ELanguage::German,   "Google Drive Cloud-Speicher ist in diesem Build nicht konfiguriert.\\nSetze das Secret KRONOS_GDRIVE_CLIENT_ID in GitHub Actions." },
+            { ELanguage::French,   "Les sauvegardes Google Drive ne sont pas configurées dans cette version.\\nDéfinissez le secret KRONOS_GDRIVE_CLIENT_ID dans GitHub Actions." },
+            { ELanguage::Spanish,  "El guardado en Google Drive no está configurado en esta compilación.\\nConfigura el secreto KRONOS_GDRIVE_CLIENT_ID en GitHub Actions." },
+            { ELanguage::Italian,  "I salvataggi Cloud su Google Drive non sono configurati in questa build.\\nImposta il secret KRONOS_GDRIVE_CLIENT_ID in GitHub Actions per attivarli." }
+        }
+    },
+    {
+        "CloudSave_Confirm_SignOut",
+        {
+            { ELanguage::English,  "Sign out of Google Drive?\\nYour local save data will not be deleted." },
+            { ELanguage::Japanese, "Google ドライブからログアウトしますか？\\n端末内のセーブデータは削除されません。" },
+            { ELanguage::German,   "Von Google Drive abmelden?\\nDeine lokalen Spielstände werden nicht gelöscht." },
+            { ELanguage::French,   "Se déconnecter de Google Drive ?\\nVos sauvegardes locales ne seront pas supprimées." },
+            { ELanguage::Spanish,  "¿Cerrar sesión de Google Drive?\\nTus datos guardados locales no se eliminarán." },
+            { ELanguage::Italian,  "Disconnettere l'account Google Drive?\\nI salvataggi locali sul dispositivo non verranno eliminati." }
+        }
+    },
+    {
+        "CloudSave_Confirm_Upload",
+        {
+            { ELanguage::English,  "Upload your local save data to Google Drive?\\nThis will overwrite your existing cloud backup." },
+            { ELanguage::Japanese, "端末のセーブデータを Google ドライブにアップロードしますか？\\nクラウド上のバックアップは上書きされます。" },
+            { ELanguage::German,   "Lokale Spielstände auf Google Drive hochladen?\\nDas vorhandene Cloud-Backup wird überschrieben." },
+            { ELanguage::French,   "Envoyer la sauvegarde locale vers Google Drive ?\\nLa sauvegarde cloud existante sera remplacée." },
+            { ELanguage::Spanish,  "¿Subir tus datos guardados locales a Google Drive?\\nSe sobrescribirá la copia de seguridad en la nube." },
+            { ELanguage::Italian,  "Caricare i salvataggi locali su Google Drive?\\nIl backup attualmente nel cloud verrà sovrascritto." }
+        }
+    },
+    {
+        "CloudSave_Confirm_Download",
+        {
+            { ELanguage::English,  "Download save data from Google Drive?\\nThis will overwrite your local save data." },
+            { ELanguage::Japanese, "Google ドライブからセーブデータをダウンロードしますか？\\n端末内のセーブデータは上書きされます。" },
+            { ELanguage::German,   "Spielstände von Google Drive herunterladen?\\nDeine lokalen Spielstände werden überschrieben." },
+            { ELanguage::French,   "Télécharger la sauvegarde depuis Google Drive ?\\nVotre sauvegarde locale sera remplacée." },
+            { ELanguage::Spanish,  "¿Descargar los datos guardados desde Google Drive?\\nSe sobrescribirán tus datos locales." },
+            { ELanguage::Italian,  "Scaricare i salvataggi da Google Drive?\\nI salvataggi locali sul dispositivo verranno sovrascritti." }
+        }
+    },
+    {
+        "CloudSave_Conflict_Header",
+        {
+            { ELanguage::English,  "Cloud Save Conflict Detected!\\nChoose which save data to keep:" },
+            { ELanguage::Japanese, "クラウドセーブの競合が検出されました。\\n保持するセーブデータを選択してください：" },
+            { ELanguage::German,   "Cloud-Speicherkonflikt erkannt!\\nWähle, welcher Spielstand behalten werden soll:" },
+            { ELanguage::French,   "Conflit de sauvegarde Cloud détecté !\\nChoisissez la sauvegarde à conserver :" },
+            { ELanguage::Spanish,  "¡Conflicto de guardado en la nube!\\nElige qué datos guardados conservar:" },
+            { ELanguage::Italian,  "Conflitto tra salvataggio locale e Cloud!\\nScegli quale salvataggio mantenere:" }
+        }
+    },
+    {
+        "CloudSave_Conflict_LocalLabel",
+        {
+            { ELanguage::English,  "This Device" },
+            { ELanguage::Japanese, "この端末" },
+            { ELanguage::German,   "Dieses Gerät" },
+            { ELanguage::French,   "Cet appareil" },
+            { ELanguage::Spanish,  "Este dispositivo" },
+            { ELanguage::Italian,  "Questo dispositivo" }
+        }
+    },
+    {
+        "CloudSave_Conflict_CloudLabel",
+        {
+            { ELanguage::English,  "Google Drive" },
+            { ELanguage::Japanese, "Google ドライブ" },
+            { ELanguage::German,   "Google Drive" },
+            { ELanguage::French,   "Google Drive" },
+            { ELanguage::Spanish,  "Google Drive" },
+            { ELanguage::Italian,  "Google Drive" }
+        }
+    },
+    {
+        "CloudSave_Conflict_UseCloud",
+        {
+            { ELanguage::English,  "Use Cloud Save" },
+            { ELanguage::Japanese, "クラウドデータを使用" },
+            { ELanguage::German,   "Cloud-Stand verwenden" },
+            { ELanguage::French,   "Utiliser le Cloud" },
+            { ELanguage::Spanish,  "Usar guardado en la nube" },
+            { ELanguage::Italian,  "Usa salvataggio Cloud" }
+        }
+    },
+    {
+        "CloudSave_Conflict_KeepLocal",
+        {
+            { ELanguage::English,  "Keep Local Save" },
+            { ELanguage::Japanese, "ローカルデータを保持" },
+            { ELanguage::German,   "Lokal behalten" },
+            { ELanguage::French,   "Garder le local" },
+            { ELanguage::Spanish,  "Mantener guardado local" },
+            { ELanguage::Italian,  "Mantieni salvataggio locale" }
+        }
+    },
+    {
+        "CloudSave_Conflict_Cancel",
+        {
+            { ELanguage::English,  "Cancel" },
+            { ELanguage::Japanese, "キャンセル" },
+            { ELanguage::German,   "Abbrechen" },
+            { ELanguage::French,   "Annuler" },
+            { ELanguage::Spanish,  "Cancelar" },
+            { ELanguage::Italian,  "Annulla" }
+        }
+    },
+    {
+        "CloudSave_Downloaded_Msg",
+        {
+            { ELanguage::English,  "Cloud save downloaded from Google Drive!\\nRestart now to load the synced save data?" },
+            { ELanguage::Japanese, "Google ドライブからセーブデータをダウンロードしました！\\n今すぐ再起動して同期したデータを読み込みますか？" },
+            { ELanguage::German,   "Cloud-Spielstand von Google Drive heruntergeladen!\\nJetzt neu starten, um ihn zu laden?" },
+            { ELanguage::French,   "Sauvegarde téléchargée depuis Google Drive !\\nRedémarrer maintenant pour la charger ?" },
+            { ELanguage::Spanish,  "¡Guardado descargado desde Google Drive!\\n¿Reiniciar ahora para cargar los datos sincronizados?" },
+            { ELanguage::Italian,  "Salvataggio scaricato da Google Drive!\\nRiavviare ora per caricare i dati sincronizzati?" }
+        }
+    },
+    {
+        "CloudSave_Downloaded_Restart",
+        {
+            { ELanguage::English,  "Restart Now" },
+            { ELanguage::Japanese, "今すぐ再起動" },
+            { ELanguage::German,   "Jetzt neu starten" },
+            { ELanguage::French,   "Redémarrer" },
+            { ELanguage::Spanish,  "Reiniciar ahora" },
+            { ELanguage::Italian,  "Riavvia ora" }
+        }
+    },
+    {
+        "CloudSave_Downloaded_Later",
+        {
+            { ELanguage::English,  "Later" },
+            { ELanguage::Japanese, "あとで" },
+            { ELanguage::German,   "Später" },
+            { ELanguage::French,   "Plus tard" },
+            { ELanguage::Spanish,  "Más tarde" },
+            { ELanguage::Italian,  "Più tardi" }
+        }
+    },
+'''
+        anchor_video_cat = '    {\\n        "Options_Category_Video",'
+        assert anchor_video_cat in lsrc, "Failed to locate Options_Category_Video in locale/locale.cpp"
+        lsrc = lsrc.replace(anchor_video_cat, cloud_locale_entries + anchor_video_cat, 1)
         loc_c.write_text(lsrc, encoding="utf-8")
-        print("Patched locale/locale.cpp with multilingual iOS port credits (hiperema).")
+        print("Patched locale/locale.cpp with multilingual iOS port credits (hiperema) + 6-language Google Drive Cloud Save strings.")
 
 # 5g. ui/imgui_utils.cpp: simboli icone controller completi su iOS (Xbox/Touch/Generico, PS, Nintendo Switch, Tastiera e Mouse + keycap PC 3D senza quadrati rossi)
 if imu_c.exists():
@@ -2488,7 +2894,23 @@ ImGuiTextInterpData GetHidInterpTextData()
         imu_c.write_text(isrc, encoding="utf-8")
         print("Patched ui/imgui_utils.cpp: wired Xbox/PS/KeyboardMouse icons + 3D PC keycaps (zero red squares).")
 
-# 5h. ui/options_menu.cpp: Modalità prestazioni (Normale / Eco / Boost / Ultra / Avanzate) + opzioni esperto dinamiche su iOS
+# 5h. ui/options_menu.h & ui/options_menu.cpp: Modalità prestazioni + Salvataggi Cloud Google Drive (sotto Impostazioni Video) + opzioni esperto dinamiche su iOS
+opt_h = opt_c.with_suffix(".h")
+if opt_h.exists():
+    ohsrc = opt_h.read_text(encoding="utf-8")
+    if "SaveData," not in ohsrc:
+        old_cat_enum = '''    Video,
+    Debug,'''
+        new_cat_enum = '''    Video,
+#if defined(MARATHON_IOS_PORT)
+    SaveData,
+#endif
+    Debug,'''
+        assert old_cat_enum in ohsrc, "Failed to locate OptionsMenuCategory::Video in ui/options_menu.h"
+        ohsrc = ohsrc.replace(old_cat_enum, new_cat_enum, 1)
+        opt_h.write_text(ohsrc, encoding="utf-8")
+        print("Patched ui/options_menu.h: added OptionsMenuCategory::SaveData directly under Video Settings.")
+
 if opt_c.exists():
     osrc = opt_c.read_text(encoding="utf-8")
     if "MARATHON_IOS_FPS_SELECTOR" not in osrc:
@@ -2501,9 +2923,30 @@ if opt_c.exists():
             '#include <ios_virtual_controller.h>\\n'
             '#include <ios_lossless_scaler.h>\\n'
             '#include <ios_p2_server.h>\\n'
+            '#include <ios_cloud_save.h>\\n'
+            'extern "C" void MarathonIOS_RequestCloudSaveModal(int modalKind);\\n'
             '#endif',
             1
         )
+        old_cat_name = '        case OptionsMenuCategory::Video: return Localise("Options_Category_Video");'
+        new_cat_name = (
+            '        case OptionsMenuCategory::Video: return Localise("Options_Category_Video");\\n'
+            '#if defined(MARATHON_IOS_PORT)\\n'
+            '        case OptionsMenuCategory::SaveData: return Localise("Options_Category_SaveData");\\n'
+            '#endif'
+        )
+        assert old_cat_name in osrc, "Failed to locate OptionsMenuCategory::Video in GetCategoryName"
+        osrc = osrc.replace(old_cat_name, new_cat_name, 1)
+
+        old_cat_desc = '        case OptionsMenuCategory::Video: return Localise("Options_Desc_Category_Video");'
+        new_cat_desc = (
+            '        case OptionsMenuCategory::Video: return Localise("Options_Desc_Category_Video");\\n'
+            '#if defined(MARATHON_IOS_PORT)\\n'
+            '        case OptionsMenuCategory::SaveData: return Localise("Options_Desc_Category_SaveData");\\n'
+            '#endif'
+        )
+        assert old_cat_desc in osrc, "Failed to locate OptionsMenuCategory::Video in GetCategoryDescription"
+        osrc = osrc.replace(old_cat_desc, new_cat_desc, 1)
         old_sys_case = '''        case OptionsMenuCategory::System:
             DrawOption(rowCount++, &Config::Language, !OptionsMenu::s_isPause, cmnReason);
             DrawOption(rowCount++, &Config::VoiceLanguage, !OptionsMenu::s_isPause, cmnReason);
@@ -2682,7 +3125,25 @@ if opt_c.exists():
 #endif
 
             break;
-        }'''
+        }
+#if defined(MARATHON_IOS_PORT)
+        case OptionsMenuCategory::SaveData:
+        {
+            MarathonCloudSaveStatusSnapshot cloudSnap{};
+            MarathonIOS_CloudSaveGetStatusSnapshot(&cloudSnap);
+            const bool cloudBusy = (cloudSnap.state == MARATHON_CLOUD_STATE_SIGNING_IN ||
+                                    cloudSnap.state == MARATHON_CLOUD_STATE_SYNCING ||
+                                    cloudSnap.state == MARATHON_CLOUD_STATE_UPLOADING ||
+                                    cloudSnap.state == MARATHON_CLOUD_STATE_DOWNLOADING);
+            const bool canTransfer = cloudSnap.clientConfigured && cloudSnap.signedIn && !cloudBusy;
+            DrawOption(rowCount++, &Config::CloudSaveAccount, !cloudBusy);
+            DrawOption(rowCount++, &Config::CloudSaveAutoSync, cloudSnap.clientConfigured && cloudSnap.signedIn);
+            DrawOption(rowCount++, &Config::CloudSaveSyncNow, canTransfer);
+            DrawOption(rowCount++, &Config::CloudSaveUpload, canTransfer);
+            DrawOption(rowCount++, &Config::CloudSaveDownload, canTransfer);
+            break;
+        }
+#endif'''
         assert old_vid_case in osrc, "Failed to locate Video case DrawOption block in ui/options_menu.cpp"
         osrc = osrc.replace(old_vid_case, new_vid_case, 1)
 
@@ -2780,6 +3241,33 @@ if opt_c.exists():
                     MarathonIOS_OpenGenericButtonMapper();
                     isSelected = false;
                 }
+                else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveAccount))
+                {
+                    MarathonCloudSaveStatusSnapshot snap{};
+                    MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+                    if (!snap.clientConfigured)
+                        MarathonIOS_RequestCloudSaveModal(1); // Not configured info dialog
+                    else if (!snap.signedIn)
+                        MarathonIOS_CloudSaveSignIn();
+                    else
+                        MarathonIOS_RequestCloudSaveModal(2); // Confirm sign out
+                    isSelected = false;
+                }
+                else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveSyncNow))
+                {
+                    MarathonIOS_CloudSaveSyncNow();
+                    isSelected = false;
+                }
+                else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveUpload))
+                {
+                    MarathonIOS_RequestCloudSaveModal(3); // Confirm upload overwrite
+                    isSelected = false;
+                }
+                else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload))
+                {
+                    MarathonIOS_RequestCloudSaveModal(4); // Confirm download overwrite
+                    isSelected = false;
+                }
                 else
 #endif
                 if (OptionsMenu::s_flowState == OptionsMenuFlowState::OptionCursor)'''
@@ -2823,6 +3311,52 @@ if opt_c.exists():
             }
             isValueCentred = true;
         }
+        else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveAccount))
+        {
+            MarathonCloudSaveStatusSnapshot snap{};
+            MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+            if (!snap.clientConfigured)
+                valueText = Localise("CloudSave_Status_NotConfigured");
+            else if (snap.state == MARATHON_CLOUD_STATE_SIGNING_IN)
+                valueText = Localise("CloudSave_Status_SigningIn");
+            else if (!snap.signedIn)
+                valueText = Localise("CloudSave_Status_NotConnected");
+            else if (snap.email[0] != '\\\\0')
+                valueText = snap.email;
+            else
+                valueText = "Google Drive";
+            isValueCentred = true;
+        }
+        else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveSyncNow))
+        {
+            MarathonCloudSaveStatusSnapshot snap{};
+            MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+            switch (snap.state)
+            {
+                case MARATHON_CLOUD_STATE_NOT_CONFIGURED: valueText = Localise("CloudSave_Status_NotConfigured"); break;
+                case MARATHON_CLOUD_STATE_SIGNED_OUT:     valueText = Localise("CloudSave_Status_NotConnected"); break;
+                case MARATHON_CLOUD_STATE_SIGNING_IN:     valueText = Localise("CloudSave_Status_SigningIn"); break;
+                case MARATHON_CLOUD_STATE_SYNCING:        valueText = Localise("CloudSave_Status_Syncing"); break;
+                case MARATHON_CLOUD_STATE_UPLOADING:      valueText = Localise("CloudSave_Status_Uploading"); break;
+                case MARATHON_CLOUD_STATE_DOWNLOADING:    valueText = Localise("CloudSave_Status_Downloading"); break;
+                case MARATHON_CLOUD_STATE_SYNCED:         valueText = Localise("CloudSave_Status_Synced"); break;
+                case MARATHON_CLOUD_STATE_OFFLINE_QUEUED: valueText = Localise("CloudSave_Status_OfflineQueued"); break;
+                case MARATHON_CLOUD_STATE_CONFLICT:       valueText = Localise("CloudSave_Status_Conflict"); break;
+                case MARATHON_CLOUD_STATE_ERROR:          valueText = Localise("CloudSave_Status_Error"); break;
+                default:                                  valueText = Localise("CloudSave_Status_Ready"); break;
+            }
+            isValueCentred = true;
+        }
+        else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveUpload))
+        {
+            valueText = Localise("CloudSave_Action_Upload");
+            isValueCentred = true;
+        }
+        else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload))
+        {
+            valueText = Localise("CloudSave_Action_Download");
+            isValueCentred = true;
+        }
         else
 #endif
         {
@@ -2832,6 +3366,12 @@ if opt_c.exists():
     }'''
         assert old_else_val in osrc, "Failed to locate fallback valueText block in ui/options_menu.cpp"
         osrc = osrc.replace(old_else_val, new_else_val, 1)
+
+        # Do not consume OptionsMenu pad inputs while a native Sonic '06 MessageWindow (e.g. Cloud Save conflict/confirmation) is open!
+        old_idle_open = '            if (s_commonMenu.IsOpen())'
+        new_idle_open = '            if (s_commonMenu.IsOpen() && !MessageWindow::s_isVisible)'
+        assert old_idle_open in osrc, "Failed to locate s_commonMenu.IsOpen() in ui/options_menu.cpp"
+        osrc = osrc.replace(old_idle_open, new_idle_open, 1)
 
         # Hoist s_isProcessedMessages to file scope and reset it + edge flags on OptionsMenu::Open()
         # so rapid open/close cycles NEVER skip MainCursorIntro/OptionsIntro or leak stale edges!
@@ -3128,13 +3668,18 @@ if cfg_def_h.exists():
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModShadowOverride, ModShadowOverride, EModShadowOverride::Auto, false);\\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModResolutionOverride, ModResolutionOverride, EModResolutionOverride::Auto, false);\\n'
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModFgOverride, ModFgOverride, EModFgOverride::Auto, false);\\n'
-        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModThermalTierOverride, ModThermalTierOverride, EModThermalTierOverride::Auto, false);'
+        'CONFIG_DEFINE_ENUM_LOCALISED("Video", EModThermalTierOverride, ModThermalTierOverride, EModThermalTierOverride::Auto, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("SaveData", bool, CloudSaveAccount, false, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("SaveData", bool, CloudSaveAutoSync, true, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("SaveData", bool, CloudSaveSyncNow, false, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("SaveData", bool, CloudSaveUpload, false, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("SaveData", bool, CloudSaveDownload, false, false);'
     )
     if "PerformanceMode" not in dsrc:
         assert old_showfps_def in dsrc, "Failed to locate ShowFPS definition in user/config_def.h"
         dsrc = dsrc.replace(old_showfps_def, new_showfps_def, 1)
     cfg_def_h.write_text(dsrc, encoding="utf-8")
-    print("Patched user/config_def.h: added InputDevice, GenericButtonMap, Multiplayer 2P, Audio3DMode & PerformanceMode options.")
+    print("Patched user/config_def.h: added InputDevice, GenericButtonMap, Multiplayer 2P, Audio3DMode, PerformanceMode & CloudSave options.")
 
 # 5k. locale/config_locale.cpp: aggiungi localizzazione 6 lingue di PerformanceMode, ThermalScaling, ShowFPS, MetalFXUpscaling, FrameGeneration e OutputResolutionScale
 if cfg_loc_c.exists():
@@ -4155,6 +4700,56 @@ CONFIG_DEFINE_ENUM_LOCALE(EModThermalTierOverride)
     }
 };
 
+CONFIG_DEFINE_LOCALE(CloudSaveAccount)
+{
+    { ELanguage::English,  { "Google Drive", "Connect your Google Drive account (drive.file scope only) to sync save data across iOS devices." } },
+    { ELanguage::Japanese, { "Google ドライブ", "Google ドライブに連携して、iOS端末間でセーブデータを同期します（専用フォルダのみアクセス）。" } },
+    { ELanguage::German,   { "Google Drive", "Verbinde dein Google-Drive-Konto (nur App-Ordner), um Spielstände zwischen iOS-Geräten zu synchronisieren." } },
+    { ELanguage::French,   { "Google Drive", "Connectez votre compte Google Drive (dossier dédié uniquement) pour synchroniser vos sauvegardes." } },
+    { ELanguage::Spanish,  { "Google Drive", "Conecta tu cuenta de Google Drive (solo carpeta propia) para sincronizar partidas entre dispositivos iOS." } },
+    { ELanguage::Italian,  { "Google Drive", "Collega il tuo account Google Drive (solo cartella dedicata) per sincronizzare i salvataggi tra dispositivi iOS." } }
+};
+
+CONFIG_DEFINE_LOCALE(CloudSaveAutoSync)
+{
+    { ELanguage::English,  { "Auto-Sync", "Automatically upload save data in the background after saving, with zero gameplay stutter." } },
+    { ELanguage::Japanese, { "自動同期", "セーブ後にバックグラウンドで自動アップロードします。ゲームプレイへの負荷はゼロです。" } },
+    { ELanguage::German,   { "Auto-Sync", "Lädt Spielstände nach dem Speichern automatisch im Hintergrund hoch, ohne Ruckler." } },
+    { ELanguage::French,   { "Sync automatique", "Envoie automatiquement la sauvegarde en arrière-plan après chaque sauvegarde, sans latence." } },
+    { ELanguage::Spanish,  { "Sincronización auto", "Sube los datos guardados automáticamente en segundo plano sin afectar el rendimiento." } },
+    { ELanguage::Italian,  { "Sincronizzazione auto", "Carica automaticamente i salvataggi in background dopo il salvataggio, a zero lag." } }
+};
+
+CONFIG_DEFINE_LOCALE(CloudSaveSyncNow)
+{
+    { ELanguage::English,  { "Cloud Sync Status", "Check Google Drive for newer saves or resolve any save conflict right now." } },
+    { ELanguage::Japanese, { "クラウド同期状態", "今すぐ Google ドライブと同期を確認し、競合があれば解決します。" } },
+    { ELanguage::German,   { "Cloud-Sync-Status", "Prüfe Google Drive sofort auf neuere Spielstände oder löse Konflikte." } },
+    { ELanguage::French,   { "État de synchro", "Vérifie immédiatement Google Drive ou résout un conflit de sauvegarde." } },
+    { ELanguage::Spanish,  { "Estado de sincronización", "Comprueba Google Drive ahora mismo o resuelve un conflicto de guardado." } },
+    { ELanguage::Italian,  { "Stato sincronizzazione", "Controlla subito Google Drive per nuovi salvataggi o risolvi eventuali conflitti." } }
+};
+
+CONFIG_DEFINE_LOCALE(CloudSaveUpload)
+{
+    { ELanguage::English,  { "Upload Local Save", "Manually upload your current device save data to Google Drive." } },
+    { ELanguage::Japanese, { "ローカルをアップロード", "この端末のセーブデータを手動で Google ドライブに保存します。" } },
+    { ELanguage::German,   { "Lokal hochladen", "Lädt deinen aktuellen lokalen Spielstand manuell auf Google Drive hoch." } },
+    { ELanguage::French,   { "Envoyer la sauvegarde", "Envoie manuellement votre sauvegarde locale actuelle vers Google Drive." } },
+    { ELanguage::Spanish,  { "Subir guardado local", "Sube manualmente tus datos guardados actuales a Google Drive." } },
+    { ELanguage::Italian,  { "Carica salvataggio locale", "Carica manualmente i salvataggi attuali del dispositivo su Google Drive." } }
+};
+
+CONFIG_DEFINE_LOCALE(CloudSaveDownload)
+{
+    { ELanguage::English,  { "Download Cloud Save", "Manually download and restore your save data from Google Drive." } },
+    { ELanguage::Japanese, { "クラウドからダウンロード", "Google ドライブからセーブデータを手動でダウンロードして復元します。" } },
+    { ELanguage::German,   { "Cloud herunterladen", "Lädt deinen Spielstand manuell von Google Drive herunter und stellt ihn wieder her." } },
+    { ELanguage::French,   { "Télécharger du Cloud", "Télécharge et restaure manuellement votre sauvegarde depuis Google Drive." } },
+    { ELanguage::Spanish,  { "Descargar de la nube", "Descarga y restaura manualmente tus datos guardados desde Google Drive." } },
+    { ELanguage::Italian,  { "Scarica salvataggio Cloud", "Scarica e ripristina manualmente i tuoi salvataggi da Google Drive." } }
+};
+
 CONFIG_DEFINE_LOCALE(Brightness)'''
         assert anchor_brightness in clsrc, "Failed to locate CONFIG_DEFINE_LOCALE(Brightness) in locale/config_locale.cpp"
         clsrc = clsrc.replace(anchor_brightness, showfps_locale, 1)
@@ -4838,6 +5433,7 @@ if cfg_p.exists():
             '#include <ios_lossless_scaler.h>\\n'
             '#include <ios_p2_server.h>\\n'
             '#include <ios_mod_manager.h>\\n'
+            '#include <ios_cloud_save.h>\\n'
             'static float OutputScaleEnumToFloat(EOutputResolutionScale s)\\n'
             '{\\n'
             '    switch (s)\\n'
@@ -4879,6 +5475,7 @@ if cfg_p.exists():
             '    MarathonIOS_SetModResolutionOverride(static_cast<int>(Config::ModResolutionOverride.Value));\\n'
             '    MarathonIOS_SetModFgOverride(static_cast<int>(Config::ModFgOverride.Value));\\n'
             '    MarathonIOS_SetModThermalTierOverride(static_cast<int>(Config::ModThermalTierOverride.Value));\\n'
+            '    MarathonIOS_CloudSaveSetAutoSyncEnabled(Config::CloudSaveAutoSync.Value);\\n'
             '    MarathonIOS_NotifyFrameGenChanged();\\n'
             '}\\n'
             'static void ApplyIOSPerformanceModePreset(EPerformanceMode mode, bool applyValues)\\n'
@@ -5483,6 +6080,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EDuoDSMode)
         if (!def) return;
         MarathonIOS_SetDuoDSModeEnabled(def->Value == EDuoDSMode::Auto);
     };
+    Config::CloudSaveAutoSync.Callback = [](ConfigDef<bool>* def)
+    {
+        if (!def) return;
+        MarathonIOS_CloudSaveSetAutoSyncEnabled(def->Value);
+    };
     Config::MouseSensitivity.Callback = [](ConfigDef<float>* def)
     {
         if (!def) return;
@@ -5904,8 +6506,60 @@ uint32_t XGetFileAttributesA(const char* lpFileName)
 }'''
         assert old_attrs in fsrc, "Failed to locate XGetFileAttributesA in kernel/io/file_system.cpp"
         fsrc = fsrc.replace(old_attrs, new_attrs, 1)
+
+        # Zero-lag offline-first Google Drive cloud save trigger: mark save file writes and notify on ~FileHandle() AFTER stream.close()!
+        old_fh_struct = '''struct FileHandle : KernelObject
+{
+    std::fstream stream;
+    std::filesystem::path path;
+};'''
+        new_fh_struct = '''#if defined(MARATHON_IOS_PORT)
+#include <cctype>
+#include <ios_cloud_save.h>
+static bool MarathonIOS_IsSaveFilePath(const std::filesystem::path& p)
+{
+    std::string s = p.generic_string();
+    for (char& ch : s)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return (s.find("/save/") != std::string::npos ||
+            s.find("/mlsave/") != std::string::npos ||
+            s.find("sonicnextsavedata") != std::string::npos);
+}
+#endif
+
+struct FileHandle : KernelObject
+{
+    std::fstream stream;
+    std::filesystem::path path;
+#if defined(MARATHON_IOS_PORT)
+    bool isSaveWrite = false;
+    ~FileHandle() override
+    {
+        if (stream.is_open())
+            stream.close();
+        if (isSaveWrite)
+            MarathonIOS_CloudSaveNotifyLocalSaveWritten();
+    }
+#endif
+};'''
+        assert old_fh_struct in fsrc, "Failed to locate struct FileHandle in kernel/io/file_system.cpp"
+        fsrc = fsrc.replace(old_fh_struct, new_fh_struct, 1)
+
+        old_xwrite = '''    hFile->stream.write((const char *)(lpBuffer), nNumberOfBytesToWrite);
+    if (hFile->stream.bad())
+        return FALSE;'''
+        new_xwrite = '''    hFile->stream.write((const char *)(lpBuffer), nNumberOfBytesToWrite);
+    if (hFile->stream.bad())
+        return FALSE;
+#if defined(MARATHON_IOS_PORT)
+    if (!hFile->isSaveWrite && nNumberOfBytesToWrite > 0 && MarathonIOS_IsSaveFilePath(hFile->path))
+        hFile->isSaveWrite = true;
+#endif'''
+        assert old_xwrite in fsrc, "Failed to locate XWriteFile body in kernel/io/file_system.cpp"
+        fsrc = fsrc.replace(old_xwrite, new_xwrite, 1)
+
         fs_p.write_text(fsrc, encoding="utf-8")
-        print("Patched kernel/io/file_system.cpp: case-insensitive APFS filePath update + non-throwing XGetFileAttributesA + Mod VFS miss cache.")
+        print("Patched kernel/io/file_system.cpp: case-insensitive APFS filePath update + non-throwing XGetFileAttributesA + Mod VFS miss cache + zero-lag CloudSave write hook.")
 
 # 6b. kernel/xboxkrnl.cpp (or legacy kernel/imports.cpp): FIX CRITICO DEADLOCK CASUALE SU ARM64 (compare_exchange_weak spurious failure -> wait(true) / wait(0) infinito!)
 imp_p = pathlib.Path(sys.argv[6])
@@ -11704,6 +12358,9 @@ if vid_cpp.exists():
             "#include <ios_lossless_scaler.h>\\n"
             "#include <ios_mod_manager.h>\\n"
             "#include <ios_p2_server.h>\\n"
+            "#include <ios_cloud_save.h>\\n"
+            "#include <ctime>\\n"
+            "#include <locale/locale.h>\\n"
             "static std::atomic<uint64_t> g_iosPerfLastEncodeUs{0};\\n"
             'extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float* outX, float* outY);\\n'
             'extern "C" void* objc_autoreleasePoolPush(void);\\n'
@@ -15602,6 +16259,7 @@ if "os/ios/ios_platform.mm" not in asrc:
         '        "os/ios/ios_mod_manager.mm"\\n'
         '        "os/ios/ios_lossless_scaler.mm"\\n'
         '        "os/ios/ios_p2_server.mm"\\n'
+        '        "os/ios/ios_cloud_save.mm"\\n'
         '    )\\n'
         '    set_source_files_properties(\${MARATHON_RECOMP_OS_CXX_SOURCES} PROPERTIES\\n'
         '        SKIP_PRECOMPILE_HEADERS ON\\n'
@@ -18262,6 +18920,218 @@ if video_cpp.exists():
             vsrc = vsrc + stub_block
             video_cpp.write_text(vsrc, encoding="utf-8")
             print(f"Patched gpu/video.cpp: restored {len(missing_stubs)} deleted D3D9 GPU stubs ({', '.join(missing_stubs)}) to prevent SIGBUS crash.")
+
+    # 5c. gpu/video.cpp: Native Sonic '06 Google Drive Cloud Save Conflict Dialog + Options Confirmation & Reload Modals
+    vsrc = video_cpp.read_text(encoding="utf-8")
+    if "MARATHON_IOS_CLOUD_SAVE_DIALOGS" not in vsrc:
+        assert '#include "video.h"' in vsrc, "Failed to locate #include \\"video.h\\" in gpu/video.cpp"
+        vsrc = vsrc.replace(
+            '#include "video.h"',
+            '#include "video.h"\\n'
+            '#if defined(MARATHON_IOS_PORT)\\n'
+            '#include <ios_cloud_save.h>\\n'
+            '#include <locale/locale.h>\\n'
+            '#include <atomic>\\n'
+            '#include <ctime>\\n'
+            '#include <cstdio>\\n'
+            '#include <cstring>\\n'
+            '#endif',
+            1
+        )
+        cloud_dialog_impl = '''#if defined(MARATHON_IOS_PORT)
+// MARATHON_IOS_CLOUD_SAVE_DIALOGS
+static std::atomic<int> g_iosCloudModalRequest{0};
+
+extern "C" void MarathonIOS_RequestCloudSaveModal(int modalKind)
+{
+    g_iosCloudModalRequest.store(modalKind, std::memory_order_release);
+}
+
+static std::string FormatIOSCloudSaveTimestampAndSize(int64_t epochSec, uint64_t sizeBytes)
+{
+    char dateBuf[32] = "Unknown";
+    if (epochSec > 0)
+    {
+        time_t t = static_cast<time_t>(epochSec);
+        struct tm tmBuf{};
+        if (localtime_r(&t, &tmBuf) != nullptr)
+        {
+            std::snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d %02d:%02d",
+                          tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+                          tmBuf.tm_hour, tmBuf.tm_min);
+        }
+    }
+    char sizeBuf[32] = "";
+    if (sizeBytes >= 1024ULL * 1024ULL)
+        std::snprintf(sizeBuf, sizeof(sizeBuf), "%.1f MB", static_cast<double>(sizeBytes) / (1024.0 * 1024.0));
+    else if (sizeBytes > 0)
+        std::snprintf(sizeBuf, sizeof(sizeBuf), "%llu KB", static_cast<unsigned long long>((sizeBytes + 1023ULL) / 1024ULL));
+    else
+        std::snprintf(sizeBuf, sizeof(sizeBuf), "0 KB");
+    return std::string(dateBuf) + " (" + sizeBuf + ")";
+}
+
+static void DrawIOSCloudSaveDialogs()
+{
+    enum class ActiveCloudModal : int
+    {
+        None = 0,
+        NotConfigured = 1,
+        ConfirmSignOut = 2,
+        ConfirmUpload = 3,
+        ConfirmDownload = 4,
+        Conflict = 5,
+        ReloadPrompt = 6
+    };
+
+    static ActiveCloudModal s_activeModal = ActiveCloudModal::None;
+    static std::string s_modalText{};
+    static std::vector<std::string> s_modalButtons{};
+    static int s_modalResult = -1;
+    static int s_defaultBtn = 0;
+    static int s_cancelBtn = 1;
+    static bool s_reloadFadeBegun = false;
+
+    if (s_reloadFadeBegun)
+        return;
+
+    if (s_activeModal == ActiveCloudModal::None)
+    {
+        if (!App::s_isInit || MessageWindow::s_isVisible || InstallerWizard::s_isVisible ||
+            OptionsMenu::s_state == OptionsMenuState::Restarting)
+        {
+            return;
+        }
+
+        const int req = g_iosCloudModalRequest.exchange(0, std::memory_order_acq_rel);
+        if (req == 1)
+        {
+            s_activeModal = ActiveCloudModal::NotConfigured;
+            s_modalText = Localise("CloudSave_NotConfigured_Msg");
+            s_modalButtons = { Localise("Common_OK") };
+            s_defaultBtn = 0;
+            s_cancelBtn = 0;
+            s_modalResult = -1;
+        }
+        else if (req == 2)
+        {
+            s_activeModal = ActiveCloudModal::ConfirmSignOut;
+            s_modalText = Localise("CloudSave_Confirm_SignOut");
+            s_modalButtons = { Localise("Common_Yes"), Localise("Common_No") };
+            s_defaultBtn = 1;
+            s_cancelBtn = 1;
+            s_modalResult = -1;
+        }
+        else if (req == 3)
+        {
+            s_activeModal = ActiveCloudModal::ConfirmUpload;
+            s_modalText = Localise("CloudSave_Confirm_Upload");
+            s_modalButtons = { Localise("Common_Yes"), Localise("Common_No") };
+            s_defaultBtn = 0;
+            s_cancelBtn = 1;
+            s_modalResult = -1;
+        }
+        else if (req == 4)
+        {
+            s_activeModal = ActiveCloudModal::ConfirmDownload;
+            s_modalText = Localise("CloudSave_Confirm_Download");
+            s_modalButtons = { Localise("Common_Yes"), Localise("Common_No") };
+            s_defaultBtn = 0;
+            s_cancelBtn = 1;
+            s_modalResult = -1;
+        }
+        else if (MarathonIOS_CloudSaveHasPendingConflict())
+        {
+            MarathonCloudSaveStatusSnapshot snap{};
+            MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+            std::string localLine = Localise("CloudSave_Conflict_LocalLabel") + ": " +
+                                    FormatIOSCloudSaveTimestampAndSize(snap.localMtimeEpoch, snap.localSizeBytes);
+            std::string cloudLine = Localise("CloudSave_Conflict_CloudLabel") + ": " +
+                                    FormatIOSCloudSaveTimestampAndSize(snap.remoteMtimeEpoch, snap.remoteSizeBytes);
+            if (snap.remoteDevice[0] != '\\\\0' && std::strcmp(snap.remoteDevice, "Google Drive") != 0)
+                cloudLine += std::string(" - ") + snap.remoteDevice;
+
+            s_activeModal = ActiveCloudModal::Conflict;
+            s_modalText = Localise("CloudSave_Conflict_Header") + "\\\\n\\\\n" + localLine + "\\\\n" + cloudLine;
+            s_modalButtons = {
+                Localise("CloudSave_Conflict_UseCloud"),
+                Localise("CloudSave_Conflict_KeepLocal"),
+                Localise("CloudSave_Conflict_Cancel")
+            };
+            s_defaultBtn = 0;
+            s_cancelBtn = 2;
+            s_modalResult = -1;
+        }
+        else if (MarathonIOS_CloudSaveConsumeReloadNotice())
+        {
+            s_activeModal = ActiveCloudModal::ReloadPrompt;
+            s_modalText = Localise("CloudSave_Downloaded_Msg");
+            s_modalButtons = {
+                Localise("CloudSave_Downloaded_Restart"),
+                Localise("CloudSave_Downloaded_Later")
+            };
+            s_defaultBtn = 0;
+            s_cancelBtn = 1;
+            s_modalResult = -1;
+        }
+        else
+        {
+            return;
+        }
+    }
+
+    if (MessageWindow::Open(s_modalText, &s_modalResult, s_modalButtons, s_defaultBtn, s_cancelBtn) == MSG_CLOSED)
+    {
+        const ActiveCloudModal finished = s_activeModal;
+        const int chosen = s_modalResult;
+        s_activeModal = ActiveCloudModal::None;
+        s_modalResult = -1;
+
+        if (finished == ActiveCloudModal::ConfirmSignOut && chosen == 0)
+        {
+            MarathonIOS_CloudSaveSignOut();
+        }
+        else if (finished == ActiveCloudModal::ConfirmUpload && chosen == 0)
+        {
+            MarathonIOS_CloudSaveUploadNow();
+        }
+        else if (finished == ActiveCloudModal::ConfirmDownload && chosen == 0)
+        {
+            MarathonIOS_CloudSaveDownloadNow();
+        }
+        else if (finished == ActiveCloudModal::Conflict)
+        {
+            if (chosen == 0)
+                MarathonIOS_CloudSaveResolveConflict(MARATHON_CLOUD_CONFLICT_USE_CLOUD);
+            else if (chosen == 1)
+                MarathonIOS_CloudSaveResolveConflict(MARATHON_CLOUD_CONFLICT_KEEP_LOCAL);
+            else
+                MarathonIOS_CloudSaveResolveConflict(MARATHON_CLOUD_CONFLICT_CANCEL);
+        }
+        else if (finished == ActiveCloudModal::ReloadPrompt && chosen == 0)
+        {
+            s_reloadFadeBegun = true;
+            Fader::FadeOut(1, []() { App::Restart({ "--use-cwd", "--skip-logos" }); });
+        }
+    }
+}
+#endif
+'''
+        old_mw_draw = "    ButtonWindow::Draw();\\n    MessageWindow::Draw();"
+        new_mw_draw = (
+            "    ButtonWindow::Draw();\\n"
+            "#if defined(MARATHON_IOS_PORT)\\n"
+            "    DrawIOSCloudSaveDialogs();\\n"
+            "#endif\\n"
+            "    MessageWindow::Draw();"
+        )
+        assert old_mw_draw in vsrc, "Failed to locate MessageWindow::Draw() in gpu/video.cpp"
+        old_draw_imgui = "static void DrawImGui()"
+        assert old_draw_imgui in vsrc, "Failed to locate static void DrawImGui() in gpu/video.cpp"
+        vsrc = vsrc.replace(old_draw_imgui, cloud_dialog_impl + "\\n" + old_draw_imgui, 1)
+        vsrc = vsrc.replace(old_mw_draw, new_mw_draw, 1)
+        video_cpp.write_text(vsrc, encoding="utf-8")
+        print("Patched gpu/video.cpp: wired native Sonic '06 Google Drive Cloud Save Conflict Dialog & confirmation modals.")
 
 # 6. gpu/render_resolution.cpp: allocate full-widescreen coframebuffer0/1 & codepthstencil in Dedicated Fullscreen 2P
 #    so both Smartphone 1 and Smartphone 2 render 3D scenes at native widescreen aspect ratio + 2x sharper horizontal detail!

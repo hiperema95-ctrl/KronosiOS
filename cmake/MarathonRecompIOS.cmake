@@ -46,6 +46,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_compile_options(-fPIC)
     add_link_options(-Wl,-pie)
 
+    set(KRONOS_GDRIVE_CLIENT_ID "" CACHE STRING "Optional Google Drive OAuth 2.0 iOS Client ID (injected via CI secret)")
+    if(KRONOS_GDRIVE_CLIENT_ID)
+        string(REGEX REPLACE "[\"\\\\\r\n]" "" _KRONOS_GDRIVE_CLIENT_ID_CLEAN "${KRONOS_GDRIVE_CLIENT_ID}")
+        if(_KRONOS_GDRIVE_CLIENT_ID_CLEAN)
+            add_compile_definitions(KRONOS_GDRIVE_CLIENT_ID="${_KRONOS_GDRIVE_CLIENT_ID_CLEAN}")
+        endif()
+    endif()
+
     set(MARATHON_IOS_FRAMEWORKS
         "-framework Foundation"
         "-framework UIKit"
@@ -67,6 +75,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         "-framework VideoToolbox"
         "-framework IOSurface"
         "-framework Security"
+        "-framework AuthenticationServices"
     )
 endif()
 

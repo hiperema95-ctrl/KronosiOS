@@ -1,5 +1,7 @@
 import {
   generateBcDecodeHeader,
+  generateCloudSaveHeader,
+  generateCloudSaveMm,
   generateCMakeFiles,
   generateCurlStubFiles,
   generateEntitlementsPlist,
@@ -496,6 +498,24 @@ export function generatePortRepository(config: PortBuildConfig): GeneratedReposi
       language: 'cpp',
       description: 'Bridge C per server locale 2P, stato controller Giocatore 2, rumble WebSocket e cattura frame Metal.',
       content: generateP2ServerHeader(),
+    },
+    {
+      path: 'ios/ios_cloud_save.mm',
+      title: 'Motore Cloud Saves Google Drive (Zero-SDK)',
+      category: 'ios-native',
+      language: 'objc',
+      description:
+        'Sincronizzazione salvataggi Sonic \'06 su Google Drive offline-first con OAuth 2.0 PKCE (ASWebAuthenticationSession), Keychain, NWPathMonitor, debounce 2s e zip sicuro.',
+      content: generateCloudSaveMm(),
+    },
+    {
+      path: 'ios/include/ios_cloud_save.h',
+      title: 'Header Cloud Saves Google Drive',
+      category: 'ios-native',
+      language: 'cpp',
+      description:
+        'API C thread-safe per stato sync Google Drive, auto-sync, notifiche scrittura salvataggio e risoluzione conflitti nel menu Opzioni.',
+      content: generateCloudSaveHeader(),
     },
     {
       path: 'ios/ios_mod_manager.mm',

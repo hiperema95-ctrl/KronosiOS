@@ -47,6 +47,7 @@
 
 #include <ios_virtual_controller.h>
 #include <ios_lossless_scaler.h>
+#include <ios_cloud_save.h>
 #include <ios_mod_manager.h>
 #include <os/locale.h>
 #include <os/logger.h>
@@ -1129,7 +1130,9 @@ static void RegisterIOSLifecycleObservers() {
                     usingBlock:^(__unused NSNotification *note) {
             MarathonIOS_SetAppSuspended(false);
             CheckIOSAudioHealthOnForeground("DidBecomeActive");
+            MarathonIOS_CloudSaveOnAppForeground();
         }];
+        MarathonIOS_CloudSaveInit();
         [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]

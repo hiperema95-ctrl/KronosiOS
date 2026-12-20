@@ -671,6 +671,7 @@ jobs:
         working-directory: MarathonRecomp-Upstream
         env:
           VCPKG_ROOT: ${{ github.workspace }}/ios-deps/vcpkg-ios-stub
+          KRONOS_GDRIVE_CLIENT_ID: ${{ secrets.KRONOS_GDRIVE_CLIENT_ID }}
         run: |
           CONFIG="${{ inputs.build_configuration || 'Release' }}"
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -734,12 +735,15 @@ jobs:
             -DMARATHON_HOST_XEXSHADEREXTRACT="${HOST_XEXSHADER}" \
             -DMARATHON_IOS_FFMPEG_ROOT="${FFMPEG_ROOT}" \
             -DMARATHON_IOS_FREETYPE_ROOT="${FREETYPE_ROOT}" \
+            -DKRONOS_GDRIVE_CLIENT_ID="${KRONOS_GDRIVE_CLIENT_ID:-}" \
             -DCMAKE_PREFIX_PATH="${FREETYPE_ROOT};${FFMPEG_ROOT}"
 
           cmake --build "${GITHUB_WORKSPACE}/build-ios" --target MarathonRecomp --parallel
           ccache --show-stats || true
 
       - name: 10. Impacchetta .ipa (Feather + LiveContainer) & Firma Ad-Hoc (ldid)
+        env:
+          KRONOS_GDRIVE_CLIENT_ID: ${{ secrets.KRONOS_GDRIVE_CLIENT_ID }}
         run: |
           OUT_DIR="${GITHUB_WORKSPACE}/dist-ipa"
           APP_DIR="${OUT_DIR}/Payload/${APP_DISPLAY_NAME}.app"
@@ -758,6 +762,29 @@ jobs:
           plutil -replace CFBundleName -string "${APP_DISPLAY_NAME}" "${APP_DIR}/Info.plist"
           plutil -replace CFBundleShortVersionString -string "${APP_VERSION}" "${APP_DIR}/Info.plist"
           plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "${APP_DIR}/Info.plist"
+
+          # Registra schema callback OAuth Google Drive (com.googleusercontent.apps.<CLIENT_ID_PREFIX>) in Info.plist se il secret è configurato
+          if [ -n "${KRONOS_GDRIVE_CLIENT_ID:-}" ]; then
+            python3 - "${APP_DIR}/Info.plist" "${KRONOS_GDRIVE_CLIENT_ID}" << 'PY_GDRIVE_PLIST'
+          import plistlib, sys
+          plist_path, client_id = sys.argv[1], sys.argv[2].strip()
+          suffix = ".apps.googleusercontent.com"
+          if client_id.endswith(suffix) and len(client_id) > len(suffix):
+              scheme = "com.googleusercontent.apps." + client_id[:-len(suffix)]
+              with open(plist_path, "rb") as f:
+                  data = plistlib.load(f)
+              url_types = list(data.get("CFBundleURLTypes") or [])
+              url_types.append({
+                  "CFBundleTypeRole": "Editor",
+                  "CFBundleURLName": "com.hiperema.kronos06.gdrive",
+                  "CFBundleURLSchemes": [scheme],
+              })
+              data["CFBundleURLTypes"] = url_types
+              with open(plist_path, "wb") as f:
+                  plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+              print("Registered Google Drive OAuth callback URL scheme in Info.plist.")
+          PY_GDRIVE_PLIST
+          fi
 
           # Genera icone iOS PNG + Assets.car (richiesto da Feather / SpringBoard per risoluzione nativa)
           ICON_SRC=""
