@@ -220,20 +220,49 @@ jobs:
       - name: 5. Configura Xcode & Tool Precompilati (Zero Brew, ~5s)
         id: xcode
         run: |
-          # Seleziona automaticamente Xcode 27.1+ (o la versione più recente installata sul runner)
-          BEST_XCODE=""
-          BEST_VER=""
+          # Seleziona automaticamente Xcode 27.1+ (preferendo uno che ha già la Metal Toolchain montata e funzionante!)
+          BEST_27_METAL_XCODE=""
+          BEST_27_METAL_VER=""
+          BEST_27_XCODE=""
+          BEST_27_VER=""
+          BEST_ANY_XCODE=""
+          BEST_ANY_VER=""
           for XAPP in /Applications/Xcode*.app; do
             [ -d "${XAPP}/Contents/Developer" ] || continue
-            VER="$("${XAPP}/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | awk 'NR==1{print $2}')"
+            DEV_DIR="${XAPP}/Contents/Developer"
+            VER="$("${DEV_DIR}/usr/bin/xcodebuild" -version 2>/dev/null | awk 'NR==1{print $2}')"
             [ -n "${VER}" ] || continue
-            if [ -z "${BEST_VER}" ] || [ "$(printf '%s\n%s\n' "${BEST_VER}" "${VER}" | sort -V | tail -n 1)" = "${VER}" ]; then
-              BEST_VER="${VER}"
-              BEST_XCODE="${XAPP}/Contents/Developer"
+            HAS_METAL=0
+            if DEVELOPER_DIR="${DEV_DIR}" xcrun -k --sdk iphoneos metal -v >/dev/null 2>&1; then
+              HAS_METAL=1
+            fi
+            echo "    - Trovato ${XAPP} (v${VER}, metal_ready=${HAS_METAL})"
+            IS_27_PLUS=0
+            if [ "$(printf '%s\n%s\n' "27.1" "${VER}" | sort -V | tail -n 1)" = "${VER}" ]; then
+              IS_27_PLUS=1
+            fi
+            if [ "${IS_27_PLUS}" -eq 1 ] && [ "${HAS_METAL}" -eq 1 ]; then
+              if [ -z "${BEST_27_METAL_VER}" ] || [ "$(printf '%s\n%s\n' "${BEST_27_METAL_VER}" "${VER}" | sort -V | tail -n 1)" = "${VER}" ]; then
+                BEST_27_METAL_VER="${VER}"
+                BEST_27_METAL_XCODE="${DEV_DIR}"
+              fi
+            fi
+            if [ "${IS_27_PLUS}" -eq 1 ]; then
+              if [ -z "${BEST_27_VER}" ] || [ "$(printf '%s\n%s\n' "${BEST_27_VER}" "${VER}" | sort -V | tail -n 1)" = "${VER}" ]; then
+                BEST_27_VER="${VER}"
+                BEST_27_XCODE="${DEV_DIR}"
+              fi
+            fi
+            if [ -z "${BEST_ANY_VER}" ] || [ "$(printf '%s\n%s\n' "${BEST_ANY_VER}" "${VER}" | sort -V | tail -n 1)" = "${VER}" ]; then
+              BEST_ANY_VER="${VER}"
+              BEST_ANY_XCODE="${DEV_DIR}"
             fi
           done
+
+          BEST_XCODE="${BEST_27_METAL_XCODE:-${BEST_27_XCODE:-${BEST_ANY_XCODE}}}"
+          BEST_VER="${BEST_27_METAL_VER:-${BEST_27_VER:-${BEST_ANY_VER}}}"
           if [ -n "${BEST_XCODE}" ]; then
-            echo "==> Selezione Xcode più recente sul runner: ${BEST_XCODE} (v${BEST_VER})"
+            echo "==> Selezione Xcode sul runner: ${BEST_XCODE} (v${BEST_VER})"
             sudo xcode-select -s "${BEST_XCODE}"
           fi
           xcodebuild -version
@@ -243,13 +272,43 @@ jobs:
           echo "version=${XCODE_VER}" >> "${GITHUB_OUTPUT}"
           echo "ios_sdk=${IOS_SDK_VER}" >> "${GITHUB_OUTPUT}"
 
-          # Xcode 26+/27+ separa la Metal Toolchain dal bundle base: scaricala se xcrun metal non risponde
-          if ! xcrun --sdk iphoneos metal -v >/dev/null 2>&1; then
+          # Xcode 26+/27+ separa la Metal Toolchain in un MobileAsset .dmg: scarica, monta e svuota la cache xcrun (-k)
+          if ! xcrun -k --sdk iphoneos metal -v >/dev/null 2>&1; then
             echo "==> Metal Toolchain non presente su ${XCODE_VER}: download componente MetalToolchain..."
             sudo xcodebuild -runFirstLaunch || true
-            xcodebuild -downloadComponent MetalToolchain
+            xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain || true
+            sudo xcodebuild -runFirstLaunch || true
+            xcrun -k
           fi
-          xcrun --sdk iphoneos metal -v
+
+          # Workaround bug Xcode 26/27 CI: dopo "Done downloading: Metal Toolchain", il .dmg in MobileAsset può non auto-montarsi
+          if ! xcrun -k --sdk iphoneos metal -v >/dev/null 2>&1; then
+            echo "==> Metal Toolchain scaricata ma non ancora montata: mount manuale .dmg MobileAsset..."
+            for METAL_DMG in /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/*.asset/AssetData/Restore/*.dmg; do
+              [ -f "${METAL_DMG}" ] || continue
+              echo "    hdiutil attach: ${METAL_DMG}"
+              hdiutil attach -nobrowse -readonly "${METAL_DMG}" || sudo hdiutil attach -nobrowse -readonly "${METAL_DMG}" || true
+            done
+            xcodebuild -showComponent MetalToolchain || true
+            sudo xcodebuild -runFirstLaunch || true
+            xcrun -k
+          fi
+
+          # Fallback finale: export + importComponent esplicito se ancora non registrata
+          if ! xcrun -k --sdk iphoneos metal -v >/dev/null 2>&1; then
+            echo "==> Fallback export/import MetalToolchain..."
+            rm -rf /tmp/MetalToolchainExport
+            xcodebuild -downloadComponent MetalToolchain -exportPath /tmp/MetalToolchainExport || true
+            EXPORTED_BUNDLE="$(find /tmp/MetalToolchainExport -maxdepth 2 -name '*.exportedBundle' 2>/dev/null | head -n 1)"
+            if [ -n "${EXPORTED_BUNDLE}" ]; then
+              sudo xcodebuild -importComponent MetalToolchain -importPath "${EXPORTED_BUNDLE}" || \
+                xcodebuild -importComponent MetalToolchain -importPath "${EXPORTED_BUNDLE}" || true
+            fi
+            sudo xcodebuild -runFirstLaunch || true
+            xcrun -k
+          fi
+
+          xcrun -k --sdk iphoneos metal -v
 
           # ZERO HOMEBREW! Homebrew ha rimosso le bottle x86_64 macOS 15/26 e compila
           # ldid/ccache/openssl/ruby da sorgente per 45-60+ minuti. Scarichiamo binari
