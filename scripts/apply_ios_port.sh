@@ -14850,15 +14850,20 @@ if sdl_appdel.exists():
     if "MARATHON_IOS_AIRPLAY_SCENE_FIX" not in adsrc:
         old_cfg = '''    // This doesn't appear to be called, but it needs to be implemented to signal that we support the UIScene life cycle
     UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
-        new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: route Application + ExternalDisplay (AirPlay/HDMI) scenes cleanly to SDLUIKitSceneDelegate (mirroring when TV Mode OFF) */
-    NSString *cfgName = @"SDLSceneConfiguration";
-    if ([connectingSceneSession.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"]) {
-        cfgName = @"ExternalDisplayConfiguration";
-    } else if ([connectingSceneSession.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"]) {
-        cfgName = @"ExternalDisplayLegacyConfiguration";
+        new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: route Application -> SDLUIKitSceneDelegate and ExternalDisplay (AirPlay/HDMI) -> KronosExternalDisplaySceneDelegate */
+    NSString *role = connectingSceneSession.role ?: @"";
+    if ([role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] ||
+        [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"]) {
+        NSString *cfgName = [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"]
+            ? @"ExternalDisplayConfiguration"
+            : @"ExternalDisplayLegacyConfiguration";
+        UISceneConfiguration *extConfig = [[UISceneConfiguration alloc] initWithName:cfgName sessionRole:connectingSceneSession.role];
+        extConfig.sceneClass = [UIWindowScene class];
+        Class extDelClass = NSClassFromString(@"KronosExternalDisplaySceneDelegate");
+        extConfig.delegateClass = extDelClass ?: [SDLUIKitSceneDelegate class];
+        return extConfig;
     }
-    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:cfgName sessionRole:connectingSceneSession.role];
-    config.delegateClass = [SDLUIKitSceneDelegate class];'''
+    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
 
         old_conn = '''    if (![scene isKindOfClass:[UIWindowScene class]]) {
         return;

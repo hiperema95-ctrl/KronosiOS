@@ -81,7 +81,7 @@
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>
-        <false/>
+        <true/>
         <key>UISceneConfigurations</key>
         <dict>
             <key>UIWindowSceneSessionRoleApplication</key>
@@ -89,6 +89,8 @@
                 <dict>
                     <key>UISceneConfigurationName</key>
                     <string>SDLSceneConfiguration</string>
+                    <key>UISceneClassName</key>
+                    <string>UIWindowScene</string>
                     <key>UISceneDelegateClassName</key>
                     <string>SDLUIKitSceneDelegate</string>
                 </dict>
@@ -98,8 +100,10 @@
                 <dict>
                     <key>UISceneConfigurationName</key>
                     <string>ExternalDisplayConfiguration</string>
+                    <key>UISceneClassName</key>
+                    <string>UIWindowScene</string>
                     <key>UISceneDelegateClassName</key>
-                    <string>SDLUIKitSceneDelegate</string>
+                    <string>KronosExternalDisplaySceneDelegate</string>
                 </dict>
             </array>
             <key>UIWindowSceneSessionRoleExternalDisplay</key>
@@ -107,8 +111,10 @@
                 <dict>
                     <key>UISceneConfigurationName</key>
                     <string>ExternalDisplayLegacyConfiguration</string>
+                    <key>UISceneClassName</key>
+                    <string>UIWindowScene</string>
                     <key>UISceneDelegateClassName</key>
-                    <string>SDLUIKitSceneDelegate</string>
+                    <string>KronosExternalDisplaySceneDelegate</string>
                 </dict>
             </array>
         </dict>

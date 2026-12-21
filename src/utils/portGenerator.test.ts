@@ -3825,9 +3825,9 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   assert.match(wf, /plutil -extract UIApplicationSceneManifest xml1 -o - "\$\{APP_DIR\}\/Info\.plist"/);
   assert.match(wf, /xcrun vtool -set-build-version ios "\$\{IOS_DEPLOYMENT_TARGET\}" 27\.1/);
 
-  // 2. Info.plist adopts full UIScene manifest wired to SDL 3.4.16 SDLUIKitSceneDelegate, disables UIRequiresFullScreen, and enables edge-to-edge status bar & launch storyboard
+  // 2. Info.plist adopts full UIScene manifest wired to SDL 3.4.16 SDLUIKitSceneDelegate + external display scenes, disables UIRequiresFullScreen, and enables edge-to-edge status bar & launch storyboard
   assert.match(plist, /<key>UIApplicationSceneManifest<\/key>/);
-  assert.match(plist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<false\/>/);
+  assert.match(plist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<true\/>/);
   assert.match(plist, /<key>UIWindowSceneSessionRoleApplication<\/key>/);
   assert.match(plist, /<key>UISceneConfigurationName<\/key>\s*<string>SDLSceneConfiguration<\/string>/);
   assert.match(plist, /<key>UISceneDelegateClassName<\/key>\s*<string>SDLUIKitSceneDelegate<\/string>/);
@@ -5102,16 +5102,44 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
 
-  // 1. Info.plist declares BOTH external display scene roles alongside Application role (while keeping MultipleScenes=false for Duo!)
-  assert.match(infoPlist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<false\/>/);
-  assert.match(infoPlist, /<key>UIWindowSceneSessionRoleApplication<\/key>[\s\S]*?<string>SDLSceneConfiguration<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/);
-  assert.match(infoPlist, /<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive<\/key>[\s\S]*?<string>ExternalDisplayConfiguration<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/);
-  assert.match(infoPlist, /<key>UIWindowSceneSessionRoleExternalDisplay<\/key>[\s\S]*?<string>ExternalDisplayLegacyConfiguration<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/);
+  // 1. Whenever UIApplicationSceneManifest is present, UIApplicationSupportsMultipleScenes MUST be true
+  //    (setting it to false makes iOS 16-27 ignore external display roles and stick at screens=1 scenes=1 extScene=0!)
+  assert.match(infoPlist, /<key>UIApplicationSceneManifest<\/key>/);
+  assert.match(infoPlist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<true\/>/);
+  assert.doesNotMatch(infoPlist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<false\/>/);
+  assert.match(
+    infoPlist,
+    /<key>UIWindowSceneSessionRoleApplication<\/key>[\s\S]*?<string>SDLSceneConfiguration<\/string>[\s\S]*?<key>UISceneClassName<\/key>\s*<string>UIWindowScene<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/
+  );
+  assert.match(
+    infoPlist,
+    /<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive<\/key>[\s\S]*?<string>ExternalDisplayConfiguration<\/string>[\s\S]*?<key>UISceneClassName<\/key>\s*<string>UIWindowScene<\/string>[\s\S]*?<string>KronosExternalDisplaySceneDelegate<\/string>/
+  );
+  assert.match(
+    infoPlist,
+    /<key>UIWindowSceneSessionRoleExternalDisplay<\/key>[\s\S]*?<string>ExternalDisplayLegacyConfiguration<\/string>[\s\S]*?<key>UISceneClassName<\/key>\s*<string>UIWindowScene<\/string>[\s\S]*?<string>KronosExternalDisplaySceneDelegate<\/string>/
+  );
 
-  // 2. SDL_uikitappdelegate.m routes external display scene roles with matching configuration names & delegateClass
-  assert.match(applySh, /if \(\[connectingSceneSession\.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\]\)\s*\{\s*cfgName = @"ExternalDisplayConfiguration";/);
-  assert.match(applySh, /else if \(\[connectingSceneSession\.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]\)\s*\{\s*cfgName = @"ExternalDisplayLegacyConfiguration";/);
-  assert.match(applySh, /UISceneConfiguration \*config = \[\[UISceneConfiguration alloc\] initWithName:cfgName sessionRole:connectingSceneSession\.role\];\s*config\.delegateClass = \[SDLUIKitSceneDelegate class\];/);
+  // Extract UISceneDelegateClassName for UIWindowSceneSessionRoleExternalDisplayNonInteractive and verify
+  // a matching @implementation exists in the compiled iOS sources (prevents dead-strip / typo regressions!)
+  const extRoleMatch = infoPlist.match(
+    /<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive<\/key>[\s\S]*?<key>UISceneDelegateClassName<\/key>\s*<string>([^<]+)<\/string>/
+  );
+  assert.ok(extRoleMatch && extRoleMatch[1], 'ExternalDisplayNonInteractive UISceneDelegateClassName must be declared');
+  const extDelegateClass = extRoleMatch[1];
+  const allIosSources = files.filter((f) => f.path.startsWith('ios/')).map((f) => f.content).join('\n');
+  assert.match(allIosSources, new RegExp(`@interface\\s+${extDelegateClass}\\s*:\\s*UIResponder\\s*<UIWindowSceneDelegate>`));
+  assert.match(allIosSources, new RegExp(`@implementation\\s+${extDelegateClass}\\b`));
+  assert.match(vcMm, /__attribute__\(\(used\)\) static Class KronosForceLinkExternalDisplaySceneDelegate\(void\)/);
+  assert.match(vcMm, /KronosExternalDisplaySceneDelegate willConnect role=/);
+  assert.match(vcMm, /- \(void\)sceneDidDisconnect:\(UIScene \*\)scene/);
+  assert.match(vcMm, /multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d/);
+
+  // 2. SDL_uikitappdelegate.m routes external display scene roles to KronosExternalDisplaySceneDelegate with UIWindowScene sceneClass
+  assert.match(applySh, /if \(\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\] \|\|\s*\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]\)/);
+  assert.match(applySh, /extConfig\.sceneClass = \[UIWindowScene class\];/);
+  assert.match(applySh, /Class extDelClass = NSClassFromString\(@"KronosExternalDisplaySceneDelegate"\);/);
+  assert.match(applySh, /extConfig\.delegateClass = extDelClass \?: \[SDLUIKitSceneDelegate class\];/);
   assert.match(applySh, /- \(void\)sceneDidBecomeActive:\(UIScene \*\)scene\s*\{\s*if \(!\[scene\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\)\s*\{\s*\[\[NSNotificationCenter defaultCenter\] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil\];\s*return;\s*\}/);
 
   // 3. Unified iosHasExternalDisplay() checks BOTH UIWindowScene roles AND UIScreen.screens / mirroredScreen

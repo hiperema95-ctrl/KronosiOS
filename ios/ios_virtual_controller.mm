@@ -2683,6 +2683,52 @@ static BOOL IsRunningInsideLiveContainer(void) {
     return NO;
 }
 
+static __weak UIWindowScene *g_registeredExternalWindowScene = nil;
+
+// Dedicated UIWindowSceneDelegate for AirPlay / HDMI external displays (iOS 16–27).
+// Registered in Info.plist under UIWindowSceneSessionRoleExternalDisplayNonInteractive &
+// UIWindowSceneSessionRoleExternalDisplay. Intentionally keeps the external scene windowless
+// while TV Mode is OFF so iOS continues native AirPlay Screen Mirroring until the user toggles TV Mode ON.
+@interface KronosExternalDisplaySceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation KronosExternalDisplaySceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
+    (void)connectionOptions;
+    if (![scene isKindOfClass:[UIWindowScene class]]) return;
+    UIWindowScene *ws = (UIWindowScene *)scene;
+    g_registeredExternalWindowScene = ws;
+    char msg[192];
+    snprintf(msg, sizeof(msg), "KronosExternalDisplaySceneDelegate willConnect role=%s state=%ld",
+             (session.role ?: @"?").UTF8String, (long)ws.activationState);
+    MarathonIOS_LogLine("TVMODE", msg);
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:ws];
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        g_registeredExternalWindowScene = (UIWindowScene *)scene;
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:scene];
+}
+
+- (void)sceneDidDisconnect:(UIScene *)scene {
+    if (g_registeredExternalWindowScene == scene) {
+        g_registeredExternalWindowScene = nil;
+    }
+    MarathonIOS_LogLine("TVMODE", "KronosExternalDisplaySceneDelegate didDisconnect");
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:nil];
+}
+
+@end
+
+// Prevent LTO / -dead_strip from ever stripping KronosExternalDisplaySceneDelegate (referenced dynamically via Info.plist)
+__attribute__((used)) static Class KronosForceLinkExternalDisplaySceneDelegate(void) {
+    return [KronosExternalDisplaySceneDelegate class];
+}
+
 static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws, UIScreen *mainScreen) {
     if (!ws) return NO;
     NSString *role = ws.session.role ?: @"";
@@ -2705,6 +2751,13 @@ static UIWindowScene *FindExternalWindowScene(void) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIScreen *mainScreen = [UIScreen mainScreen];
 #pragma clang diagnostic pop
+
+    // 0. Prefer external scene actively delivered to KronosExternalDisplaySceneDelegate
+    UIWindowScene *registered = g_registeredExternalWindowScene;
+    if (registered && IsExternalWindowSceneCandidate(registered, mainScreen) &&
+        registered.activationState != UISceneActivationStateUnattached) {
+        return registered;
+    }
 
     // 1. Scan all connectedScenes (including unclaimed/unattached external display scenes under LiveContainer!)
     UIWindowScene *unattachedFallback = nil;
@@ -2731,6 +2784,9 @@ static UIWindowScene *FindExternalWindowScene(void) {
         if (IsExternalWindowSceneCandidate(ws, mainScreen)) {
             return ws;
         }
+    }
+    if (registered && IsExternalWindowSceneCandidate(registered, mainScreen)) {
+        return registered;
     }
     return nil;
 }
@@ -2788,6 +2844,17 @@ static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extSce
     UIScreen *mainScreen = [UIScreen mainScreen];
     BOOL mainCaptured = mainScreen ? mainScreen.isCaptured : NO;
 #pragma clang diagnostic pop
+    NSDictionary *manifest = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
+    BOOL multiScene = [manifest isKindOfClass:[NSDictionary class]] && [manifest[@"UIApplicationSupportsMultipleScenes"] boolValue];
+    NSDictionary *cfgs = [manifest isKindOfClass:[NSDictionary class]] ? manifest[@"UISceneConfigurations"] : nil;
+    NSArray *extRoleArr = [cfgs isKindOfClass:[NSDictionary class]] ? cfgs[@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] : nil;
+    BOOL extRoleCfg = [extRoleArr isKindOfClass:[NSArray class]] && extRoleArr.count > 0;
+    NSString *extDelName = (extRoleCfg && [extRoleArr.firstObject isKindOfClass:[NSDictionary class]])
+        ? extRoleArr.firstObject[@"UISceneDelegateClassName"]
+        : nil;
+    BOOL extDelCls = (extDelName.length > 0 && NSClassFromString(extDelName) != nil);
+    BOOL regExtScene = (g_registeredExternalWindowScene != nil);
+
     NSMutableString *sceneDesc = [NSMutableString string];
     for (UIScene *s in app.connectedScenes) {
         NSString *role = s.session.role ?: @"?";
@@ -2800,9 +2867,9 @@ static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extSce
         if (sceneDesc.length > 0) [sceneDesc appendString:@", "];
         [sceneDesc appendFormat:@"(role=%@ state=%ld mainScr=%d del=%d)", role, state, isMainScr ? 1 : 0, s.delegate ? 1 : 0];
     }
-    char buf[512];
+    char buf[640];
     snprintf(buf, sizeof(buf),
-             "%s: liveContainer=%d screens=%lu scenes=%lu mainCaptured=%d extScene=%d extScreen=%d [%s]",
+             "%s: liveContainer=%d screens=%lu scenes=%lu mainCaptured=%d extScene=%d extScreen=%d multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d [%s]",
              tag ? tag : "probe",
              IsRunningInsideLiveContainer() ? 1 : 0,
              (unsigned long)screens.count,
@@ -2810,6 +2877,10 @@ static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extSce
              mainCaptured ? 1 : 0,
              extScene ? 1 : 0,
              extScreen ? 1 : 0,
+             multiScene ? 1 : 0,
+             extRoleCfg ? 1 : 0,
+             extDelCls ? 1 : 0,
+             regExtScene ? 1 : 0,
              sceneDesc.UTF8String);
     MarathonIOS_LogLine("TVMODE", buf);
 }
@@ -3234,6 +3305,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self applyTheme:_activeTheme animated:NO];
         [self refreshQuickBarLabels];
         [self observePhysicalControllers];
+        // Keep KronosExternalDisplaySceneDelegate firmly retained against LTO / -dead_strip
+        volatile Class retainedExtSceneDelegate = KronosForceLinkExternalDisplaySceneDelegate();
+        (void)retainedExtSceneDelegate;
         [self observeExternalDisplayAndLifecycle];
         [self refreshExternalDisplayAvailabilitySilent:YES];
         // Catch AirPlay / HDMI external scenes that finish attaching immediately after cold launch
