@@ -6457,7 +6457,9 @@ static __weak UIWindowScene *g_registeredExternalWindowScene = nil;
         g_registeredExternalWindowScene = nil;
     }
     MarathonIOS_LogLine("TVMODE", "KronosExternalDisplaySceneDelegate didDisconnect");
-    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
+                                                        object:nil
+                                                      userInfo:@{ @"disconnected": @YES }];
 }
 
 @end
@@ -6465,6 +6467,232 @@ static __weak UIWindowScene *g_registeredExternalWindowScene = nil;
 // Prevent LTO / -dead_strip from ever stripping KronosExternalDisplaySceneDelegate (referenced dynamically via Info.plist)
 __attribute__((used)) static Class KronosForceLinkExternalDisplaySceneDelegate(void) {
     return [KronosExternalDisplaySceneDelegate class];
+}
+
+// ============================================================================
+// iOS 27+ UISceneAccessory External Display Registration (AirPlay & HDMI)
+// Apps linked against iOS 27 SDK only receive external display availability &
+// UIWindowSceneSessionRoleExternalDisplayNonInteractive scenes when a live
+// UIViewController registers a UISceneAccessory via registerSceneAccessory:.
+// ============================================================================
+static std::atomic<bool> g_sceneAccessoryRegistered{false};
+static std::atomic<bool> g_sceneAccessoryAvailable{false};
+static std::atomic<bool> g_sceneAccessoryEnabled{false};
+
+@class KronosExternalDisplayAccessoryVC;
+static __weak KronosExternalDisplayAccessoryVC *g_externalDisplayAccessoryVC = nil;
+
+@interface KronosExternalDisplayAccessoryVC : UIViewController
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+@property (nonatomic, strong, nullable) UISceneAccessoryRegistration *externalDisplayRegistration API_AVAILABLE(ios(27.0));
+#endif
+- (void)ensureSceneAccessoryRegistered;
+- (void)unregisterSceneAccessoryIfNeeded;
+- (void)syncAvailabilityFromRegistration;
+- (BOOL)isSceneAccessoryAvailable;
+- (void)setSceneAccessoryEnabled:(BOOL)enabled;
+- (void)requestPropertiesUpdate;
+@end
+
+@implementation KronosExternalDisplayAccessoryVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+    self.view.hidden = YES;
+    self.view.userInteractionEnabled = NO;
+    [self ensureSceneAccessoryRegistered];
+}
+
+- (void)willMoveToParentViewController:(UIViewController *)parent {
+    [super willMoveToParentViewController:parent];
+    if (parent == nil) {
+        [self unregisterSceneAccessoryIfNeeded];
+    }
+}
+
+- (void)didMoveToParentViewController:(UIViewController *)parent {
+    [super didMoveToParentViewController:parent];
+    if (parent != nil) {
+        [self ensureSceneAccessoryRegistered];
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self syncAvailabilityFromRegistration];
+}
+
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+- (void)updateProperties {
+    if (@available(iOS 26.0, *)) {
+        [super updateProperties];
+    }
+    if (@available(iOS 27.0, *)) {
+        [self syncAvailabilityFromRegistration];
+    }
+}
+#endif
+
+- (void)ensureSceneAccessoryRegistered {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 27.0, *)) {
+        if (self.externalDisplayRegistration != nil) {
+            [self syncAvailabilityFromRegistration];
+            return;
+        }
+        UISceneConfiguration *cfg = [[UISceneConfiguration alloc]
+            initWithName:@"ExternalDisplayConfiguration"
+             sessionRole:UIWindowSceneSessionRoleExternalDisplayNonInteractive];
+        cfg.sceneClass = [UIWindowScene class];
+        cfg.delegateClass = [KronosExternalDisplaySceneDelegate class];
+        UISceneAccessory *accessory = [UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:cfg];
+        UISceneAccessoryRegistration *reg = [self registerSceneAccessory:accessory];
+        self.externalDisplayRegistration = reg;
+        if (reg != nil) {
+            // Start disabled so AirPlay mirrors normally until user explicitly taps TV Mode ON!
+            reg.enabled = NO;
+            g_sceneAccessoryRegistered.store(true, std::memory_order_release);
+            g_sceneAccessoryEnabled.store(reg.isEnabled ? true : false, std::memory_order_release);
+            const bool avail = reg.isAvailable ? true : false;
+            const bool prevAvail = g_sceneAccessoryAvailable.exchange(avail, std::memory_order_acq_rel);
+            char msg[160];
+            snprintf(msg, sizeof(msg), "UISceneAccessory registered (avail=%d enabled=%d)",
+                     avail ? 1 : 0, reg.isEnabled ? 1 : 0);
+            MarathonIOS_LogLine("TVMODE", msg);
+            if (avail != prevAvail || avail) {
+                [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:nil];
+            }
+            if (@available(iOS 26.0, *)) {
+                [self setNeedsUpdateProperties];
+            }
+        }
+    }
+#endif
+}
+
+- (void)syncAvailabilityFromRegistration {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 27.0, *)) {
+        UISceneAccessoryRegistration *reg = self.externalDisplayRegistration;
+        if (!reg) return;
+        const bool avail = reg.isAvailable ? true : false;
+        const bool en = reg.isEnabled ? true : false;
+        g_sceneAccessoryRegistered.store(true, std::memory_order_release);
+        g_sceneAccessoryEnabled.store(en, std::memory_order_release);
+        const bool prevAvail = g_sceneAccessoryAvailable.exchange(avail, std::memory_order_acq_rel);
+        if (avail != prevAvail) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "UISceneAccessory availability changed -> %d (enabled=%d)",
+                     avail ? 1 : 0, en ? 1 : 0);
+            MarathonIOS_LogLine("TVMODE", msg);
+            if (!avail && g_registeredExternalWindowScene &&
+                g_registeredExternalWindowScene.activationState == UISceneActivationStateUnattached) {
+                g_registeredExternalWindowScene = nil;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:nil];
+            });
+        }
+    }
+#endif
+}
+
+- (BOOL)isSceneAccessoryAvailable {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 27.0, *)) {
+        UISceneAccessoryRegistration *reg = self.externalDisplayRegistration;
+        if (reg) {
+            const bool avail = reg.isAvailable ? true : false;
+            g_sceneAccessoryAvailable.store(avail, std::memory_order_release);
+            g_sceneAccessoryEnabled.store(reg.isEnabled ? true : false, std::memory_order_release);
+            return avail ? YES : NO;
+        }
+    }
+#endif
+    return g_sceneAccessoryAvailable.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (void)setSceneAccessoryEnabled:(BOOL)enabled {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 27.0, *)) {
+        UISceneAccessoryRegistration *reg = self.externalDisplayRegistration;
+        if (!reg) return;
+        const BOOL prev = reg.isEnabled;
+        reg.enabled = enabled;
+        const BOOL cur = reg.isEnabled;
+        g_sceneAccessoryEnabled.store(cur ? true : false, std::memory_order_release);
+        if (prev != cur) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "UISceneAccessory enabled -> %d (avail=%d)",
+                     cur ? 1 : 0, reg.isAvailable ? 1 : 0);
+            MarathonIOS_LogLine("TVMODE", msg);
+        }
+    }
+#else
+    (void)enabled;
+#endif
+}
+
+- (void)requestPropertiesUpdate {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 26.0, *)) {
+        [self setNeedsUpdateProperties];
+    }
+    if (@available(iOS 27.0, *)) {
+        [self syncAvailabilityFromRegistration];
+    }
+#endif
+}
+
+- (void)unregisterSceneAccessoryIfNeeded {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 27.0, *)) {
+        if (self.externalDisplayRegistration != nil) {
+            [self unregisterSceneAccessory:self.externalDisplayRegistration];
+            self.externalDisplayRegistration = nil;
+        }
+    }
+#endif
+    if (g_externalDisplayAccessoryVC == self) {
+        g_sceneAccessoryRegistered.store(false, std::memory_order_release);
+        g_sceneAccessoryAvailable.store(false, std::memory_order_release);
+        g_sceneAccessoryEnabled.store(false, std::memory_order_release);
+    }
+}
+
+- (void)dealloc {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    _externalDisplayRegistration = nil;
+#endif
+    if (g_externalDisplayAccessoryVC == self) {
+        g_externalDisplayAccessoryVC = nil;
+        g_sceneAccessoryRegistered.store(false, std::memory_order_release);
+        g_sceneAccessoryAvailable.store(false, std::memory_order_release);
+        g_sceneAccessoryEnabled.store(false, std::memory_order_release);
+    }
+}
+
+@end
+
+static BOOL KronosIsSceneAccessoryAvailable(void) {
+    KronosExternalDisplayAccessoryVC *accVC = g_externalDisplayAccessoryVC;
+    if (accVC && [NSThread isMainThread]) {
+        return [accVC isSceneAccessoryAvailable];
+    }
+    return g_sceneAccessoryAvailable.load(std::memory_order_acquire) ? YES : NO;
+}
+
+static void KronosSetExternalDisplayAccessoryEnabled(BOOL enabled) {
+    KronosExternalDisplayAccessoryVC *accVC = g_externalDisplayAccessoryVC;
+    if (!accVC) return;
+    if ([NSThread isMainThread]) {
+        [accVC setSceneAccessoryEnabled:enabled];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [accVC setSceneAccessoryEnabled:enabled];
+        });
+    }
 }
 
 static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws, UIScreen *mainScreen) {
@@ -6547,6 +6775,9 @@ static UIScreen *FindExternalScreen(void) {
 }
 
 static BOOL iosHasExternalDisplay(void) {
+    if (KronosIsSceneAccessoryAvailable()) {
+        return YES;
+    }
     if (FindExternalWindowScene() != nil) {
         return YES;
     }
@@ -6592,6 +6823,9 @@ static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extSce
         : nil;
     BOOL extDelCls = (extDelName.length > 0 && NSClassFromString(extDelName) != nil);
     BOOL regExtScene = (g_registeredExternalWindowScene != nil);
+    BOOL accReg = g_sceneAccessoryRegistered.load(std::memory_order_acquire) ? YES : NO;
+    BOOL accAvail = KronosIsSceneAccessoryAvailable();
+    BOOL accEn = g_sceneAccessoryEnabled.load(std::memory_order_acquire) ? YES : NO;
 
     NSMutableString *sceneDesc = [NSMutableString string];
     for (UIScene *s in app.connectedScenes) {
@@ -6605,9 +6839,9 @@ static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extSce
         if (sceneDesc.length > 0) [sceneDesc appendString:@", "];
         [sceneDesc appendFormat:@"(role=%@ state=%ld mainScr=%d del=%d)", role, state, isMainScr ? 1 : 0, s.delegate ? 1 : 0];
     }
-    char buf[640];
+    char buf[704];
     snprintf(buf, sizeof(buf),
-             "%s: liveContainer=%d screens=%lu scenes=%lu mainCaptured=%d extScene=%d extScreen=%d multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d [%s]",
+             "%s: liveContainer=%d screens=%lu scenes=%lu mainCaptured=%d extScene=%d extScreen=%d multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d accReg=%d accAvail=%d accEn=%d [%s]",
              tag ? tag : "probe",
              IsRunningInsideLiveContainer() ? 1 : 0,
              (unsigned long)screens.count,
@@ -6619,6 +6853,9 @@ static void LogExternalDisplayDiagnostics(const char *tag, UIWindowScene *extSce
              extRoleCfg ? 1 : 0,
              extDelCls ? 1 : 0,
              regExtScene ? 1 : 0,
+             accReg ? 1 : 0,
+             accAvail ? 1 : 0,
+             accEn ? 1 : 0,
              sceneDesc.UTF8String);
     MarathonIOS_LogLine("TVMODE", buf);
 }
@@ -6925,6 +7162,9 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) CGRect tvOriginalMetalFrame;
 @property (nonatomic, assign) UIViewAutoresizing tvOriginalMetalAutoresizing;
 @property (nonatomic, assign) CGFloat tvOriginalMetalScale;
+@property (nonatomic, strong) KronosExternalDisplayAccessoryVC *externalDisplayAccessoryVC;
+@property (nonatomic, assign) BOOL pendingEnableTVMode;
+@property (nonatomic, assign) uint64_t pendingEnableTVModeGeneration;
 
 @property (nonatomic, assign) BOOL quickBarOpen;
 @property (nonatomic, assign) BOOL gearOnlyControllerMode;
@@ -6997,6 +7237,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)wakeTVOledScreenAnimated:(BOOL)animated;
 - (void)setTVPhysicalControllerMode:(BOOL)usePhysical animated:(BOOL)animated showToast:(BOOL)showToast;
 - (void)installDuoHingeObserverIfAvailableOnWindow:(UIWindow *)window;
+- (void)ensureExternalDisplayAccessoryAttachedOnWindow:(UIWindow *)window;
 - (BOOL)detectFoldableHardwareFromWindow:(UIWindow *)window;
 - (BOOL)shouldEnableDuoDSModeForWindow:(UIWindow *)window;
 - (void)handleDuoHingeUpdate:(id)update;
@@ -7048,12 +7289,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         (void)retainedExtSceneDelegate;
         [self observeExternalDisplayAndLifecycle];
         [self refreshExternalDisplayAvailabilitySilent:YES];
-        // Catch AirPlay / HDMI external scenes that finish attaching immediately after cold launch
+        // Catch AirPlay / HDMI external scenes & iOS 27 UISceneAccessory attachment right after cold launch
         __weak typeof(self) weakLaunchSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakLaunchSelf ensureExternalDisplayAccessoryAttachedOnWindow:weakLaunchSelf.window];
             [weakLaunchSelf refreshExternalDisplayAvailabilitySilent:YES];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakLaunchSelf ensureExternalDisplayAccessoryAttachedOnWindow:weakLaunchSelf.window];
             [weakLaunchSelf refreshExternalDisplayAvailabilitySilent:YES];
         });
 
@@ -7115,6 +7358,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         dispatch_source_cancel(_stickWatchdogTimer);
         _stickWatchdogTimer = nil;
         _stickWatchdogArmed = NO;
+    }
+    if (_externalDisplayAccessoryVC) {
+        [_externalDisplayAccessoryVC unregisterSceneAccessoryIfNeeded];
+        if (_externalDisplayAccessoryVC.parentViewController) {
+            [_externalDisplayAccessoryVC willMoveToParentViewController:nil];
+            [_externalDisplayAccessoryVC.view removeFromSuperview];
+            [_externalDisplayAccessoryVC removeFromParentViewController];
+        }
+        _externalDisplayAccessoryVC = nil;
     }
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
@@ -7911,6 +8163,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.idleFadeTimer = nil;
         [self cancelTVOledBlackoutTimer];
         [self cancelP2ConnectedPillAutoHide];
+        [self ensureExternalDisplayAccessoryAttachedOnWindow:self.window];
+        [self.externalDisplayAccessoryVC requestPropertiesUpdate];
         [self refreshExternalDisplayAvailabilitySilent:YES];
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
@@ -8630,21 +8884,95 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+- (void)ensureExternalDisplayAccessoryAttachedOnWindow:(UIWindow *)window {
+#if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
+    if (@available(iOS 27.0, *)) {
+        UIWindow *win = window ?: self.window ?: FindActiveAppWindow();
+        UIViewController *rootVC = win ? win.rootViewController : nil;
+        if (!rootVC) return;
+
+        if (!self.externalDisplayAccessoryVC) {
+            self.externalDisplayAccessoryVC = [[KronosExternalDisplayAccessoryVC alloc] init];
+        }
+        KronosExternalDisplayAccessoryVC *accVC = self.externalDisplayAccessoryVC;
+        g_externalDisplayAccessoryVC = accVC;
+
+        if (accVC.parentViewController != rootVC) {
+            if (accVC.parentViewController) {
+                [accVC willMoveToParentViewController:nil];
+                [accVC.view removeFromSuperview];
+                [accVC removeFromParentViewController];
+            }
+            [rootVC addChildViewController:accVC];
+            accVC.view.frame = CGRectZero;
+            accVC.view.hidden = YES;
+            accVC.view.userInteractionEnabled = NO;
+            if (rootVC.view) {
+                [rootVC.view addSubview:accVC.view];
+            }
+            [accVC didMoveToParentViewController:rootVC];
+        } else if (rootVC.view && accVC.view.superview != rootVC.view) {
+            accVC.view.frame = CGRectZero;
+            accVC.view.hidden = YES;
+            accVC.view.userInteractionEnabled = NO;
+            [rootVC.view addSubview:accVC.view];
+        }
+        [accVC ensureSceneAccessoryRegistered];
+    }
+#else
+    (void)window;
+#endif
+}
+
 - (void)enableTVMode {
     if (self.tvGamepadMode) return;
     if (self.duoDSModeActive) {
         [self applyDuoDSModeActive:NO];
     }
 
+    [self ensureExternalDisplayAccessoryAttachedOnWindow:self.window];
+
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
     LogExternalDisplayDiagnostics("enableTVMode", extScene, extScreen);
     if (!extScene && !extScreen) {
+        // iOS 27 UISceneAccessory handoff: accessory starts disabled while idle (preserving native AirPlay Mirroring).
+        // When available, enable registration now and complete enableTVMode as soon as KronosExternalDisplaySceneDelegate connects!
+        if (KronosIsSceneAccessoryAvailable()) {
+            self.pendingEnableTVMode = YES;
+            self.pendingEnableTVModeGeneration += 1;
+            const uint64_t pendingGen = self.pendingEnableTVModeGeneration;
+            KronosSetExternalDisplayAccessoryEnabled(YES);
+            MarathonIOS_LogLine("TVMODE", "UISceneAccessory enabled for TV Mode handoff — awaiting external UIWindowScene connection");
+
+            __weak typeof(self) weakPendingSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MarathonTouchOverlayView *s = weakPendingSelf;
+                if (!s || !s.pendingEnableTVMode || s.pendingEnableTVModeGeneration != pendingGen) return;
+                s.pendingEnableTVMode = NO;
+                if (!s.tvGamepadMode) {
+                    UIWindowScene *lateScene = FindExternalWindowScene();
+                    UIScreen *lateScreen = lateScene ? lateScene.screen : FindExternalScreen();
+                    if (lateScene || lateScreen) {
+                        [s enableTVMode];
+                        return;
+                    }
+                    KronosSetExternalDisplayAccessoryEnabled(NO);
+                    LogExternalDisplayDiagnostics("enableTVMode-timeout", nil, nil);
+                    [s showToast:MarathonIOSLocalizedString(@"tv_toast_not_ready") duration:2.8];
+                }
+            });
+            return;
+        }
         self.tvDisplayAvailable = NO;
         self.tvModeButton.available = NO;
         [self showUnavailableTVModeToast];
         return;
     }
+
+    self.pendingEnableTVMode = NO;
+    self.pendingEnableTVModeGeneration += 1;
+    KronosSetExternalDisplayAccessoryEnabled(YES);
 
     UIView *metalView = FindGameMetalView(self);
     if (!metalView) {
@@ -8688,6 +9016,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         [self removeFromSuperview];
         phoneVC.view = host;
+        if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != host) {
+            self.externalDisplayAccessoryVC.view.frame = CGRectZero;
+            self.externalDisplayAccessoryVC.view.hidden = YES;
+            self.externalDisplayAccessoryVC.view.userInteractionEnabled = NO;
+            [host addSubview:self.externalDisplayAccessoryVC.view];
+        }
         self.frame = host.bounds;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [host addSubview:self];
@@ -8706,6 +9040,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     BOOL attached = [self attachMetalViewToExternalDisplay:metalView scene:extScene screen:extScreen];
     if (!attached) {
         MarathonIOS_SetTVModeActive(false);
+        KronosSetExternalDisplayAccessoryEnabled(NO);
         // Roll back cleanly to iPhone if external window creation failed
         if (self.tvMetalWasRootVCView && phoneVC) {
             [self removeFromSuperview];
@@ -8713,6 +9048,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             metalView.autoresizingMask = self.tvOriginalMetalAutoresizing;
             metalView.userInteractionEnabled = self.tvOriginalMetalUserInteraction;
             phoneVC.view = metalView;
+            if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != metalView) {
+                [metalView addSubview:self.externalDisplayAccessoryVC.view];
+            }
             self.frame = metalView.bounds;
             [metalView addSubview:self];
             self.tvPhoneHostView = nil;
@@ -8753,7 +9091,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)disableTVModeWithNotify:(BOOL)notify {
-    if (!self.tvGamepadMode && !self.tvExternalWindow) return;
+    self.pendingEnableTVMode = NO;
+    self.pendingEnableTVModeGeneration += 1;
+    if (!self.tvGamepadMode && !self.tvExternalWindow) {
+        KronosSetExternalDisplayAccessoryEnabled(NO);
+        return;
+    }
 
     self.tvResumeGeneration += 1;
     self.tvModeSuspendedForBackground = NO;
@@ -8766,8 +9109,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIWindow *phoneWin = self.tvPhoneWindow ?: self.window;
     UIViewController *phoneVC = self.tvPhoneRootVC ?: (phoneWin ? phoneWin.rootViewController : nil);
 
-    // 2. Tear down dedicated external TV window
+    // 2. Tear down dedicated external TV window & disable iOS 27 UISceneAccessory so AirPlay resumes normal mirroring!
     [self teardownTVExternalWindowOnly];
+    KronosSetExternalDisplayAccessoryEnabled(NO);
 
     // 3. Restore metalView & touch overlay onto iPhone window cleanly
     if (metalView) {
@@ -8789,6 +9133,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
             metalView.frame = targetBounds;
             phoneVC.view = metalView;
+            if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != metalView) {
+                [metalView addSubview:self.externalDisplayAccessoryVC.view];
+            }
             self.tvPhoneHostView = nil;
 
             self.frame = metalView.bounds;
@@ -8878,7 +9225,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)toggleTVMode {
     if (self.tvGamepadMode) {
         [self disableTVModeWithNotify:YES];
+    } else if (self.pendingEnableTVMode) {
+        self.pendingEnableTVMode = NO;
+        self.pendingEnableTVModeGeneration += 1;
+        KronosSetExternalDisplayAccessoryEnabled(NO);
     } else {
+        [self ensureExternalDisplayAccessoryAttachedOnWindow:self.window];
         [self refreshExternalDisplayAvailabilitySilent:YES];
         if (!self.tvDisplayAvailable) {
             UIWindowScene *extScene = FindExternalWindowScene();
@@ -9597,13 +9949,38 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)onExternalDisplayChanged:(NSNotification *)note {
-    (void)note;
+    const BOOL explicitDisconnect = [note.userInfo[@"disconnected"] boolValue];
     dispatch_async(dispatch_get_main_queue(), ^{
         // Always update TV Mode availability even while Control Center is open (UIApplicationStateInactive)
         // so hot-plugging AirPlay mid-game is NEVER dropped! (Window mutations remain guarded inside.)
         [self refreshExternalDisplayAvailabilitySilent:NO];
         if (![self isAppForegroundActive]) {
             return;
+        }
+        // If AirPlay/HDMI disconnected while TV Mode is active, immediately restore video to iPhone & disable accessory
+        if (explicitDisconnect && (self.tvGamepadMode || self.tvExternalWindow != nil)) {
+            UIWindowScene *remainingScene = FindExternalWindowScene();
+            UIScreen *remainingScreen = remainingScene ? remainingScene.screen : FindExternalScreen();
+            if (!remainingScene && !remainingScreen) {
+                [self disableTVModeWithNotify:NO];
+                [self showToast:MarathonIOSLocalizedString(@"tv_toast_disconnected") duration:3.5];
+                return;
+            }
+        }
+        // Complete pending iOS 27 UISceneAccessory handoff as soon as KronosExternalDisplaySceneDelegate connects!
+        if (self.pendingEnableTVMode && !self.tvGamepadMode) {
+            UIWindowScene *readyScene = FindExternalWindowScene();
+            UIScreen *readyScreen = readyScene ? readyScene.screen : FindExternalScreen();
+            if (readyScene || readyScreen) {
+                self.pendingEnableTVMode = NO;
+                self.pendingEnableTVModeGeneration += 1;
+                [self enableTVMode];
+                return;
+            } else if (!iosHasExternalDisplay()) {
+                self.pendingEnableTVMode = NO;
+                self.pendingEnableTVModeGeneration += 1;
+                KronosSetExternalDisplayAccessoryEnabled(NO);
+            }
         }
         if (self.tvGamepadMode) {
             UIWindowScene *extScene = FindExternalWindowScene();
@@ -9651,22 +10028,27 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)onAppDidBecomeActive:(NSNotification *)note {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
+        [self ensureExternalDisplayAccessoryAttachedOnWindow:self.window];
         if (self.twoPlayerEnabled) {
             MarathonIOS_P2SetAppInBackground(false);
             MarathonIOS_P2EnsureAlive();
         }
         if (self.tvGamepadMode) {
+            KronosSetExternalDisplayAccessoryEnabled(YES);
             self.tvResumeGeneration += 1;
             uint64_t gen = self.tvResumeGeneration;
             [self resumeTVModeAfterForegroundActivationWithAttempt:0 generation:gen];
         } else {
             // Re-poll immediately + short delayed follow-ups after Control Center dismisses AirPlay Screen Mirroring
+            [self.externalDisplayAccessoryVC requestPropertiesUpdate];
             [self refreshExternalDisplayAvailabilitySilent:NO];
             __weak typeof(self) weakActiveSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakActiveSelf.externalDisplayAccessoryVC requestPropertiesUpdate];
                 [weakActiveSelf refreshExternalDisplayAvailabilitySilent:NO];
             });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakActiveSelf.externalDisplayAccessoryVC requestPropertiesUpdate];
                 [weakActiveSelf refreshExternalDisplayAvailabilitySilent:NO];
             });
         }
@@ -13644,6 +14026,7 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             }
             [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
             [g_overlayView evaluateDuoDSModeWithDebounce:NO];
+            [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
             [g_overlayView applyInputDeviceVisibility];
             if (!g_overlayView.duoDSModeActive && g_overlayView.superview == hostView) {
                 [hostView bringSubviewToFront:g_overlayView];
@@ -13660,6 +14043,7 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         }
         [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
         [g_overlayView evaluateDuoDSModeWithDebounce:NO];
+        [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
         [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];

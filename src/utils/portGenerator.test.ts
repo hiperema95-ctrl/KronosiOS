@@ -5133,7 +5133,22 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(vcMm, /__attribute__\(\(used\)\) static Class KronosForceLinkExternalDisplaySceneDelegate\(void\)/);
   assert.match(vcMm, /KronosExternalDisplaySceneDelegate willConnect role=/);
   assert.match(vcMm, /- \(void\)sceneDidDisconnect:\(UIScene \*\)scene/);
-  assert.match(vcMm, /multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d/);
+  assert.match(vcMm, /multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d accReg=%d accAvail=%d accEn=%d/);
+
+  // 1b. iOS 27 SDK UISceneAccessory external display registration (AirPlay & HDMI)
+  assert.match(vcMm, /@interface KronosExternalDisplayAccessoryVC : UIViewController/);
+  assert.match(vcMm, /#if defined\(__IPHONE_27_0\) \|\| \(defined\(__IPHONE_OS_VERSION_MAX_ALLOWED\) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000\)/);
+  assert.match(vcMm, /if \(@available\(iOS 27\.0, \*\)\)/);
+  assert.match(vcMm, /\[UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:cfg\]/);
+  assert.match(vcMm, /\[self registerSceneAccessory:accessory\]/);
+  assert.match(vcMm, /\[self unregisterSceneAccessory:self\.externalDisplayRegistration\]/);
+  assert.match(vcMm, /- \(void\)updateProperties \{[\s\S]*?\[super updateProperties\];[\s\S]*?\[self syncAvailabilityFromRegistration\];/);
+  assert.match(vcMm, /reg\.enabled = NO;/);
+  assert.match(vcMm, /reg\.isAvailable/);
+  assert.match(vcMm, /self\.pendingEnableTVMode = YES;/);
+  assert.match(vcMm, /KronosSetExternalDisplayAccessoryEnabled\(YES\);/);
+  assert.match(vcMm, /KronosSetExternalDisplayAccessoryEnabled\(NO\);/);
+  assert.match(vcMm, /\[g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin\];/);
 
   // 2. SDL_uikitappdelegate.m routes external display scene roles to KronosExternalDisplaySceneDelegate with UIWindowScene sceneClass
   assert.match(applySh, /if \(\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\] \|\|\s*\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]\)/);
