@@ -6852,6 +6852,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             idleSnap.isInGameplay = false;
             MarathonIOS_UpdatePlayerHapticsSnapshot(0, &idleSnap);
             MarathonIOS_UpdatePlayerHapticsSnapshot(1, &idleSnap);
+            MarathonIOS_SetContextualRTMode(MARATHON_CTX_RT_NONE, 0u);
         }
         if (pIOSGame == nullptr && !App::s_isLoading)
         {
@@ -6963,13 +6964,43 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 MarathonIOS_P2SetCharacterTheme(p2Theme);
             }
 
-            // Engine-state driven controller haptics & DualSense adaptive trigger telemetry (60 Hz)
-            // Reads real Sonic '06 player StateMachine2::m_StateID, ICommonContext, Action Gauge & Talk lock
-            // so vibrations fire ONLY on actual character animations (never blindly on unused buttons or NPC chat).
+            // Engine-state driven controller haptics, DualSense adaptive trigger telemetry & contextual RT mode (60 Hz)
+            // Reads real Sonic '06 player StateMachine2::m_StateID, ICommonContext, Action Gauge, Talk lock & m_LuaFile
+            // so vibrations and the contextual RT toggle fire ONLY during authentic active gameplay.
             const bool activeStageGameplay = !App::s_isLoading && !App::s_isPaused && !OptionsMenu::s_isVisible &&
                                              (pGame->m_State == Sonicteam::GameImp::GameState_Stage);
+            int p1ContextRTMode = MARATHON_CTX_RT_NONE;
+            uint32_t p1ContextActorHash = 0u;
             if (activeStageGameplay)
             {
+                auto containsAsciiCI = [](std::string_view hay, std::string_view needle) -> bool {
+                    if (needle.empty() || hay.size() < needle.size()) return false;
+                    for (size_t i = 0; i + needle.size() <= hay.size(); ++i)
+                    {
+                        bool match = true;
+                        for (size_t j = 0; j < needle.size(); ++j)
+                        {
+                            unsigned char a = static_cast<unsigned char>(hay[i + j]);
+                            unsigned char b = static_cast<unsigned char>(needle[j]);
+                            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+                            if (a != b) { match = false; break; }
+                        }
+                        if (match) return true;
+                    }
+                    return false;
+                };
+                auto fnv1aAppend = [](uint32_t h, std::string_view s) -> uint32_t {
+                    for (unsigned char c : s)
+                    {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+                        h ^= static_cast<uint32_t>(c);
+                        h *= 16777619u;
+                    }
+                    h ^= 0xFFu;
+                    h *= 16777619u;
+                    return h;
+                };
                 static float s_iosGaugeMaxSeen[2] = { 1.0f, 1.0f };
                 const uint32_t activePlayers = is2PMode ? 2u : 1u;
                 for (uint32_t playerIdx = 0; playerIdx < activePlayers; ++playerIdx)
@@ -6999,7 +7030,9 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                         snap.maturityFraction = std::clamp((rawMaturity > 1.05f) ? (rawMaturity / 100.0f) : rawMaturity, 0.0f, 1.0f);
                     }
 
-                    if (pGame->m_spActorManager.get() != nullptr && pGame->m_PlayerData[playerIdx].ActorID != 0)
+                    bool p1InCommonTalk = false;
+                    const uint32_t actorId = pGame->m_PlayerData[playerIdx].ActorID.get();
+                    if (pGame->m_spActorManager.get() != nullptr && actorId != 0u)
                     {
                         if (const auto pPlayer = pGame->GetPlayer(playerIdx))
                         {
@@ -7010,7 +7043,10 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                             {
                                 snap.stateId = static_cast<int32_t>(pStateMachine->m_StateID.get());
                                 if (snap.stateId == static_cast<int32_t>(Sonicteam::Player::State::State_CommonTalk))
+                                {
                                     snap.isTalkingOrLocked = true;
+                                    if (playerIdx == 0u) p1InCommonTalk = true;
+                                }
 
                                 if (const auto pCommonCtx = pStateMachine->GetContext<Sonicteam::Player::State::CommonContext>())
                                 {
@@ -7032,6 +7068,58 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                     }
                                 }
                             }
+
+                            // Contextual RT toggle mode detection for Player 1 using authoritative Player::Object::m_LuaFile / m_PackageFile / m_Name
+                            if (playerIdx == 0u && !p1InCommonTalk)
+                            {
+                                const std::string_view luaPath = (!pPlayer->m_LuaFile.empty() && pPlayer->m_LuaFile.size() < 256u)
+                                    ? std::string_view(pPlayer->m_LuaFile.c_str(), pPlayer->m_LuaFile.size())
+                                    : std::string_view{};
+                                const std::string_view pkgPath = (!pPlayer->m_PackageFile.empty() && pPlayer->m_PackageFile.size() < 256u)
+                                    ? std::string_view(pPlayer->m_PackageFile.c_str(), pPlayer->m_PackageFile.size())
+                                    : std::string_view{};
+                                const std::string_view actorName = (!pPlayer->m_Name.empty() && pPlayer->m_Name.size() < 128u)
+                                    ? std::string_view(pPlayer->m_Name.c_str(), pPlayer->m_Name.size())
+                                    : std::string_view{};
+
+                                const bool isSolarisSuper =
+                                    containsAsciiCI(luaPath, "super") ||
+                                    containsAsciiCI(pkgPath, "super");
+                                const bool isPrincessElise =
+                                    containsAsciiCI(luaPath, "princess") ||
+                                    containsAsciiCI(pkgPath, "princess") ||
+                                    containsAsciiCI(actorName, "princess");
+                                const bool isOtherNonSilver =
+                                    containsAsciiCI(luaPath, "blaze") || containsAsciiCI(luaPath, "amy") ||
+                                    containsAsciiCI(luaPath, "sonic") || containsAsciiCI(luaPath, "shadow") ||
+                                    containsAsciiCI(luaPath, "tails") || containsAsciiCI(luaPath, "knuckles") ||
+                                    containsAsciiCI(luaPath, "rouge") || containsAsciiCI(luaPath, "omega") ||
+                                    containsAsciiCI(luaPath, "snow_board");
+                                const bool isNormalSilver = !isSolarisSuper && !isPrincessElise && !isOtherNonSilver && (
+                                    containsAsciiCI(luaPath, "venice") ||
+                                    containsAsciiCI(luaPath, "silver") ||
+                                    containsAsciiCI(pkgPath, "venice") ||
+                                    containsAsciiCI(pkgPath, "silver") ||
+                                    (luaPath.empty() && pkgPath.empty() && containsAsciiCI(actorName, "silver"))
+                                );
+
+                                if (isSolarisSuper)
+                                    p1ContextRTMode = MARATHON_CTX_RT_SOLARIS_SUPER;
+                                else if (isPrincessElise)
+                                    p1ContextRTMode = MARATHON_CTX_RT_ELISE_SHIELD;
+                                else if (isNormalSilver)
+                                    p1ContextRTMode = MARATHON_CTX_RT_SILVER_PK;
+
+                                if (p1ContextRTMode != MARATHON_CTX_RT_NONE)
+                                {
+                                    uint32_t h = 2166136261u ^ actorId;
+                                    h *= 16777619u;
+                                    h = fnv1aAppend(h, luaPath);
+                                    h = fnv1aAppend(h, pkgPath);
+                                    h = fnv1aAppend(h, actorName);
+                                    p1ContextActorHash = (h == 0u) ? 1u : h;
+                                }
+                            }
                         }
                     }
 
@@ -7046,6 +7134,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                     MarathonIOS_UpdatePlayerHapticsSnapshot(1, &emptyP2);
                 }
             }
+            MarathonIOS_SetContextualRTMode(p1ContextRTMode, p1ContextActorHash);
         }
 #endif
         switch (pGameMode->GetGame()->m_State)'''

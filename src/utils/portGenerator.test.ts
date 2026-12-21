@@ -4557,6 +4557,241 @@ test('Surgical UI fix: zero DUMMY descriptions in Cloud saves (all 6 languages +
   }
 });
 
+test('Minimal Contextual RT Toggle Button (Silver Psychokinesis / Solaris 7 Chaos Emeralds / Elise Flame Shield) + collision-free upper-right ABXY nook across all displays', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. C bridge enum & setter across all 3 active states + None
+  assert.match(vcH, /MARATHON_CTX_RT_NONE\s*=\s*0/);
+  assert.match(vcH, /MARATHON_CTX_RT_SILVER_PK\s*=\s*1/);
+  assert.match(vcH, /MARATHON_CTX_RT_SOLARIS_SUPER\s*=\s*2/);
+  assert.match(vcH, /MARATHON_CTX_RT_ELISE_SHIELD\s*=\s*3/);
+  assert.match(vcH, /void MarathonIOS_SetContextualRTMode\(int mode, uint32_t actorIdentityHash\);/);
+
+  // 2. Upstream app.cpp detection hooks (strict activeStageGameplay + !State_CommonTalk + m_LuaFile / m_PackageFile / m_Name + actorIdentityHash)
+  assert.match(patcher, /MarathonIOS_SetContextualRTMode\(MARATHON_CTX_RT_NONE, 0u\);/);
+  assert.match(patcher, /pPlayer->m_LuaFile\.c_str\(\)/);
+  assert.match(patcher, /pPlayer->m_PackageFile\.c_str\(\)/);
+  assert.match(patcher, /containsAsciiCI\(luaPath, "super"\)/);
+  assert.match(patcher, /containsAsciiCI\(luaPath, "princess"\)/);
+  assert.match(patcher, /containsAsciiCI\(luaPath, "venice"\)/);
+  assert.match(patcher, /const bool isNormalSilver = !isSolarisSuper && !isPrincessElise && !isOtherNonSilver/);
+  assert.match(patcher, /MarathonIOS_SetContextualRTMode\(p1ContextRTMode, p1ContextActorHash\);/);
+
+  // 3. Minimal flat Retina vector icon class (palm + Silver glove emblem, 7 Chaos Emeralds + CABasicAnimation pulse, Elise Flame Shield)
+  assert.match(vcMm, /@interface Sonic06ContextRTButton : UIView/);
+  assert.match(vcMm, /palmOutlineLayer/);
+  assert.match(vcMm, /palmEmblemLayer/);
+  assert.match(vcMm, /emeraldGemLayers/);
+  assert.match(vcMm, /for \(int i = 0; i < 7; \+\+i\)/);
+  assert.match(vcMm, /CABasicAnimation \*scaleAnim = \[CABasicAnimation animationWithKeyPath:@"transform\.scale"\];/);
+  assert.match(vcMm, /solarisEmeraldPulse/);
+  assert.match(vcMm, /solarisGlowPulse/);
+  assert.match(vcMm, /shieldOutlineLayer/);
+  assert.match(vcMm, /shieldFlameLayer/);
+
+  // 4. Effective RT merge, hit-test priority before ABXY & RightCamera, zero-drift watchdog compatibility, and automatic unlatch hooks
+  assert.match(vcMm, /const uint8_t effectiveRT = \(rt != 0 \|\| self\.rtToggleActive\) \? 255 : 0;/);
+  assert.match(vcMm, /g_manualRT\.store\(rt, std::memory_order_release\);/);
+  assert.match(vcMm, /g_rtToggleLatched\.store\(self\.rtToggleActive \? true : false, std::memory_order_release\);/);
+  assert.match(vcMm, /\[self hitContextRTButtonAtPoint:point\] \|\|\s*\[self hitABXYButtonAtPoint:point allowDiamondFallback:YES\] != nil/);
+  assert.match(vcMm, /if \(otherBtn\.padTag == kBtnStart && self\.rtToggleActive\)\s*\{\s*\[self setRTToggleActive:NO\];\s*\}/);
+  assert.match(vcMm, /if \(open\)\s*\{\s*if \(self\.rtToggleActive\)\s*\{\s*\[self setRTToggleActive:NO\];\s*\}/);
+  assert.match(vcMm, /const uint8_t expectedLatchedRT = self\.rtToggleActive \? 255 : 0;/);
+  assert.match(vcMm, /void MarathonIOS_SetContextualRTMode\(int mode, uint32_t actorIdentityHash\)/);
+
+  // 5. Geometric non-overlap verification across iPhone 16 Pro, Folded Duo, Unfolded Duo (Thumb Arc), Duo DS Mode, TV Mode & iPad
+  type Rect = { x: number; y: number; w: number; h: number };
+  const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+  const intersects = (a: Rect, b: Rect) =>
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+  const configs = [
+    { name: 'iPhone 16 Pro', w: 874, h: 402, safe: { t: 0, l: 59, b: 21, r: 59 }, tvMode: false, duoMode: false },
+    { name: 'Folded Duo', w: 678, h: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, tvMode: false, duoMode: false },
+    { name: 'Unfolded Duo (Thumb Arc)', w: 951, h: 669, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: false },
+    { name: 'Duo DS Mode Bottom Deck', w: 669, h: 455, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: true },
+    { name: 'iPad Pro 11 (Thumb Arc)', w: 1194, h: 834, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: false },
+    { name: 'TV Mode Virtual Pad', w: 874, h: 402, safe: { t: 0, l: 59, b: 21, r: 59 }, tvMode: true, duoMode: false },
+  ];
+
+  for (const cfg of configs) {
+    const usableW = Math.max(280, cfg.w - cfg.safe.l - cfg.safe.r);
+    const usableH = Math.max(200, cfg.h - cfg.safe.t - cfg.safe.b);
+    const isCompact = usableW < 720 || usableH < 430;
+    const thumbArcMode = !cfg.tvMode && !cfg.duoMode && usableW > usableH && usableH >= 500;
+
+    const leftEdge = Math.max(cfg.safe.l, cfg.duoMode ? 12 : 16) + (cfg.duoMode ? 4 : 6);
+    const rightEdge = cfg.w - (Math.max(cfg.safe.r, cfg.duoMode ? 12 : 16) + (cfg.duoMode ? 4 : 6));
+    const topSpanW = Math.max(260, rightEdge - leftEdge);
+    const topCenterX = leftEdge + topSpanW * 0.5;
+    const topPad = cfg.duoMode ? 10 : Math.max(cfg.safe.t, 12) + 6;
+    const bottomPad = cfg.duoMode ? Math.max(cfg.safe.b, 12) + 6 : Math.max(cfg.safe.b, 12) + 8;
+
+    let shW = 0, shH = 0, menuW = 0, menuH = 0, gearSize = 0, shGap = 6, gearGap = 8;
+    if (cfg.tvMode) {
+      shW = Math.round(clamp(topSpanW * 0.125, 54, isCompact ? 94 : 114));
+      shH = Math.round(clamp(usableH * 0.145, 36, isCompact ? 48 : 56));
+      menuW = Math.round(clamp(topSpanW * 0.105, 50, isCompact ? 78 : 90));
+      menuH = isCompact ? 38 : 42;
+      gearSize = Math.round(clamp(topSpanW * 0.072, 42, isCompact ? 48 : 54));
+      shGap = 8;
+      gearGap = 10;
+    } else if (cfg.duoMode) {
+      shW = Math.round(clamp(topSpanW * 0.112, 46, 76));
+      shH = Math.round(clamp(usableH * 0.135, 32, 44));
+      menuW = Math.round(clamp(topSpanW * 0.1, 44, 68));
+      menuH = isCompact ? 32 : 34;
+      gearSize = Math.round(clamp(topSpanW * 0.068, 36, 44));
+    } else {
+      shW = Math.round(clamp(topSpanW * 0.098, 48, isCompact ? 68 : 78));
+      shH = Math.round(clamp(usableH * 0.095, 32, isCompact ? 36 : 42));
+      menuW = Math.round(clamp(topSpanW * 0.092, 46, isCompact ? 64 : 74));
+      menuH = isCompact ? 30 : 34;
+      gearSize = Math.round(clamp(topSpanW * 0.064, 38, isCompact ? 44 : 48));
+      shGap = Math.round(clamp(topSpanW * 0.013, 6, 10));
+      gearGap = Math.round(clamp(topSpanW * 0.015, 8, 14));
+    }
+
+    if (!thumbArcMode) {
+      const availItemsW = Math.max(160, topSpanW - (2 * shGap + 2 * gearGap + 16));
+      const rawItemsW = 4 * shW + 2 * menuW + gearSize;
+      if (rawItemsW > availItemsW) {
+        const sc = availItemsW / rawItemsW;
+        shW = Math.floor(shW * sc);
+        menuW = Math.floor(menuW * sc);
+        gearSize = Math.floor(gearSize * sc);
+      }
+    }
+
+    const gearY = Math.max(topPad - 2, topPad + 2 + (menuH - gearSize) * 0.5);
+    const topBarMaxY = thumbArcMode
+      ? Math.max(topPad + 2 + menuH, gearY + gearSize)
+      : Math.max(topPad + shH, Math.max(topPad + 2 + menuH, gearY + gearSize));
+    const bottomBandH = Math.max(130, cfg.h - bottomPad - topBarMaxY - 10);
+
+    let stickSize = 0, dpadSize = 0, dpadGap = 0, abxyBtn = 0, abxyStep = 0;
+    if (cfg.tvMode) {
+      stickSize = Math.round(Math.min(usableH * 0.52, Math.min(usableW * 0.25, isCompact ? 178 : 216)));
+      dpadSize = Math.round(Math.min(usableH * 0.36, Math.min(usableW * 0.175, isCompact ? 124 : 148)));
+      dpadGap = isCompact ? 18 : 26;
+      abxyBtn = Math.round(Math.min(usableH * 0.23, Math.min(usableW * 0.11, isCompact ? 76 : 90)));
+      abxyStep = abxyBtn + 2;
+    } else if (cfg.duoMode) {
+      stickSize = Math.round(clamp(Math.min(usableH * 0.44, usableW * 0.25), 96, 152));
+      dpadSize = Math.round(clamp(Math.min(usableH * 0.29, usableW * 0.165), 64, 98));
+      dpadGap = Math.round(clamp(usableW * 0.024, 10, 16));
+      abxyBtn = Math.round(clamp(Math.min(usableH * 0.19, usableW * 0.105), 42, 66));
+      abxyStep = abxyBtn + 2;
+    } else {
+      stickSize = Math.round(clamp(Math.min(usableW * 0.195, usableH * 0.355), 108, isCompact ? 134 : 158));
+      dpadSize = Math.round(clamp(Math.min(usableW * 0.128, usableH * 0.23), 74, isCompact ? 88 : 102));
+      dpadGap = Math.round(clamp(usableW * 0.024, 12, isCompact ? 18 : 28));
+      abxyBtn = Math.round(clamp(Math.min(usableW * 0.08, usableH * 0.148), 46, isCompact ? 56 : 64));
+      abxyStep = abxyBtn + 2;
+    }
+
+    if (stickSize + 8 > bottomBandH) stickSize = Math.floor(Math.max(80, bottomBandH - 8));
+    if (dpadSize + 6 > bottomBandH) dpadSize = Math.floor(Math.max(56, bottomBandH - 6));
+    const abxySpanV = 2 * abxyStep + abxyBtn;
+    if (abxySpanV + 10 > bottomBandH) {
+      const vsc = Math.max(0.55, (bottomBandH - 10) / abxySpanV);
+      abxyBtn = Math.floor(abxyBtn * vsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * vsc));
+      if (2 * abxyStep + abxyBtn + 10 > bottomBandH) {
+        abxyBtn = Math.floor((bottomBandH - 12) / 3);
+        abxyStep = abxyBtn + 1;
+      }
+    }
+
+    const leftInset = cfg.tvMode ? 6 : cfg.duoMode ? 8 : 10;
+    const rightInset = cfg.tvMode ? 4 : cfg.duoMode ? 6 : 8;
+    const totalBottomW = leftInset + stickSize + dpadGap + dpadSize + 18 + (2 * abxyStep + abxyBtn) + rightInset;
+    if (totalBottomW > topSpanW) {
+      const denom = Math.max(1, stickSize + dpadGap + dpadSize + 2 * abxyStep + abxyBtn);
+      const hsc = Math.max(0.55, (topSpanW - leftInset - rightInset - 18) / denom);
+      stickSize = Math.floor(stickSize * hsc);
+      dpadGap = Math.max(8, Math.floor(dpadGap * hsc));
+      dpadSize = Math.floor(dpadSize * hsc);
+      abxyBtn = Math.floor(abxyBtn * hsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * hsc));
+    }
+
+    const clusterCX = rightEdge - abxyStep - abxyBtn * 0.5 - rightInset;
+    const clusterCY = cfg.h - bottomPad - abxyStep - abxyBtn * 0.5 - (cfg.tvMode ? 6 : cfg.duoMode ? 8 : 10);
+    const btnB: Rect = { x: clusterCX + abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnX: Rect = { x: clusterCX - abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const btnY: Rect = { x: clusterCX - abxyBtn * 0.5, y: clusterCY - abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+
+    const ctxGap = Math.round(clamp(abxyBtn * 0.15, 8, 10));
+    const maxCtxW = Math.max(30, rightEdge - (btnY.x + btnY.w + ctxGap));
+    const maxCtxH = Math.max(30, btnB.y - ctxGap - (topBarMaxY + 8));
+    const targetCtx = Math.round(clamp(abxyBtn * 0.82, 36, cfg.tvMode ? 58 : 52));
+    const ctxSize = Math.floor(Math.min(targetCtx, Math.min(maxCtxW, maxCtxH)));
+    const ctxX = Math.round(Math.min(rightEdge - ctxSize, btnY.x + btnY.w + ctxGap));
+    const ctxY = Math.round(Math.max(topBarMaxY + 8, btnB.y - ctxGap - ctxSize));
+    const ctxRect: Rect = { x: ctxX, y: ctxY, w: ctxSize, h: ctxSize };
+
+    let rbRect: Rect = { x: rightEdge - shW, y: topPad, w: shW, h: shH };
+    let rtRect: Rect = { x: rightEdge - shW * 2 - shGap, y: topPad, w: shW, h: shH };
+    if (thumbArcMode) {
+      const stickY = Math.round(clusterCY - stickSize * 0.5);
+      const dpadY = cfg.h - bottomPad - dpadSize - 4;
+      const arcRad = (14 * Math.PI) / 180;
+      const rotW = shW * Math.cos(arcRad) + shH * Math.sin(arcRad);
+      const rotH = shW * Math.sin(arcRad) + shH * Math.cos(arcRad);
+      const arcHorizGap = Math.round(clamp(usableW * 0.016, 14, 20));
+      const arcDropY = Math.round(clamp(usableH * 0.022, 13, 16));
+      const rbX = btnB.x + btnB.w - shW - 4;
+      const rtCenterX = rbX - arcHorizGap - rotW * 0.5;
+      const triggerHalfExtent = shH * 0.5 + arcDropY + rotH * 0.5;
+      let arcTopY = stickY - 22 - shH;
+      arcTopY = Math.min(arcTopY, stickY - 14 - triggerHalfExtent);
+      arcTopY = Math.min(arcTopY, dpadY - 14 - triggerHalfExtent);
+      arcTopY = Math.min(arcTopY, btnY.y - 18 - shH);
+      arcTopY = Math.min(arcTopY, btnY.y - 14 - triggerHalfExtent);
+      arcTopY = Math.min(arcTopY, btnX.y - 14 - triggerHalfExtent);
+      arcTopY = Math.min(arcTopY, ctxRect.y - 12 - shH);
+      arcTopY = Math.min(arcTopY, ctxRect.y - 12 - triggerHalfExtent);
+      arcTopY = Math.max(topBarMaxY + 14, Math.floor(arcTopY));
+      const rtCenterY = arcTopY + shH * 0.5 + arcDropY;
+      rbRect = { x: rbX, y: arcTopY, w: shW, h: shH };
+      rtRect = { x: rtCenterX - rotW * 0.5, y: rtCenterY - rotH * 0.5, w: rotW, h: rotH };
+    }
+
+    assert.ok(ctxRect.w >= 36 && ctxRect.h >= 36, `${cfg.name}: ContextRT too small (${ctxRect.w})`);
+    assert.ok(ctxRect.x + ctxRect.w <= rightEdge + 0.5, `${cfg.name}: ContextRT exceeds rightEdge`);
+    assert.ok(ctxRect.x - (btnY.x + btnY.w) >= 8, `${cfg.name}: ContextRT gap from Y < 8pt`);
+    assert.ok(btnB.y - (ctxRect.y + ctxRect.h) >= 8, `${cfg.name}: ContextRT gap from B < 8pt`);
+    assert.ok(ctxRect.y - topBarMaxY >= 8, `${cfg.name}: ContextRT gap from topBar < 8pt`);
+    assert.equal(intersects(ctxRect, btnY), false, `${cfg.name}: ContextRT overlaps Y`);
+    assert.equal(intersects(ctxRect, btnB), false, `${cfg.name}: ContextRT overlaps B`);
+    assert.equal(intersects(ctxRect, rbRect), false, `${cfg.name}: ContextRT overlaps RB`);
+    assert.equal(intersects(ctxRect, rtRect), false, `${cfg.name}: ContextRT overlaps RT`);
+    if (thumbArcMode) {
+      assert.ok(ctxRect.y - (rbRect.y + rbRect.h) >= 10, `${cfg.name}: Thumb Arc RB vertical gap < 10pt`);
+    }
+    assert.ok(topCenterX > leftEdge, `${cfg.name}: valid center`);
+  }
+
+  // 6. Strict 25-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
 
 

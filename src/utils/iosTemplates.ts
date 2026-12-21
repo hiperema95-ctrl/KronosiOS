@@ -3596,12 +3596,20 @@ typedef enum MarathonIOSControllerStyle {
     MARATHON_CTRL_STYLE_GENERIC = 3
 } MarathonIOSControllerStyle;
 
+typedef enum MarathonIOSContextRTMode {
+    MARATHON_CTX_RT_NONE          = 0, // Hidden: non-applicable character/form, menus, cutscenes, loading
+    MARATHON_CTX_RT_SILVER_PK     = 1, // Normal Silver (Psychokinesis hold)
+    MARATHON_CTX_RT_SOLARIS_SUPER = 2, // Solaris final boss (Super Sonic / Super Shadow / Super Silver)
+    MARATHON_CTX_RT_ELISE_SHIELD  = 3  // Sonic carrying Elise (princess.lua Flame Shield)
+} MarathonIOSContextRTMode;
+
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
 void MarathonIOS_SetHUDCharacter(int hudCharId);
 void MarathonIOS_SetPlayerCharacterTheme(uint32_t playerIndex, int theme);
 void MarathonIOS_SetPlayerHUDCharacter(uint32_t playerIndex, int hudCharId);
+void MarathonIOS_SetContextualRTMode(int mode, uint32_t actorIdentityHash);
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState);
 void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMotor);
 void MarathonIOS_ResetVirtualControllerInputs(void);
@@ -3737,6 +3745,10 @@ export function generateVirtualControllerMm(_p: MarathonIosTemplateParams): stri
 static std::atomic<uint32_t> g_buttons{0};
 static std::atomic<uint8_t> g_lt{0};
 static std::atomic<uint8_t> g_rt{0};
+static std::atomic<uint8_t> g_manualRT{0};
+static std::atomic<bool> g_rtToggleLatched{false};
+static std::atomic<int> g_contextRTMode{MARATHON_CTX_RT_NONE};
+static std::atomic<uint32_t> g_contextRTActorHash{0u};
 static std::atomic<int16_t> g_lx{0};
 static std::atomic<int16_t> g_ly{0};
 static std::atomic<int16_t> g_rx{0};
@@ -3859,7 +3871,8 @@ enum TouchRole : int {
     kRoleGearMenu,
     kRoleQuickBar,
     kRoleP2Pill,
-    kRoleP2Modal
+    kRoleP2Modal,
+    kRoleContextRT
 };
 
 static NSString *MarathonIOSCurrentLangCode() {
@@ -5013,6 +5026,427 @@ static CGFloat MarathonOverlayRasterScale(void) {
         self.backgroundColor = self.normalFillColor;
         [UIView animateWithDuration:0.055 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
             self.transform = baseT;
+        } completion:nil];
+    }
+}
+
+@end
+
+// ============================================================================
+// Minimal Contextual RT Toggle Button (Upper-Right ABXY Nook)
+// Clean flat Retina vector glyphs (CoreGraphics/CAShapeLayer, 1.5-2.0pt strokes,
+// zero 3D bevels):
+//   1) SilverPsychokinesis: open palm outline + Silver glove circle/wrist line
+//   2) SolarisSuper: 7 flat Chaos Emerald diamond polygons + CABasicAnimation pulse
+//   3) SonicEliseFlameShield: geometric shield outline + sleek flat flame glyph
+// ============================================================================
+@interface Sonic06ContextRTButton : UIView
+@property (nonatomic, assign) int contextMode;
+@property (nonatomic, assign) BOOL toggleActive;
+@property (nonatomic, assign) BOOL pressedState;
+@property (nonatomic, strong) CAShapeLayer *borderRingLayer;
+@property (nonatomic, strong) CAShapeLayer *glowRingLayer;
+@property (nonatomic, strong) CAShapeLayer *palmOutlineLayer;
+@property (nonatomic, strong) CAShapeLayer *palmEmblemLayer;
+@property (nonatomic, strong) CALayer *emeraldRingLayer;
+@property (nonatomic, strong) NSArray<CAShapeLayer *> *emeraldGemLayers;
+@property (nonatomic, strong) CAShapeLayer *shieldOutlineLayer;
+@property (nonatomic, strong) CAShapeLayer *shieldFlameLayer;
+- (void)setContextMode:(int)mode;
+- (void)setToggleActive:(BOOL)active animated:(BOOL)animated;
+- (void)setPressedVisual:(BOOL)pressed;
+@end
+
+@implementation Sonic06ContextRTButton
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.opaque = NO;
+        self.clipsToBounds = NO;
+        self.hidden = YES;
+        self.alpha = 0.0;
+        self.layer.allowsGroupOpacity = NO;
+
+        const CGFloat scale = MarathonOverlayRasterScale();
+
+        _glowRingLayer = [CAShapeLayer layer];
+        _glowRingLayer.fillColor = [UIColor clearColor].CGColor;
+        _glowRingLayer.lineWidth = 2.0;
+        _glowRingLayer.contentsScale = scale;
+        _glowRingLayer.opacity = 0.0;
+        [self.layer addSublayer:_glowRingLayer];
+
+        _borderRingLayer = [CAShapeLayer layer];
+        _borderRingLayer.fillColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.11 alpha:0.62].CGColor;
+        _borderRingLayer.lineWidth = 1.75;
+        _borderRingLayer.contentsScale = scale;
+        [self.layer addSublayer:_borderRingLayer];
+
+        // Mode 1: Silver Psychokinesis (minimal open palm + Silver glove circle & wrist line)
+        _palmOutlineLayer = [CAShapeLayer layer];
+        _palmOutlineLayer.fillColor = [UIColor clearColor].CGColor;
+        _palmOutlineLayer.lineWidth = 1.65;
+        _palmOutlineLayer.lineCap = kCALineCapRound;
+        _palmOutlineLayer.lineJoin = kCALineJoinRound;
+        _palmOutlineLayer.contentsScale = scale;
+        _palmOutlineLayer.hidden = YES;
+        [self.layer addSublayer:_palmOutlineLayer];
+
+        _palmEmblemLayer = [CAShapeLayer layer];
+        _palmEmblemLayer.fillColor = [UIColor clearColor].CGColor;
+        _palmEmblemLayer.lineWidth = 1.55;
+        _palmEmblemLayer.lineCap = kCALineCapRound;
+        _palmEmblemLayer.lineJoin = kCALineJoinRound;
+        _palmEmblemLayer.contentsScale = scale;
+        _palmEmblemLayer.hidden = YES;
+        [self.layer addSublayer:_palmEmblemLayer];
+
+        // Mode 2: Solaris Super (7 flat Chaos Emerald cut-gem polygons in a symmetrical ring)
+        _emeraldRingLayer = [CALayer layer];
+        _emeraldRingLayer.contentsScale = scale;
+        _emeraldRingLayer.hidden = YES;
+        [self.layer addSublayer:_emeraldRingLayer];
+
+        NSMutableArray<CAShapeLayer *> *gems = [NSMutableArray arrayWithCapacity:7];
+        for (int i = 0; i < 7; ++i) {
+            CAShapeLayer *gem = [CAShapeLayer layer];
+            gem.lineWidth = 0.75;
+            gem.lineJoin = kCALineJoinRound;
+            gem.contentsScale = scale;
+            [_emeraldRingLayer addSublayer:gem];
+            [gems addObject:gem];
+        }
+        _emeraldGemLayers = [gems copy];
+
+        // Mode 3: Sonic carrying Elise Flame Shield (geometric shield + minimal flat flame)
+        _shieldOutlineLayer = [CAShapeLayer layer];
+        _shieldOutlineLayer.fillColor = [UIColor clearColor].CGColor;
+        _shieldOutlineLayer.lineWidth = 1.75;
+        _shieldOutlineLayer.lineCap = kCALineCapRound;
+        _shieldOutlineLayer.lineJoin = kCALineJoinRound;
+        _shieldOutlineLayer.contentsScale = scale;
+        _shieldOutlineLayer.hidden = YES;
+        [self.layer addSublayer:_shieldOutlineLayer];
+
+        _shieldFlameLayer = [CAShapeLayer layer];
+        _shieldFlameLayer.lineWidth = 1.55;
+        _shieldFlameLayer.lineCap = kCALineCapRound;
+        _shieldFlameLayer.lineJoin = kCALineJoinRound;
+        _shieldFlameLayer.contentsScale = scale;
+        _shieldFlameLayer.hidden = YES;
+        [self.layer addSublayer:_shieldFlameLayer];
+
+        _contextMode = MARATHON_CTX_RT_NONE;
+        _toggleActive = NO;
+        _pressedState = NO;
+        [self updateAppearanceAnimated:NO];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    const CGRect b = self.bounds;
+    const CGFloat s = MIN(b.size.width, b.size.height);
+    if (s < 8.0) return;
+    const CGFloat cx = b.size.width * 0.5;
+    const CGFloat cy = b.size.height * 0.5;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    const CGRect ringRect = CGRectInset(b, 1.0, 1.0);
+    UIBezierPath *circlePath = [UIBezierPath bezierPathWithOvalInRect:ringRect];
+    self.borderRingLayer.frame = b;
+    self.borderRingLayer.path = circlePath.CGPath;
+
+    const CGRect glowRect = CGRectInset(b, 0.5, 0.5);
+    UIBezierPath *glowPath = [UIBezierPath bezierPathWithOvalInRect:glowRect];
+    self.glowRingLayer.frame = b;
+    self.glowRingLayer.path = glowPath.CGPath;
+    self.glowRingLayer.shadowPath = glowPath.CGPath;
+    self.glowRingLayer.shadowOffset = CGSizeZero;
+    self.glowRingLayer.shadowRadius = 7.0;
+
+    // 1. Silver Psychokinesis: minimal open hand silhouette + Silver's circular glove emblem & wrist line
+    // Coordinates normalized in [-0.5..+0.5] mapped cleanly into an inner icon box (58% of button diameter)
+    const CGFloat iconR = s * 0.30;
+    auto ptAt = [=](CGFloat nx, CGFloat ny) -> CGPoint {
+        return CGPointMake(cx + nx * iconR, cy + ny * iconR);
+    };
+
+    UIBezierPath *palm = [UIBezierPath bezierPath];
+    // Open palm silhouette starting at left wrist, sweeping thumb -> 4 fingers -> right wrist
+    [palm moveToPoint:ptAt(-0.44, 0.88)];
+    [palm addLineToPoint:ptAt(-0.48, 0.34)];
+    // Thumb
+    [palm addQuadCurveToPoint:ptAt(-0.88, -0.10) controlPoint:ptAt(-0.80, 0.16)];
+    [palm addQuadCurveToPoint:ptAt(-0.62, -0.26) controlPoint:ptAt(-0.86, -0.32)];
+    [palm addLineToPoint:ptAt(-0.42, -0.02)];
+    // Index finger
+    [palm addLineToPoint:ptAt(-0.44, -0.74)];
+    [palm addQuadCurveToPoint:ptAt(-0.18, -0.74) controlPoint:ptAt(-0.31, -0.94)];
+    [palm addLineToPoint:ptAt(-0.16, -0.18)];
+    // Middle finger
+    [palm addLineToPoint:ptAt(-0.13, -0.90)];
+    [palm addQuadCurveToPoint:ptAt(0.13, -0.90) controlPoint:ptAt(0.00, -1.08)];
+    [palm addLineToPoint:ptAt(0.16, -0.18)];
+    // Ring finger
+    [palm addLineToPoint:ptAt(0.19, -0.76)];
+    [palm addQuadCurveToPoint:ptAt(0.45, -0.74) controlPoint:ptAt(0.32, -0.95)];
+    [palm addLineToPoint:ptAt(0.44, -0.08)];
+    // Pinky finger
+    [palm addLineToPoint:ptAt(0.52, -0.46)];
+    [palm addQuadCurveToPoint:ptAt(0.75, -0.38) controlPoint:ptAt(0.68, -0.62)];
+    [palm addLineToPoint:ptAt(0.62, 0.32)];
+    [palm addQuadCurveToPoint:ptAt(0.44, 0.88) controlPoint:ptAt(0.56, 0.68)];
+    [palm closePath];
+    self.palmOutlineLayer.frame = b;
+    self.palmOutlineLayer.path = palm.CGPath;
+    self.palmOutlineLayer.lineWidth = MAX(1.5, MIN(1.9, s * 0.036));
+
+    // Silver's iconic glove emblem: crisp circle in center of palm + vertical line down to wrist
+    UIBezierPath *emblem = [UIBezierPath bezierPath];
+    const CGPoint emblemCenter = ptAt(0.04, 0.30);
+    const CGFloat emblemR = iconR * 0.25;
+    [emblem addArcWithCenter:emblemCenter radius:emblemR startAngle:0.0 endAngle:(CGFloat)(M_PI * 2.0) clockwise:YES];
+    [emblem moveToPoint:CGPointMake(emblemCenter.x, emblemCenter.y + emblemR)];
+    [emblem addLineToPoint:ptAt(0.04, 0.84)];
+    self.palmEmblemLayer.frame = b;
+    self.palmEmblemLayer.path = emblem.CGPath;
+    self.palmEmblemLayer.lineWidth = MAX(1.5, MIN(1.85, s * 0.034));
+
+    // 2. Solaris Super: 7 flat cut-gem diamond polygons evenly arranged around a circle
+    self.emeraldRingLayer.frame = b;
+    const CGFloat orbitR = s * 0.275;
+    const CGFloat gemLen = s * 0.135;
+    const CGFloat gemWid = s * 0.088;
+    for (NSUInteger i = 0; i < self.emeraldGemLayers.count; ++i) {
+        const double ang = -M_PI_2 + (static_cast<double>(i) * (2.0 * M_PI / 7.0));
+        const CGFloat dirX = static_cast<CGFloat>(std::cos(ang));
+        const CGFloat dirY = static_cast<CGFloat>(std::sin(ang));
+        const CGFloat perpX = -dirY;
+        const CGFloat perpY = dirX;
+        const CGFloat gx = cx + dirX * orbitR;
+        const CGFloat gy = cy + dirY * orbitR;
+
+        // Clean 4-point flat cut diamond oriented radially
+        UIBezierPath *gemPath = [UIBezierPath bezierPath];
+        [gemPath moveToPoint:CGPointMake(gx + dirX * gemLen * 0.56, gy + dirY * gemLen * 0.56)];
+        [gemPath addLineToPoint:CGPointMake(gx + perpX * gemWid * 0.54, gy + perpY * gemWid * 0.54)];
+        [gemPath addLineToPoint:CGPointMake(gx - dirX * gemLen * 0.50, gy - dirY * gemLen * 0.50)];
+        [gemPath addLineToPoint:CGPointMake(gx - perpX * gemWid * 0.54, gy - perpY * gemWid * 0.54)];
+        [gemPath closePath];
+
+        CAShapeLayer *gemLayer = self.emeraldGemLayers[i];
+        gemLayer.frame = b;
+        gemLayer.path = gemPath.CGPath;
+    }
+
+    // 3. Elise Flame Shield: sleek geometric shield outline + single minimal flat flame glyph
+    const CGFloat shR = s * 0.30;
+    auto sPt = [=](CGFloat nx, CGFloat ny) -> CGPoint {
+        return CGPointMake(cx + nx * shR, cy + ny * shR);
+    };
+    UIBezierPath *shield = [UIBezierPath bezierPath];
+    [shield moveToPoint:sPt(0.0, -0.94)];
+    [shield addQuadCurveToPoint:sPt(0.78, -0.62) controlPoint:sPt(0.46, -0.84)];
+    [shield addLineToPoint:sPt(0.78, 0.04)];
+    [shield addQuadCurveToPoint:sPt(0.0, 0.96) controlPoint:sPt(0.70, 0.62)];
+    [shield addQuadCurveToPoint:sPt(-0.78, 0.04) controlPoint:sPt(-0.70, 0.62)];
+    [shield addLineToPoint:sPt(-0.78, -0.62)];
+    [shield addQuadCurveToPoint:sPt(0.0, -0.94) controlPoint:sPt(-0.46, -0.84)];
+    [shield closePath];
+    self.shieldOutlineLayer.frame = b;
+    self.shieldOutlineLayer.path = shield.CGPath;
+    self.shieldOutlineLayer.lineWidth = MAX(1.6, MIN(2.0, s * 0.038));
+
+    UIBezierPath *flame = [UIBezierPath bezierPath];
+    [flame moveToPoint:sPt(0.0, -0.46)];
+    [flame addCurveToPoint:sPt(0.36, 0.16) controlPoint1:sPt(0.28, -0.22) controlPoint2:sPt(0.40, -0.02)];
+    [flame addQuadCurveToPoint:sPt(0.0, 0.50) controlPoint:sPt(0.32, 0.46)];
+    [flame addQuadCurveToPoint:sPt(-0.36, 0.16) controlPoint:sPt(-0.32, 0.46)];
+    [flame addCurveToPoint:sPt(0.0, -0.46) controlPoint1:sPt(-0.40, -0.02) controlPoint2:sPt(-0.24, -0.18)];
+    [flame closePath];
+    self.shieldFlameLayer.frame = b;
+    self.shieldFlameLayer.path = flame.CGPath;
+    self.shieldFlameLayer.lineWidth = MAX(1.5, MIN(1.85, s * 0.034));
+
+    [CATransaction commit];
+}
+
+- (void)stopSolarisPulseAnimations {
+    [self.emeraldRingLayer removeAnimationForKey:@"solarisEmeraldPulse"];
+    [self.glowRingLayer removeAnimationForKey:@"solarisGlowPulse"];
+}
+
+- (void)startSolarisPulseAnimationsIfNeeded {
+    if (self.contextMode != MARATHON_CTX_RT_SOLARIS_SUPER || !self.toggleActive || self.hidden) {
+        [self stopSolarisPulseAnimations];
+        return;
+    }
+    if (![self.emeraldRingLayer animationForKey:@"solarisEmeraldPulse"]) {
+        CABasicAnimation *scaleAnim = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        scaleAnim.fromValue = @(0.95);
+        scaleAnim.toValue = @(1.06);
+        CABasicAnimation *opacityAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        opacityAnim.fromValue = @(0.80);
+        opacityAnim.toValue = @(1.00);
+        CAAnimationGroup *group = [CAAnimationGroup animation];
+        group.animations = @[ scaleAnim, opacityAnim ];
+        group.duration = 0.82;
+        group.autoreverses = YES;
+        group.repeatCount = HUGE_VALF;
+        group.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        group.removedOnCompletion = NO;
+        [self.emeraldRingLayer addAnimation:group forKey:@"solarisEmeraldPulse"];
+    }
+    if (![self.glowRingLayer animationForKey:@"solarisGlowPulse"]) {
+        CABasicAnimation *glowAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        glowAnim.fromValue = @(0.55);
+        glowAnim.toValue = @(1.00);
+        glowAnim.duration = 0.82;
+        glowAnim.autoreverses = YES;
+        glowAnim.repeatCount = HUGE_VALF;
+        glowAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        glowAnim.removedOnCompletion = NO;
+        [self.glowRingLayer addAnimation:glowAnim forKey:@"solarisGlowPulse"];
+    }
+}
+
+- (void)updateAppearanceAnimated:(BOOL)animated {
+    const BOOL active = self.toggleActive;
+    const int mode = self.contextMode;
+
+    static NSArray<UIColor *> *s_emeraldColors = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // Canonical 7 Chaos Emerald colors: Cyan, Blue, Green, Yellow, Red, Purple, White
+        s_emeraldColors = @[
+            [UIColor colorWithRed:0.00 green:0.90 blue:1.00 alpha:1.0],
+            [UIColor colorWithRed:0.18 green:0.50 blue:1.00 alpha:1.0],
+            [UIColor colorWithRed:0.05 green:0.90 blue:0.46 alpha:1.0],
+            [UIColor colorWithRed:1.00 green:0.84 blue:0.05 alpha:1.0],
+            [UIColor colorWithRed:1.00 green:0.14 blue:0.30 alpha:1.0],
+            [UIColor colorWithRed:0.82 green:0.18 blue:1.00 alpha:1.0],
+            [UIColor colorWithRed:0.96 green:0.98 blue:1.00 alpha:1.0]
+        ];
+    });
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:!animated];
+    if (animated) {
+        [CATransaction setAnimationDuration:0.14];
+    }
+
+    self.palmOutlineLayer.hidden   = (mode != MARATHON_CTX_RT_SILVER_PK);
+    self.palmEmblemLayer.hidden    = (mode != MARATHON_CTX_RT_SILVER_PK);
+    self.emeraldRingLayer.hidden   = (mode != MARATHON_CTX_RT_SOLARIS_SUPER);
+    self.shieldOutlineLayer.hidden = (mode != MARATHON_CTX_RT_ELISE_SHIELD);
+    self.shieldFlameLayer.hidden   = (mode != MARATHON_CTX_RT_ELISE_SHIELD);
+
+    if (mode == MARATHON_CTX_RT_SILVER_PK) {
+        UIColor *offStroke = [UIColor colorWithRed:0.84 green:0.96 blue:1.00 alpha:0.65];
+        UIColor *onStroke  = [UIColor colorWithRed:0.00 green:0.898 blue:1.00 alpha:1.0]; // #00E5FF
+        self.palmOutlineLayer.strokeColor = (active ? onStroke : offStroke).CGColor;
+        self.palmEmblemLayer.strokeColor  = (active ? onStroke : offStroke).CGColor;
+        self.palmEmblemLayer.fillColor    = (active
+            ? [UIColor colorWithRed:0.00 green:0.898 blue:1.00 alpha:0.22]
+            : [UIColor clearColor]).CGColor;
+        self.borderRingLayer.fillColor = (active
+            ? [UIColor colorWithRed:0.00 green:0.72 blue:0.90 alpha:0.26]
+            : [UIColor colorWithRed:0.04 green:0.06 blue:0.11 alpha:0.60]).CGColor;
+        self.borderRingLayer.strokeColor = (active
+            ? onStroke
+            : [UIColor colorWithRed:0.74 green:0.92 blue:1.00 alpha:0.42]).CGColor;
+        self.glowRingLayer.strokeColor = onStroke.CGColor;
+        self.glowRingLayer.shadowColor = onStroke.CGColor;
+        self.glowRingLayer.shadowOpacity = active ? 0.72f : 0.0f;
+        self.glowRingLayer.opacity = active ? 0.95f : 0.0f;
+    } else if (mode == MARATHON_CTX_RT_SOLARIS_SUPER) {
+        UIColor *goldRing = [UIColor colorWithRed:1.00 green:0.84 blue:0.32 alpha:1.0];
+        const CGFloat gemAlpha = active ? 1.0 : 0.55;
+        const CGFloat strokeAlpha = active ? 0.90 : 0.30;
+        for (NSUInteger i = 0; i < self.emeraldGemLayers.count && i < s_emeraldColors.count; ++i) {
+            CAShapeLayer *gem = self.emeraldGemLayers[i];
+            UIColor *c = s_emeraldColors[i];
+            gem.fillColor = [c colorWithAlphaComponent:gemAlpha].CGColor;
+            gem.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:strokeAlpha].CGColor;
+        }
+        self.borderRingLayer.fillColor = (active
+            ? [UIColor colorWithRed:0.96 green:0.76 blue:0.18 alpha:0.22]
+            : [UIColor colorWithRed:0.05 green:0.06 blue:0.11 alpha:0.60]).CGColor;
+        self.borderRingLayer.strokeColor = (active
+            ? goldRing
+            : [UIColor colorWithRed:1.00 green:0.90 blue:0.62 alpha:0.40]).CGColor;
+        self.glowRingLayer.strokeColor = goldRing.CGColor;
+        self.glowRingLayer.shadowColor = goldRing.CGColor;
+        self.glowRingLayer.shadowOpacity = active ? 0.78f : 0.0f;
+        self.glowRingLayer.opacity = active ? 0.95f : 0.0f;
+    } else if (mode == MARATHON_CTX_RT_ELISE_SHIELD) {
+        UIColor *offStroke = [UIColor colorWithRed:1.00 green:0.91 blue:0.78 alpha:0.65];
+        UIColor *onOuter   = [UIColor colorWithRed:1.00 green:0.541 blue:0.00 alpha:1.0]; // #FF8A00
+        UIColor *onInner   = [UIColor colorWithRed:1.00 green:0.784 blue:0.341 alpha:1.0]; // #FFC857
+        self.shieldOutlineLayer.strokeColor = (active ? onOuter : offStroke).CGColor;
+        self.shieldOutlineLayer.fillColor   = (active
+            ? [UIColor colorWithRed:1.00 green:0.541 blue:0.00 alpha:0.16]
+            : [UIColor clearColor]).CGColor;
+        self.shieldFlameLayer.strokeColor   = (active ? onInner : offStroke).CGColor;
+        self.shieldFlameLayer.fillColor     = (active
+            ? [UIColor colorWithRed:1.00 green:0.72 blue:0.18 alpha:0.38]
+            : [UIColor clearColor]).CGColor;
+        self.borderRingLayer.fillColor = (active
+            ? [UIColor colorWithRed:0.95 green:0.46 blue:0.04 alpha:0.25]
+            : [UIColor colorWithRed:0.05 green:0.06 blue:0.11 alpha:0.60]).CGColor;
+        self.borderRingLayer.strokeColor = (active
+            ? onOuter
+            : [UIColor colorWithRed:1.00 green:0.80 blue:0.54 alpha:0.42]).CGColor;
+        self.glowRingLayer.strokeColor = onInner.CGColor;
+        self.glowRingLayer.shadowColor = onOuter.CGColor;
+        self.glowRingLayer.shadowOpacity = active ? 0.75f : 0.0f;
+        self.glowRingLayer.opacity = active ? 0.95f : 0.0f;
+    } else {
+        self.glowRingLayer.shadowOpacity = 0.0f;
+        self.glowRingLayer.opacity = 0.0f;
+    }
+
+    [CATransaction commit];
+
+    if (mode == MARATHON_CTX_RT_SOLARIS_SUPER && active && !self.hidden) {
+        [self startSolarisPulseAnimationsIfNeeded];
+    } else {
+        [self stopSolarisPulseAnimations];
+    }
+}
+
+- (void)setContextMode:(int)mode {
+    if (_contextMode == mode) return;
+    _contextMode = mode;
+    [self updateAppearanceAnimated:NO];
+}
+
+- (void)setToggleActive:(BOOL)active animated:(BOOL)animated {
+    if (_toggleActive == active) {
+        if (!active) [self stopSolarisPulseAnimations];
+        return;
+    }
+    _toggleActive = active;
+    [self updateAppearanceAnimated:animated];
+}
+
+- (void)setPressedVisual:(BOOL)pressed {
+    if (_pressedState == pressed) return;
+    _pressedState = pressed;
+    if (pressed) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.transform = CGAffineTransformMakeScale(0.90, 0.90);
+        [CATransaction commit];
+    } else {
+        [UIView animateWithDuration:0.07 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self.transform = CGAffineTransformIdentity;
         } completion:nil];
     }
 }
@@ -6230,6 +6664,10 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, strong) NSArray<Sonic06PadButton *> *abxyButtons;
 @property (nonatomic, strong) NSArray<Sonic06PadButton *> *otherButtons;
 @property (nonatomic, strong) NSArray<Sonic06PadButton *> *allButtons;
+@property (nonatomic, strong) Sonic06ContextRTButton *contextRTButton;
+@property (nonatomic, assign) int contextRTMode;
+@property (nonatomic, assign) uint32_t contextRTActorHash;
+@property (nonatomic, assign) BOOL rtToggleActive;
 
 // Multifunction Clockwork Gear Button & Quick-HUD Drawer
 @property (nonatomic, strong) Sonic06GearMenuButton *gearButton;
@@ -6333,6 +6771,9 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)wakeControlsAnimated:(BOOL)animated;
 - (void)scheduleIdleFadeTimer;
 - (void)showToast:(NSString *)message duration:(NSTimeInterval)seconds;
+- (void)setContextualRTMode:(int)mode actorHash:(uint32_t)actorHash;
+- (void)setRTToggleActive:(BOOL)active;
+- (BOOL)hitContextRTButtonAtPoint:(CGPoint)pt;
 - (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent;
 - (void)enableTVMode;
 - (void)disableTVModeWithNotify:(BOOL)notify;
@@ -6659,6 +7100,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.btnBack, self.btnStart
     ];
 
+    // Minimal Contextual RT Toggle Button (Silver Psychokinesis / Solaris 7 Emeralds / Elise Flame Shield)
+    // Mounted in controlsContainer right beside Y & B so it inherits opacity, idle auto-fade & Duo/TV visibility!
+    self.contextRTButton = [[Sonic06ContextRTButton alloc] initWithFrame:CGRectZero];
+    self.contextRTMode = MARATHON_CTX_RT_NONE;
+    self.contextRTActorHash = 0u;
+    self.rtToggleActive = NO;
+    [self.controlsContainer addSubview:self.contextRTButton];
+
     // Pure #000000 OLED Blackout Curtain for TV Mode Physical Controller battery saving (4s auto-sleep)
     self.tvOledBlackoutView = [[UIView alloc] initWithFrame:self.bounds];
     self.tvOledBlackoutView.userInteractionEnabled = NO;
@@ -6824,6 +7273,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.toastLabel.alpha = 0.0;
     self.toastLabel.hidden = YES;
     [self addSubview:self.toastLabel];
+
+    const int initCtxMode = g_contextRTMode.load(std::memory_order_acquire);
+    const uint32_t initCtxHash = g_contextRTActorHash.load(std::memory_order_acquire);
+    if (initCtxMode != MARATHON_CTX_RT_NONE) {
+        [self setContextualRTMode:initCtxMode actorHash:initCtxHash];
+    }
 }
 
 - (void)applyTheme:(int)theme animated:(BOOL)animated {
@@ -7243,6 +7698,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self.gearButton setDrawerOpen:open animated:animated];
 
     if (open) {
+        if (self.rtToggleActive) {
+            [self setRTToggleActive:NO];
+        }
         [self wakeControlsAnimated:YES];
         [self.idleFadeTimer invalidate];
         self.idleFadeTimer = nil;
@@ -9087,6 +9545,20 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     const CGFloat abxyExtent = abxyStep + abxyBtn * 0.5 + (tvMode ? 18.0 : 14.0);
     self.abxyClusterZone = CGRectMake(clusterCX - abxyExtent, clusterCY - abxyExtent, abxyExtent * 2.0, abxyExtent * 2.0);
 
+    // 3b. Minimal Contextual RT Toggle Button nestled in the upper-right ABXY nook (near Y & B)
+    // Strict >= 8pt clear gap from Y, B, top bar, rightEdge, and >= 12pt vertical clearance below RB/RT in Thumb Arc mode!
+    const CGFloat ctxGap    = std::round(clampF(abxyBtn * 0.15, 8.0, 10.0));
+    const CGFloat maxCtxW   = MAX(30.0, rightEdge - (CGRectGetMaxX(self.btnY.frame) + ctxGap));
+    const CGFloat maxCtxH   = MAX(30.0, CGRectGetMinY(self.btnB.frame) - ctxGap - (topBarMaxY + 8.0));
+    const CGFloat targetCtx = std::round(clampF(abxyBtn * 0.82, 36.0, tvMode ? 58.0 : 52.0));
+    const CGFloat ctxSize   = std::floor(MIN(targetCtx, MIN(maxCtxW, maxCtxH)));
+    const CGFloat ctxX      = std::round(MIN(rightEdge - ctxSize, CGRectGetMaxX(self.btnY.frame) + ctxGap));
+    const CGFloat ctxY      = std::round(MAX(topBarMaxY + 8.0, CGRectGetMinY(self.btnB.frame) - ctxGap - ctxSize));
+    CGAffineTransform prevCtxT = self.contextRTButton.transform;
+    self.contextRTButton.transform = CGAffineTransformIdentity;
+    self.contextRTButton.frame = CGRectMake(ctxX, ctxY, ctxSize, ctxSize);
+    self.contextRTButton.transform = prevCtxT;
+
     // 1. Left Analog Stick
     const CGFloat stickX = leftEdge + leftInset;
     const CGFloat stickY = thumbArcMode
@@ -9129,6 +9601,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         arcTopY = MIN(arcTopY, CGRectGetMinY(self.btnY.frame) - 18.0 - shH);
         arcTopY = MIN(arcTopY, CGRectGetMinY(self.btnY.frame) - 14.0 - triggerHalfExtent);
         arcTopY = MIN(arcTopY, CGRectGetMinY(self.btnX.frame) - 14.0 - triggerHalfExtent);
+        arcTopY = MIN(arcTopY, CGRectGetMinY(self.contextRTButton.frame) - 12.0 - shH);
+        arcTopY = MIN(arcTopY, CGRectGetMinY(self.contextRTButton.frame) - 12.0 - triggerHalfExtent);
         arcTopY = MAX(topBarMaxY + 14.0, std::floor(arcTopY));
 
         const CGFloat ltCenterY = arcTopY + shH * 0.5 + arcDropY;
@@ -9315,6 +9789,73 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return best;
 }
 
+- (BOOL)hitContextRTButtonAtPoint:(CGPoint)pt {
+    if (!self.contextRTButton || self.contextRTButton.hidden || self.contextRTButton.alpha < 0.05) {
+        return NO;
+    }
+    if (self.contextRTMode == MARATHON_CTX_RT_NONE) {
+        return NO;
+    }
+    const CGRect f = self.contextRTButton.frame;
+    if (CGRectGetWidth(f) < 10.0 || CGRectGetHeight(f) < 10.0) {
+        return NO;
+    }
+    const CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+    const CGFloat r = CGRectGetWidth(f) * 0.5 + 4.0;
+    return std::hypot(pt.x - c.x, pt.y - c.y) <= r;
+}
+
+- (void)setRTToggleActive:(BOOL)active {
+    const BOOL clamped = (active && self.contextRTMode != MARATHON_CTX_RT_NONE && !self.contextRTButton.hidden);
+    const BOOL changed = (self.rtToggleActive != clamped);
+    self.rtToggleActive = clamped;
+    g_rtToggleLatched.store(clamped ? true : false, std::memory_order_release);
+    if (changed || !clamped) {
+        [self.contextRTButton setToggleActive:clamped animated:YES];
+    }
+    [self recomputeAtomicButtonState];
+}
+
+- (void)setContextualRTMode:(int)mode actorHash:(uint32_t)actorHash {
+    if (mode < MARATHON_CTX_RT_NONE || mode > MARATHON_CTX_RT_ELISE_SHIELD) {
+        mode = MARATHON_CTX_RT_NONE;
+    }
+    const BOOL modeChanged  = (self.contextRTMode != mode);
+    const BOOL actorChanged = (self.contextRTActorHash != actorHash);
+    if (!modeChanged && !actorChanged) {
+        return;
+    }
+
+    // Auto-unlatch whenever mode changes, exits to None, or active Super Hedgehog actor switches in Solaris!
+    if (self.rtToggleActive) {
+        self.rtToggleActive = NO;
+        g_rtToggleLatched.store(false, std::memory_order_release);
+        [self.contextRTButton setToggleActive:NO animated:NO];
+        [self recomputeAtomicButtonState];
+    }
+
+    self.contextRTMode = mode;
+    self.contextRTActorHash = actorHash;
+    [self.contextRTButton setContextMode:mode];
+
+    if (mode == MARATHON_CTX_RT_NONE) {
+        [self.contextRTButton setToggleActive:NO animated:NO];
+        [self.contextRTButton setPressedVisual:NO];
+        self.contextRTButton.alpha = 0.0;
+        self.contextRTButton.hidden = YES;
+    } else if (self.contextRTButton.hidden) {
+        self.contextRTButton.hidden = NO;
+        self.contextRTButton.alpha = 0.0;
+        self.contextRTButton.transform = CGAffineTransformMakeScale(0.84, 0.84);
+        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self.contextRTButton.alpha = 1.0;
+            self.contextRTButton.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        self.contextRTButton.alpha = 1.0;
+    }
+}
+
 // Pass-through center touches outside controls/zones so ImGui menus remain tappable,
 // while ALWAYS waking auto-faded controls on any touch anywhere on screen!
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -9370,6 +9911,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if ([self isPointNearLeftStickRing:point] ||
         CGRectContainsPoint(self.leftStickZone, point) ||
         [self hitOtherButtonAtPoint:point] != nil ||
+        [self hitContextRTButtonAtPoint:point] ||
         [self hitABXYButtonAtPoint:point allowDiamondFallback:YES] != nil ||
         CGRectContainsPoint(self.dpadHitZone, point) ||
         CGRectContainsPoint(self.rightCameraZone, point)) {
@@ -9413,9 +9955,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
     }
 
+    const uint8_t effectiveRT = (rt != 0 || self.rtToggleActive) ? 255 : 0;
     g_buttons.store(btnMask, std::memory_order_release);
     g_lt.store(lt, std::memory_order_release);
-    g_rt.store(rt, std::memory_order_release);
+    g_manualRT.store(rt, std::memory_order_release);
+    g_rtToggleLatched.store(self.rtToggleActive ? true : false, std::memory_order_release);
+    g_rt.store(effectiveRT, std::memory_order_release);
 
     // 2. Update button visuals AFTER atomic state is already visible to the game thread!
     for (NSUInteger b = 0; b < count; ++b) {
@@ -9621,6 +10166,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
             break;
 
+        case kRoleContextRT:
+            [self.contextRTButton setPressedVisual:NO];
+            break;
+
         case kRoleNone:
         default:
             break;
@@ -9692,7 +10241,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         g_ry.load(std::memory_order_acquire) != 0 ||
         g_buttons.load(std::memory_order_acquire) != 0 ||
         g_lt.load(std::memory_order_acquire) != 0 ||
-        g_rt.load(std::memory_order_acquire) != 0 ||
+        (!self.rtToggleActive && g_rt.load(std::memory_order_acquire) != 0) ||
         self.dpadView.activeMask != 0) {
         return YES;
     }
@@ -9841,17 +10390,22 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self recomputeAtomicButtonState];
         g_stickDriftGuards.fetch_add(1u, std::memory_order_relaxed);
     }
+    if (viewUnavailable && self.rtToggleActive) {
+        [self setRTToggleActive:NO];
+    }
+    const uint8_t expectedLatchedRT = self.rtToggleActive ? 255 : 0;
     if (![self hasActiveRole:kRoleDPad] &&
         ![self hasActiveRole:kRoleABXY] &&
         ![self hasActiveRole:kRoleButton] &&
         (g_buttons.load(std::memory_order_acquire) != 0 ||
          g_lt.load(std::memory_order_acquire) != 0 ||
-         g_rt.load(std::memory_order_acquire) != 0)) {
+         g_rt.load(std::memory_order_acquire) != expectedLatchedRT)) {
         [self.dpadView setVisualMask:0];
         [self recomputeAtomicButtonState];
         g_buttons.store(0, std::memory_order_release);
         g_lt.store(0, std::memory_order_release);
-        g_rt.store(0, std::memory_order_release);
+        g_manualRT.store(0, std::memory_order_release);
+        g_rt.store(expectedLatchedRT, std::memory_order_release);
         g_stickDriftGuards.fetch_add(1u, std::memory_order_relaxed);
     }
 
@@ -10029,12 +10583,25 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         Sonic06PadButton *otherBtn = [self hitOtherButtonAtPoint:pt];
         if (otherBtn) {
             if ([self allocSlotForTouch:t role:kRoleButton button:otherBtn atPoint:pt] >= 0) {
+                if (otherBtn.padTag == kBtnStart && self.rtToggleActive) {
+                    [self setRTToggleActive:NO];
+                }
                 if (self.tvGamepadMode) {
                     pendingHaptic = 2;
                 } else if (pendingHaptic == 0) {
                     pendingHaptic = 1;
                 }
                 needButtonRecompute = YES;
+            }
+            continue;
+        }
+
+        // 1b. Minimal Contextual RT Toggle Button (hit-tested BEFORE ABXY diamond fallback & RightCamera!)
+        if ([self hitContextRTButtonAtPoint:pt]) {
+            if ([self allocSlotForTouch:t role:kRoleContextRT button:nil atPoint:pt] >= 0) {
+                [self.contextRTButton setPressedVisual:YES];
+                [self setRTToggleActive:!self.rtToggleActive];
+                if (pendingHaptic == 0) pendingHaptic = 1;
             }
             continue;
         }
@@ -10226,8 +10793,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     [self updateStickFrameWatchdogState];
     self.leftStickAtOuterRim = NO;
+    self.rtToggleActive = NO;
     g_buttons.store(0, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
+    g_manualRT.store(0, std::memory_order_release);
+    g_rtToggleLatched.store(false, std::memory_order_release);
     g_rt.store(0, std::memory_order_release);
     g_lx.store(0, std::memory_order_release);
     g_ly.store(0, std::memory_order_release);
@@ -10241,6 +10811,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     for (Sonic06PadButton *btn in self.allButtons) {
         [btn setPressedVisual:NO];
     }
+    [self.contextRTButton setToggleActive:NO animated:NO];
+    [self.contextRTButton setPressedVisual:NO];
     [self.gearButton setPressedVisual:NO];
     for (Sonic06QuickBarPill *pill in self.quickPills) {
         pill.pressedState = NO;
@@ -13234,11 +13806,39 @@ void MarathonIOS_SetPlayerHUDCharacter(uint32_t playerIndex, int hudCharId) {
     });
 }
 
+void MarathonIOS_SetContextualRTMode(int mode, uint32_t actorIdentityHash) {
+    if (mode < MARATHON_CTX_RT_NONE || mode > MARATHON_CTX_RT_ELISE_SHIELD) {
+        mode = MARATHON_CTX_RT_NONE;
+    }
+    if (mode == MARATHON_CTX_RT_NONE) {
+        actorIdentityHash = 0u;
+    }
+    const int prevMode = g_contextRTMode.load(std::memory_order_acquire);
+    const uint32_t prevHash = g_contextRTActorHash.load(std::memory_order_acquire);
+    if (prevMode == mode && prevHash == actorIdentityHash) {
+        return;
+    }
+
+    g_contextRTMode.store(mode, std::memory_order_release);
+    g_contextRTActorHash.store(actorIdentityHash, std::memory_order_release);
+
+    // Zero-latency auto-unlatch on the calling thread whenever mode or Solaris Super Hedgehog switches!
+    g_rtToggleLatched.store(false, std::memory_order_release);
+    g_rt.store(g_manualRT.load(std::memory_order_acquire), std::memory_order_release);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlayView) {
+            [g_overlayView setContextualRTMode:mode actorHash:actorIdentityHash];
+        }
+    });
+}
+
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) {
     if (!outState) return;
     outState->buttons      = g_buttons.load(std::memory_order_acquire);
     outState->leftTrigger  = g_lt.load(std::memory_order_acquire);
-    outState->rightTrigger = g_rt.load(std::memory_order_acquire);
+    outState->rightTrigger = (g_rt.load(std::memory_order_acquire) != 0 ||
+                              g_rtToggleLatched.load(std::memory_order_acquire)) ? 255 : 0;
     outState->thumbLX      = g_lx.load(std::memory_order_acquire);
     outState->thumbLY      = g_ly.load(std::memory_order_acquire);
     outState->thumbRX      = g_rx.load(std::memory_order_acquire);
@@ -13249,6 +13849,8 @@ void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) 
 void MarathonIOS_ResetVirtualControllerInputs(void) {
     g_buttons.store(0, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
+    g_manualRT.store(0, std::memory_order_release);
+    g_rtToggleLatched.store(false, std::memory_order_release);
     g_rt.store(0, std::memory_order_release);
     g_lx.store(0, std::memory_order_release);
     g_ly.store(0, std::memory_order_release);

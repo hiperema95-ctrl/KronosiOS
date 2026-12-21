@@ -78,12 +78,20 @@ typedef enum MarathonIOSControllerStyle {
     MARATHON_CTRL_STYLE_GENERIC = 3
 } MarathonIOSControllerStyle;
 
+typedef enum MarathonIOSContextRTMode {
+    MARATHON_CTX_RT_NONE          = 0, // Hidden: non-applicable character/form, menus, cutscenes, loading
+    MARATHON_CTX_RT_SILVER_PK     = 1, // Normal Silver (Psychokinesis hold)
+    MARATHON_CTX_RT_SOLARIS_SUPER = 2, // Solaris final boss (Super Sonic / Super Shadow / Super Silver)
+    MARATHON_CTX_RT_ELISE_SHIELD  = 3  // Sonic carrying Elise (princess.lua Flame Shield)
+} MarathonIOSContextRTMode;
+
 void MarathonIOS_AttachVirtualController(void* sdlWindowPtr);
 void MarathonIOS_SetVirtualControllerVisible(bool visible);
 void MarathonIOS_SetCharacterTheme(int theme);
 void MarathonIOS_SetHUDCharacter(int hudCharId);
 void MarathonIOS_SetPlayerCharacterTheme(uint32_t playerIndex, int theme);
 void MarathonIOS_SetPlayerHUDCharacter(uint32_t playerIndex, int hudCharId);
+void MarathonIOS_SetContextualRTMode(int mode, uint32_t actorIdentityHash);
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState);
 void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMotor);
 void MarathonIOS_ResetVirtualControllerInputs(void);
