@@ -4900,12 +4900,13 @@ test('Critical Fix: iPhone Duo Seated mode activates top 16:9 Metal viewport + T
     if (h < 820 || h > 1060) return false;
     const aspect = h / Math.max(1, w);
     if (aspect < 1.15 || aspect > 1.75) return false;
-    if (idiom === 'pad' && h > 1020 && !alreadyFoldable) return false;
+    if (idiom === 'pad' && !alreadyFoldable) return false;
     return true;
   };
   // Positive cases (iPhone Duo Seated / Portrait Unfolded — hardware & Simulator)
   assert.equal(isDuoPortraitUnfolded(669, 951, 'phone'), true);
-  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad'), true);
+  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad', true), true);
+  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad', false), false); // Non-foldable iPad / Stage Manager strictly excluded!
   assert.equal(isDuoPortraitUnfolded(620, 880, 'phone'), true);
   assert.equal(isDuoPortraitUnfolded(740, 1000, 'phone'), true);
   // Negative cases (ZERO false positives on standard iPhones, Folded Duo, Unfolded Landscape Duo, iPads!)
@@ -5094,6 +5095,70 @@ test('Critical Fix: iPhone Duo Seated mode activates top 16:9 Metal viewport + T
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('AirPlay / external display detection and TV Mode button restoration on iPhone 16 Pro (+ strict iPad Seated exclusion)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  const infoPlist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Info.plist declares BOTH external display scene roles alongside Application role (while keeping MultipleScenes=false for Duo!)
+  assert.match(infoPlist, /<key>UIApplicationSupportsMultipleScenes<\/key>\s*<false\/>/);
+  assert.match(infoPlist, /<key>UIWindowSceneSessionRoleApplication<\/key>[\s\S]*?<string>SDLSceneConfiguration<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/);
+  assert.match(infoPlist, /<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive<\/key>[\s\S]*?<string>ExternalDisplayConfiguration<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/);
+  assert.match(infoPlist, /<key>UIWindowSceneSessionRoleExternalDisplay<\/key>[\s\S]*?<string>ExternalDisplayLegacyConfiguration<\/string>[\s\S]*?<string>SDLUIKitSceneDelegate<\/string>/);
+
+  // 2. SDL_uikitappdelegate.m routes external display scene roles with matching configuration names & delegateClass
+  assert.match(applySh, /if \(\[connectingSceneSession\.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\]\)\s*\{\s*cfgName = @"ExternalDisplayConfiguration";/);
+  assert.match(applySh, /else if \(\[connectingSceneSession\.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]\)\s*\{\s*cfgName = @"ExternalDisplayLegacyConfiguration";/);
+  assert.match(applySh, /UISceneConfiguration \*config = \[\[UISceneConfiguration alloc\] initWithName:cfgName sessionRole:connectingSceneSession\.role\];\s*config\.delegateClass = \[SDLUIKitSceneDelegate class\];/);
+  assert.match(applySh, /- \(void\)sceneDidBecomeActive:\(UIScene \*\)scene\s*\{\s*if \(!\[scene\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\)\s*\{\s*\[\[NSNotificationCenter defaultCenter\] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil\];\s*return;\s*\}/);
+
+  // 3. Unified iosHasExternalDisplay() checks BOTH UIWindowScene roles AND UIScreen.screens / mirroredScreen
+  assert.match(vcMm, /static BOOL iosHasExternalDisplay\(void\)/);
+  assert.match(vcMm, /\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\]/);
+  assert.match(vcMm, /\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]/);
+  assert.match(vcMm, /if \(scr != mainScreen \|\| scr\.mirroredScreen != nil\)/);
+  assert.match(vcMm, /if \(screens\.count > 1\)/);
+
+  // 4. Live listeners include UIScreenModeDidChangeNotification + never drop refresh while Control Center is open
+  assert.match(vcMm, /name:UIScreenDidConnectNotification/);
+  assert.match(vcMm, /name:UIScreenDidDisconnectNotification/);
+  assert.match(vcMm, /name:UIScreenModeDidChangeNotification/);
+  assert.match(vcMm, /name:UISceneWillConnectNotification/);
+  assert.match(vcMm, /name:UISceneDidDisconnectNotification/);
+  assert.match(vcMm, /name:UIApplicationDidBecomeActiveNotification/);
+
+  // Control Center hot-plug: refreshExternalDisplayAvailabilitySilent:NO MUST execute BEFORE isAppForegroundActive check
+  const onExtIdx = vcMm.indexOf('- (void)onExternalDisplayChanged:(NSNotification *)note');
+  assert.ok(onExtIdx > 0);
+  const onExtBlock = vcMm.slice(onExtIdx, onExtIdx + 700);
+  const refreshIdx = onExtBlock.indexOf('[self refreshExternalDisplayAvailabilitySilent:NO];');
+  const fgCheckIdx = onExtBlock.indexOf('if (![self isAppForegroundActive])');
+  assert.ok(refreshIdx > 0 && fgCheckIdx > refreshIdx, 'refreshExternalDisplayAvailabilitySilent must run before isAppForegroundActive check');
+
+  // Active resume + cold-launch delayed re-polls + Gear menu live sync
+  assert.match(vcMm, /\[self refreshExternalDisplayAvailabilitySilent:NO\];[\s\S]{0,400}0\.40 \* NSEC_PER_SEC[\s\S]{0,400}1\.10 \* NSEC_PER_SEC/);
+  assert.match(vcMm, /\[self refreshExternalDisplayAvailabilitySilent:YES\];[\s\S]{0,400}0\.50 \* NSEC_PER_SEC[\s\S]{0,400}1\.50 \* NSEC_PER_SEC/);
+  assert.match(vcMm, /self\.tvModeButton\.available = hasExt;\s*self\.tvModeButton\.active = self\.tvGamepadMode;\s*\[self\.tvModeButton setNeedsDisplay\];/);
+
+  // 5. Strict iPad / iPad mini exclusion from Duo Seated mode (no height > 1020 loophole)
+  assert.match(vcMm, /if \(\[UIDevice currentDevice\]\.userInterfaceIdiom == UIUserInterfaceIdiomPad &&\s*!g_isFoldableDevice\.load\(std::memory_order_acquire\)\)\s*\{\s*return NO;\s*\}/);
+
+  // 6. Strict 25-file byte-for-byte parity + ObjC++ hygiene
+  assert.equal(files.length, 25);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

@@ -14850,8 +14850,15 @@ if sdl_appdel.exists():
     if "MARATHON_IOS_AIRPLAY_SCENE_FIX" not in adsrc:
         old_cfg = '''    // This doesn't appear to be called, but it needs to be implemented to signal that we support the UIScene life cycle
     UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
-        new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: keep ExternalDisplay scene connected for AirPlay/HDMI TV Mode (mirroring when TV Mode OFF) */
-    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
+        new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: route Application + ExternalDisplay (AirPlay/HDMI) scenes cleanly to SDLUIKitSceneDelegate (mirroring when TV Mode OFF) */
+    NSString *cfgName = @"SDLSceneConfiguration";
+    if ([connectingSceneSession.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"]) {
+        cfgName = @"ExternalDisplayConfiguration";
+    } else if ([connectingSceneSession.role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"]) {
+        cfgName = @"ExternalDisplayLegacyConfiguration";
+    }
+    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:cfgName sessionRole:connectingSceneSession.role];
+    config.delegateClass = [SDLUIKitSceneDelegate class];'''
 
         old_conn = '''    if (![scene isKindOfClass:[UIWindowScene class]]) {
         return;
@@ -14898,7 +14905,10 @@ if sdl_appdel.exists():
 }'''
         new_fg = '''- (void)sceneDidBecomeActive:(UIScene *)scene
 {
-    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil];
+        return;
+    }
     SDL_OnApplicationDidEnterForeground();
 }
 

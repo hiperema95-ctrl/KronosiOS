@@ -121,6 +121,24 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
                     <string>SDLUIKitSceneDelegate</string>
                 </dict>
             </array>
+            <key>UIWindowSceneSessionRoleExternalDisplayNonInteractive</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>ExternalDisplayConfiguration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>SDLUIKitSceneDelegate</string>
+                </dict>
+            </array>
+            <key>UIWindowSceneSessionRoleExternalDisplay</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>ExternalDisplayLegacyConfiguration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>SDLUIKitSceneDelegate</string>
+                </dict>
+            </array>
         </dict>
     </dict>
     <key>UIApplicationSupportsIndirectInputEvents</key>
@@ -6400,7 +6418,9 @@ static BOOL IsRunningInsideLiveContainer(void) {
 static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws, UIScreen *mainScreen) {
     if (!ws) return NO;
     NSString *role = ws.session.role ?: @"";
-    if (![role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+    if ([role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] ||
+        [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"] ||
+        ![role isEqualToString:UIWindowSceneSessionRoleApplication]) {
         // Covers UIWindowSceneSessionRoleExternalDisplayNonInteractive, legacy ExternalDisplay,
         // and unclaimed LiveContainer iOS 27 scenes (delegateClass == nil / Unattached)
         return YES;
@@ -6451,13 +6471,27 @@ static UIScreen *FindExternalScreen(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIScreen *mainScreen = [UIScreen mainScreen];
-    for (UIScreen *scr in [UIScreen screens]) {
-        if (scr != mainScreen) {
+    NSArray<UIScreen *> *screens = [UIScreen screens];
+    for (UIScreen *scr in screens) {
+        if (scr != mainScreen || scr.mirroredScreen != nil) {
             return scr;
         }
     }
+    if (screens.count > 1) {
+        return screens.lastObject;
+    }
 #pragma clang diagnostic pop
     return nil;
+}
+
+static BOOL iosHasExternalDisplay(void) {
+    if (FindExternalWindowScene() != nil) {
+        return YES;
+    }
+    if (FindExternalScreen() != nil) {
+        return YES;
+    }
+    return NO;
 }
 
 static BOOL IsMainScreenMirroredOrCaptured(void) {
@@ -6572,9 +6606,8 @@ static BOOL IsDuoPortraitUnfoldedCanvasSize(CGSize sz) {
     if (sz.height < 820.0 || sz.height > 1060.0) return NO;
     const CGFloat aspect = sz.height / MAX(1.0, sz.width);
     if (aspect < 1.15 || aspect > 1.75) return NO;
-    // Guard non-foldable iPads (smallest iPad portrait height is 1024pt; Duo Seated is ~669x951pt <= 1020pt)
+    // Strictly exclude ALL iPads / iPad minis (including Stage Manager / Split View windows) unless confirmed foldable hardware!
     if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad &&
-        sz.height > 1020.0 &&
         !g_isFoldableDevice.load(std::memory_order_acquire)) {
         return NO;
     }
@@ -6935,6 +6968,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self observePhysicalControllers];
         [self observeExternalDisplayAndLifecycle];
         [self refreshExternalDisplayAvailabilitySilent:YES];
+        // Catch AirPlay / HDMI external scenes that finish attaching immediately after cold launch
+        __weak typeof(self) weakLaunchSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakLaunchSelf refreshExternalDisplayAvailabilitySilent:YES];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakLaunchSelf refreshExternalDisplayAvailabilitySilent:YES];
+        });
 
         // Register real-time callback from local 2P Wi-Fi/Hotspot server
         g_p2CallbackOverlay = self;
@@ -8476,17 +8517,19 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent {
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
-    BOOL hasExt = (extScene != nil) || (extScreen != nil);
+    BOOL hasExt = iosHasExternalDisplay() || (extScene != nil) || (extScreen != nil);
     BOOL prev = self.tvDisplayAvailable;
     const BOOL topologyChanged = (hasExt != prev) ||
                                  (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil));
+    // Always sync TV Mode button enabled/active state so Control Center / Gear menu opens never display stale state
+    self.tvDisplayAvailable = hasExt;
+    self.tvModeButton.available = hasExt;
+    self.tvModeButton.active = self.tvGamepadMode;
+    [self.tvModeButton setNeedsDisplay];
     if (self.tvHasCachedDisplayState && !topologyChanged) {
         return;
     }
     self.tvHasCachedDisplayState = YES;
-    self.tvDisplayAvailable = hasExt;
-    self.tvModeButton.available = hasExt;
-    self.tvModeButton.active = self.tvGamepadMode;
 
     if (!silent || hasExt != prev) {
         LogExternalDisplayDiagnostics(silent ? "refresh-silent" : "refresh-event", extScene, extScreen);
@@ -8780,6 +8823,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenDidConnectNotification object:nil];
     [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenDidDisconnectNotification object:nil];
+    [nc addObserver:self selector:@selector(onExternalDisplayChanged:) name:UIScreenModeDidChangeNotification object:nil];
 #pragma clang diagnostic pop
     [nc addObserver:self selector:@selector(onAppWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(onAppDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
@@ -9475,10 +9519,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)onExternalDisplayChanged:(NSNotification *)note {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Always update TV Mode availability even while Control Center is open (UIApplicationStateInactive)
+        // so hot-plugging AirPlay mid-game is NEVER dropped! (Window mutations remain guarded inside.)
+        [self refreshExternalDisplayAvailabilitySilent:NO];
         if (![self isAppForegroundActive]) {
             return;
         }
-        [self refreshExternalDisplayAvailabilitySilent:NO];
         if (self.tvGamepadMode) {
             UIWindowScene *extScene = FindExternalWindowScene();
             UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
@@ -9534,7 +9580,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             uint64_t gen = self.tvResumeGeneration;
             [self resumeTVModeAfterForegroundActivationWithAttempt:0 generation:gen];
         } else {
-            [self refreshExternalDisplayAvailabilitySilent:YES];
+            // Re-poll immediately + short delayed follow-ups after Control Center dismisses AirPlay Screen Mirroring
+            [self refreshExternalDisplayAvailabilitySilent:NO];
+            __weak typeof(self) weakActiveSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakActiveSelf refreshExternalDisplayAvailabilitySilent:NO];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakActiveSelf refreshExternalDisplayAvailabilitySilent:NO];
+            });
         }
     });
 }
