@@ -6853,7 +6853,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             MarathonIOS_UpdatePlayerHapticsSnapshot(0, &idleSnap);
             MarathonIOS_UpdatePlayerHapticsSnapshot(1, &idleSnap);
             MarathonIOS_SetContextualRTMode(MARATHON_CTX_RT_NONE, 0u);
-            MarathonIOS_UpdateSilverGaugeState(false, false, false);
+            MarathonIOS_UpdateContextGaugeState(false, false, false);
         }
         if (pIOSGame == nullptr && !App::s_isLoading)
         {
@@ -6972,8 +6972,8 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                              (pGame->m_State == Sonicteam::GameImp::GameState_Stage);
             int p1ContextRTMode = MARATHON_CTX_RT_NONE;
             uint32_t p1ContextActorHash = 0u;
-            bool p1HasValidSilverGauge = false;
-            float p1RawSilverGauge = 0.0f;
+            bool p1HasValidContextGauge = false;
+            float p1RawContextGauge = 0.0f;
             if (activeStageGameplay)
             {
                 auto containsAsciiCI = [](std::string_view hay, std::string_view needle) -> bool {
@@ -7123,13 +7123,17 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                     p1ContextActorHash = (h == 0u) ? 1u : h;
                                 }
 
-                                // Strictly for normal Silver (NOT Super Silver in Solaris): verify IGauge plugin & finite PlayerData::GaugeValue
-                                if (p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK &&
+                                // Strictly for SilverPsychokinesis and SonicEliseFlameShield (SolarisSuper intentionally excluded):
+                                // verify IGauge plugin & finite PlayerData::GaugeValue (offset +0x24)
+                                const bool trackContextGauge =
+                                    (p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK ||
+                                     p1ContextRTMode == MARATHON_CTX_RT_ELISE_SHIELD);
+                                if (trackContextGauge &&
                                     pPlayer->m_spGauge.get() != nullptr &&
                                     std::isfinite(rawGauge) && rawGauge >= 0.0f)
                                 {
-                                    p1HasValidSilverGauge = true;
-                                    p1RawSilverGauge = rawGauge;
+                                    p1HasValidContextGauge = true;
+                                    p1RawContextGauge = rawGauge;
                                 }
                             }
                         }
@@ -7148,43 +7152,50 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             }
             MarathonIOS_SetContextualRTMode(p1ContextRTMode, p1ContextActorHash);
 
-            // Publish lock-free Silver Action Gauge empty & falling-edge depletion sequence strictly for SilverPsychokinesis.
+            // Publish lock-free Action Gauge empty & falling-edge depletion sequence strictly for SilverPsychokinesis
+            // and SonicEliseFlameShield (SolarisSuper is intentionally excluded).
             // Guards against false positives (missing player/IGauge, non-finite values, or uninitialized maxGauge <= 0).
-            static float s_iosSilverGaugeMaxSeen = 0.0f;
-            static bool s_iosSilverGaugeWasNonEmpty = false;
-            static uint32_t s_iosSilverGaugeActorHash = 0u;
-            if (activeStageGameplay && p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK && p1HasValidSilverGauge)
+            static float s_iosContextGaugeMaxSeen = 0.0f;
+            static bool s_iosContextGaugeWasNonEmpty = false;
+            static uint32_t s_iosContextGaugeActorHash = 0u;
+            static int s_iosContextGaugeMode = MARATHON_CTX_RT_NONE;
+            const bool gaugeTrackedMode =
+                (p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK ||
+                 p1ContextRTMode == MARATHON_CTX_RT_ELISE_SHIELD);
+            if (activeStageGameplay && gaugeTrackedMode && p1HasValidContextGauge)
             {
-                if (s_iosSilverGaugeActorHash != p1ContextActorHash)
+                if (s_iosContextGaugeActorHash != p1ContextActorHash || s_iosContextGaugeMode != p1ContextRTMode)
                 {
-                    s_iosSilverGaugeActorHash = p1ContextActorHash;
-                    s_iosSilverGaugeMaxSeen = 0.0f;
-                    s_iosSilverGaugeWasNonEmpty = false;
+                    s_iosContextGaugeActorHash = p1ContextActorHash;
+                    s_iosContextGaugeMode = p1ContextRTMode;
+                    s_iosContextGaugeMaxSeen = 0.0f;
+                    s_iosContextGaugeWasNonEmpty = false;
                 }
-                if (p1RawSilverGauge > s_iosSilverGaugeMaxSeen)
+                if (p1RawContextGauge > s_iosContextGaugeMaxSeen)
                 {
-                    s_iosSilverGaugeMaxSeen = p1RawSilverGauge;
+                    s_iosContextGaugeMaxSeen = p1RawContextGauge;
                 }
-                if (s_iosSilverGaugeMaxSeen > 0.0f)
+                if (s_iosContextGaugeMaxSeen > 0.0f)
                 {
-                    const float emptyEps = (s_iosSilverGaugeMaxSeen > 1.5f) ? 0.1f : 0.002f;
-                    const float normRatio = p1RawSilverGauge / s_iosSilverGaugeMaxSeen;
-                    const bool isEmptyNow = (p1RawSilverGauge <= emptyEps) || (normRatio <= 0.002f);
-                    const bool fellToEmpty = s_iosSilverGaugeWasNonEmpty && isEmptyNow;
-                    s_iosSilverGaugeWasNonEmpty = !isEmptyNow;
-                    MarathonIOS_UpdateSilverGaugeState(true, isEmptyNow, fellToEmpty);
+                    const float emptyEps = (s_iosContextGaugeMaxSeen > 1.5f) ? 0.1f : 0.002f;
+                    const float normRatio = p1RawContextGauge / s_iosContextGaugeMaxSeen;
+                    const bool isEmptyNow = (p1RawContextGauge <= emptyEps) || (normRatio <= 0.002f);
+                    const bool fellToEmpty = s_iosContextGaugeWasNonEmpty && isEmptyNow;
+                    s_iosContextGaugeWasNonEmpty = !isEmptyNow;
+                    MarathonIOS_UpdateContextGaugeState(true, isEmptyNow, fellToEmpty);
                 }
                 else
                 {
-                    MarathonIOS_UpdateSilverGaugeState(false, false, false);
+                    MarathonIOS_UpdateContextGaugeState(false, false, false);
                 }
             }
             else
             {
-                s_iosSilverGaugeMaxSeen = 0.0f;
-                s_iosSilverGaugeWasNonEmpty = false;
-                s_iosSilverGaugeActorHash = 0u;
-                MarathonIOS_UpdateSilverGaugeState(false, false, false);
+                s_iosContextGaugeMaxSeen = 0.0f;
+                s_iosContextGaugeWasNonEmpty = false;
+                s_iosContextGaugeActorHash = 0u;
+                s_iosContextGaugeMode = MARATHON_CTX_RT_NONE;
+                MarathonIOS_UpdateContextGaugeState(false, false, false);
             }
         }
 #endif
