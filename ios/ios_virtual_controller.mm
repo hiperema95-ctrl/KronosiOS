@@ -226,6 +226,7 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_connect_prompt": @"Connect AirPlay or HDMI to enable TV Mode",
                 @"tv_toast_detected": @"AirPlay/HDMI detected — TV Mode available",
                 @"tv_toast_not_ready": @"Video display not ready — try again in a moment",
+                @"tv_toast_mirroring_only": @"TV receiver only supports screen mirroring — staying on iPhone",
                 @"tv_toast_active": @"TV Mode active • Video on TV, Controller on iPhone",
                 @"tv_toast_off": @"TV Mode off — video returned to iPhone",
                 @"tv_input_virtual": @"Virtual",
@@ -275,6 +276,7 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"tv_toast_connect_prompt": @"Collega AirPlay o HDMI per attivare la Modalità TV",
                 @"tv_toast_detected": @"AirPlay/HDMI rilevato — Modalità TV disponibile",
                 @"tv_toast_not_ready": @"Schermo video non pronto — riprova tra un istante",
+                @"tv_toast_mirroring_only": @"Questo ricevitore TV supporta solo il mirroring — resto su iPhone",
                 @"tv_toast_active": @"Modalità TV attiva • Gioco su TV, Controller su iPhone",
                 @"tv_toast_off": @"Modalità TV disattivata — gioco tornato su iPhone",
                 @"tv_input_virtual": @"Virtuale",
@@ -2684,11 +2686,13 @@ static BOOL IsRunningInsideLiveContainer(void) {
 }
 
 static __weak UIWindowScene *g_registeredExternalWindowScene = nil;
+static __weak UIWindow *g_registeredExternalWindow = nil;
 
 // Dedicated UIWindowSceneDelegate for AirPlay / HDMI external displays (iOS 16–27).
 // Registered in Info.plist under UIWindowSceneSessionRoleExternalDisplayNonInteractive &
-// UIWindowSceneSessionRoleExternalDisplay. Intentionally keeps the external scene windowless
-// while TV Mode is OFF so iOS continues native AirPlay Screen Mirroring until the user toggles TV Mode ON.
+// UIWindowSceneSessionRoleExternalDisplay. Because UISceneAccessory starts disabled on iOS 27,
+// AirPlay mirrors normally until TV Mode is enabled; once this delegate receives willConnect,
+// it immediately attaches a non-key UIWindow(windowScene:) so the external scene is live & bound.
 @interface KronosExternalDisplaySceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -2699,17 +2703,41 @@ static __weak UIWindowScene *g_registeredExternalWindowScene = nil;
     (void)connectionOptions;
     if (![scene isKindOfClass:[UIWindowScene class]]) return;
     UIWindowScene *ws = (UIWindowScene *)scene;
+    CGRect bounds = ws.coordinateSpace.bounds;
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        bounds = ws.screen ? ws.screen.bounds : CGRectMake(0.0, 0.0, 1280.0, 720.0);
+    }
+    UIWindow *win = [[UIWindow alloc] initWithWindowScene:ws];
+    win.frame = bounds;
+    win.backgroundColor = [UIColor blackColor];
+    win.userInteractionEnabled = NO;
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    rootVC.view.backgroundColor = [UIColor blackColor];
+    rootVC.view.frame = win.bounds;
+    rootVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    win.rootViewController = rootVC;
+    self.window = win;
+    // CRITICAL: hidden = NO (NEVER makeKeyAndVisible!) so iPhone stays the interactive keyWindow!
+    win.hidden = NO;
+
     g_registeredExternalWindowScene = ws;
-    char msg[192];
-    snprintf(msg, sizeof(msg), "KronosExternalDisplaySceneDelegate willConnect role=%s state=%ld",
-             (session.role ?: @"?").UTF8String, (long)ws.activationState);
+    g_registeredExternalWindow = win;
+    char msg[224];
+    snprintf(msg, sizeof(msg), "KronosExternalDisplaySceneDelegate willConnect role=%s state=%ld bounds=%.0fx%.0f",
+             (session.role ?: @"?").UTF8String, (long)ws.activationState,
+             bounds.size.width, bounds.size.height);
     MarathonIOS_LogLine("TVMODE", msg);
-    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:ws];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
+                                                        object:ws
+                                                      userInfo:@{ @"window": win }];
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     if ([scene isKindOfClass:[UIWindowScene class]]) {
         g_registeredExternalWindowScene = (UIWindowScene *)scene;
+        if (self.window && self.window.windowScene == scene) {
+            g_registeredExternalWindow = self.window;
+        }
     }
     [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:scene];
 }
@@ -2717,6 +2745,14 @@ static __weak UIWindowScene *g_registeredExternalWindowScene = nil;
 - (void)sceneDidDisconnect:(UIScene *)scene {
     if (g_registeredExternalWindowScene == scene) {
         g_registeredExternalWindowScene = nil;
+    }
+    if (self.window) {
+        if (g_registeredExternalWindow == self.window) {
+            g_registeredExternalWindow = nil;
+        }
+        self.window.hidden = YES;
+        self.window.rootViewController = nil;
+        self.window = nil;
     }
     MarathonIOS_LogLine("TVMODE", "KronosExternalDisplaySceneDelegate didDisconnect");
     [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
@@ -2761,8 +2797,10 @@ static __weak KronosExternalDisplayAccessoryVC *g_externalDisplayAccessoryVC = n
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
-    self.view.hidden = YES;
+    self.view.opaque = NO;
+    self.view.hidden = NO;
     self.view.userInteractionEnabled = NO;
+    self.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
     [self ensureSceneAccessoryRegistered];
 }
 
@@ -3473,7 +3511,9 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)toggleTVMode;
 - (void)toggleDiagLogRecording;
 - (void)finishDiagLogAndPresentShareSheet;
+- (UIWindow *)findPrimaryApplicationWindowForPresentation;
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath;
+- (void)presentDiagLogShareSheetForPath:(NSString *)filePath attempt:(int)attempt;
 // Runtime-safe iPhone Duo Seated / DS dual-screen state (no-op on non-foldable devices)
 @property (nonatomic, assign) BOOL duoDSModeActive;
 @property (nonatomic, assign) BOOL duoDSModeEnabled;
@@ -4610,36 +4650,112 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [strongSelf showToast:MarathonIOSLocalizedString(@"diag_toast_failed") duration:3.0];
                 return;
             }
+            char diagMsg[256];
+            snprintf(diagMsg, sizeof(diagMsg), "Exported diagnostic log (tvMode=%d): %s",
+                     strongSelf.tvGamepadMode ? 1 : 0, filePath.lastPathComponent.UTF8String);
+            MarathonIOS_LogLine("DIAG", diagMsg);
             [strongSelf showToast:MarathonIOSLocalizedString(@"diag_toast_exported") duration:2.6];
-            [strongSelf presentDiagLogShareSheetForPath:filePath];
+            [strongSelf presentDiagLogShareSheetForPath:filePath attempt:0];
         });
     });
 }
 
+// Resolve a live, interactive UIWindow + top UIViewController strictly on the primary iPhone/iPad
+// UIWindowSceneSessionRoleApplication scene — NEVER on tvExternalWindow or a detached SDL VC.
+- (UIWindow *)findPrimaryApplicationWindowForPresentation {
+    UIWindow *excluded = self.tvExternalWindow;
+    UIWindow *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+        for (UIWindow *w in ws.windows) {
+            if (!w || w == excluded || w.hidden) continue;
+            UIViewController *rvc = w.rootViewController;
+            if (!rvc || !rvc.view || rvc.view.window != w) continue;
+            if (w.isKeyWindow) return w;
+            if (!fallback) fallback = w;
+        }
+    }
+    if (fallback) return fallback;
+    if (self.tvPhoneWindow && self.tvPhoneWindow != excluded && !self.tvPhoneWindow.hidden &&
+        self.tvPhoneWindow.rootViewController &&
+        self.tvPhoneWindow.rootViewController.view.window == self.tvPhoneWindow) {
+        return self.tvPhoneWindow;
+    }
+    if (self.window && self.window != excluded && !self.window.hidden &&
+        self.window.rootViewController &&
+        self.window.rootViewController.view.window == self.window) {
+        return self.window;
+    }
+    return nil;
+}
+
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath {
+    [self presentDiagLogShareSheetForPath:filePath attempt:0];
+}
+
+- (void)presentDiagLogShareSheetForPath:(NSString *)filePath attempt:(int)attempt {
     if (filePath.length == 0) return;
     NSURL *fileURL = [NSURL fileURLWithPath:filePath];
     if (!fileURL) return;
 
-    // Wake iPhone screen cleanly if OLED blackout was active in TV Mode
+    // Wake iPhone screen & pause OLED blackout timer while the Share Sheet is open in TV Mode
+    [self cancelTVOledBlackoutTimer];
     if (self.tvOledBlackoutActive) {
         [self wakeTVOledScreenAnimated:YES];
     }
 
-    UIWindow *hostWin = self.tvPhoneWindow ?: self.window ?: FindActiveAppWindow();
-    UIViewController *topVC = hostWin ? hostWin.rootViewController : nil;
+    UIWindow *hostWin = [self findPrimaryApplicationWindowForPresentation];
+    if (!hostWin) {
+        MarathonIOS_LogLine("DIAG", "Share Sheet presenter lookup failed: no primary UIWindowSceneSessionRoleApplication window");
+        return;
+    }
+
+    UIViewController *topVC = hostWin.rootViewController;
     while (topVC.presentedViewController && !topVC.presentedViewController.isBeingDismissed) {
         topVC = topVC.presentedViewController;
     }
-    if (!topVC) return;
+    if (!topVC || topVC.view.window == nil || topVC.view.window == self.tvExternalWindow) {
+        MarathonIOS_LogLine("DIAG", "Share Sheet presenter VC detached or on external window — aborting");
+        return;
+    }
+
+    // If a previous modal/sheet is mid-dismissal or mid-presentation, defer briefly so UIKit never drops it
+    if (topVC.isBeingDismissed || topVC.isBeingPresented ||
+        (topVC.presentedViewController != nil && topVC.presentedViewController.isBeingDismissed)) {
+        if (attempt < 3) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf presentDiagLogShareSheetForPath:filePath attempt:(attempt + 1)];
+            });
+        }
+        return;
+    }
+
+    if (!hostWin.isKeyWindow) {
+        [hostWin makeKeyAndVisible];
+    }
 
     UIActivityViewController *shareVC = [[UIActivityViewController alloc] initWithActivityItems:@[ fileURL ]
                                                                           applicationActivities:nil];
     if (shareVC.popoverPresentationController) {
-        shareVC.popoverPresentationController.sourceView = self;
-        shareVC.popoverPresentationController.sourceRect = (self.quickBarOpen && !self.quickBarView.hidden)
-            ? self.quickBarView.frame
-            : self.gearButton.frame;
+        UIView *anchorView = topVC.view ?: hostWin.rootViewController.view ?: hostWin;
+        CGRect anchorRect = CGRectZero;
+        if (self.window == anchorView.window && self.window != nil) {
+            CGRect rawRect = (self.quickBarOpen && !self.quickBarView.hidden)
+                ? self.quickBarView.frame
+                : self.gearButton.frame;
+            if (rawRect.size.width > 1.0 && rawRect.size.height > 1.0) {
+                anchorRect = [self convertRect:rawRect toView:anchorView];
+            }
+        }
+        if (anchorRect.size.width < 1.0 || anchorRect.size.height < 1.0) {
+            CGFloat topInset = anchorView.safeAreaInsets.top;
+            anchorRect = CGRectMake(CGRectGetMidX(anchorView.bounds) - 22.0, MAX(24.0, topInset + 12.0), 44.0, 44.0);
+        }
+        shareVC.popoverPresentationController.sourceView = anchorView;
+        shareVC.popoverPresentationController.sourceRect = anchorRect;
         shareVC.popoverPresentationController.permittedArrowDirections = UIPopoverArrowDirectionUp | UIPopoverArrowDirectionAny;
     }
 
@@ -4653,6 +4769,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
     };
 
+    char presMsg[160];
+    snprintf(presMsg, sizeof(presMsg), "Presenting Share Sheet on primary app VC (tvMode=%d bounds=%.0fx%.0f)",
+             self.tvGamepadMode ? 1 : 0, hostWin.bounds.size.width, hostWin.bounds.size.height);
+    MarathonIOS_LogLine("DIAG", presMsg);
     [topVC presentViewController:shareVC animated:YES completion:nil];
 }
 
@@ -4942,8 +5062,19 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [metalView removeFromSuperview];
     }
     if (self.tvExternalWindow) {
-        self.tvExternalWindow.hidden = YES;
-        self.tvExternalWindow.rootViewController = nil;
+        UIWindow *extWin = self.tvExternalWindow;
+        id<UISceneDelegate> sceneDel = extWin.windowScene.delegate;
+        extWin.hidden = YES;
+        extWin.rootViewController = nil;
+        if (g_registeredExternalWindow == extWin) {
+            g_registeredExternalWindow = nil;
+        }
+        if (sceneDel && [sceneDel respondsToSelector:@selector(window)] && [sceneDel respondsToSelector:@selector(setWindow:)]) {
+            UIWindow *delWin = [(id<UIWindowSceneDelegate>)sceneDel window];
+            if (delWin == extWin) {
+                [(id<UIWindowSceneDelegate>)sceneDel setWindow:nil];
+            }
+        }
         self.tvExternalWindow = nil;
     }
     self.tvExternalRootVC = nil;
@@ -4953,12 +5084,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIView *metalView = self.tvMovedMetalView;
     if (!metalView || !tvWin) return;
 
-    CGRect tvBounds = tvWin.bounds;
+    CGRect tvBounds = CGRectZero;
+    if (tvWin.windowScene) {
+        tvBounds = tvWin.windowScene.coordinateSpace.bounds;
+    }
+    if (tvBounds.size.width <= 0.0 || tvBounds.size.height <= 0.0) {
+        tvBounds = tvWin.bounds;
+    }
     if (tvBounds.size.width <= 0.0 || tvBounds.size.height <= 0.0) {
         tvBounds = extScreen ? extScreen.bounds : CGRectMake(0, 0, 1280, 720);
     }
+    if (!CGRectEqualToRect(tvWin.frame, tvBounds)) {
+        tvWin.frame = tvBounds;
+    }
 
-    metalView.frame = tvBounds;
+    metalView.frame = tvWin.bounds;
     [tvWin setNeedsLayout];
     [tvWin layoutIfNeeded];
     [metalView setNeedsLayout];
@@ -4966,7 +5106,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
     if (ml) {
-        CGFloat tvScale = extScreen ? extScreen.scale : 1.0;
+        UIScreen *tvScr = (tvWin.windowScene && tvWin.windowScene.screen) ? tvWin.windowScene.screen : extScreen;
+        CGFloat tvScale = tvScr ? tvScr.scale : 1.0;
         if (tvScale <= 0.0) tvScale = 1.0;
 
         // Cap TV drawable width to 1920px (1080p) to prevent 4K Jetsam OOM & guarantee locked 60 FPS on TV!
@@ -4992,18 +5133,42 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (BOOL)attachMetalViewToExternalDisplay:(UIView *)metalView
                                    scene:(UIWindowScene *)extScene
                                   screen:(UIScreen *)extScreen {
-    if (!metalView || (!extScene && !extScreen)) return NO;
+    if (!metalView) return NO;
+    if (@available(iOS 27.0, *)) {
+        // On iOS 27+, NEVER fall back to legacy non-scene UIWindow — require a real external UIWindowScene!
+        if (!extScene) return NO;
+    } else if (!extScene && !extScreen) {
+        return NO;
+    }
 
-    [self teardownTVExternalWindowOnly];
+    UIWindow *reusableSceneWin = nil;
+    if (extScene) {
+        if (g_registeredExternalWindow && g_registeredExternalWindow.windowScene == extScene) {
+            reusableSceneWin = g_registeredExternalWindow;
+        } else if (extScene.delegate && [extScene.delegate respondsToSelector:@selector(window)]) {
+            UIWindow *delWin = [(id<UIWindowSceneDelegate>)extScene.delegate window];
+            if (delWin && delWin.windowScene == extScene) {
+                reusableSceneWin = delWin;
+            }
+        }
+    }
+
+    if (self.tvExternalWindow && self.tvExternalWindow != reusableSceneWin) {
+        [self teardownTVExternalWindowOnly];
+    }
 
     UIWindow *tvWin = nil;
     if (extScene) {
-        tvWin = [[UIWindow alloc] initWithWindowScene:extScene];
         CGRect sceneBounds = extScene.coordinateSpace.bounds;
         if (sceneBounds.size.width <= 0.0 || sceneBounds.size.height <= 0.0) {
             sceneBounds = extScene.screen ? extScene.screen.bounds : (extScreen ? extScreen.bounds : CGRectMake(0, 0, 1280, 720));
         }
+        tvWin = reusableSceneWin ?: [[UIWindow alloc] initWithWindowScene:extScene];
         tvWin.frame = sceneBounds;
+        if (extScene.delegate && [extScene.delegate respondsToSelector:@selector(setWindow:)]) {
+            [(id<UIWindowSceneDelegate>)extScene.delegate setWindow:tvWin];
+        }
+        g_registeredExternalWindow = tvWin;
     } else if (extScreen) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -5012,15 +5177,20 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 #pragma clang diagnostic pop
     }
     if (!tvWin) return NO;
+    if (extScene && tvWin.windowScene != extScene) {
+        return NO;
+    }
 
     tvWin.backgroundColor = [UIColor blackColor];
     tvWin.userInteractionEnabled = NO;
 
-    UIViewController *tvVC = [[UIViewController alloc] init];
+    UIViewController *tvVC = tvWin.rootViewController ?: [[UIViewController alloc] init];
     tvVC.view.backgroundColor = [UIColor blackColor];
     tvVC.view.frame = tvWin.bounds;
     tvVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    tvWin.rootViewController = tvVC;
+    if (tvWin.rootViewController != tvVC) {
+        tvWin.rootViewController = tvVC;
+    }
 
     [metalView removeFromSuperview];
     metalView.userInteractionEnabled = NO;
@@ -5034,7 +5204,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvExternalWindow = tvWin;
     self.tvExternalRootVC = tvVC;
 
-    [self syncTVMetalLayerDrawableForWindow:tvWin screen:extScreen];
+    UIScreen *tvScreen = (extScene && extScene.screen) ? extScene.screen : extScreen;
+    [self syncTVMetalLayerDrawableForWindow:tvWin screen:tvScreen];
+
+    char attachMsg[192];
+    snprintf(attachMsg, sizeof(attachMsg), "Attached Metal view to external window (sceneBound=%d bounds=%.0fx%.0f)",
+             (extScene && tvWin.windowScene == extScene) ? 1 : 0,
+             tvWin.bounds.size.width, tvWin.bounds.size.height);
+    MarathonIOS_LogLine("TVMODE", attachMsg);
 
     if (self.tvPhoneWindow) {
         [self.tvPhoneWindow makeKeyAndVisible];
@@ -5065,9 +5242,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (gen != self.tvResumeGeneration || !self.tvGamepadMode) return;
     if (![self isAppForegroundActive]) return;
 
+    BOOL requiresExternalScene = NO;
+    if (@available(iOS 27.0, *)) {
+        requiresExternalScene = YES;
+        KronosSetExternalDisplayAccessoryEnabled(YES);
+    }
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
-    if (extScene || extScreen) {
+    BOOL readyToAttach = requiresExternalScene ? (extScene != nil) : (extScene != nil || extScreen != nil);
+    if (readyToAttach) {
         // Park Metal render pipeline before attaching fresh external UIWindow & reparenting CAMetalLayer!
         MarathonIOS_VideoParkForDisplaySwap(true);
 
@@ -5166,18 +5349,26 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [accVC removeFromParentViewController];
             }
             [rootVC addChildViewController:accVC];
-            accVC.view.frame = CGRectZero;
-            accVC.view.hidden = YES;
+            accVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
+            accVC.view.backgroundColor = [UIColor clearColor];
+            accVC.view.opaque = NO;
+            accVC.view.hidden = NO;
             accVC.view.userInteractionEnabled = NO;
             if (rootVC.view) {
                 [rootVC.view addSubview:accVC.view];
             }
             [accVC didMoveToParentViewController:rootVC];
         } else if (rootVC.view && accVC.view.superview != rootVC.view) {
-            accVC.view.frame = CGRectZero;
-            accVC.view.hidden = YES;
+            accVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
+            accVC.view.backgroundColor = [UIColor clearColor];
+            accVC.view.opaque = NO;
+            accVC.view.hidden = NO;
             accVC.view.userInteractionEnabled = NO;
             [rootVC.view addSubview:accVC.view];
+        } else {
+            accVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
+            accVC.view.hidden = NO;
+            accVC.view.userInteractionEnabled = NO;
         }
         [accVC ensureSceneAccessoryRegistered];
     }
@@ -5197,10 +5388,17 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
     LogExternalDisplayDiagnostics("enableTVMode", extScene, extScreen);
-    if (!extScene && !extScreen) {
-        // iOS 27 UISceneAccessory handoff: accessory starts disabled while idle (preserving native AirPlay Mirroring).
-        // When available, enable registration now and complete enableTVMode as soon as KronosExternalDisplaySceneDelegate connects!
-        if (KronosIsSceneAccessoryAvailable()) {
+
+    BOOL requiresExternalScene = NO;
+    if (@available(iOS 27.0, *)) {
+        requiresExternalScene = YES;
+    }
+
+    if (!extScene && (requiresExternalScene || !extScreen)) {
+        // On iOS 27+, NEVER bypass extScene to a legacy UIScreen UIWindow even if screens=2!
+        // Enable UISceneAccessory registration and wait for KronosExternalDisplaySceneDelegate willConnect
+        // (with a safe 2.5s timeout guard so the user is NEVER trapped on a blank gamepad screen).
+        if (KronosIsSceneAccessoryAvailable() || (requiresExternalScene && extScreen != nil)) {
             self.pendingEnableTVMode = YES;
             self.pendingEnableTVModeGeneration += 1;
             const uint64_t pendingGen = self.pendingEnableTVModeGeneration;
@@ -5208,20 +5406,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             MarathonIOS_LogLine("TVMODE", "UISceneAccessory enabled for TV Mode handoff — awaiting external UIWindowScene connection");
 
             __weak typeof(self) weakPendingSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 MarathonTouchOverlayView *s = weakPendingSelf;
                 if (!s || !s.pendingEnableTVMode || s.pendingEnableTVModeGeneration != pendingGen) return;
                 s.pendingEnableTVMode = NO;
                 if (!s.tvGamepadMode) {
                     UIWindowScene *lateScene = FindExternalWindowScene();
                     UIScreen *lateScreen = lateScene ? lateScene.screen : FindExternalScreen();
-                    if (lateScene || lateScreen) {
+                    BOOL lateReady = requiresExternalScene ? (lateScene != nil) : (lateScene != nil || lateScreen != nil);
+                    if (lateReady) {
                         [s enableTVMode];
                         return;
                     }
                     KronosSetExternalDisplayAccessoryEnabled(NO);
-                    LogExternalDisplayDiagnostics("enableTVMode-timeout", nil, nil);
-                    [s showToast:MarathonIOSLocalizedString(@"tv_toast_not_ready") duration:2.8];
+                    LogExternalDisplayDiagnostics("external scene connect timed out", lateScene, lateScreen);
+                    [s showToast:MarathonIOSLocalizedString(@"tv_toast_mirroring_only") duration:3.4];
                 }
             });
             return;
@@ -5279,8 +5478,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self removeFromSuperview];
         phoneVC.view = host;
         if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != host) {
-            self.externalDisplayAccessoryVC.view.frame = CGRectZero;
-            self.externalDisplayAccessoryVC.view.hidden = YES;
+            self.externalDisplayAccessoryVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
+            self.externalDisplayAccessoryVC.view.backgroundColor = [UIColor clearColor];
+            self.externalDisplayAccessoryVC.view.opaque = NO;
+            self.externalDisplayAccessoryVC.view.hidden = NO;
             self.externalDisplayAccessoryVC.view.userInteractionEnabled = NO;
             [host addSubview:self.externalDisplayAccessoryVC.view];
         }
@@ -6212,6 +6413,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)onExternalDisplayChanged:(NSNotification *)note {
     const BOOL explicitDisconnect = [note.userInfo[@"disconnected"] boolValue];
+    UIWindowScene *notifiedScene = [note.object isKindOfClass:[UIWindowScene class]] ? (UIWindowScene *)note.object : nil;
+    UIWindow *notifiedWindow = [note.userInfo[@"window"] isKindOfClass:[UIWindow class]] ? (UIWindow *)note.userInfo[@"window"] : nil;
+    if (notifiedScene && ![notifiedScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        g_registeredExternalWindowScene = notifiedScene;
+        if (notifiedWindow && notifiedWindow.windowScene == notifiedScene) {
+            g_registeredExternalWindow = notifiedWindow;
+        }
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         // Always update TV Mode availability even while Control Center is open (UIApplicationStateInactive)
         // so hot-plugging AirPlay mid-game is NEVER dropped! (Window mutations remain guarded inside.)
@@ -6229,11 +6438,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 return;
             }
         }
-        // Complete pending iOS 27 UISceneAccessory handoff as soon as KronosExternalDisplaySceneDelegate connects!
+        // Complete pending iOS 27 UISceneAccessory handoff ONLY once a real external UIWindowScene connects on iOS 27+!
         if (self.pendingEnableTVMode && !self.tvGamepadMode) {
+            BOOL requiresExternalScene = NO;
+            if (@available(iOS 27.0, *)) {
+                requiresExternalScene = YES;
+            }
             UIWindowScene *readyScene = FindExternalWindowScene();
             UIScreen *readyScreen = readyScene ? readyScene.screen : FindExternalScreen();
-            if (readyScene || readyScreen) {
+            BOOL sceneReady = requiresExternalScene ? (readyScene != nil) : (readyScene != nil || readyScreen != nil);
+            if (sceneReady) {
                 self.pendingEnableTVMode = NO;
                 self.pendingEnableTVModeGeneration += 1;
                 [self enableTVMode];
@@ -6247,7 +6461,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.tvGamepadMode) {
             UIWindowScene *extScene = FindExternalWindowScene();
             UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
-            if (extScene || extScreen) {
+            BOOL requiresExternalScene = NO;
+            if (@available(iOS 27.0, *)) {
+                requiresExternalScene = YES;
+            }
+            BOOL hasValidTarget = requiresExternalScene ? (extScene != nil) : (extScene != nil || extScreen != nil);
+            if (hasValidTarget) {
                 BOOL sceneChanged = (extScene != nil && self.tvExternalWindow.windowScene != extScene);
                 if (!self.tvExternalWindow || sceneChanged) {
                     MarathonIOS_VideoParkForDisplaySwap(true);

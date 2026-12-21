@@ -8313,8 +8313,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
 
     UIView *metalView = [metalLayer.delegate isKindOfClass:[UIView class]] ? (UIView *)metalLayer.delegate : nil;
     UIWindow *win = metalView ? metalView.window : nil;
-    UIScreen *scr = (win && win.screen) ? win.screen : [UIScreen mainScreen];
-    const bool isTVExternal = MarathonIOS_IsTVModeActive() && (win != nil) && (scr != nil) && (scr != [UIScreen mainScreen]);
+    UIWindowScene *winScene = nil;
+    if (@available(iOS 13.0, *)) {
+        winScene = win ? win.windowScene : nil;
+    }
+    UIScreen *scr = (winScene && winScene.screen) ? winScene.screen : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
+    const bool isExtSceneRole = (winScene != nil && ![winScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]);
+    const bool isTVExternal = MarathonIOS_IsTVModeActive() && (win != nil) &&
+                              (isExtSceneRole || (scr != nil && scr != [UIScreen mainScreen]));
 
     if (@available(iOS 13.0, *)) {
         UIWindowScene *scene = win ? win.windowScene : nil;
@@ -14851,9 +14857,13 @@ if sdl_appdel.exists():
         old_cfg = '''    // This doesn't appear to be called, but it needs to be implemented to signal that we support the UIScene life cycle
     UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
         new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: route Application -> SDLUIKitSceneDelegate and ExternalDisplay (AirPlay/HDMI) -> KronosExternalDisplaySceneDelegate */
+    extern void MarathonIOS_LogLine(const char *category, const char *msg) __attribute__((weak));
     NSString *role = connectingSceneSession.role ?: @"";
-    if ([role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] ||
-        [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"]) {
+    if (![role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        if (MarathonIOS_LogLine != NULL) {
+            NSString *cfgLog = [NSString stringWithFormat:@"configForConnecting role=%@", role];
+            MarathonIOS_LogLine("TVMODE", cfgLog.UTF8String);
+        }
         NSString *cfgName = [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"]
             ? @"ExternalDisplayConfiguration"
             : @"ExternalDisplayLegacyConfiguration";
@@ -14872,8 +14882,37 @@ if sdl_appdel.exists():
         return;
     }
     if (![session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
-        /* Notify virtual controller overlay that AirPlay/HDMI external display is ready for TV Mode */
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil];
+        /* Safety net: if iOS ever routes an external display scene to SDLUIKitSceneDelegate,
+           immediately create & retain a non-key UIWindow(windowScene:) so no external scene is dropped! */
+        extern void MarathonIOS_LogLine(const char *category, const char *msg) __attribute__((weak));
+        static UIWindow *s_marathonFallbackExtWin = nil;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        CGRect bounds = ws.coordinateSpace.bounds;
+        if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+            bounds = ws.screen ? ws.screen.bounds : CGRectMake(0.0, 0.0, 1280.0, 720.0);
+        }
+        UIWindow *extWin = [[UIWindow alloc] initWithWindowScene:ws];
+        extWin.frame = bounds;
+        extWin.backgroundColor = [UIColor blackColor];
+        extWin.userInteractionEnabled = NO;
+        UIViewController *extVC = [[UIViewController alloc] init];
+        extVC.view.backgroundColor = [UIColor blackColor];
+        extVC.view.frame = extWin.bounds;
+        extVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        extWin.rootViewController = extVC;
+        extWin.hidden = NO;
+        s_marathonFallbackExtWin = extWin;
+        if ([self respondsToSelector:@selector(setWindow:)]) {
+            [(id<UIWindowSceneDelegate>)self setWindow:extWin];
+        }
+        if (MarathonIOS_LogLine != NULL) {
+            NSString *fbLog = [NSString stringWithFormat:@"SDLUIKitSceneDelegate fallback willConnect role=%@ bounds=%.0fx%.0f",
+                               (session.role ?: @"?"), bounds.size.width, bounds.size.height];
+            MarathonIOS_LogLine("TVMODE", fbLog.UTF8String);
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged"
+                                                            object:ws
+                                                          userInfo:@{ @"window": extWin }];
         return;
     }'''
 
@@ -15159,9 +15198,11 @@ if sdl_metalview.exists():
     }
     if (self.superview && CGAffineTransformIsIdentity(self.transform)) {
         CGRect targetFrame = self.superview.bounds;
+        const BOOL isTVExtRoleLayout = (self.window != nil && self.window.windowScene != nil &&
+                                        ![self.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]);
         const BOOL isTVExtLayout = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
-                                    self.window != nil && self.window.screen != nil &&
-                                    self.window.screen != [UIScreen mainScreen]);
+                                    self.window != nil &&
+                                    (isTVExtRoleLayout || (self.window.screen != nil && self.window.screen != [UIScreen mainScreen])));
         float duoX = 0.0f, duoY = 0.0f, duoW = 0.0f, duoH = 0.0f;
         if (!isTVExtLayout && MarathonIOS_GetDuoDSGameViewportRect != NULL &&
             MarathonIOS_GetDuoDSGameViewportRect(&duoX, &duoY, &duoW, &duoH)) {
@@ -15181,9 +15222,11 @@ if sdl_metalview.exists():
         old_update_drw = '''    size.width *= self.layer.contentsScale;
     size.height *= self.layer.contentsScale;'''
         new_update_drw = '''    CGFloat drawScale = self.layer.contentsScale;
+    const BOOL isTVExtRole = (self.window != nil && self.window.windowScene != nil &&
+                              ![self.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]);
     const BOOL isTVExt = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
-                          self.window != nil && self.window.screen != nil &&
-                          self.window.screen != [UIScreen mainScreen]);
+                          self.window != nil &&
+                          (isTVExtRole || (self.window.screen != nil && self.window.screen != [UIScreen mainScreen])));
     if (!isTVExt && MarathonIOS_GetEffectiveContentScale != NULL) {
         drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
     }

@@ -9335,8 +9335,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
 
     UIView *metalView = [metalLayer.delegate isKindOfClass:[UIView class]] ? (UIView *)metalLayer.delegate : nil;
     UIWindow *win = metalView ? metalView.window : nil;
-    UIScreen *scr = (win && win.screen) ? win.screen : [UIScreen mainScreen];
-    const bool isTVExternal = MarathonIOS_IsTVModeActive() && (win != nil) && (scr != nil) && (scr != [UIScreen mainScreen]);
+    UIWindowScene *winScene = nil;
+    if (@available(iOS 13.0, *)) {
+        winScene = win ? win.windowScene : nil;
+    }
+    UIScreen *scr = (winScene && winScene.screen) ? winScene.screen : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
+    const bool isExtSceneRole = (winScene != nil && ![winScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]);
+    const bool isTVExternal = MarathonIOS_IsTVModeActive() && (win != nil) &&
+                              (isExtSceneRole || (scr != nil && scr != [UIScreen mainScreen]));
 
     if (@available(iOS 13.0, *)) {
         UIWindowScene *scene = win ? win.windowScene : nil;
@@ -15873,9 +15879,13 @@ if sdl_appdel.exists():
         old_cfg = '''    // This doesn't appear to be called, but it needs to be implemented to signal that we support the UIScene life cycle
     UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];'''
         new_cfg = '''    /* MARATHON_IOS_AIRPLAY_SCENE_FIX: route Application -> SDLUIKitSceneDelegate and ExternalDisplay (AirPlay/HDMI) -> KronosExternalDisplaySceneDelegate */
+    extern void MarathonIOS_LogLine(const char *category, const char *msg) __attribute__((weak));
     NSString *role = connectingSceneSession.role ?: @"";
-    if ([role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] ||
-        [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"]) {
+    if (![role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        if (MarathonIOS_LogLine != NULL) {
+            NSString *cfgLog = [NSString stringWithFormat:@"configForConnecting role=%@", role];
+            MarathonIOS_LogLine("TVMODE", cfgLog.UTF8String);
+        }
         NSString *cfgName = [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"]
             ? @"ExternalDisplayConfiguration"
             : @"ExternalDisplayLegacyConfiguration";
@@ -15894,8 +15904,37 @@ if sdl_appdel.exists():
         return;
     }
     if (![session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
-        /* Notify virtual controller overlay that AirPlay/HDMI external display is ready for TV Mode */
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil];
+        /* Safety net: if iOS ever routes an external display scene to SDLUIKitSceneDelegate,
+           immediately create & retain a non-key UIWindow(windowScene:) so no external scene is dropped! */
+        extern void MarathonIOS_LogLine(const char *category, const char *msg) __attribute__((weak));
+        static UIWindow *s_marathonFallbackExtWin = nil;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        CGRect bounds = ws.coordinateSpace.bounds;
+        if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+            bounds = ws.screen ? ws.screen.bounds : CGRectMake(0.0, 0.0, 1280.0, 720.0);
+        }
+        UIWindow *extWin = [[UIWindow alloc] initWithWindowScene:ws];
+        extWin.frame = bounds;
+        extWin.backgroundColor = [UIColor blackColor];
+        extWin.userInteractionEnabled = NO;
+        UIViewController *extVC = [[UIViewController alloc] init];
+        extVC.view.backgroundColor = [UIColor blackColor];
+        extVC.view.frame = extWin.bounds;
+        extVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        extWin.rootViewController = extVC;
+        extWin.hidden = NO;
+        s_marathonFallbackExtWin = extWin;
+        if ([self respondsToSelector:@selector(setWindow:)]) {
+            [(id<UIWindowSceneDelegate>)self setWindow:extWin];
+        }
+        if (MarathonIOS_LogLine != NULL) {
+            NSString *fbLog = [NSString stringWithFormat:@"SDLUIKitSceneDelegate fallback willConnect role=%@ bounds=%.0fx%.0f",
+                               (session.role ?: @"?"), bounds.size.width, bounds.size.height];
+            MarathonIOS_LogLine("TVMODE", fbLog.UTF8String);
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged"
+                                                            object:ws
+                                                          userInfo:@{ @"window": extWin }];
         return;
     }'''
 
@@ -16181,9 +16220,11 @@ if sdl_metalview.exists():
     }
     if (self.superview && CGAffineTransformIsIdentity(self.transform)) {
         CGRect targetFrame = self.superview.bounds;
+        const BOOL isTVExtRoleLayout = (self.window != nil && self.window.windowScene != nil &&
+                                        ![self.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]);
         const BOOL isTVExtLayout = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
-                                    self.window != nil && self.window.screen != nil &&
-                                    self.window.screen != [UIScreen mainScreen]);
+                                    self.window != nil &&
+                                    (isTVExtRoleLayout || (self.window.screen != nil && self.window.screen != [UIScreen mainScreen])));
         float duoX = 0.0f, duoY = 0.0f, duoW = 0.0f, duoH = 0.0f;
         if (!isTVExtLayout && MarathonIOS_GetDuoDSGameViewportRect != NULL &&
             MarathonIOS_GetDuoDSGameViewportRect(&duoX, &duoY, &duoW, &duoH)) {
@@ -16203,9 +16244,11 @@ if sdl_metalview.exists():
         old_update_drw = '''    size.width *= self.layer.contentsScale;
     size.height *= self.layer.contentsScale;'''
         new_update_drw = '''    CGFloat drawScale = self.layer.contentsScale;
+    const BOOL isTVExtRole = (self.window != nil && self.window.windowScene != nil &&
+                              ![self.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]);
     const BOOL isTVExt = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
-                          self.window != nil && self.window.screen != nil &&
-                          self.window.screen != [UIScreen mainScreen]);
+                          self.window != nil &&
+                          (isTVExtRole || (self.window.screen != nil && self.window.screen != [UIScreen mainScreen])));
     if (!isTVExt && MarathonIOS_GetEffectiveContentScale != NULL) {
         drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
     }
@@ -19505,28 +19548,21 @@ echo "==> Patch iOS Clean-Room applicata con successo!"
 `;
 }
 
-export function generateReadmeMd(p: WorkflowTemplateParams): string {
-  const rendererLabel = p.rendererBackend === 'metal3-native' ? 'Metal 3 (Plume)' : 'Vulkan -> MoltenVK -> Metal 3';
-  const refreshLabel = p.enable120HzProMotion ? '120Hz ProMotion' : '60Hz';
-  const secretInstructions =
-    p.secretMode === 'single-archive'
-      ? `- Create **\`GAME_FILES_ARCHIVE_URL\`** pointing to a private direct-download \`.zip\` containing \`default.xex\`, \`shader.arc\`, and \`shader_lt.arc\`.\n   - **Using Google Drive?** Set sharing to *"Anyone with the link (Viewer)"* and use:\n     \`https://drive.usercontent.google.com/download?id=YOUR_FILE_ID&export=download&confirm=t\`\n     *(The workflow also automatically normalizes standard \`https://drive.google.com/file/d/YOUR_FILE_ID/view?usp=sharing\` links.)*\n   - *(Alternatively, configure the 3 separate secrets: \`DEFAULT_XEX_URL\`, \`SHADER_ARC_URL\`, and \`SHADER_LT_ARC_URL\`.)*`
-      : `- Create the 3 separate secrets pointing to private direct downloads:\n     - **\`DEFAULT_XEX_URL\`**\n     - **\`SHADER_ARC_URL\`**\n     - **\`SHADER_LT_ARC_URL\`**\n   - **Using Google Drive?** Set sharing to *"Anyone with the link (Viewer)"* and use \`https://drive.usercontent.google.com/download?id=YOUR_FILE_ID&export=download&confirm=t\` (standard \`/file/d/ID/view\` links are also normalized automatically).\n   - *(Alternatively, configure the single archive secret \`GAME_FILES_ARCHIVE_URL\`.)*`;
-
+export function generateReadmeMd(_p: WorkflowTemplateParams): string {
   return `<div align="center">
 
-<img src="ios/AppIcon.jpg" alt="${p.appName} App Icon" width="128" height="128" />
+<img src="ios/AppIcon.jpg" alt="KronosiOS App Icon" width="128" height="128" />
 
-# ${p.appName}
+# KronosiOS
 
-### Native Clean-Room iOS & iPadOS Port of *MarathonRecomp* v${p.appVersion} (*Sonic the Hedgehog 2006*)
+### Native Clean-Room iOS & iPadOS Port of *MarathonRecomp* v1.0.0 (*Sonic the Hedgehog 2006*)
 
-**Native \`arm64\` · ${rendererLabel} · MetalFX Spatial Upscaling · ${refreshLabel} · DualSense Adaptive Haptics · Local 2P & TV Mode**
+**Native \`arm64\` · Metal 3 (Plume) · MetalFX Spatial Upscaling · 120Hz ProMotion · DualSense Adaptive Haptics · Local 2P & TV Mode**
 
-[![Platform](https://img.shields.io/badge/Platform-iOS%20%26%20iPadOS%20${p.deploymentTarget}%2B-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://developer.apple.com/ios/)
+[![Platform](https://img.shields.io/badge/Platform-iOS%20%26%20iPadOS%2017.0%2B-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![Architecture](https://img.shields.io/badge/Arch-arm64%20Native-111827?style=for-the-badge)](#device-compatibility)
-[![Graphics](https://img.shields.io/badge/Graphics-Metal%203%20%7C%20MetalFX%20%7C%20${p.enable120HzProMotion ? '120Hz' : '60Hz'}-7C3AED?style=for-the-badge)](#key-ios-features)
-[![Upstream](https://img.shields.io/badge/Upstream-MarathonRecomp%20v${p.appVersion}-DC2626?style=for-the-badge&logo=github)](${p.upstreamRepoUrl})
+[![Graphics](https://img.shields.io/badge/Graphics-Metal%203%20%7C%20MetalFX%20%7C%20120Hz-7C3AED?style=for-the-badge)](#key-ios-features)
+[![Upstream](https://img.shields.io/badge/Upstream-MarathonRecomp%20v1.0.0-DC2626?style=for-the-badge&logo=github)](https://github.com/sonicnext-dev/MarathonRecomp.git)
 [![License](https://img.shields.io/badge/License-GPL--3.0%20%7C%20Legal-16A34A?style=for-the-badge)](LEGAL.md)
 
 <p>
@@ -19541,15 +19577,15 @@ export function generateReadmeMd(p: WorkflowTemplateParams): string {
 
 </div>
 
-> **Unofficial Fan Project Notice:** **${p.appName}** is an independent, non-commercial fan project and is **not affiliated with, endorsed by, sponsored by, or authorized by SEGA Corporation or Sonic Team**. *Sonic the Hedgehog* and all related characters, names, logos, and game assets are trademarks and copyrights of **SEGA Corporation**. All rights reserved to their respective owners. **Zero copyrighted game files are included in this repository** — you must supply your own legally owned Xbox 360 copy of *Sonic the Hedgehog (2006)*. See [LEGAL.md](LEGAL.md) for full details.
+> **Unofficial Fan Project Notice:** **KronosiOS** is an independent, non-commercial fan project and is **not affiliated with, endorsed by, sponsored by, or authorized by SEGA Corporation or Sonic Team**. *Sonic the Hedgehog* and all related characters, names, logos, and game assets are trademarks and copyrights of **SEGA Corporation**. All rights reserved to their respective owners. **Zero copyrighted game files are included in this repository** — you must supply your own legally owned Xbox 360 copy of *Sonic the Hedgehog (2006)*. See [LEGAL.md](LEGAL.md) for full details.
 
 ---
 
 ## Overview
 
-**${p.appName}** brings [sonicnext-dev/MarathonRecomp](${p.upstreamRepoUrl}) (**v${p.appVersion}**, pinned to verified upstream commit \`${p.upstreamRef}\`) natively to iPhone and iPad using a clean-room modular overlay architecture inspired by [hiperema95-ctrl/edgyios](https://github.com/hiperema95-ctrl/edgyios).
+**KronosiOS** brings [sonicnext-dev/MarathonRecomp](https://github.com/sonicnext-dev/MarathonRecomp.git) (**v1.0.0**, pinned to verified upstream commit \`048de7b788f575286277352c7c51b337dc24a68c\`) natively to iPhone and iPad using a clean-room modular overlay architecture inspired by [hiperema95-ctrl/edgyios](https://github.com/hiperema95-ctrl/edgyios).
 
-Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstream \`MarathonRecomp\` fresh on every build, applies the clean-room iOS overlay patches, cross-compiles all native \`arm64\` static libraries and Metal shaders on Apple Silicon runners, and outputs a ready-to-sideload \`.ipa\` (\`${p.appName}-v${p.appVersion}-iOS-arm64.ipa\`) — **no Mac required**.
+Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstream \`MarathonRecomp\` fresh on every build, applies the clean-room iOS overlay patches, cross-compiles all native \`arm64\` static libraries and Metal shaders on Apple Silicon runners, and outputs a ready-to-sideload \`.ipa\` (\`KronosiOS-v1.0.0-iOS-arm64.ipa\`) — **no Mac required**.
 
 ---
 
@@ -19588,14 +19624,14 @@ Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstr
 ### 3D Spatial Audio, Zero-Copy XISO, DLC, Mods & 10-Second Diagnostic \`LOG\`
 - **iOS 3D Spatial Audio & Cutscenes:** Native 3D Audio DSP, static FFmpeg XMA/audio decoding, hardware-assisted VideoToolbox cutscene playback, and seamless \`AVAudioSession\` call/Bluetooth route recovery.
 - **Direct Streaming \`.xiso\` / \`.iso\` Loader:** Select your 6+ GB Xbox 360 disc image directly inside the iOS Files launcher — the custom \`pread()\` streaming reader uses under 4 MB of RAM with zero PC extraction required.
-- **Separate Official DLC & ChaosLoaderiOS Mod Support:** Import all 7 official Xbox 360 DLC packages separately in the launcher. Install and organize mods externally with [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) into \`On My iPhone -> ${p.appName} -> MarathonRecomp/mods/\` — ${p.appName} automatically reads ChaosLoaderiOS profiles (\`mods/.modloader/profiles/Default.json\`, \`ModsConfig.toml\`), \`mod.ini\`, and loose mod folders on boot with case-insensitive iOS APFS path resolution (no built-in mod manager UI required).
-- **10-Second Compact Diagnostic \`LOG\` + Native iOS Share Sheet:** Tap **\`LOG\`** in the Quick-HUD bar to monitor Video/Metal/FPS, Audio, Controllers/Haptics, and Thermal/RAM anomalies for 10 seconds (or tap again to stop early). ${p.appName} saves a deduplicated ultra-compact snapshot (\`<= 12 KB\`) and automatically opens the native iOS Share Sheet (\`Save to Files\`, \`AirDrop\`, \`Messages\`, etc.) for effortless bug reporting.
+- **Separate Official DLC & ChaosLoaderiOS Mod Support:** Import all 7 official Xbox 360 DLC packages separately in the launcher. Install and organize mods externally with [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) into \`On My iPhone -> KronosiOS -> MarathonRecomp/mods/\` — KronosiOS automatically reads ChaosLoaderiOS profiles (\`mods/.modloader/profiles/Default.json\`, \`ModsConfig.toml\`), \`mod.ini\`, and loose mod folders on boot with case-insensitive iOS APFS path resolution (no built-in mod manager UI required).
+- **10-Second Compact Diagnostic \`LOG\` + Native iOS Share Sheet:** Tap **\`LOG\`** in the Quick-HUD bar to monitor Video/Metal/FPS, Audio, Controllers/Haptics, and Thermal/RAM anomalies for 10 seconds (or tap again to stop early). KronosiOS saves a deduplicated ultra-compact snapshot (\`<= 12 KB\`) and automatically opens the native iOS Share Sheet (\`Save to Files\`, \`AirDrop\`, \`Messages\`, etc.) for effortless bug reporting.
 
 ---
 
 ## iOS & Metal Mod Optimization Playbook (AI-Ready Resource)
 
-The low-level Apple Silicon and Metal optimization techniques engineered while building **${p.appName}** for heavy, high-poly community mods have been documented in a standalone, universal open-source playbook designed for any iOS/iPadOS console static recompilation project:
+The low-level Apple Silicon and Metal optimization techniques engineered while building **KronosiOS** for heavy, high-poly community mods have been documented in a standalone, universal open-source playbook designed for any iOS/iPadOS console static recompilation project:
 
 - **Repository:** [https://github.com/hiperema95-ctrl/ios-metal-recomp-playbook](https://github.com/hiperema95-ctrl/ios-metal-recomp-playbook)
 
@@ -19613,7 +19649,7 @@ The low-level Apple Silicon and Metal optimization techniques engineered while b
 
 ## Device Compatibility
 
-**Minimum OS Requirement:** **iOS ${p.deploymentTarget} / iPadOS ${p.deploymentTarget} or later** (\`arm64\` physical devices).
+**Minimum OS Requirement:** **iOS 17.0 / iPadOS 17.0 or later** (\`arm64\` physical devices).
 
 | SoC Family | Supported Devices | Metal 3 | MetalFX | BC1–BC7 Textures | Max Refresh Rate | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -19631,12 +19667,12 @@ The low-level Apple Silicon and Metal optimization techniques engineered while b
 
 ## Repositories, Open-Source Libraries & Apple Frameworks
 
-${p.appName} is built strictly on open-source software and native Apple iOS system frameworks — **zero third-party cloud APIs, analytics SDKs, ad networks, or external telemetry services are used anywhere in the app.**
+KronosiOS is built strictly on open-source software and native Apple iOS system frameworks — **zero third-party cloud APIs, analytics SDKs, ad networks, or external telemetry services are used anywhere in the app.**
 
 ### Upstream Repositories & Open-Source Dependencies
-| Project / Library | Role in ${p.appName} | License |
+| Project / Library | Role in KronosiOS | License |
 | :--- | :--- | :--- |
-| [**sonicnext-dev/MarathonRecomp**](${p.upstreamRepoUrl}) | Core *Sonic '06* Xbox 360 static recompilation runtime (pinned \`${p.upstreamRef}\` / v${p.appVersion}) | GPL-3.0 |
+| [**sonicnext-dev/MarathonRecomp**](https://github.com/sonicnext-dev/MarathonRecomp.git) | Core *Sonic '06* Xbox 360 static recompilation runtime (pinned \`048de7b788f575286277352c7c51b337dc24a68c\` / v1.0.0) | GPL-3.0 |
 | **XenonRecomp** & **XenosRecomp** | Upstream PowerPC (Xenon) & GPU (Xenos) static recompilation toolchain | Open Source (Upstream) |
 | **Plume** | Metal 3 Rendering Hardware Interface (RHI) & shader translation layer | Open Source (Upstream) |
 | **SDL3** | Cross-platform windowing, event loop, and audio/input integration | zlib |
@@ -19664,24 +19700,28 @@ ${p.appName} is built strictly on open-source software and native Apple iOS syst
    - \`shader.arc\` (\`/xenon/archives/shader.arc\`)
    - \`shader_lt.arc\` (\`/xenon/archives/shader_lt.arc\`)
 3. Go to **GitHub → Settings → Secrets and variables → Actions → New repository secret**:
-   ${secretInstructions}
-4. Open **Actions → Build ${p.appName} v${p.appVersion} iOS IPA → Run workflow**.
-5. Download the build artifact **\`${p.appName}-v${p.appVersion}-iOS-arm64.ipa\`** and install it on your iPhone or iPad using **Feather**, **LiveContainer**, **SideStore**, or **AltStore**.
+   - Create **\`GAME_FILES_ARCHIVE_URL\`** pointing to a private direct-download \`.zip\` containing \`default.xex\`, \`shader.arc\`, and \`shader_lt.arc\`.
+   - **Using Google Drive?** Set sharing to *"Anyone with the link (Viewer)"* and use:
+     \`https://drive.usercontent.google.com/download?id=YOUR_FILE_ID&export=download&confirm=t\`
+     *(The workflow also automatically normalizes standard \`https://drive.google.com/file/d/YOUR_FILE_ID/view?usp=sharing\` links.)*
+   - *(Alternatively, configure the 3 separate secrets: \`DEFAULT_XEX_URL\`, \`SHADER_ARC_URL\`, and \`SHADER_LT_ARC_URL\`.)*
+4. Open **Actions → Build KronosiOS v1.0.0 iOS IPA → Run workflow**.
+5. Download the build artifact **\`KronosiOS-v1.0.0-iOS-arm64.ipa\`** and install it on your iPhone or iPad using **Feather**, **LiveContainer**, **SideStore**, or **AltStore**.
 
 ---
 
 ## Installing Game Data on iPhone / iPad
 
-1. Launch **${p.appName}** on your iPhone or iPad (iOS / iPadOS ${p.deploymentTarget}+).
-2. **Base Game (Direct \`.xiso\` / \`.iso\`):** In the initial launcher step, pick your **\`.xiso\` / \`.iso\`** image directly from the iOS Files app (or place it in \`On My iPhone -> ${p.appName} -> MarathonRecomp/\` for instant zero-copy detection).
+1. Launch **KronosiOS** on your iPhone or iPad (iOS / iPadOS 17.0+).
+2. **Base Game (Direct \`.xiso\` / \`.iso\`):** In the initial launcher step, pick your **\`.xiso\` / \`.iso\`** image directly from the iOS Files app (or place it in \`On My iPhone -> KronosiOS -> MarathonRecomp/\` for instant zero-copy detection).
 3. **DLC (Separate Import):** In the **Select DLC** launcher step, add your legally owned Xbox 360 STFS/XContent DLC packages or extracted DLC folders (*Very Hard* Sonic/Shadow/Silver, *Team Attack Amigo*, *Mission Packs*).
-4. **Mods (via ChaosLoaderiOS):** Install, toggle, and prioritize mods externally using [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) targeting \`Files -> On My iPhone -> ${p.appName} -> MarathonRecomp/mods/\` (or drop mod folders directly into \`mods/\`). ${p.appName} loads enabled mods automatically on launch.
+4. **Mods (via ChaosLoaderiOS):** Install, toggle, and prioritize mods externally using [**ChaosLoaderiOS**](https://github.com/hiperema95-ctrl/ChaosLoaderiOS) targeting \`Files -> On My iPhone -> KronosiOS -> MarathonRecomp/mods/\` (or drop mod folders directly into \`mods/\`). KronosiOS loads enabled mods automatically on launch.
 
 ---
 
 ## Legal & Copyright Disclaimer
 
-**${p.appName}** is an **unofficial, non-commercial fan project** created strictly for technical preservation and educational purposes. It is **not affiliated with, endorsed by, or authorized by SEGA Corporation, Sonic Team, Microsoft Corporation, or Apple Inc.**
+**KronosiOS** is an **unofficial, non-commercial fan project** created strictly for technical preservation and educational purposes. It is **not affiliated with, endorsed by, or authorized by SEGA Corporation, Sonic Team, Microsoft Corporation, or Apple Inc.**
 
 All trademarks, service marks, game titles, characters, music, and assets — including *Sonic the Hedgehog* — are the exclusive property of **SEGA Corporation** and their respective owners. No copyrighted game binaries, archives, shaders, or assets are distributed in this repository.
 
@@ -19689,19 +19729,19 @@ Please read **[LEGAL.md](LEGAL.md)** in full before building, distributing, or c
 `;
 }
 
-export function generateLegalMd(p: WorkflowTemplateParams): string {
-  return `# Legal, Copyright, Licensing & Privacy Notice — ${p.appName}
+export function generateLegalMd(_p: WorkflowTemplateParams): string {
+  return `# Legal, Copyright, Licensing & Privacy Notice — KronosiOS
 
 **Last Updated:** 2026  
-**Project:** ${p.appName} (Clean-Room iOS & iPadOS Port Overlay for \`sonicnext-dev/MarathonRecomp\` v${p.appVersion})
+**Project:** KronosiOS (Clean-Room iOS & iPadOS Port Overlay for \`sonicnext-dev/MarathonRecomp\` v1.0.0)
 
 ---
 
 ## 1. Unofficial Non-Commercial Fan Project & Trademark Disclaimer
 
-**${p.appName}** is an independent, **unofficial, non-commercial open-source fan project** developed solely for software preservation, interoperability, and educational research.
+**KronosiOS** is an independent, **unofficial, non-commercial open-source fan project** developed solely for software preservation, interoperability, and educational research.
 
-- ${p.appName} is **NOT affiliated with, endorsed by, sponsored by, licensed by, or authorized by SEGA Corporation, Sonic Team, Microsoft Corporation, or Apple Inc.**
+- KronosiOS is **NOT affiliated with, endorsed by, sponsored by, licensed by, or authorized by SEGA Corporation, Sonic Team, Microsoft Corporation, or Apple Inc.**
 - **SEGA**, **Sonic Team**, **Sonic the Hedgehog**, **Shadow the Hedgehog**, **Silver the Hedgehog**, and all related characters, logos, artwork, audio, story elements, and game assets are registered trademarks and/or copyrighted intellectual property of **SEGA Corporation**. **All rights reserved to SEGA Corporation.**
 - **Xbox** and **Xbox 360** are registered trademarks of **Microsoft Corporation**.
 - **iOS**, **iPadOS**, **iPhone**, **iPad**, **Metal**, **MetalFX**, **ProMotion**, and **AirPlay** are registered trademarks of **Apple Inc.**
@@ -19727,7 +19767,7 @@ This repository contains **exclusively** original clean-room iOS/iPadOS platform
 
 ## 3. User Ownership Requirement & Clean-Room Static Recompilation
 
-To compile or run **${p.appName}**, you **must** supply game files extracted exclusively from **your own legally acquired retail copy** of *Sonic the Hedgehog (2006)* for Xbox 360.
+To compile or run **KronosiOS**, you **must** supply game files extracted exclusively from **your own legally acquired retail copy** of *Sonic the Hedgehog (2006)* for Xbox 360.
 
 - **Clean-Room Interoperability:** This repository provides only platform adaptation layers (Metal 3 rendering integration, iOS touch/gamepad input, audio/video bridging, and build tooling) enabling user-supplied statically recompiled binaries to run on Apple \`arm64\` hardware.
 - **Ephemeral CI Build Isolation:** When compiling via GitHub Actions:
@@ -19745,7 +19785,7 @@ The original iOS integration code in this repository is made available under the
 ### Upstream Repositories & Third-Party Open-Source Libraries
 | Component | Upstream Source | License |
 | :--- | :--- | :--- |
-| **MarathonRecomp** | \`sonicnext-dev/MarathonRecomp\` (v${p.appVersion} / \`${p.upstreamRef}\`) | GPL-3.0 |
+| **MarathonRecomp** | \`sonicnext-dev/MarathonRecomp\` (v1.0.0 / \`048de7b788f575286277352c7c51b337dc24a68c\`) | GPL-3.0 |
 | **XenonRecomp / XenosRecomp** | Upstream Xenon PPC & Xenos GPU static recompilers | Upstream Open Source |
 | **Plume** | Metal 3 RHI translation layer (upstream submodule) | Upstream Open Source |
 | **SDL3** | Simple DirectMedia Layer 3 | zlib License |
@@ -19765,9 +19805,9 @@ All third-party libraries remain the property of their respective authors and ar
 
 ## 5. Native Apple Frameworks & Zero-Telemetry Privacy Disclosure
 
-${p.appName} links exclusively against standard, public Apple iOS/iPadOS system frameworks (\`Foundation\`, \`UIKit\`, \`Metal\`, \`MetalFX\`, \`QuartzCore\`, \`CoreGraphics\`, \`CoreImage\`, \`ImageIO\`, \`IOSurface\`, \`CoreHaptics\`, \`GameController\`, \`AVFoundation\`, \`AudioToolbox\`, \`CoreMedia\`, \`CoreVideo\`, \`VideoToolbox\`, \`UniformTypeIdentifiers\`, \`Network\`, \`CoreFoundation\`, \`Security\`).
+KronosiOS links exclusively against standard, public Apple iOS/iPadOS system frameworks (\`Foundation\`, \`UIKit\`, \`Metal\`, \`MetalFX\`, \`QuartzCore\`, \`CoreGraphics\`, \`CoreImage\`, \`ImageIO\`, \`IOSurface\`, \`CoreHaptics\`, \`GameController\`, \`AVFoundation\`, \`AudioToolbox\`, \`CoreMedia\`, \`CoreVideo\`, \`VideoToolbox\`, \`UniformTypeIdentifiers\`, \`Network\`, \`CoreFoundation\`, \`Security\`).
 
-- **Zero Telemetry & Zero Analytics:** ${p.appName} contains **no** third-party analytics SDKs, crash-reporting servers, advertising frameworks, tracking identifiers, or background telemetry.
+- **Zero Telemetry & Zero Analytics:** KronosiOS contains **no** third-party analytics SDKs, crash-reporting servers, advertising frameworks, tracking identifiers, or background telemetry.
 - **100% Local Networking:** The built-in Player 2 Companion Web Controller binds strictly to the device's local Wi-Fi / Personal Hotspot interface via Apple \`Network.framework\` and transmits zero data over the public internet.
 - **User-Initiated Diagnostics Only:** The Quick-HUD \`LOG\` diagnostic recorder captures a compact technical snapshot (\`<= 12 KB\`) locally in the app's sandbox (\`Documents/MarathonRecomp/Logs/\`) and only leaves the device if and where the user explicitly shares it via the native iOS Share Sheet (\`UIActivityViewController\`).
 

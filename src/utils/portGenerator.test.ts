@@ -5135,7 +5135,7 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(vcMm, /- \(void\)sceneDidDisconnect:\(UIScene \*\)scene/);
   assert.match(vcMm, /multiScene=%d extRoleCfg=%d extDelCls=%d regExtScene=%d accReg=%d accAvail=%d accEn=%d/);
 
-  // 1b. iOS 27 SDK UISceneAccessory external display registration (AirPlay & HDMI)
+  // 1b. iOS 27 SDK UISceneAccessory external display registration (AirPlay & HDMI) + Build 178 root-cause fixes
   assert.match(vcMm, /@interface KronosExternalDisplayAccessoryVC : UIViewController/);
   assert.match(vcMm, /#if defined\(__IPHONE_27_0\) \|\| \(defined\(__IPHONE_OS_VERSION_MAX_ALLOWED\) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000\)/);
   assert.match(vcMm, /if \(@available\(iOS 27\.0, \*\)\)/);
@@ -5150,11 +5150,37 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(vcMm, /KronosSetExternalDisplayAccessoryEnabled\(NO\);/);
   assert.match(vcMm, /\[g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin\];/);
 
-  // 2. SDL_uikitappdelegate.m routes external display scene roles to KronosExternalDisplaySceneDelegate with UIWindowScene sceneClass
-  assert.match(applySh, /if \(\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\] \|\|\s*\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]\)/);
+  // Build 178 Fix 1: KronosExternalDisplayAccessoryVC view MUST NOT be hidden or CGRectZero,
+  // and KronosExternalDisplaySceneDelegate MUST immediately create a non-key UIWindow(windowScene:)
+  assert.match(vcMm, /self\.view\.hidden = NO;\s*self\.view\.userInteractionEnabled = NO;\s*self\.view\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);/);
+  assert.match(vcMm, /accVC\.view\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);[\s\S]{0,120}accVC\.view\.hidden = NO;/);
+  assert.match(vcMm, /UIWindow \*win = \[\[UIWindow alloc\] initWithWindowScene:ws\];[\s\S]{0,420}self\.window = win;[\s\S]{0,120}win\.hidden = NO;/);
+  assert.match(vcMm, /g_registeredExternalWindow = win;/);
+  assert.match(vcMm, /KronosExternalDisplaySceneDelegate willConnect role=%s state=%ld bounds=%\.0fx%\.0f/);
+
+  // Build 178 Fix 2: On iOS 27+, enableTVMode MUST NEVER bypass extScene to legacy UIScreen even if screens=2,
+  // enforces 2.5s timeout guard with clean revert, and plume_apple.mm checks non-application windowScene role for tv=1
+  assert.match(vcMm, /if \(!extScene && \(requiresExternalScene \|\| !extScreen\)\)/);
+  assert.match(vcMm, /2\.5 \* NSEC_PER_SEC/);
+  assert.match(vcMm, /LogExternalDisplayDiagnostics\("external scene connect timed out", lateScene, lateScreen\);/);
+  assert.match(vcMm, /tv_toast_mirroring_only/);
+  assert.match(applySh, /const bool isExtSceneRole = \(winScene != nil && !\[winScene\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\);/);
+  assert.match(applySh, /const bool isTVExternal = MarathonIOS_IsTVModeActive\(\) && \(win != nil\) &&\s*\(isExtSceneRole \|\| \(scr != nil && scr != \[UIScreen mainScreen\]\)\);/);
+
+  // Build 178 Fix 3: LOG Share Sheet presenter resolves strictly from UIWindowSceneSessionRoleApplication != tvExternalWindow
+  assert.match(vcMm, /- \(UIWindow \*\)findPrimaryApplicationWindowForPresentation/);
+  assert.match(vcMm, /if \(!\[ws\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\) continue;/);
+  assert.match(vcMm, /if \(!w \|\| w == excluded \|\| w\.hidden\) continue;/);
+  assert.match(vcMm, /if \(!topVC \|\| topVC\.view\.window == nil \|\| topVC\.view\.window == self\.tvExternalWindow\)/);
+  assert.match(vcMm, /Presenting Share Sheet on primary app VC/);
+
+  // 2. SDL_uikitappdelegate.m routes non-application display scene roles to KronosExternalDisplaySceneDelegate + fallback window safety net
+  assert.match(applySh, /if \(!\[role isEqualToString:UIWindowSceneSessionRoleApplication\]\)/);
+  assert.match(applySh, /configForConnecting role=%@/);
   assert.match(applySh, /extConfig\.sceneClass = \[UIWindowScene class\];/);
   assert.match(applySh, /Class extDelClass = NSClassFromString\(@"KronosExternalDisplaySceneDelegate"\);/);
   assert.match(applySh, /extConfig\.delegateClass = extDelClass \?: \[SDLUIKitSceneDelegate class\];/);
+  assert.match(applySh, /SDLUIKitSceneDelegate fallback willConnect role=%@ bounds=%\.0fx%\.0f/);
   assert.match(applySh, /- \(void\)sceneDidBecomeActive:\(UIScene \*\)scene\s*\{\s*if \(!\[scene\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\)\s*\{\s*\[\[NSNotificationCenter defaultCenter\] postNotificationName:@"MarathonIOSExternalDisplayChanged" object:nil\];\s*return;\s*\}/);
 
   // 3. Unified iosHasExternalDisplay() checks BOTH UIWindowScene roles AND UIScreen.screens / mirroredScreen
@@ -5175,7 +5201,7 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   // Control Center hot-plug: refreshExternalDisplayAvailabilitySilent:NO MUST execute BEFORE isAppForegroundActive check
   const onExtIdx = vcMm.indexOf('- (void)onExternalDisplayChanged:(NSNotification *)note');
   assert.ok(onExtIdx > 0);
-  const onExtBlock = vcMm.slice(onExtIdx, onExtIdx + 700);
+  const onExtBlock = vcMm.slice(onExtIdx, onExtIdx + 1500);
   const refreshIdx = onExtBlock.indexOf('[self refreshExternalDisplayAvailabilitySilent:NO];');
   const fgCheckIdx = onExtBlock.indexOf('if (![self isAppForegroundActive])');
   assert.ok(refreshIdx > 0 && fgCheckIdx > refreshIdx, 'refreshExternalDisplayAvailabilitySilent must run before isAppForegroundActive check');
