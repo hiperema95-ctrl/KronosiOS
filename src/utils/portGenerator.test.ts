@@ -5176,12 +5176,20 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(applySh, /const bool isExtSceneRole = \(winScene != nil && !\[winScene\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\);/);
   assert.match(applySh, /const bool isTVExternal = MarathonIOS_IsTVModeActive\(\) && \(win != nil\) &&\s*\(isExtSceneRole \|\| \(scr != nil && scr != \[UIScreen mainScreen\]\)\);/);
 
-  // Build 178/179 Fix 4: LOG Share Sheet presenter resolves strictly from UIWindowSceneSessionRoleApplication != tvExternalWindow & != externalDisplayAccessoryWindow
+  // Build 178/179/180 Fix 4: LOG Share Sheet presents on a dedicated temporary top-level UIWindow
+  // bound directly to UIWindowSceneSessionRoleApplication (decoupled from SDL_uikitviewcontroller / tvExternalWindow / accWin),
+  // with NSRunLoopCommonModes countdown timer, popover centering, and clean main-queue teardown + key-window restoration
+  assert.match(vcMm, /@property \(nonatomic, strong\) UIWindow \*logSharePresentationWindow;/);
   assert.match(vcMm, /- \(UIWindow \*\)findPrimaryApplicationWindowForPresentation/);
   assert.match(vcMm, /if \(!\[ws\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\) continue;/);
-  assert.match(vcMm, /if \(!w \|\| w == excluded \|\| w == excludedAcc \|\| w\.hidden \|\| !w\.userInteractionEnabled\) continue;/);
-  assert.match(vcMm, /if \(!topVC \|\| topVC\.view\.window == nil \|\| topVC\.view\.window == self\.tvExternalWindow\)/);
-  assert.match(vcMm, /Presenting Share Sheet on primary app VC/);
+  assert.match(vcMm, /if \(!w \|\| w == excluded \|\| w == excludedAcc \|\| w == excludedShare \|\| w\.hidden \|\| !w\.userInteractionEnabled\) continue;/);
+  assert.match(vcMm, /if \(g_overlayView && w == g_overlayView\.logSharePresentationWindow\) continue;/);
+  assert.match(vcMm, /UIWindow \*shareWindow = \[\[UIWindow alloc\] initWithWindowScene:primaryAppScene\];/);
+  assert.match(vcMm, /shareWindow\.windowLevel = UIWindowLevelAlert \+ 50\.0;/);
+  assert.match(vcMm, /shareVC\.popoverPresentationController\.permittedArrowDirections = \(UIPopoverArrowDirection\)0;/);
+  assert.match(vcMm, /\[strongSelf teardownLogSharePresentationWindow\];/);
+  assert.match(vcMm, /Presenting Share Sheet on dedicated primary-scene UIWindow/);
+  assert.match(vcMm, /forMode:NSRunLoopCommonModes/);
 
   // 2. SDL_uikitappdelegate.m routes non-application display scene roles to KronosExternalDisplaySceneDelegate + fallback window safety net
   assert.match(applySh, /if \(!\[role isEqualToString:UIWindowSceneSessionRoleApplication\]\)/);

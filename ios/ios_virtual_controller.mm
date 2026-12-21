@@ -3420,6 +3420,8 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) BOOL diagLogRecording;
 @property (nonatomic, assign) NSInteger diagLogSecondsLeft;
 @property (nonatomic, strong) NSTimer *diagLogTimer;
+@property (nonatomic, strong) UIWindow *logSharePresentationWindow;
+@property (nonatomic, weak) UIWindow *logSharePreviousKeyWindow;
 
 // Local 2-Player Multiplayer ("Abbina" / "Connesso" pill + QR Pairing Modal)
 @property (nonatomic, strong) UIView *p2StatusPillView;
@@ -3522,6 +3524,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)toggleDiagLogRecording;
 - (void)finishDiagLogAndPresentShareSheet;
 - (UIWindow *)findPrimaryApplicationWindowForPresentation;
+- (void)teardownLogSharePresentationWindow;
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath;
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath attempt:(int)attempt;
 // Runtime-safe iPhone Duo Seated / DS dual-screen state (no-op on non-foldable devices)
@@ -4607,6 +4610,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 // 10-Second Compact Anomaly Diagnostic Log Recorder + Native iOS Share Sheet
 // ============================================================================
 - (void)toggleDiagLogRecording {
+    if (self.logSharePresentationWindow != nil) {
+        return;
+    }
     if (self.diagLogRecording) {
         [self finishDiagLogAndPresentShareSheet];
         return;
@@ -4638,6 +4644,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             strongSelf.pillDiagLog.statusDotView.alpha = (strongSelf.diagLogSecondsLeft % 2 == 0) ? 1.0 : 0.35;
         }
     }];
+    [[NSRunLoop mainRunLoop] addTimer:self.diagLogTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)finishDiagLogAndPresentShareSheet {
@@ -4653,6 +4660,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         char pathBuf[1024] = {};
         const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
         NSString *filePath = (ok && pathBuf[0] != '\0') ? [NSString stringWithUTF8String:pathBuf] : nil;
+        unsigned long long fileSizeBytes = 0ULL;
+        if (filePath.length > 0) {
+            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:filePath error:nil];
+            fileSizeBytes = attrs ? [attrs fileSize] : 0ULL;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             MarathonTouchOverlayView *strongSelf = weakSelf;
             if (!strongSelf) return;
@@ -4660,9 +4672,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [strongSelf showToast:MarathonIOSLocalizedString(@"diag_toast_failed") duration:3.0];
                 return;
             }
-            char diagMsg[256];
-            snprintf(diagMsg, sizeof(diagMsg), "Exported diagnostic log (tvMode=%d): %s",
-                     strongSelf.tvGamepadMode ? 1 : 0, filePath.lastPathComponent.UTF8String);
+            char diagMsg[320];
+            snprintf(diagMsg, sizeof(diagMsg), "Exported diagnostic log (tvMode=%d bytes=%llu): %s",
+                     strongSelf.tvGamepadMode ? 1 : 0, fileSizeBytes, filePath.lastPathComponent.UTF8String);
             MarathonIOS_LogLine("DIAG", diagMsg);
             [strongSelf showToast:MarathonIOSLocalizedString(@"diag_toast_exported") duration:2.6];
             [strongSelf presentDiagLogShareSheetForPath:filePath attempt:0];
@@ -4670,39 +4682,64 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     });
 }
 
-// Resolve a live, interactive UIWindow + top UIViewController strictly on the primary iPhone/iPad
-// UIWindowSceneSessionRoleApplication scene — NEVER on tvExternalWindow or a detached SDL VC.
+// Resolve a live, interactive UIWindow strictly on the primary iPhone/iPad
+// UIWindowSceneSessionRoleApplication scene — NEVER tvExternalWindow, accWin, or logSharePresentationWindow.
 - (UIWindow *)findPrimaryApplicationWindowForPresentation {
     UIWindow *excluded = self.tvExternalWindow;
     UIWindow *excludedAcc = self.externalDisplayAccessoryWindow ?: g_externalDisplayAccessoryWindow;
+    UIWindow *excludedShare = self.logSharePresentationWindow;
     UIWindow *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)s;
         if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
         for (UIWindow *w in ws.windows) {
-            if (!w || w == excluded || w == excludedAcc || w.hidden || !w.userInteractionEnabled) continue;
+            if (!w || w == excluded || w == excludedAcc || w == excludedShare || w.hidden || !w.userInteractionEnabled) continue;
             UIViewController *rvc = w.rootViewController;
-            if (!rvc || !rvc.view || rvc.view.window != w) continue;
-            if ([rvc isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) continue;
+            if (rvc && [rvc isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) continue;
             if (w.isKeyWindow) return w;
             if (!fallback) fallback = w;
         }
     }
     if (fallback) return fallback;
     if (self.tvPhoneWindow && self.tvPhoneWindow != excluded && self.tvPhoneWindow != excludedAcc &&
-        !self.tvPhoneWindow.hidden &&
-        self.tvPhoneWindow.rootViewController &&
-        self.tvPhoneWindow.rootViewController.view.window == self.tvPhoneWindow) {
+        self.tvPhoneWindow != excludedShare && !self.tvPhoneWindow.hidden) {
         return self.tvPhoneWindow;
     }
     if (self.window && self.window != excluded && self.window != excludedAcc &&
-        !self.window.hidden &&
-        self.window.rootViewController &&
-        self.window.rootViewController.view.window == self.window) {
+        self.window != excludedShare && !self.window.hidden) {
         return self.window;
     }
     return nil;
+}
+
+- (void)teardownLogSharePresentationWindow {
+    void (^cleanupBlock)(void) = ^{
+        UIWindow *shareWin = self.logSharePresentationWindow;
+        if (shareWin) {
+            shareWin.hidden = YES;
+            shareWin.rootViewController = nil;
+            shareWin.windowScene = nil;
+            self.logSharePresentationWindow = nil;
+        }
+        UIWindow *restoreWin = self.logSharePreviousKeyWindow;
+        self.logSharePreviousKeyWindow = nil;
+        UIWindow *excludedAcc = self.externalDisplayAccessoryWindow ?: g_externalDisplayAccessoryWindow;
+        if (restoreWin && restoreWin != self.tvExternalWindow && restoreWin != excludedAcc &&
+            !restoreWin.hidden && restoreWin.userInteractionEnabled) {
+            [restoreWin makeKeyAndVisible];
+        } else {
+            UIWindow *fallbackWin = [self findPrimaryApplicationWindowForPresentation];
+            if (fallbackWin) {
+                [fallbackWin makeKeyAndVisible];
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        cleanupBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanupBlock);
+    }
 }
 
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath {
@@ -4710,9 +4747,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath attempt:(int)attempt {
+    (void)attempt;
     if (filePath.length == 0) return;
     NSURL *fileURL = [NSURL fileURLWithPath:filePath];
     if (!fileURL) return;
+
+    // Guard against double-taps while a Share Sheet is already presented
+    if (self.logSharePresentationWindow != nil) {
+        MarathonIOS_LogLine("DIAG", "Share Sheet already presented — ignoring duplicate request");
+        return;
+    }
 
     // Wake iPhone screen & pause OLED blackout timer while the Share Sheet is open in TV Mode
     [self cancelTVOledBlackoutTimer];
@@ -4720,74 +4764,81 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self wakeTVOledScreenAnimated:YES];
     }
 
-    UIWindow *hostWin = [self findPrimaryApplicationWindowForPresentation];
-    if (!hostWin) {
-        MarathonIOS_LogLine("DIAG", "Share Sheet presenter lookup failed: no primary UIWindowSceneSessionRoleApplication window");
-        return;
-    }
-
-    UIViewController *topVC = hostWin.rootViewController;
-    while (topVC.presentedViewController && !topVC.presentedViewController.isBeingDismissed) {
-        topVC = topVC.presentedViewController;
-    }
-    if (!topVC || topVC.view.window == nil || topVC.view.window == self.tvExternalWindow) {
-        MarathonIOS_LogLine("DIAG", "Share Sheet presenter VC detached or on external window — aborting");
-        return;
-    }
-
-    // If a previous modal/sheet is mid-dismissal or mid-presentation, defer briefly so UIKit never drops it
-    if (topVC.isBeingDismissed || topVC.isBeingPresented ||
-        (topVC.presentedViewController != nil && topVC.presentedViewController.isBeingDismissed)) {
-        if (attempt < 3) {
-            __weak typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [weakSelf presentDiagLogShareSheetForPath:filePath attempt:(attempt + 1)];
-            });
+    // Locate the active primary UIWindowSceneSessionRoleApplication scene directly
+    // (100% decoupled from SDL_uikitviewcontroller, sdlView, tvExternalWindow, and accWin!)
+    UIWindowScene *primaryAppScene = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+        if (ws.activationState == UISceneActivationStateForegroundActive) {
+            primaryAppScene = ws;
+            break;
         }
+        if (!primaryAppScene) {
+            primaryAppScene = ws;
+        }
+    }
+    if (!primaryAppScene) {
+        MarathonIOS_LogLine("DIAG", "Share Sheet presentation failed: no UIWindowSceneSessionRoleApplication scene");
         return;
     }
 
-    if (!hostWin.isKeyWindow) {
-        [hostWin makeKeyAndVisible];
+    // Remember the primary interactive iPhone window (NEVER tvExternalWindow and NEVER accWin)
+    self.logSharePreviousKeyWindow = [self findPrimaryApplicationWindowForPresentation];
+
+    // Create a clean temporary top-level presentation UIWindow above the TV Mode gamepad overlay
+    UIWindow *shareWindow = [[UIWindow alloc] initWithWindowScene:primaryAppScene];
+    CGRect sceneBounds = primaryAppScene.coordinateSpace.bounds;
+    if (sceneBounds.size.width <= 0.0 || sceneBounds.size.height <= 0.0) {
+        sceneBounds = primaryAppScene.screen ? primaryAppScene.screen.bounds : CGRectMake(0.0, 0.0, 393.0, 852.0);
     }
+    shareWindow.frame = sceneBounds;
+    shareWindow.backgroundColor = [UIColor clearColor];
+    shareWindow.windowLevel = UIWindowLevelAlert + 50.0;
+
+    UIViewController *hostVC = [[UIViewController alloc] init];
+    hostVC.view.backgroundColor = [UIColor clearColor];
+    hostVC.view.frame = shareWindow.bounds;
+    hostVC.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    shareWindow.rootViewController = hostVC;
+
+    self.logSharePresentationWindow = shareWindow;
+    [shareWindow makeKeyAndVisible];
+    [shareWindow layoutIfNeeded];
 
     UIActivityViewController *shareVC = [[UIActivityViewController alloc] initWithActivityItems:@[ fileURL ]
                                                                           applicationActivities:nil];
     if (shareVC.popoverPresentationController) {
-        UIView *anchorView = topVC.view ?: hostWin.rootViewController.view ?: hostWin;
-        CGRect anchorRect = CGRectZero;
-        if (self.window == anchorView.window && self.window != nil) {
-            CGRect rawRect = (self.quickBarOpen && !self.quickBarView.hidden)
-                ? self.quickBarView.frame
-                : self.gearButton.frame;
-            if (rawRect.size.width > 1.0 && rawRect.size.height > 1.0) {
-                anchorRect = [self convertRect:rawRect toView:anchorView];
-            }
-        }
-        if (anchorRect.size.width < 1.0 || anchorRect.size.height < 1.0) {
-            CGFloat topInset = anchorView.safeAreaInsets.top;
-            anchorRect = CGRectMake(CGRectGetMidX(anchorView.bounds) - 22.0, MAX(24.0, topInset + 12.0), 44.0, 44.0);
-        }
+        UIView *anchorView = hostVC.view;
         shareVC.popoverPresentationController.sourceView = anchorView;
-        shareVC.popoverPresentationController.sourceRect = anchorRect;
-        shareVC.popoverPresentationController.permittedArrowDirections = UIPopoverArrowDirectionUp | UIPopoverArrowDirectionAny;
+        shareVC.popoverPresentationController.sourceRect = CGRectMake(
+            CGRectGetMidX(anchorView.bounds),
+            CGRectGetMidY(anchorView.bounds),
+            1.0,
+            1.0
+        );
+        shareVC.popoverPresentationController.permittedArrowDirections = (UIPopoverArrowDirection)0;
     }
 
     __weak typeof(self) weakSelf = self;
     shareVC.completionWithItemsHandler = ^(__unused UIActivityType activityType, __unused BOOL completed, __unused NSArray *returnedItems, __unused NSError *activityError) {
-        MarathonTouchOverlayView *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf scheduleIdleFadeTimer];
-        if (strongSelf.tvGamepadMode && strongSelf.tvPhysicalControllerMode) {
-            [strongSelf scheduleTVOledBlackoutTimer];
-        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MarathonTouchOverlayView *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf teardownLogSharePresentationWindow];
+            [strongSelf scheduleIdleFadeTimer];
+            if (strongSelf.tvGamepadMode && strongSelf.tvPhysicalControllerMode) {
+                [strongSelf scheduleTVOledBlackoutTimer];
+            }
+        });
     };
 
-    char presMsg[160];
-    snprintf(presMsg, sizeof(presMsg), "Presenting Share Sheet on primary app VC (tvMode=%d bounds=%.0fx%.0f)",
-             self.tvGamepadMode ? 1 : 0, hostWin.bounds.size.width, hostWin.bounds.size.height);
+    char presMsg[192];
+    snprintf(presMsg, sizeof(presMsg), "Presenting Share Sheet on dedicated primary-scene UIWindow (tvMode=%d bounds=%.0fx%.0f)",
+             self.tvGamepadMode ? 1 : 0, shareWindow.bounds.size.width, shareWindow.bounds.size.height);
     MarathonIOS_LogLine("DIAG", presMsg);
-    [topVC presentViewController:shareVC animated:YES completion:nil];
+    [hostVC presentViewController:shareVC animated:YES completion:nil];
 }
 
 // ============================================================================
@@ -10399,6 +10450,8 @@ static UIWindow *FindActiveAppWindow() {
         if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
         for (UIWindow *w in ws.windows) {
             if (!w || w == g_externalDisplayAccessoryWindow || !w.userInteractionEnabled) continue;
+            if (g_overlayView && w == g_overlayView.logSharePresentationWindow) continue;
+            if (w.windowLevel >= UIWindowLevelAlert) continue;
             if ([w.rootViewController isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) continue;
             if (w.isKeyWindow) return w;
             if (!fallback && !w.hidden) fallback = w;
