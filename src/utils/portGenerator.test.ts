@@ -4482,6 +4482,82 @@ test('Zero-Lag Google Drive Cloud Saves: native PKCE engine, Keychain/0600 fallb
   }
 });
 
+test('Surgical UI fix: zero DUMMY descriptions in Cloud saves (all 6 languages + live refresh) & bulletproof MessageWindow release-before-accept + 0.22s cooldown + safe No/Cancel defaults', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. All 6 upstream ELanguage entries exist with non-empty descriptions for SaveData category, all 5 Cloud Save rows, and all 3 inaccessible reason keys
+  const allLangs = ['English', 'Japanese', 'German', 'French', 'Spanish', 'Italian'];
+  for (const localeKey of [
+    'Options_Desc_Category_SaveData',
+    'CloudSave_Desc_SignInRequired',
+    'CloudSave_Desc_SyncInProgress',
+    'CloudSave_Desc_NotConfigured',
+  ]) {
+    const start = patcher.indexOf(`"${localeKey}"`);
+    assert.ok(start !== -1, `Missing locale key ${localeKey}`);
+    const block = patcher.slice(start, start + 1200);
+    for (const lang of allLangs) {
+      assert.match(block, new RegExp(`ELanguage::${lang},\\s*"[^"]{8,}"`), `Missing/empty ${lang} entry for ${localeKey}`);
+      assert.doesNotMatch(block, /"DUMMY"/, `DUMMY found in ${localeKey}`);
+    }
+  }
+  for (const cfgKey of [
+    'CloudSaveAccount',
+    'CloudSaveAutoSync',
+    'CloudSaveSyncNow',
+    'CloudSaveUpload',
+    'CloudSaveDownload',
+  ]) {
+    const start = patcher.indexOf(`CONFIG_DEFINE_LOCALE(${cfgKey})`);
+    assert.ok(start !== -1, `Missing CONFIG_DEFINE_LOCALE(${cfgKey})`);
+    const block = patcher.slice(start, start + 1400);
+    for (const lang of allLangs) {
+      assert.match(
+        block,
+        new RegExp(`ELanguage::${lang},\\s*\\{\\s*"[^"]{2,}",\\s*"[^"]{8,}"\\s*\\}`),
+        `Missing/empty ${lang} title+description for ${cfgKey}`
+      );
+    }
+  }
+
+  // 2. Every DrawOption in OptionsMenuCategory::SaveData passes explicit non-const std::string* reason & DUMMY fallback is eliminated on iOS with live refresh
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveAccount, !cloudBusy, accountReason\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveAutoSync, cloudSnap\.clientConfigured && cloudSnap\.signedIn, autoSyncReason\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveSyncNow, canTransfer, transferReason\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveUpload, canTransfer, transferReason\);/);
+  assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::CloudSaveDownload, canTransfer, transferReason\);/);
+  assert.match(patcher, /g_iosOptionCurrentAccessible/);
+  assert.match(patcher, /g_iosOptionCurrentReason/);
+  assert.match(patcher, /!fallbackDesc\.empty\(\) \? fallbackDesc : Localise\("Options_Desc_NotAvailable"\)/);
+
+  // 3. MessageWindow wait-for-release + 0.22s open cooldown + rising-edge detection (gamepad + touch) + OptionsMenu accept reset + safe No/Cancel defaults
+  assert.match(patcher, /kIOSMsgOpenCooldownSec = 0\.22/);
+  assert.match(patcher, /g_iosMsgWaitForRelease = App::s_isInit;/);
+  assert.match(patcher, /if \(!anyActionDown && elapsedSinceOpen >= kIOSMsgOpenCooldownSec\)\s*g_iosMsgWaitForRelease = false;/);
+  assert.match(patcher, /const bool southEdge = southDown && !g_iosMsgPrevSouthDown;/);
+  assert.match(patcher, /if \(App::s_isInit &&\s*\(g_iosMsgWaitForRelease \|\| \(ImGui::GetTime\(\) - g_iosMsgOpenTime\) < kIOSMsgOpenCooldownSec\)\)/);
+  assert.match(patcher, /ActiveCloudModal::ConfirmSignOut[\s\S]*?s_defaultBtn = 1;\s*s_cancelBtn = 1;/);
+  assert.match(patcher, /ActiveCloudModal::ConfirmUpload[\s\S]*?s_defaultBtn = 1;\s*s_cancelBtn = 1;/);
+  assert.match(patcher, /ActiveCloudModal::ConfirmDownload[\s\S]*?s_defaultBtn = 1;\s*s_cancelBtn = 1;/);
+  assert.match(patcher, /ActiveCloudModal::Conflict[\s\S]*?s_defaultBtn = 2;\s*s_cancelBtn = 2;/);
+
+  // 4. Strict 25-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
 
 

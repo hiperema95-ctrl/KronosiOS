@@ -596,9 +596,16 @@ if mw_c.exists():
             "#define MARATHON_IOS_MSG_TOUCH 1\n"
             "#include <ui/button_window.h>\n"
             'extern "C" void MarathonIOS_MapWindowPointToImGui(float winX, float winY, float* outX, float* outY);\n'
+            "static constexpr double kIOSMsgOpenCooldownSec = 0.22;\n"
             "static std::vector<std::pair<ImVec2, ImVec2>> g_iosMsgButtonRects{};\n"
             "static bool g_iosMsgTouchAccepted = false;\n"
             "static bool g_iosMsgTouchDeclined = false;\n"
+            "static double g_iosMsgOpenTime = 0.0;\n"
+            "static bool g_iosMsgWaitForRelease = false;\n"
+            "static bool g_iosMsgPrevSouthDown = false;\n"
+            "static bool g_iosMsgPrevWestDown = false;\n"
+            "static bool g_iosMsgPrevEastDown = false;\n"
+            "static bool g_iosMsgPrevStartDown = false;\n"
             "#endif\n" + msrc
         )
         old_mw_guard = '''        if (App::s_isInit || !MessageWindow::s_isVisible || !HID::IsInputAllowed())
@@ -634,6 +641,11 @@ if mw_c.exists():
                 if (event->button.button != SDL_BUTTON_LEFT)
                     break;
 #if defined(MARATHON_IOS_PORT)
+                if (App::s_isInit &&
+                    (g_iosMsgWaitForRelease || (ImGui::GetTime() - g_iosMsgOpenTime) < kIOSMsgOpenCooldownSec))
+                {
+                    break;
+                }
                 float tapX = 0.0f, tapY = 0.0f;
                 MarathonIOS_MapWindowPointToImGui(event->button.x, event->button.y, &tapX, &tapY);
                 const float padY = 12.0f;
@@ -667,22 +679,86 @@ if mw_c.exists():
         assert old_mw_click in msrc, "Failed to locate SDL_EVENT_MOUSE_BUTTON_DOWN in message_window.cpp"
         msrc = msrc.replace(old_mw_click, new_mw_click, 1)
 
-        old_mw_pad = '''            if (peripheralType == HID::PeripheralType::Keyboard)
+        old_mw_pad = '''            g_isAccepted = rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_South) ||
+                           rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_West);
+
+            g_isDeclined = rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_East);
+
+            if (peripheralType == HID::PeripheralType::Keyboard)
                 g_isAccepted = g_isAccepted || rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_Start);
         }
     }'''
-        new_mw_pad = '''            if (peripheralType == HID::PeripheralType::Keyboard)
+        new_mw_pad = '''#if defined(MARATHON_IOS_PORT)
+            const double elapsedSinceOpen = ImGui::GetTime() - g_iosMsgOpenTime;
+            const bool southDown = rPadState.IsDown(Sonicteam::SoX::Input::PadButton_South) ||
+                                   rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_South);
+            const bool westDown  = rPadState.IsDown(Sonicteam::SoX::Input::PadButton_West) ||
+                                   rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_West);
+            const bool eastDown  = rPadState.IsDown(Sonicteam::SoX::Input::PadButton_East) ||
+                                   rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_East);
+            const bool startDown = (peripheralType == HID::PeripheralType::Keyboard) &&
+                                   (rPadState.IsDown(Sonicteam::SoX::Input::PadButton_Start) ||
+                                    rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_Start));
+            const bool anyActionDown = southDown || westDown || eastDown || startDown;
+
+            if (g_iosMsgWaitForRelease)
+            {
+                if (!anyActionDown && elapsedSinceOpen >= kIOSMsgOpenCooldownSec)
+                    g_iosMsgWaitForRelease = false;
+                g_isAccepted = false;
+                g_isDeclined = false;
+                g_iosMsgTouchAccepted = false;
+                g_iosMsgTouchDeclined = false;
+            }
+            else if (elapsedSinceOpen < kIOSMsgOpenCooldownSec)
+            {
+                g_isAccepted = false;
+                g_isDeclined = false;
+                g_iosMsgTouchAccepted = false;
+                g_iosMsgTouchDeclined = false;
+            }
+            else
+            {
+                const bool southEdge = southDown && !g_iosMsgPrevSouthDown;
+                const bool westEdge  = westDown  && !g_iosMsgPrevWestDown;
+                const bool eastEdge  = eastDown  && !g_iosMsgPrevEastDown;
+                const bool startEdge = startDown && !g_iosMsgPrevStartDown;
+
+                g_isAccepted = southEdge || westEdge || startEdge;
+                g_isDeclined = eastEdge;
+            }
+
+            g_iosMsgPrevSouthDown = southDown;
+            g_iosMsgPrevWestDown  = westDown;
+            g_iosMsgPrevEastDown  = eastDown;
+            g_iosMsgPrevStartDown = startDown;
+#else
+            g_isAccepted = rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_South) ||
+                           rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_West);
+
+            g_isDeclined = rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_East);
+
+            if (peripheralType == HID::PeripheralType::Keyboard)
                 g_isAccepted = g_isAccepted || rPadState.IsPressed(Sonicteam::SoX::Input::PadButton_Start);
+#endif
         }
 #if defined(MARATHON_IOS_PORT)
-        if (g_iosMsgTouchAccepted)
+        if (!g_iosMsgWaitForRelease && (ImGui::GetTime() - g_iosMsgOpenTime) >= kIOSMsgOpenCooldownSec)
         {
-            g_isAccepted = true;
-            g_iosMsgTouchAccepted = false;
+            if (g_iosMsgTouchAccepted)
+            {
+                g_isAccepted = true;
+                g_iosMsgTouchAccepted = false;
+            }
+            if (g_iosMsgTouchDeclined)
+            {
+                g_isDeclined = true;
+                g_iosMsgTouchDeclined = false;
+            }
         }
-        if (g_iosMsgTouchDeclined)
+        else
         {
-            g_isDeclined = true;
+            g_iosMsgTouchAccepted = false;
             g_iosMsgTouchDeclined = false;
         }
 #endif
@@ -701,8 +777,16 @@ if mw_c.exists():
         new_mw_open = '''        ResetSelection();
         g_result = -1;
 #if defined(MARATHON_IOS_PORT)
+        g_isAccepted = false;
+        g_isDeclined = false;
         g_iosMsgTouchAccepted = false;
         g_iosMsgTouchDeclined = false;
+        g_iosMsgOpenTime = ImGui::GetTime();
+        g_iosMsgWaitForRelease = App::s_isInit;
+        g_iosMsgPrevSouthDown = true;
+        g_iosMsgPrevWestDown = true;
+        g_iosMsgPrevEastDown = true;
+        g_iosMsgPrevStartDown = true;
         if (App::s_isInit)
             Game_PlaySound("window_open");
 #endif
@@ -1356,6 +1440,39 @@ if loc_c.exists():
             { ELanguage::French,   "Synchronisez vos sauvegardes avec Google Drive sans ralentissement." },
             { ELanguage::Spanish,  "Sincroniza tus datos guardados con Google Drive sin pausas." },
             { ELanguage::Italian,  "Sincronizza i tuoi salvataggi con Google Drive senza rallentamenti." }
+        }
+    },
+    {
+        "CloudSave_Desc_SignInRequired",
+        {
+            { ELanguage::English,  "Connect your Google Drive account above to enable cloud save sync." },
+            { ELanguage::Japanese, "クラウド同期を有効にするには、上で Google ドライブにログインしてください。" },
+            { ELanguage::German,   "Verbinde oben dein Google-Drive-Konto, um die Cloud-Synchronisierung zu nutzen." },
+            { ELanguage::French,   "Connectez votre compte Google Drive ci-dessus pour activer la synchronisation Cloud." },
+            { ELanguage::Spanish,  "Conecta tu cuenta de Google Drive arriba para activar el guardado en la nube." },
+            { ELanguage::Italian,  "Collega prima il tuo account Google Drive qui sopra per attivare il Cloud." }
+        }
+    },
+    {
+        "CloudSave_Desc_SyncInProgress",
+        {
+            { ELanguage::English,  "Google Drive sync is currently in progress. Please wait a moment." },
+            { ELanguage::Japanese, "Google ドライブと同期中です。しばらくお待ちください。" },
+            { ELanguage::German,   "Google-Drive-Synchronisierung läuft gerade. Bitte warte einen Moment." },
+            { ELanguage::French,   "Synchronisation Google Drive en cours. Veuillez patienter un instant." },
+            { ELanguage::Spanish,  "Sincronización con Google Drive en curso. Espera un momento." },
+            { ELanguage::Italian,  "Sincronizzazione con Google Drive in corso. Attendi un istante." }
+        }
+    },
+    {
+        "CloudSave_Desc_NotConfigured",
+        {
+            { ELanguage::English,  "Google Drive Cloud Saves are not configured in this build." },
+            { ELanguage::Japanese, "このビルドでは Google ドライブのクラウドセーブが未設定です。" },
+            { ELanguage::German,   "Google Drive Cloud-Speicher ist in diesem Build nicht konfiguriert." },
+            { ELanguage::French,   "Les sauvegardes Google Drive ne sont pas configurées dans cette version." },
+            { ELanguage::Spanish,  "El guardado en Google Drive no está configurado en esta compilación." },
+            { ELanguage::Italian,  "I salvataggi Cloud su Google Drive non sono configurati in questa build." }
         }
     },
     {
@@ -2114,16 +2231,57 @@ if opt_c.exists():
                                     cloudSnap.state == MARATHON_CLOUD_STATE_UPLOADING ||
                                     cloudSnap.state == MARATHON_CLOUD_STATE_DOWNLOADING);
             const bool canTransfer = cloudSnap.clientConfigured && cloudSnap.signedIn && !cloudBusy;
-            DrawOption(rowCount++, &Config::CloudSaveAccount, !cloudBusy);
-            DrawOption(rowCount++, &Config::CloudSaveAutoSync, cloudSnap.clientConfigured && cloudSnap.signedIn);
-            DrawOption(rowCount++, &Config::CloudSaveSyncNow, canTransfer);
-            DrawOption(rowCount++, &Config::CloudSaveUpload, canTransfer);
-            DrawOption(rowCount++, &Config::CloudSaveDownload, canTransfer);
+            auto accountReason = &Localise("CloudSave_Desc_SyncInProgress");
+            auto autoSyncReason = !cloudSnap.clientConfigured
+                ? &Localise("CloudSave_Desc_NotConfigured")
+                : &Localise("CloudSave_Desc_SignInRequired");
+            auto transferReason = !cloudSnap.clientConfigured
+                ? &Localise("CloudSave_Desc_NotConfigured")
+                : (cloudBusy ? &Localise("CloudSave_Desc_SyncInProgress") : &Localise("CloudSave_Desc_SignInRequired"));
+            DrawOption(rowCount++, &Config::CloudSaveAccount, !cloudBusy, accountReason);
+            DrawOption(rowCount++, &Config::CloudSaveAutoSync, cloudSnap.clientConfigured && cloudSnap.signedIn, autoSyncReason);
+            DrawOption(rowCount++, &Config::CloudSaveSyncNow, canTransfer, transferReason);
+            DrawOption(rowCount++, &Config::CloudSaveUpload, canTransfer, transferReason);
+            DrawOption(rowCount++, &Config::CloudSaveDownload, canTransfer, transferReason);
             break;
         }
 #endif'''
         assert old_vid_case in osrc, "Failed to locate Video case DrawOption block in ui/options_menu.cpp"
         osrc = osrc.replace(old_vid_case, new_vid_case, 1)
+
+        # Prevent "DUMMY" placeholder on iOS and refresh the bottom description strip live when accessibility/reason changes (e.g. Cloud Save sync finishing!)
+        old_dummy_desc = '''            if (config != g_optionCurrent)
+            {
+                auto reason = inaccessibleReason ? *inaccessibleReason : "DUMMY";
+
+                OptionsMenu::s_commonMenu.SetDescription(isAccessible ? config->GetDescription(Config::Language) : reason);
+            }'''
+        new_dummy_desc = '''#if defined(MARATHON_IOS_PORT)
+            static bool g_iosOptionCurrentAccessible = true;
+            static std::string* g_iosOptionCurrentReason = nullptr;
+            if (config != g_optionCurrent ||
+                isAccessible != g_iosOptionCurrentAccessible ||
+                inaccessibleReason != g_iosOptionCurrentReason)
+            {
+                std::string fallbackDesc = config->GetDescription(Config::Language);
+                std::string reason = inaccessibleReason
+                    ? *inaccessibleReason
+                    : (!fallbackDesc.empty() ? fallbackDesc : Localise("Options_Desc_NotAvailable"));
+
+                OptionsMenu::s_commonMenu.SetDescription(isAccessible ? fallbackDesc : reason);
+                g_iosOptionCurrentAccessible = isAccessible;
+                g_iosOptionCurrentReason = inaccessibleReason;
+            }
+#else
+            if (config != g_optionCurrent)
+            {
+                auto reason = inaccessibleReason ? *inaccessibleReason : "DUMMY";
+
+                OptionsMenu::s_commonMenu.SetDescription(isAccessible ? config->GetDescription(Config::Language) : reason);
+            }
+#endif'''
+        assert old_dummy_desc in osrc, "Failed to locate DUMMY description fallback in ui/options_menu.cpp"
+        osrc = osrc.replace(old_dummy_desc, new_dummy_desc, 1)
 
         old_opt_count = "    g_optionCount = rowCount;"
         new_opt_count = (
@@ -2223,6 +2381,9 @@ if opt_c.exists():
                 {
                     MarathonCloudSaveStatusSnapshot snap{};
                     MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+                    g_isAccepted = false;
+                    g_isDeclined = false;
+                    g_isReset = false;
                     if (!snap.clientConfigured)
                         MarathonIOS_RequestCloudSaveModal(1); // Not configured info dialog
                     else if (!snap.signedIn)
@@ -2233,16 +2394,25 @@ if opt_c.exists():
                 }
                 else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveSyncNow))
                 {
+                    g_isAccepted = false;
+                    g_isDeclined = false;
+                    g_isReset = false;
                     MarathonIOS_CloudSaveSyncNow();
                     isSelected = false;
                 }
                 else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveUpload))
                 {
+                    g_isAccepted = false;
+                    g_isDeclined = false;
+                    g_isReset = false;
                     MarathonIOS_RequestCloudSaveModal(3); // Confirm upload overwrite
                     isSelected = false;
                 }
                 else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload))
                 {
+                    g_isAccepted = false;
+                    g_isDeclined = false;
+                    g_isReset = false;
                     MarathonIOS_RequestCloudSaveModal(4); // Confirm download overwrite
                     isSelected = false;
                 }
@@ -18005,7 +18175,7 @@ static void DrawIOSCloudSaveDialogs()
             s_activeModal = ActiveCloudModal::ConfirmUpload;
             s_modalText = Localise("CloudSave_Confirm_Upload");
             s_modalButtons = { Localise("Common_Yes"), Localise("Common_No") };
-            s_defaultBtn = 0;
+            s_defaultBtn = 1;
             s_cancelBtn = 1;
             s_modalResult = -1;
         }
@@ -18014,7 +18184,7 @@ static void DrawIOSCloudSaveDialogs()
             s_activeModal = ActiveCloudModal::ConfirmDownload;
             s_modalText = Localise("CloudSave_Confirm_Download");
             s_modalButtons = { Localise("Common_Yes"), Localise("Common_No") };
-            s_defaultBtn = 0;
+            s_defaultBtn = 1;
             s_cancelBtn = 1;
             s_modalResult = -1;
         }
@@ -18036,7 +18206,7 @@ static void DrawIOSCloudSaveDialogs()
                 Localise("CloudSave_Conflict_KeepLocal"),
                 Localise("CloudSave_Conflict_Cancel")
             };
-            s_defaultBtn = 0;
+            s_defaultBtn = 2;
             s_cancelBtn = 2;
             s_modalResult = -1;
         }
