@@ -5150,27 +5150,36 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(vcMm, /KronosSetExternalDisplayAccessoryEnabled\(NO\);/);
   assert.match(vcMm, /\[g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin\];/);
 
-  // Build 178 Fix 1: KronosExternalDisplayAccessoryVC view MUST NOT be hidden or CGRectZero,
-  // and KronosExternalDisplaySceneDelegate MUST immediately create a non-key UIWindow(windowScene:)
+  // Build 179 Fix 1: KronosExternalDisplayAccessoryVC MUST be hosted in its own dedicated permanent
+  // primary-scene UIWindow (UIWindowSceneSessionRoleApplication, userInteractionEnabled=NO, hidden=NO,
+  // NEVER a child of SDL_uikitviewcontroller / sdlView!) and excluded from primary app presenter/active window lookups
   assert.match(vcMm, /self\.view\.hidden = NO;\s*self\.view\.userInteractionEnabled = NO;\s*self\.view\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);/);
-  assert.match(vcMm, /accVC\.view\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);[\s\S]{0,120}accVC\.view\.hidden = NO;/);
+  assert.match(vcMm, /@property \(nonatomic, strong\) UIWindow \*externalDisplayAccessoryWindow;/);
+  assert.match(vcMm, /UIWindow \*accWin = \[\[UIWindow alloc\] initWithWindowScene:primaryAppScene\];/);
+  assert.match(vcMm, /accWin\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);[\s\S]{0,180}accWin\.userInteractionEnabled = NO;[\s\S]{0,120}accWin\.windowLevel = UIWindowLevelNormal - 1;[\s\S]{0,80}accWin\.rootViewController = accVC;[\s\S]{0,160}accWin\.hidden = NO;/);
+  assert.doesNotMatch(vcMm, /\[rootVC addChildViewController:accVC\]/);
   assert.match(vcMm, /UIWindow \*win = \[\[UIWindow alloc\] initWithWindowScene:ws\];[\s\S]{0,420}self\.window = win;[\s\S]{0,120}win\.hidden = NO;/);
   assert.match(vcMm, /g_registeredExternalWindow = win;/);
   assert.match(vcMm, /KronosExternalDisplaySceneDelegate willConnect role=%s state=%ld bounds=%\.0fx%\.0f/);
+  // Build 179 Fix 2: KronosExternalDisplaySceneDelegate & SDLUIKitSceneDelegate fallback MUST dispatch
+  // kMarathonExternalDisplayChangedNotification asynchronously via dispatch_async(dispatch_get_main_queue(), ...)
+  assert.match(vcMm, /KronosExternalDisplaySceneDelegate willConnect[\s\S]{0,600}dispatch_async\(dispatch_get_main_queue\(\), \^\{\s*\[\[NSNotificationCenter defaultCenter\] postNotificationName:kMarathonExternalDisplayChangedNotification/);
+  assert.match(applySh, /SDLUIKitSceneDelegate fallback willConnect[\s\S]{0,600}dispatch_async\(dispatch_get_main_queue\(\), \^\{\s*\[\[NSNotificationCenter defaultCenter\] postNotificationName:@"MarathonIOSExternalDisplayChanged"/);
 
-  // Build 178 Fix 2: On iOS 27+, enableTVMode MUST NEVER bypass extScene to legacy UIScreen even if screens=2,
-  // enforces 2.5s timeout guard with clean revert, and plume_apple.mm checks non-application windowScene role for tv=1
+  // Build 178/179 Fix 3: On iOS 27+, enableTVMode MUST NEVER bypass extScene to legacy UIScreen even if screens=2,
+  // enforces 2.5s timeout guard with clean revert, protects pendingEnableTVMode from transient blips, and checks non-application role for tv=1
   assert.match(vcMm, /if \(!extScene && \(requiresExternalScene \|\| !extScreen\)\)/);
   assert.match(vcMm, /2\.5 \* NSEC_PER_SEC/);
   assert.match(vcMm, /LogExternalDisplayDiagnostics\("external scene connect timed out", lateScene, lateScreen\);/);
   assert.match(vcMm, /tv_toast_mirroring_only/);
+  assert.match(vcMm, /toggleTVMode ignored while external scene handoff is in flight/);
   assert.match(applySh, /const bool isExtSceneRole = \(winScene != nil && !\[winScene\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\);/);
   assert.match(applySh, /const bool isTVExternal = MarathonIOS_IsTVModeActive\(\) && \(win != nil\) &&\s*\(isExtSceneRole \|\| \(scr != nil && scr != \[UIScreen mainScreen\]\)\);/);
 
-  // Build 178 Fix 3: LOG Share Sheet presenter resolves strictly from UIWindowSceneSessionRoleApplication != tvExternalWindow
+  // Build 178/179 Fix 4: LOG Share Sheet presenter resolves strictly from UIWindowSceneSessionRoleApplication != tvExternalWindow & != externalDisplayAccessoryWindow
   assert.match(vcMm, /- \(UIWindow \*\)findPrimaryApplicationWindowForPresentation/);
   assert.match(vcMm, /if \(!\[ws\.session\.role isEqualToString:UIWindowSceneSessionRoleApplication\]\) continue;/);
-  assert.match(vcMm, /if \(!w \|\| w == excluded \|\| w\.hidden\) continue;/);
+  assert.match(vcMm, /if \(!w \|\| w == excluded \|\| w == excludedAcc \|\| w\.hidden \|\| !w\.userInteractionEnabled\) continue;/);
   assert.match(vcMm, /if \(!topVC \|\| topVC\.view\.window == nil \|\| topVC\.view\.window == self\.tvExternalWindow\)/);
   assert.match(vcMm, /Presenting Share Sheet on primary app VC/);
 

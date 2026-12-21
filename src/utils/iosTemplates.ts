@@ -6465,9 +6465,13 @@ static __weak UIWindow *g_registeredExternalWindow = nil;
              (session.role ?: @"?").UTF8String, (long)ws.activationState,
              bounds.size.width, bounds.size.height);
     MarathonIOS_LogLine("TVMODE", msg);
-    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
-                                                        object:ws
-                                                      userInfo:@{ @"window": win }];
+    // Defer notification asynchronously so UIKit finishes connecting & activating the external UIWindowScene
+    // BEFORE enableTVMode reparents the Metal view into win.rootViewController.view (zero state=-1 re-entrancy!).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
+                                                            object:ws
+                                                          userInfo:@{ @"window": win }];
+    });
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
@@ -6477,7 +6481,9 @@ static __weak UIWindow *g_registeredExternalWindow = nil;
             g_registeredExternalWindow = self.window;
         }
     }
-    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:scene];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:scene];
+    });
 }
 
 - (void)sceneDidDisconnect:(UIScene *)scene {
@@ -6493,9 +6499,11 @@ static __weak UIWindow *g_registeredExternalWindow = nil;
         self.window = nil;
     }
     MarathonIOS_LogLine("TVMODE", "KronosExternalDisplaySceneDelegate didDisconnect");
-    [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
-                                                        object:nil
-                                                      userInfo:@{ @"disconnected": @YES }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification
+                                                            object:nil
+                                                          userInfo:@{ @"disconnected": @YES }];
+    });
 }
 
 @end
@@ -6517,6 +6525,7 @@ static std::atomic<bool> g_sceneAccessoryEnabled{false};
 
 @class KronosExternalDisplayAccessoryVC;
 static __weak KronosExternalDisplayAccessoryVC *g_externalDisplayAccessoryVC = nil;
+static UIWindow *g_externalDisplayAccessoryWindow = nil;
 
 @interface KronosExternalDisplayAccessoryVC : UIViewController
 #if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
@@ -7201,6 +7210,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) UIViewAutoresizing tvOriginalMetalAutoresizing;
 @property (nonatomic, assign) CGFloat tvOriginalMetalScale;
 @property (nonatomic, strong) KronosExternalDisplayAccessoryVC *externalDisplayAccessoryVC;
+@property (nonatomic, strong) UIWindow *externalDisplayAccessoryWindow;
 @property (nonatomic, assign) BOOL pendingEnableTVMode;
 @property (nonatomic, assign) uint64_t pendingEnableTVModeGeneration;
 
@@ -8402,26 +8412,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 // UIWindowSceneSessionRoleApplication scene — NEVER on tvExternalWindow or a detached SDL VC.
 - (UIWindow *)findPrimaryApplicationWindowForPresentation {
     UIWindow *excluded = self.tvExternalWindow;
+    UIWindow *excludedAcc = self.externalDisplayAccessoryWindow ?: g_externalDisplayAccessoryWindow;
     UIWindow *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)s;
         if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
         for (UIWindow *w in ws.windows) {
-            if (!w || w == excluded || w.hidden) continue;
+            if (!w || w == excluded || w == excludedAcc || w.hidden || !w.userInteractionEnabled) continue;
             UIViewController *rvc = w.rootViewController;
             if (!rvc || !rvc.view || rvc.view.window != w) continue;
+            if ([rvc isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) continue;
             if (w.isKeyWindow) return w;
             if (!fallback) fallback = w;
         }
     }
     if (fallback) return fallback;
-    if (self.tvPhoneWindow && self.tvPhoneWindow != excluded && !self.tvPhoneWindow.hidden &&
+    if (self.tvPhoneWindow && self.tvPhoneWindow != excluded && self.tvPhoneWindow != excludedAcc &&
+        !self.tvPhoneWindow.hidden &&
         self.tvPhoneWindow.rootViewController &&
         self.tvPhoneWindow.rootViewController.view.window == self.tvPhoneWindow) {
         return self.tvPhoneWindow;
     }
-    if (self.window && self.window != excluded && !self.window.hidden &&
+    if (self.window && self.window != excluded && self.window != excludedAcc &&
+        !self.window.hidden &&
         self.window.rootViewController &&
         self.window.rootViewController.view.window == self.window) {
         return self.window;
@@ -8801,16 +8815,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     if (self.tvExternalWindow) {
         UIWindow *extWin = self.tvExternalWindow;
-        id<UISceneDelegate> sceneDel = extWin.windowScene.delegate;
-        extWin.hidden = YES;
-        extWin.rootViewController = nil;
-        if (g_registeredExternalWindow == extWin) {
-            g_registeredExternalWindow = nil;
-        }
-        if (sceneDel && [sceneDel respondsToSelector:@selector(window)] && [sceneDel respondsToSelector:@selector(setWindow:)]) {
-            UIWindow *delWin = [(id<UIWindowSceneDelegate>)sceneDel window];
-            if (delWin == extWin) {
-                [(id<UIWindowSceneDelegate>)sceneDel setWindow:nil];
+        // On scene-backed external windows (owned by KronosExternalDisplaySceneDelegate), do NOT nil
+        // delegate.window here — let sceneDidDisconnect: tear down the scene window cleanly!
+        if (extWin.windowScene == nil) {
+            extWin.hidden = YES;
+            extWin.rootViewController = nil;
+            if (g_registeredExternalWindow == extWin) {
+                g_registeredExternalWindow = nil;
             }
         }
         self.tvExternalWindow = nil;
@@ -9070,9 +9081,27 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)ensureExternalDisplayAccessoryAttachedOnWindow:(UIWindow *)window {
 #if defined(__IPHONE_27_0) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)
     if (@available(iOS 27.0, *)) {
-        UIWindow *win = window ?: self.window ?: FindActiveAppWindow();
-        UIViewController *rootVC = win ? win.rootViewController : nil;
-        if (!rootVC) return;
+        // Resolve the primary UIWindowSceneSessionRoleApplication scene strictly — NEVER attach
+        // KronosExternalDisplayAccessoryVC as a child of mainWindow.rootViewController / sdlView,
+        // because reparenting sdlView into tvExternalWindow would drag the accessory VC out of the
+        // primary scene and make iOS 27 immediately fire didDisconnect!
+        UIWindowScene *primaryAppScene = nil;
+        UIWindow *hintWin = window ?: self.window ?: FindActiveAppWindow();
+        if (hintWin && hintWin.windowScene &&
+            [hintWin.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+            primaryAppScene = hintWin.windowScene;
+        }
+        if (!primaryAppScene) {
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if (![s isKindOfClass:[UIWindowScene class]]) continue;
+                UIWindowScene *ws = (UIWindowScene *)s;
+                if ([ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+                    primaryAppScene = ws;
+                    break;
+                }
+            }
+        }
+        if (!primaryAppScene) return;
 
         if (!self.externalDisplayAccessoryVC) {
             self.externalDisplayAccessoryVC = [[KronosExternalDisplayAccessoryVC alloc] init];
@@ -9080,33 +9109,29 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         KronosExternalDisplayAccessoryVC *accVC = self.externalDisplayAccessoryVC;
         g_externalDisplayAccessoryVC = accVC;
 
-        if (accVC.parentViewController != rootVC) {
+        // Permanently host accessoryVC in its own dedicated pass-through UIWindow bound to primaryAppScene
+        // (100% isolated from SDL_uikitviewcontroller / sdlView reparenting across TV Mode enter & exit!).
+        if (!self.externalDisplayAccessoryWindow || self.externalDisplayAccessoryWindow.windowScene != primaryAppScene) {
             if (accVC.parentViewController) {
                 [accVC willMoveToParentViewController:nil];
                 [accVC.view removeFromSuperview];
                 [accVC removeFromParentViewController];
             }
-            [rootVC addChildViewController:accVC];
-            accVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
-            accVC.view.backgroundColor = [UIColor clearColor];
-            accVC.view.opaque = NO;
-            accVC.view.hidden = NO;
-            accVC.view.userInteractionEnabled = NO;
-            if (rootVC.view) {
-                [rootVC.view addSubview:accVC.view];
-            }
-            [accVC didMoveToParentViewController:rootVC];
-        } else if (rootVC.view && accVC.view.superview != rootVC.view) {
-            accVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
-            accVC.view.backgroundColor = [UIColor clearColor];
-            accVC.view.opaque = NO;
-            accVC.view.hidden = NO;
-            accVC.view.userInteractionEnabled = NO;
-            [rootVC.view addSubview:accVC.view];
+            UIWindow *accWin = [[UIWindow alloc] initWithWindowScene:primaryAppScene];
+            accWin.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
+            accWin.backgroundColor = [UIColor clearColor];
+            accWin.opaque = NO;
+            accWin.userInteractionEnabled = NO;
+            accWin.windowLevel = UIWindowLevelNormal - 1;
+            accWin.rootViewController = accVC;
+            // Visible in primary scene so UIKit 27 honors UISceneAccessory, NEVER call makeKeyAndVisible!
+            accWin.hidden = NO;
+            self.externalDisplayAccessoryWindow = accWin;
+            g_externalDisplayAccessoryWindow = accWin;
+            MarathonIOS_LogLine("TVMODE", "Hosted KronosExternalDisplayAccessoryVC in dedicated primary-scene UIWindow");
         } else {
-            accVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
-            accVC.view.hidden = NO;
-            accVC.view.userInteractionEnabled = NO;
+            self.externalDisplayAccessoryWindow.userInteractionEnabled = NO;
+            self.externalDisplayAccessoryWindow.hidden = NO;
         }
         [accVC ensureSceneAccessoryRegistered];
     }
@@ -9215,14 +9240,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         [self removeFromSuperview];
         phoneVC.view = host;
-        if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != host) {
-            self.externalDisplayAccessoryVC.view.frame = CGRectMake(0.0, 0.0, 1.0, 1.0);
-            self.externalDisplayAccessoryVC.view.backgroundColor = [UIColor clearColor];
-            self.externalDisplayAccessoryVC.view.opaque = NO;
-            self.externalDisplayAccessoryVC.view.hidden = NO;
-            self.externalDisplayAccessoryVC.view.userInteractionEnabled = NO;
-            [host addSubview:self.externalDisplayAccessoryVC.view];
-        }
         self.frame = host.bounds;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [host addSubview:self];
@@ -9236,7 +9253,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [host bringSubviewToFront:self];
     }
 
-    // 4. Create dedicated external TV UIWindow and attach metalView cleanly (1080p capped!)
+    // 4. Attach metalView cleanly to the external TV UIWindow (reusing delegate.window; 1080p capped!)
     MarathonIOS_SetTVModeActive(true);
     BOOL attached = [self attachMetalViewToExternalDisplay:metalView scene:extScene screen:extScreen];
     if (!attached) {
@@ -9249,9 +9266,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             metalView.autoresizingMask = self.tvOriginalMetalAutoresizing;
             metalView.userInteractionEnabled = self.tvOriginalMetalUserInteraction;
             phoneVC.view = metalView;
-            if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != metalView) {
-                [metalView addSubview:self.externalDisplayAccessoryVC.view];
-            }
             self.frame = metalView.bounds;
             [metalView addSubview:self];
             self.tvPhoneHostView = nil;
@@ -9334,9 +9348,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
             metalView.frame = targetBounds;
             phoneVC.view = metalView;
-            if (self.externalDisplayAccessoryVC && self.externalDisplayAccessoryVC.view.superview != metalView) {
-                [metalView addSubview:self.externalDisplayAccessoryVC.view];
-            }
             self.tvPhoneHostView = nil;
 
             self.frame = metalView.bounds;
@@ -9427,9 +9438,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.tvGamepadMode) {
         [self disableTVModeWithNotify:YES];
     } else if (self.pendingEnableTVMode) {
-        self.pendingEnableTVMode = NO;
-        self.pendingEnableTVModeGeneration += 1;
-        KronosSetExternalDisplayAccessoryEnabled(NO);
+        // Ignore duplicate taps while the 2.5s UISceneAccessory external-scene handoff is in flight
+        // so AirPlay renegotiation is never aborted prematurely!
+        MarathonIOS_LogLine("TVMODE", "toggleTVMode ignored while external scene handoff is in flight");
+        return;
     } else {
         [self ensureExternalDisplayAccessoryAttachedOnWindow:self.window];
         [self refreshExternalDisplayAvailabilitySilent:YES];
@@ -10177,6 +10189,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
         }
         // Complete pending iOS 27 UISceneAccessory handoff ONLY once a real external UIWindowScene connects on iOS 27+!
+        // While pendingEnableTVMode == YES, NEVER reset externalDisplayRegistration.enabled = NO on transient
+        // AirPlay mirroring -> external-scene renegotiation blips; let the 2.5s timeout guard own cancellation cleanly!
         if (self.pendingEnableTVMode && !self.tvGamepadMode) {
             BOOL requiresExternalScene = NO;
             if (@available(iOS 27.0, *)) {
@@ -10190,10 +10204,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 self.pendingEnableTVModeGeneration += 1;
                 [self enableTVMode];
                 return;
-            } else if (!iosHasExternalDisplay()) {
-                self.pendingEnableTVMode = NO;
-                self.pendingEnableTVModeGeneration += 1;
-                KronosSetExternalDisplayAccessoryEnabled(NO);
             }
         }
         if (self.tvGamepadMode) {
@@ -14126,6 +14136,8 @@ static UIWindow *FindActiveAppWindow() {
         UIWindowScene *ws = (UIWindowScene *)s;
         if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
         for (UIWindow *w in ws.windows) {
+            if (!w || w == g_externalDisplayAccessoryWindow || !w.userInteractionEnabled) continue;
+            if ([w.rootViewController isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) continue;
             if (w.isKeyWindow) return w;
             if (!fallback && !w.hidden) fallback = w;
         }

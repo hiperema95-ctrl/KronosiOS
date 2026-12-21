@@ -15932,9 +15932,11 @@ if sdl_appdel.exists():
                                (session.role ?: @"?"), bounds.size.width, bounds.size.height];
             MarathonIOS_LogLine("TVMODE", fbLog.UTF8String);
         }
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged"
-                                                            object:ws
-                                                          userInfo:@{ @"window": extWin }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSExternalDisplayChanged"
+                                                                object:ws
+                                                              userInfo:@{ @"window": extWin }];
+        });
         return;
     }'''
 
