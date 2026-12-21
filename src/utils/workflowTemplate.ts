@@ -7875,6 +7875,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
             MarathonIOS_UpdatePlayerHapticsSnapshot(0, &idleSnap);
             MarathonIOS_UpdatePlayerHapticsSnapshot(1, &idleSnap);
             MarathonIOS_SetContextualRTMode(MARATHON_CTX_RT_NONE, 0u);
+            MarathonIOS_UpdateSilverGaugeState(false, false, false);
         }
         if (pIOSGame == nullptr && !App::s_isLoading)
         {
@@ -7993,6 +7994,8 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                              (pGame->m_State == Sonicteam::GameImp::GameState_Stage);
             int p1ContextRTMode = MARATHON_CTX_RT_NONE;
             uint32_t p1ContextActorHash = 0u;
+            bool p1HasValidSilverGauge = false;
+            float p1RawSilverGauge = 0.0f;
             if (activeStageGameplay)
             {
                 auto containsAsciiCI = [](std::string_view hay, std::string_view needle) -> bool {
@@ -8141,6 +8144,15 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                     h = fnv1aAppend(h, actorName);
                                     p1ContextActorHash = (h == 0u) ? 1u : h;
                                 }
+
+                                // Strictly for normal Silver (NOT Super Silver in Solaris): verify IGauge plugin & finite PlayerData::GaugeValue
+                                if (p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK &&
+                                    pPlayer->m_spGauge.get() != nullptr &&
+                                    std::isfinite(rawGauge) && rawGauge >= 0.0f)
+                                {
+                                    p1HasValidSilverGauge = true;
+                                    p1RawSilverGauge = rawGauge;
+                                }
                             }
                         }
                     }
@@ -8157,6 +8169,45 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 }
             }
             MarathonIOS_SetContextualRTMode(p1ContextRTMode, p1ContextActorHash);
+
+            // Publish lock-free Silver Action Gauge empty & falling-edge depletion sequence strictly for SilverPsychokinesis.
+            // Guards against false positives (missing player/IGauge, non-finite values, or uninitialized maxGauge <= 0).
+            static float s_iosSilverGaugeMaxSeen = 0.0f;
+            static bool s_iosSilverGaugeWasNonEmpty = false;
+            static uint32_t s_iosSilverGaugeActorHash = 0u;
+            if (activeStageGameplay && p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK && p1HasValidSilverGauge)
+            {
+                if (s_iosSilverGaugeActorHash != p1ContextActorHash)
+                {
+                    s_iosSilverGaugeActorHash = p1ContextActorHash;
+                    s_iosSilverGaugeMaxSeen = 0.0f;
+                    s_iosSilverGaugeWasNonEmpty = false;
+                }
+                if (p1RawSilverGauge > s_iosSilverGaugeMaxSeen)
+                {
+                    s_iosSilverGaugeMaxSeen = p1RawSilverGauge;
+                }
+                if (s_iosSilverGaugeMaxSeen > 0.0f)
+                {
+                    const float emptyEps = (s_iosSilverGaugeMaxSeen > 1.5f) ? 0.1f : 0.002f;
+                    const float normRatio = p1RawSilverGauge / s_iosSilverGaugeMaxSeen;
+                    const bool isEmptyNow = (p1RawSilverGauge <= emptyEps) || (normRatio <= 0.002f);
+                    const bool fellToEmpty = s_iosSilverGaugeWasNonEmpty && isEmptyNow;
+                    s_iosSilverGaugeWasNonEmpty = !isEmptyNow;
+                    MarathonIOS_UpdateSilverGaugeState(true, isEmptyNow, fellToEmpty);
+                }
+                else
+                {
+                    MarathonIOS_UpdateSilverGaugeState(false, false, false);
+                }
+            }
+            else
+            {
+                s_iosSilverGaugeMaxSeen = 0.0f;
+                s_iosSilverGaugeWasNonEmpty = false;
+                s_iosSilverGaugeActorHash = 0u;
+                MarathonIOS_UpdateSilverGaugeState(false, false, false);
+            }
         }
 #endif
         switch (pGameMode->GetGame()->m_State)'''

@@ -36,6 +36,8 @@ static std::atomic<uint8_t> g_manualRT{0};
 static std::atomic<bool> g_rtToggleLatched{false};
 static std::atomic<int> g_contextRTMode{MARATHON_CTX_RT_NONE};
 static std::atomic<uint32_t> g_contextRTActorHash{0u};
+static std::atomic<bool> g_silverGaugeEmpty{false};
+static std::atomic<uint32_t> g_silverGaugeDepletedSeq{0u};
 static std::atomic<int16_t> g_lx{0};
 static std::atomic<int16_t> g_ly{0};
 static std::atomic<int16_t> g_rx{0};
@@ -2955,6 +2957,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) int contextRTMode;
 @property (nonatomic, assign) uint32_t contextRTActorHash;
 @property (nonatomic, assign) BOOL rtToggleActive;
+@property (nonatomic, assign) uint32_t silverDepletedSeqAtLatch;
 
 // Multifunction Clockwork Gear Button & Quick-HUD Drawer
 @property (nonatomic, strong) Sonic06GearMenuButton *gearButton;
@@ -3060,6 +3063,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)showToast:(NSString *)message duration:(NSTimeInterval)seconds;
 - (void)setContextualRTMode:(int)mode actorHash:(uint32_t)actorHash;
 - (void)setRTToggleActive:(BOOL)active;
+- (void)checkSilverGaugeDepletionAutoUnlatch;
 - (BOOL)hitContextRTButtonAtPoint:(CGPoint)pt;
 - (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent;
 - (void)enableTVMode;
@@ -3393,6 +3397,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.contextRTMode = MARATHON_CTX_RT_NONE;
     self.contextRTActorHash = 0u;
     self.rtToggleActive = NO;
+    self.silverDepletedSeqAtLatch = 0u;
     [self.controlsContainer addSubview:self.contextRTButton];
 
     // Pure #000000 OLED Blackout Curtain for TV Mode Physical Controller battery saving (4s auto-sleep)
@@ -6093,7 +6098,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)setRTToggleActive:(BOOL)active {
-    const BOOL clamped = (active && self.contextRTMode != MARATHON_CTX_RT_NONE && !self.contextRTButton.hidden);
+    BOOL clamped = (active && self.contextRTMode != MARATHON_CTX_RT_NONE && !self.contextRTButton.hidden);
+    // Strictly for SilverPsychokinesis: refuse dead latch on empty Action Gauge & snapshot depletion sequence when latching ON!
+    // SolarisSuper and SonicEliseFlameShield are intentionally excluded.
+    if (clamped && self.contextRTMode == MARATHON_CTX_RT_SILVER_PK) {
+        if (g_silverGaugeEmpty.load(std::memory_order_relaxed)) {
+            clamped = NO;
+        } else {
+            self.silverDepletedSeqAtLatch = g_silverGaugeDepletedSeq.load(std::memory_order_relaxed);
+        }
+    }
     const BOOL changed = (self.rtToggleActive != clamped);
     self.rtToggleActive = clamped;
     g_rtToggleLatched.store(clamped ? true : false, std::memory_order_release);
@@ -6101,6 +6115,18 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self.contextRTButton setToggleActive:clamped animated:YES];
     }
     [self recomputeAtomicButtonState];
+}
+
+- (void)checkSilverGaugeDepletionAutoUnlatch {
+    // Strictly scoped to SilverPsychokinesis ONLY (never affects SolarisSuper or SonicEliseFlameShield).
+    if (self.contextRTMode != MARATHON_CTX_RT_SILVER_PK || !self.rtToggleActive) {
+        return;
+    }
+    const BOOL gaugeEmpty = g_silverGaugeEmpty.load(std::memory_order_relaxed);
+    const uint32_t currentSeq = g_silverGaugeDepletedSeq.load(std::memory_order_relaxed);
+    if (gaugeEmpty || currentSeq != self.silverDepletedSeqAtLatch) {
+        [self setRTToggleActive:NO];
+    }
 }
 
 - (void)setContextualRTMode:(int)mode actorHash:(uint32_t)actorHash {
@@ -6239,6 +6265,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             if (btn.padTag == kTagLT) lt = 255;
             else if (btn.padTag == kTagRT) rt = 255;
             else btnMask |= static_cast<uint32_t>(btn.padTag);
+        }
+    }
+
+    // Race-free check: strictly for SilverPsychokinesis, ensure depletion auto-unlatches before publishing RT
+    if (self.contextRTMode == MARATHON_CTX_RT_SILVER_PK && self.rtToggleActive) {
+        if (g_silverGaugeEmpty.load(std::memory_order_relaxed) ||
+            g_silverGaugeDepletedSeq.load(std::memory_order_relaxed) != self.silverDepletedSeqAtLatch) {
+            self.rtToggleActive = NO;
+            [self.contextRTButton setToggleActive:NO animated:YES];
         }
     }
 
@@ -6679,6 +6714,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     if (viewUnavailable && self.rtToggleActive) {
         [self setRTToggleActive:NO];
+    } else {
+        [self checkSilverGaugeDepletionAutoUnlatch];
     }
     const uint8_t expectedLatchedRT = self.rtToggleActive ? 255 : 0;
     if (![self hasActiveRole:kRoleDPad] &&
@@ -10118,6 +10155,29 @@ void MarathonIOS_SetContextualRTMode(int mode, uint32_t actorIdentityHash) {
             [g_overlayView setContextualRTMode:mode actorHash:actorIdentityHash];
         }
     });
+}
+
+void MarathonIOS_UpdateSilverGaugeState(bool validSilver, bool isEmpty, bool fellToEmpty) {
+    if (!validSilver) {
+        g_silverGaugeEmpty.store(false, std::memory_order_release);
+        return;
+    }
+    g_silverGaugeEmpty.store(isEmpty, std::memory_order_release);
+    if (fellToEmpty) {
+        g_silverGaugeDepletedSeq.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    // Immediate auto-unlatch strictly for SilverPsychokinesis (never SolarisSuper or SonicEliseFlameShield)
+    if ((isEmpty || fellToEmpty) &&
+        g_contextRTMode.load(std::memory_order_acquire) == MARATHON_CTX_RT_SILVER_PK &&
+        g_rtToggleLatched.load(std::memory_order_acquire)) {
+        g_rtToggleLatched.store(false, std::memory_order_release);
+        g_rt.store(g_manualRT.load(std::memory_order_acquire), std::memory_order_release);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_overlayView) {
+                [g_overlayView checkSilverGaugeDepletionAutoUnlatch];
+            }
+        });
+    }
 }
 
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) {

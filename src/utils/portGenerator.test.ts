@@ -4791,6 +4791,68 @@ test('Minimal Contextual RT Toggle Button (Silver Psychokinesis / Solaris 7 Chao
   }
 });
 
+test('Surgical Fix: Auto-unlatch contextual RT toggle when Silver Action Gauge depletes (SilverPsychokinesis ONLY, false-positive guarded, Solaris & Elise unaffected)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. C bridge & lock-free atomics (empty flag + falling-edge sequence counter)
+  assert.match(vcH, /void MarathonIOS_UpdateSilverGaugeState\(bool validSilver, bool isEmpty, bool fellToEmpty\);/);
+  assert.match(vcMm, /static std::atomic<bool> g_silverGaugeEmpty\{false\};/);
+  assert.match(vcMm, /static std::atomic<uint32_t> g_silverGaugeDepletedSeq\{0u\};/);
+  assert.match(vcMm, /@property \(nonatomic, assign\) uint32_t silverDepletedSeqAtLatch;/);
+
+  // 2. Upstream app.cpp false-positive protection: requires activeStageGameplay, normal Silver (NOT Super Silver),
+  //    non-null m_spGauge, finite non-negative PlayerData::GaugeValue, and maxGauge > 0 before publishing empty/falling edge
+  assert.match(
+    patcher,
+    /if \(p1ContextRTMode == MARATHON_CTX_RT_SILVER_PK &&\s*pPlayer->m_spGauge\.get\(\) != nullptr &&\s*std::isfinite\(rawGauge\) && rawGauge >= 0\.0f\)/
+  );
+  assert.match(patcher, /if \(s_iosSilverGaugeMaxSeen > 0\.0f\)/);
+  assert.match(patcher, /const float emptyEps = \(s_iosSilverGaugeMaxSeen > 1\.5f\) \? 0\.1f : 0\.002f;/);
+  assert.match(patcher, /const bool isEmptyNow = \(p1RawSilverGauge <= emptyEps\) \|\| \(normRatio <= 0\.002f\);/);
+  assert.match(patcher, /const bool fellToEmpty = s_iosSilverGaugeWasNonEmpty && isEmptyNow;/);
+  assert.match(patcher, /MarathonIOS_UpdateSilverGaugeState\(true, isEmptyNow, fellToEmpty\);/);
+  assert.match(patcher, /MarathonIOS_UpdateSilverGaugeState\(false, false, false\);/);
+
+  // 3. Prevent dead latch on empty bar & snapshot sequence on latch (strictly SilverPsychokinesis ONLY)
+  assert.match(
+    vcMm,
+    /if \(clamped && self\.contextRTMode == MARATHON_CTX_RT_SILVER_PK\)\s*\{\s*if \(g_silverGaugeEmpty\.load\(std::memory_order_relaxed\)\)\s*\{\s*clamped = NO;\s*\}\s*else\s*\{\s*self\.silverDepletedSeqAtLatch = g_silverGaugeDepletedSeq\.load\(std::memory_order_relaxed\);/
+  );
+
+  // 4. Auto-unlatch on depletion strictly in SilverPsychokinesis, preserving manual RT when held
+  assert.match(
+    vcMm,
+    /- \(void\)checkSilverGaugeDepletionAutoUnlatch \{[\s\S]*?if \(self\.contextRTMode != MARATHON_CTX_RT_SILVER_PK \|\| !self\.rtToggleActive\)\s*\{\s*return;\s*\}[\s\S]*?if \(gaugeEmpty \|\| currentSeq != self\.silverDepletedSeqAtLatch\)\s*\{\s*\[self setRTToggleActive:NO\];\s*\}/
+  );
+  assert.match(
+    vcMm,
+    /void MarathonIOS_UpdateSilverGaugeState\(bool validSilver, bool isEmpty, bool fellToEmpty\) \{[\s\S]*?if \(!validSilver\)\s*\{\s*g_silverGaugeEmpty\.store\(false, std::memory_order_release\);\s*return;\s*\}[\s\S]*?if \(fellToEmpty\)\s*\{\s*g_silverGaugeDepletedSeq\.fetch_add\(1u, std::memory_order_acq_rel\);\s*\}[\s\S]*?g_contextRTMode\.load\(std::memory_order_acquire\) == MARATHON_CTX_RT_SILVER_PK[\s\S]*?g_rt\.store\(g_manualRT\.load\(std::memory_order_acquire\), std::memory_order_release\);/
+  );
+  assert.match(vcMm, /\[self checkSilverGaugeDepletionAutoUnlatch\];/);
+
+  // 5. Verify SolarisSuper and SonicEliseFlameShield are NEVER coupled to g_silverGaugeEmpty or g_silverGaugeDepletedSeq
+  assert.doesNotMatch(vcMm, /MARATHON_CTX_RT_SOLARIS_SUPER[\s\S]{0,120}g_silverGauge/);
+  assert.doesNotMatch(vcMm, /MARATHON_CTX_RT_ELISE_SHIELD[\s\S]{0,120}g_silverGauge/);
+
+  // 6. Strict 25-file byte-for-byte parity + hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
 
 
