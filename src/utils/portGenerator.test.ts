@@ -4865,6 +4865,236 @@ test('Surgical Enhancement: Auto-unlatch contextual RT toggle when Action Gauge 
   }
 });
 
+test('Critical Fix: iPhone Duo Seated mode activates top 16:9 Metal viewport + TV-Mode style lower controller deck (zero portrait stretch, zero overlap incl. contextual RT, zero regressions)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Bulletproof Seated / Portrait Unfolded detection (Device + Simulator, runtime-safe iOS 27.1+ ObjC lookup)
+  assert.match(vcMm, /static BOOL IsDuoPortraitUnfoldedCanvasSize\(CGSize sz\)/);
+  assert.match(vcMm, /static BOOL IsDuoLandscapeUnfoldedCanvasSize\(CGSize sz\)/);
+  assert.match(vcMm, /- \(BOOL\)detectFoldableHardwareFromWindow:\(UIWindow \*\)window/);
+  assert.match(vcMm, /- \(BOOL\)shouldEnableDuoDSModeForWindow:\(UIWindow \*\)window/);
+  assert.match(vcMm, /const BOOL isThinHorizontalCrease =/);
+  // Synchronous pre-stretch evaluation in onSceneGeometryChanged (never stretches fullscreen portrait first)
+  assert.match(
+    vcMm,
+    /const BOOL shouldSeated = \[self shouldEnableDuoDSModeForWindow:win\];\s*if \(shouldSeated\)\s*\{\s*self\.lastSceneBoundsSize = sceneBounds\.size;\s*\[self applyDuoDSModeActive:YES\];\s*return;/
+  );
+  // Immediate Seated evaluation on overlay attach & TV Mode exit
+  assert.match(vcMm, /\[g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin\];\s*\[g_overlayView evaluateDuoDSModeWithDebounce:NO\];/);
+  assert.match(vcMm, /if \(\[self detectFoldableHardwareFromWindow:phoneWin\]\)\s*\{\s*\[self evaluateDuoDSModeWithDebounce:NO\];\s*\}/);
+
+  // 2. Exact 16:9 top-half Metal viewport (never stretched vertically) + TV-Mode style lower deck backdrop & lip
+  assert.match(vcMm, /const CGFloat targetAspect = 16\.0 \/ 9\.0;/);
+  assert.match(vcMm, /CGFloat vpW = std::floor\(bounds\.size\.width\);\s*CGFloat vpH = std::floor\(vpW \/ targetAspect\);/);
+  assert.match(vcMm, /@property \(nonatomic, assign\) BOOL showsTopHingeDivider;/);
+  assert.match(vcMm, /self\.tvBackdropView\.showsTopHingeDivider = duoMode;/);
+  assert.match(vcMm, /Full TV-Mode style controller deck ergonomics on the lower half of iPhone Duo Seated/);
+
+  // 3. Geometric classifier simulation: Seated Duo triggers, ALL other devices/orientations stay untouched!
+  const isDuoPortraitUnfolded = (w: number, h: number, idiom: 'phone' | 'pad', alreadyFoldable = false): boolean => {
+    if (h <= w) return false;
+    if (w < 560 || w > 780) return false;
+    if (h < 820 || h > 1060) return false;
+    const aspect = h / Math.max(1, w);
+    if (aspect < 1.15 || aspect > 1.75) return false;
+    if (idiom === 'pad' && h > 1020 && !alreadyFoldable) return false;
+    return true;
+  };
+  // Positive cases (iPhone Duo Seated / Portrait Unfolded — hardware & Simulator)
+  assert.equal(isDuoPortraitUnfolded(669, 951, 'phone'), true);
+  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad'), true);
+  assert.equal(isDuoPortraitUnfolded(620, 880, 'phone'), true);
+  assert.equal(isDuoPortraitUnfolded(740, 1000, 'phone'), true);
+  // Negative cases (ZERO false positives on standard iPhones, Folded Duo, Unfolded Landscape Duo, iPads!)
+  assert.equal(isDuoPortraitUnfolded(874, 402, 'phone'), false);  // iPhone 16 Pro landscape
+  assert.equal(isDuoPortraitUnfolded(402, 874, 'phone'), false);  // iPhone 16 Pro launch portrait
+  assert.equal(isDuoPortraitUnfolded(440, 956, 'phone'), false);  // iPhone 16 Pro Max launch portrait
+  assert.equal(isDuoPortraitUnfolded(678, 466, 'phone'), false);  // Folded iPhone Duo landscape
+  assert.equal(isDuoPortraitUnfolded(466, 678, 'phone'), false);  // Folded iPhone Duo portrait
+  assert.equal(isDuoPortraitUnfolded(951, 669, 'phone'), false);  // Unfolded iPhone Duo landscape (Thumb Arc!)
+  assert.equal(isDuoPortraitUnfolded(1133, 744, 'pad'), false);   // iPad Mini landscape
+  assert.equal(isDuoPortraitUnfolded(744, 1133, 'pad'), false);   // iPad Mini 6/7 portrait
+  assert.equal(isDuoPortraitUnfolded(768, 1024, 'pad'), false);   // iPad Mini 5 portrait
+  assert.equal(isDuoPortraitUnfolded(834, 1194, 'pad'), false);   // iPad Pro 11 portrait
+
+  // 4. Mathematical verification of top 16:9 viewport + lower TV-Mode controller deck (zero overlap anywhere!)
+  type Rect = { x: number; y: number; w: number; h: number };
+  const overlaps = (a: Rect, b: Rect, pad = 0): boolean =>
+    !(a.x + a.w + pad <= b.x || b.x + b.w + pad <= a.x || a.y + a.h + pad <= b.y || b.y + b.h + pad <= a.y);
+  const clampF = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+
+  for (const cfg of [
+    { name: 'Duo Seated standard (669x951, safeTop=0)', W: 669, H: 951, topSafe: 0, botSafe: 21 },
+    { name: 'Duo Seated safeTop=44 (669x951)', W: 669, H: 951, topSafe: 44, botSafe: 21 },
+    { name: 'Duo Seated compact (580x840)', W: 580, H: 840, topSafe: 20, botSafe: 21 },
+    { name: 'Duo Seated wide-tall (740x1010)', W: 740, H: 1010, topSafe: 24, botSafe: 21 },
+  ]) {
+    const midY = Math.floor(cfg.H * 0.5);
+    const foldMinY = midY - 10;
+    const foldMaxY = midY + 10;
+    const topY = Math.floor(cfg.topSafe);
+    const upperH = Math.floor(foldMinY - topY);
+    const botY = Math.ceil(foldMaxY);
+    const botH = Math.floor(cfg.H - botY);
+
+    const targetAspect = 16 / 9;
+    let vpW = Math.floor(cfg.W);
+    let vpH = Math.floor(vpW / targetAspect);
+    if (vpH > upperH) {
+      vpH = upperH;
+      vpW = Math.floor(vpH * targetAspect);
+    }
+    vpW = Math.floor(vpW * 0.5) * 2;
+    vpH = Math.floor(vpH * 0.5) * 2;
+    const vpX = Math.floor((cfg.W - vpW) * 0.5);
+    const vpY = Math.floor(topY + (upperH - vpH) * 0.5);
+    const topRect: Rect = { x: vpX, y: vpY, w: vpW, h: vpH };
+    const botRect: Rect = { x: 0, y: botY, w: cfg.W, h: botH };
+
+    // Top 16:9 viewport invariants
+    assert.ok(Math.abs(topRect.w / topRect.h - 16 / 9) < 0.02, `${cfg.name}: top viewport must be 16:9`);
+    assert.ok(topRect.y >= topY, `${cfg.name}: top viewport below topSafe`);
+    assert.ok(topRect.y + topRect.h <= foldMinY, `${cfg.name}: top viewport strictly above hinge`);
+    assert.ok(topRect.y + topRect.h < botRect.y, `${cfg.name}: zero overlap between top viewport and lower deck`);
+
+    // Simulate lower Seated TV-Mode style controller deck (local coords inside botRect: w=cfg.W, h=botH)
+    const w = botRect.w;
+    const h = botRect.h;
+    const usableW = Math.max(280, w);
+    const usableH = Math.max(200, h - cfg.botSafe);
+    const isCompact = usableW < 720 || usableH < 430;
+    const leftEdge = 16;
+    const rightEdge = w - 16;
+    const topSpanW = Math.max(260, rightEdge - leftEdge);
+    const topCenterX = leftEdge + topSpanW * 0.5;
+    const topPad = 14;
+    const bottomPad = Math.max(cfg.botSafe, 12) + 6;
+
+    let shW = Math.round(clampF(topSpanW * 0.125, 54, isCompact ? 90 : 104));
+    const shH = Math.round(clampF(usableH * 0.135, 36, isCompact ? 46 : 52));
+    let menuW = Math.round(clampF(topSpanW * 0.105, 50, isCompact ? 74 : 84));
+    const menuH = isCompact ? 36 : 40;
+    let gearSize = Math.round(clampF(topSpanW * 0.072, 42, isCompact ? 46 : 52));
+    const shGap = 8;
+    const gearGap = 10;
+
+    const minGapsSum = 2 * shGap + 2 * gearGap + 16;
+    const availItemsW = Math.max(160, topSpanW - minGapsSum);
+    const rawItemsW = 4 * shW + 2 * menuW + gearSize;
+    if (rawItemsW > availItemsW) {
+      const sc = availItemsW / rawItemsW;
+      shW = Math.floor(shW * sc);
+      menuW = Math.floor(menuW * sc);
+      gearSize = Math.floor(gearSize * sc);
+    }
+
+    const LB: Rect = { x: leftEdge, y: topPad, w: shW, h: shH };
+    const LT: Rect = { x: leftEdge + shW + shGap, y: topPad, w: shW, h: shH };
+    const RB: Rect = { x: rightEdge - shW, y: topPad, w: shW, h: shH };
+    const RT: Rect = { x: rightEdge - shW * 2 - shGap, y: topPad, w: shW, h: shH };
+    const gearX = Math.round(topCenterX - gearSize * 0.5);
+    const gearY = Math.max(topPad - 2, topPad + 2 + (menuH - gearSize) * 0.5);
+    const Gear: Rect = { x: gearX, y: gearY, w: gearSize, h: gearSize };
+    const Back: Rect = { x: gearX - gearGap - menuW, y: topPad + 2, w: menuW, h: menuH };
+    const Start: Rect = { x: gearX + gearSize + gearGap, y: topPad + 2, w: menuW, h: menuH };
+
+    const topBarMaxY = Math.max(LB.y + LB.h, Math.max(Back.y + Back.h, Gear.y + Gear.h));
+    const bottomBandH = Math.max(130, h - bottomPad - topBarMaxY - 10);
+
+    let stickSize = Math.round(Math.min(usableH * 0.48, Math.min(usableW * 0.25, isCompact ? 168 : 196)));
+    let dpadSize = Math.round(Math.min(usableH * 0.34, Math.min(usableW * 0.175, isCompact ? 118 : 136)));
+    let dpadGap = isCompact ? 16 : 20;
+    let abxyBtn = Math.round(Math.min(usableH * 0.22, Math.min(usableW * 0.11, isCompact ? 72 : 82)));
+    let abxyStep = abxyBtn + 2;
+
+    if (stickSize + 8 > bottomBandH) stickSize = Math.floor(Math.max(80, bottomBandH - 8));
+    if (dpadSize + 6 > bottomBandH) dpadSize = Math.floor(Math.max(56, bottomBandH - 6));
+    const abxySpanV = 2 * abxyStep + abxyBtn;
+    if (abxySpanV + 10 > bottomBandH) {
+      const vsc = Math.max(0.55, (bottomBandH - 10) / abxySpanV);
+      abxyBtn = Math.floor(abxyBtn * vsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * vsc));
+      if (2 * abxyStep + abxyBtn + 10 > bottomBandH) {
+        abxyBtn = Math.floor((bottomBandH - 12) / 3);
+        abxyStep = abxyBtn + 1;
+      }
+    }
+    const leftInset = 6;
+    const rightInset = 4;
+    const totalBottomW = leftInset + stickSize + dpadGap + dpadSize + 18 + (2 * abxyStep + abxyBtn) + rightInset;
+    if (totalBottomW > topSpanW) {
+      const denom = Math.max(1, stickSize + dpadGap + dpadSize + 2 * abxyStep + abxyBtn);
+      const hsc = Math.max(0.55, (topSpanW - leftInset - rightInset - 18) / denom);
+      stickSize = Math.floor(stickSize * hsc);
+      dpadGap = Math.max(8, Math.floor(dpadGap * hsc));
+      dpadSize = Math.floor(dpadSize * hsc);
+      abxyBtn = Math.floor(abxyBtn * hsc);
+      abxyStep = Math.max(abxyBtn + 1, Math.floor(abxyStep * hsc));
+    }
+
+    const clusterCX = rightEdge - abxyStep - abxyBtn * 0.5 - rightInset;
+    const clusterCY = h - bottomPad - abxyStep - abxyBtn * 0.5 - 6;
+    const A: Rect = { x: clusterCX - abxyBtn * 0.5, y: clusterCY + abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const B: Rect = { x: clusterCX + abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const X: Rect = { x: clusterCX - abxyStep - abxyBtn * 0.5, y: clusterCY - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+    const Y: Rect = { x: clusterCX - abxyBtn * 0.5, y: clusterCY - abxyStep - abxyBtn * 0.5, w: abxyBtn, h: abxyBtn };
+
+    const ctxGap = Math.round(clampF(abxyBtn * 0.15, 8, 10));
+    const maxCtxW = Math.max(30, rightEdge - (Y.x + Y.w + ctxGap));
+    const maxCtxH = Math.max(30, B.y - ctxGap - (topBarMaxY + 8));
+    const targetCtx = Math.round(clampF(abxyBtn * 0.82, 36, 58));
+    const ctxSize = Math.floor(Math.min(targetCtx, Math.min(maxCtxW, maxCtxH)));
+    const CtxRT: Rect = {
+      x: Math.round(Math.min(rightEdge - ctxSize, Y.x + Y.w + ctxGap)),
+      y: Math.round(Math.max(topBarMaxY + 8, B.y - ctxGap - ctxSize)),
+      w: ctxSize,
+      h: ctxSize,
+    };
+
+    const Stick: Rect = { x: leftEdge + leftInset, y: h - bottomPad - stickSize - 6, w: stickSize, h: stickSize };
+    const DPad: Rect = { x: Stick.x + Stick.w + dpadGap, y: h - bottomPad - dpadSize - 4, w: dpadSize, h: dpadSize };
+
+    // Assert every single control stays strictly inside the lower deck (y >= 0 -> strictly below hinge & top 16:9 viewport!)
+    const namedControls: Array<[string, Rect]> = [
+      ['LB', LB], ['LT', LT], ['Back', Back], ['Gear', Gear], ['Start', Start], ['RT', RT], ['RB', RB],
+      ['Stick', Stick], ['DPad', DPad], ['A', A], ['B', B], ['X', X], ['Y', Y], ['CtxRT', CtxRT],
+    ];
+    for (const [label, r] of namedControls) {
+      assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.w <= w + 0.5 && r.y + r.h <= h + 0.5, `${cfg.name}: ${label} clipped outside lower deck`);
+    }
+    // Assert ZERO pairwise overlaps across all 14 controls inside the lower deck
+    for (let i = 0; i < namedControls.length; i++) {
+      for (let j = i + 1; j < namedControls.length; j++) {
+        assert.equal(
+          overlaps(namedControls[i][1], namedControls[j][1]),
+          false,
+          `${cfg.name}: ${namedControls[i][0]} overlaps ${namedControls[j][0]}`
+        );
+      }
+    }
+    // Assert >= 8pt clear gap around contextual RT toggle button from Y, B, topBar (RT/RB), and rightEdge
+    assert.ok(CtxRT.x - (Y.x + Y.w) >= 8, `${cfg.name}: CtxRT gap from Y < 8pt`);
+    assert.ok(B.y - (CtxRT.y + CtxRT.h) >= 8, `${cfg.name}: CtxRT gap from B < 8pt`);
+    assert.ok(CtxRT.y - topBarMaxY >= 8, `${cfg.name}: CtxRT gap from top bar < 8pt`);
+    assert.ok(CtxRT.x + CtxRT.w <= rightEdge + 0.5, `${cfg.name}: CtxRT past rightEdge`);
+  }
+
+  // 5. Strict 25-file byte-for-byte parity + ObjC++ hygiene
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden word in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
