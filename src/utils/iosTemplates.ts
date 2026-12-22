@@ -3762,9 +3762,14 @@ export function generateVirtualControllerMm(_p: MarathonIosTemplateParams): stri
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
+#include <cstdlib>
 #include <mutex>
 #include <utility>
+#include <sys/sysctl.h>
 #include <time.h>
+
+extern "C" bool SDL_SetHint(const char *name, const char *value) __attribute__((weak));
 
 static std::atomic<uint32_t> g_buttons{0};
 static std::atomic<uint8_t> g_lt{0};
@@ -3818,6 +3823,9 @@ static std::atomic<float> g_duoGameViewportX{0.0f};
 static std::atomic<float> g_duoGameViewportY{0.0f};
 static std::atomic<float> g_duoGameViewportW{0.0f};
 static std::atomic<float> g_duoGameViewportH{0.0f};
+static std::atomic<float> g_duoLastWinW{0.0f};
+static std::atomic<float> g_duoLastWinH{0.0f};
+static std::atomic<bool> g_duoHasDivRegion{false};
 
 enum StaleTouchReason : int {
     kStaleNone = 0,
@@ -6940,19 +6948,47 @@ static UIView *FindGameMetalView(UIView *overlaySelf) {
 static BOOL IsDuoPortraitUnfoldedCanvasSize(CGSize sz) {
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return NO;
     if (sz.height <= sz.width) return NO;
-    if (sz.width < 560.0 || sz.width > 780.0) return NO;
-    if (sz.height < 800.0 || sz.height > 1060.0) return NO;
-    const CGFloat aspect = sz.height / MAX(1.0, sz.width);
+    const CGFloat minDim = MIN(sz.width, sz.height);
+    const CGFloat maxDim = MAX(sz.width, sz.height);
+    if (minDim < 550.0 || minDim > 780.0) return NO;
+    if (maxDim < 800.0 || maxDim > 1060.0) return NO;
+    const CGFloat aspect = maxDim / MAX(1.0, minDim);
     return (aspect >= 1.15 && aspect <= 1.75);
 }
 
 static BOOL IsDuoLandscapeUnfoldedCanvasSize(CGSize sz) {
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return NO;
     if (sz.width <= sz.height) return NO;
-    if (sz.width < 800.0 || sz.width > 1060.0) return NO;
-    if (sz.height < 560.0 || sz.height > 780.0) return NO;
-    const CGFloat aspect = sz.width / MAX(1.0, sz.height);
+    const CGFloat minDim = MIN(sz.width, sz.height);
+    const CGFloat maxDim = MAX(sz.width, sz.height);
+    if (maxDim < 800.0 || maxDim > 1060.0) return NO;
+    if (minDim < 550.0 || minDim > 780.0) return NO;
+    const CGFloat aspect = maxDim / MAX(1.0, minDim);
     return (aspect >= 1.15 && aspect <= 1.75);
+}
+
+// Frame-0 hardware identifier check so SDL_HINT_ORIENTATIONS, supportedInterfaceOrientationsForWindow:,
+// SDL_uikitviewcontroller, and UIKit_ShowWindow immediately recognize iPhone Duo (e.g. iPhone19,4)
+// even before the first UIWindowScene layout or when cold-launched Folded. Strictly Phone idiom ONLY!
+static BOOL IsKnownFoldablePhoneModel(void) {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return NO;
+    }
+    static BOOL s_isFoldableModel = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        char hwModel[64] = {};
+        size_t hwLen = sizeof(hwModel) - 1;
+        if (sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0) != 0) {
+            hwModel[0] = '\\0';
+        }
+        const char *simModel = std::getenv("SIMULATOR_MODEL_IDENTIFIER");
+        const char *model = (simModel && simModel[0] != '\\0') ? simModel : hwModel;
+        if (model && std::strcmp(model, "iPhone19,4") == 0) {
+            s_isFoldableModel = YES;
+        }
+    });
+    return s_isFoldableModel;
 }
 
 static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect);
@@ -6962,6 +6998,9 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect);
 static BOOL ProbeFoldableDeviceFromActiveScenes(void) {
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
         return NO;
+    }
+    if (IsKnownFoldablePhoneModel()) {
+        return YES;
     }
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
@@ -7290,11 +7329,13 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) UIViewAutoresizing duoOriginalMetalAutoresizing;
 @property (nonatomic, strong) UIColor *duoOriginalHostBgColor;
 @property (nonatomic, assign) CGRect duoLastRootBounds;
+@property (nonatomic, assign) BOOL duoOrientationsSynced;
 
 - (void)cancelTVOledBlackoutTimer;
 - (void)scheduleTVOledBlackoutTimer;
 - (void)wakeTVOledScreenAnimated:(BOOL)animated;
 - (void)setTVPhysicalControllerMode:(BOOL)usePhysical animated:(BOOL)animated showToast:(BOOL)showToast;
+- (void)syncDuoPortraitOrientationSupportOnWindow:(UIWindow *)window;
 - (void)installDuoHingeObserverIfAvailableOnWindow:(UIWindow *)window;
 - (void)ensureExternalDisplayAccessoryAttachedOnWindow:(UIWindow *)window;
 - (BOOL)detectFoldableHardwareFromWindow:(UIWindow *)window;
@@ -9537,33 +9578,57 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         checkSz = win.bounds.size;
     }
 
+    if (checkSz.width > 0.0 && checkSz.height > 0.0) {
+        g_duoLastWinW.store(static_cast<float>(checkSz.width), std::memory_order_release);
+        g_duoLastWinH.store(static_cast<float>(checkSz.height), std::memory_order_release);
+    }
+
     CGRect divRect = CGRectZero;
     const BOOL hasDivision = (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
-    const BOOL isDuoGeo = IsDuoPortraitUnfoldedCanvasSize(checkSz) ||
+    g_duoHasDivRegion.store(hasDivision ? true : false, std::memory_order_release);
+    const BOOL isDuoGeo = IsKnownFoldablePhoneModel() ||
+                          IsDuoPortraitUnfoldedCanvasSize(checkSz) ||
                           IsDuoLandscapeUnfoldedCanvasSize(checkSz) ||
                           ProbeFoldableDeviceFromActiveScenes();
 
     if (hasDivision || isDuoGeo) {
         const bool wasFoldable = g_isFoldableDevice.exchange(true, std::memory_order_acq_rel);
+        [self syncDuoPortraitOrientationSupportOnWindow:win];
         if (!wasFoldable) {
-            UIViewController *rootVC = win ? win.rootViewController : nil;
-            if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
-                [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
-            }
-            if (@available(iOS 16.0, *)) {
-                UIWindowScene *ws = win ? win.windowScene : nil;
-                if (ws) {
-                    UIWindowSceneGeometryPreferencesIOS *prefs =
-                        [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:(UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait)];
-                    [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
-                }
-            }
             [self refreshQuickBarLabels];
             [self setNeedsLayout];
         }
         return YES;
     }
     return g_isFoldableDevice.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (void)syncDuoPortraitOrientationSupportOnWindow:(UIWindow *)window {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
+    if (!g_isFoldableDevice.load(std::memory_order_acquire)) return;
+    if (self.duoOrientationsSynced) return;
+    self.duoOrientationsSynced = YES;
+
+    if (SDL_SetHint != NULL) {
+        SDL_SetHint("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight Portrait");
+    }
+    UIWindow *win = window ?: self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+    UIViewController *rootVC = win ? win.rootViewController : nil;
+    if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+        [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+    }
+    if (@available(iOS 16.0, *)) {
+        UIWindowScene *ws = win ? win.windowScene : nil;
+        if (ws) {
+            const UIInterfaceOrientationMask duoMask =
+                UIInterfaceOrientationMaskPortrait |
+                UIInterfaceOrientationMaskLandscapeLeft |
+                UIInterfaceOrientationMaskLandscapeRight;
+            UIWindowSceneGeometryPreferencesIOS *prefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:duoMask];
+            [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+        }
+    }
 }
 
 - (void)installDuoHingeObserverIfAvailableOnWindow:(UIWindow *)window {
@@ -9597,6 +9662,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
     };
 
+    // iOS 27.1+ UIHingeInteraction strictly uses initWithUpdateHandler: (init/new unavailable; weak-linked for MinimumOSVersion 17.0)
     id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)hingeCls, @selector(alloc));
     if (!allocObj) return;
     id interaction = ((id (*)(id, SEL, id))objc_msgSend)(allocObj, initSel, [updateBlock copy]);
@@ -9605,7 +9671,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     ((void (*)(id, SEL, id))objc_msgSend)(window, addIntSel, interaction);
     self.duoHingeInteraction = interaction;
     self.duoHingeHostView = window;
-    MarathonIOS_LogLine("DUO", "Attached runtime UIHingeInteraction observer to root UIWindow");
+    MarathonIOS_LogLine("DUO", "Attached runtime UIHingeInteraction observer via initWithUpdateHandler: to root UIWindow");
+    if ([interaction respondsToSelector:NSSelectorFromString(@"hinge")] ||
+        [interaction respondsToSelector:NSSelectorFromString(@"hingeStatus")] ||
+        [interaction respondsToSelector:NSSelectorFromString(@"status")]) {
+        [self handleDuoHingeUpdate:interaction];
+    }
 }
 
 - (void)onDuoDeviceOrientationDidChange:(NSNotification *)note {
@@ -9705,22 +9776,34 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)handleDuoHingeUpdate:(id)update {
     if (!update) return;
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
-    SEL hingeSel = NSSelectorFromString(@"hinge");
-    if (![update respondsToSelector:hingeSel]) return;
 
-    id hinge = ((id (*)(id, SEL))objc_msgSend)(update, hingeSel);
+    SEL hingeSel = NSSelectorFromString(@"hinge");
+    id hinge = nil;
+    if ([update respondsToSelector:hingeSel]) {
+        hinge = ((id (*)(id, SEL))objc_msgSend)(update, hingeSel);
+    } else if ([update respondsToSelector:NSSelectorFromString(@"status")] ||
+               [update respondsToSelector:NSSelectorFromString(@"hingeStatus")] ||
+               [update respondsToSelector:NSSelectorFromString(@"angle")] ||
+               [update respondsToSelector:NSSelectorFromString(@"hingeAngle")]) {
+        hinge = update;
+    } else {
+        return;
+    }
+
     if (!hinge) {
         g_duoHingeStatus.store(0, std::memory_order_release);
         g_duoHingeAngleDeg.store(0.0f, std::memory_order_release);
-        // Preserve foldable/Seated state if live window bounds or division region still show Unfolded iPhone Duo (e.g. Simulator Seated mode)
+        // Preserve foldable/Seated state if live window bounds, model ID, or division region still show iPhone Duo
         UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
         UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : win;
         CGRect divRect = CGRectZero;
-        const BOOL stillDuoGeo = (rootView != nil) &&
-            (QueryDuoFoldDivisionRectInView(rootView, &divRect) ||
-             IsDuoPortraitUnfoldedCanvasSize(rootView.bounds.size) ||
-             IsDuoLandscapeUnfoldedCanvasSize(rootView.bounds.size) ||
-             ProbeFoldableDeviceFromActiveScenes());
+        const BOOL hasDiv = (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
+        g_duoHasDivRegion.store(hasDiv ? true : false, std::memory_order_release);
+        const BOOL stillDuoGeo = IsKnownFoldablePhoneModel() || hasDiv ||
+            ((rootView != nil) &&
+             (IsDuoPortraitUnfoldedCanvasSize(rootView.bounds.size) ||
+              IsDuoLandscapeUnfoldedCanvasSize(rootView.bounds.size))) ||
+            ProbeFoldableDeviceFromActiveScenes();
         if (!stillDuoGeo) {
             // Non-foldable hardware: guaranteed complete no-op
             g_isFoldableDevice.store(false, std::memory_order_release);
@@ -9737,35 +9820,33 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     const bool wasFoldable = g_isFoldableDevice.exchange(true, std::memory_order_acq_rel);
     UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+    [self syncDuoPortraitOrientationSupportOnWindow:win];
     if (!wasFoldable) {
-        // Allow foldable-only Portrait orientation dynamically now that hinge hardware is confirmed
-        UIViewController *rootVC = win ? win.rootViewController : nil;
-        if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
-            [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
-        }
-        if (@available(iOS 16.0, *)) {
-            UIWindowScene *ws = win ? win.windowScene : nil;
-            if (ws) {
-                UIWindowSceneGeometryPreferencesIOS *prefs =
-                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:(UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait)];
-                [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
-            }
-        }
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
     }
 
     NSInteger status = 0;
     SEL statusSel = NSSelectorFromString(@"status");
+    SEL hingeStatusSel = NSSelectorFromString(@"hingeStatus");
+    SEL stateSel = NSSelectorFromString(@"state");
     if ([hinge respondsToSelector:statusSel]) {
         status = ((NSInteger (*)(id, SEL))objc_msgSend)(hinge, statusSel);
+    } else if ([hinge respondsToSelector:hingeStatusSel]) {
+        status = ((NSInteger (*)(id, SEL))objc_msgSend)(hinge, hingeStatusSel);
+    } else if ([hinge respondsToSelector:stateSel]) {
+        status = ((NSInteger (*)(id, SEL))objc_msgSend)(hinge, stateSel);
     }
 
     double angleDeg = 0.0;
     SEL angleSel = NSSelectorFromString(@"angle");
+    SEL hingeAngleSel = NSSelectorFromString(@"hingeAngle");
     if ([hinge respondsToSelector:angleSel]) {
         const double angleRaw = ((double (*)(id, SEL))objc_msgSend)(hinge, angleSel);
         // UIKit hinge.angle is in radians (0..pi); convert radians -> degrees
+        angleDeg = (angleRaw <= 6.5) ? (angleRaw * (180.0 / M_PI)) : angleRaw;
+    } else if ([hinge respondsToSelector:hingeAngleSel]) {
+        const double angleRaw = ((double (*)(id, SEL))objc_msgSend)(hinge, hingeAngleSel);
         angleDeg = (angleRaw <= 6.5) ? (angleRaw * (180.0 / M_PI)) : angleRaw;
     }
 
@@ -9785,8 +9866,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                     [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
                 [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
             } else if (!hingeSeatedPosture && (status == 0 || status == 3 || angleDeg > 165.0)) {
+                const UIInterfaceOrientationMask duoMask =
+                    UIInterfaceOrientationMaskPortrait |
+                    UIInterfaceOrientationMaskLandscapeLeft |
+                    UIInterfaceOrientationMaskLandscapeRight;
                 UIWindowSceneGeometryPreferencesIOS *prefs =
-                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:(UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait)];
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:duoMask];
                 [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
             }
         }
@@ -9880,23 +9965,39 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
     }
 
+    const CGSize rsz = rootView.bounds.size;
+    if (rsz.width > 0.0 && rsz.height > 0.0) {
+        g_duoLastWinW.store(static_cast<float>(rsz.width), std::memory_order_release);
+        g_duoLastWinH.store(static_cast<float>(rsz.height), std::memory_order_release);
+    }
+
     const int status = g_duoHingeStatus.load(std::memory_order_acquire);
     const float angleDeg = g_duoHingeAngleDeg.load(std::memory_order_acquire);
 
     CGRect divRect = CGRectZero;
-    const BOOL hasHorizontalDiv = QueryDuoFoldDivisionRectInView(rootView, &divRect) &&
-                                  (divRect.size.width > divRect.size.height);
-    const BOOL isPortraitSeatedCanvas = IsDuoPortraitUnfoldedCanvasSize(rootView.bounds.size);
+    const BOOL hasAnyDiv = QueryDuoFoldDivisionRectInView(rootView, &divRect);
+    g_duoHasDivRegion.store(hasAnyDiv ? true : false, std::memory_order_release);
+    const BOOL hasHorizontalDiv = hasAnyDiv && (divRect.size.width > divRect.size.height);
+    const BOOL isPortrait = (rsz.height > rsz.width);
+    const BOOL isPortraitSeatedCanvas = IsDuoPortraitUnfoldedCanvasSize(rsz);
+    // Activate Seated automatically on ANY of:
+    //  1) Portrait unfolded Duo bounds (min(w,h) >= 550 && max(w,h) >= 800) — independent of HingeSt!
+    //  2) Horizontal division reserved region across the screen (divisionRegionKind)
+    //  3) hingeStatus == 2 (partiallyOpen) while in Portrait
     const BOOL hingePartiallyOpen =
+        (isPortrait && (status == 2)) ||
         ((status == 2) && (angleDeg >= 55.0f && angleDeg <= 155.0f)) ||
-        ((status == 1 || status == 2) && (angleDeg >= 45.0f && angleDeg <= 165.0f)) ||
-        ((status == 1 || status == 2) && angleDeg <= 0.1f && (hasHorizontalDiv || rootView.bounds.size.height > rootView.bounds.size.width));
+        ((status == 1 || status == 2) && (angleDeg >= 45.0f && angleDeg <= 165.0f));
 
-    // Must be on foldable hardware (confirmed by hinge, horizontal division region, or Unfolded Duo portrait geometry)
-    if (!g_isFoldableDevice.load(std::memory_order_acquire) && !hasHorizontalDiv && !isPortraitSeatedCanvas) {
+    // Must be on foldable hardware (confirmed by model ID / hinge, horizontal division region, or Unfolded Duo portrait geometry)
+    const BOOL isFoldable = g_isFoldableDevice.load(std::memory_order_acquire) ||
+                            IsKnownFoldablePhoneModel() ||
+                            hasHorizontalDiv ||
+                            isPortraitSeatedCanvas;
+    if (!isFoldable) {
         return NO;
     }
-    if (!hingePartiallyOpen && !hasHorizontalDiv && !isPortraitSeatedCanvas) {
+    if (!isPortraitSeatedCanvas && !hasHorizontalDiv && !hingePartiallyOpen) {
         return NO;
     }
 
@@ -11922,9 +12023,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
     }
     const BOOL duoMode = self.duoSeatedModeActive && !self.tvGamepadMode;
+    // In Duo Seated Mode, keep the dedicated lower TV-Mode style controller deck VISIBLE even when KBM=1!
+    // Only hide the virtual deck in Seated mode when an actual physical gamepad controller (PhysPads > 0) is connected.
     const BOOL duoPhys = duoMode && (g_physicalControllerCount.load(std::memory_order_acquire) > 0);
     const BOOL overlayHidden = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
-    const BOOL gearOnly = !overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput(self.tvGamepadMode);
+    const BOOL gearOnly = duoMode ? duoPhys : (!overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput(self.tvGamepadMode));
     const BOOL effectiveHidden = duoMode ? NO : overlayHidden;
     if (effectiveHidden && !self.hidden) {
         [self toggleQuickBarOpen:NO animated:NO];
@@ -14657,12 +14760,34 @@ void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
         "TouchHealth: StickStaleResets=%u(phase=%u,missing=%u,frame=%u,driftGuard=%u) LiveL=(%.2f,%.2f) LiveR=(%.2f,%.2f) DPad=0x%X Btn=0x%X MainStallMs=%.1f\\n",
         staleResets, stalePhase, staleMissing, staleFrame, driftGuards,
         liveLX, liveLY, liveRX, liveRY, liveDPad, liveBtns, mainStallMs);
+    if ([NSThread isMainThread]) {
+        UIWindow *diagWin = FindActiveAppWindow();
+        if (diagWin) {
+            CGSize diagSz = (diagWin.windowScene != nil &&
+                             diagWin.windowScene.coordinateSpace.bounds.size.width > 0.0 &&
+                             diagWin.windowScene.coordinateSpace.bounds.size.height > 0.0)
+                ? diagWin.windowScene.coordinateSpace.bounds.size
+                : diagWin.bounds.size;
+            if (diagSz.width > 0.0 && diagSz.height > 0.0) {
+                g_duoLastWinW.store(static_cast<float>(diagSz.width), std::memory_order_release);
+                g_duoLastWinH.store(static_cast<float>(diagSz.height), std::memory_order_release);
+            }
+            UIView *diagRoot = diagWin.rootViewController ? diagWin.rootViewController.view : diagWin;
+            CGRect diagDiv = CGRectZero;
+            if (diagRoot) {
+                g_duoHasDivRegion.store(QueryDuoFoldDivisionRectInView(diagRoot, &diagDiv) ? true : false, std::memory_order_release);
+            }
+        }
+    }
     AppendCtrlDiagFmt(outBuf, outBufSize, pos,
-        "DuoFold: Foldable=%d HingeSt=%d HingeDeg=%.0f Seated=%d\\n",
+        "DuoFold: Foldable=%d HingeSt=%d HingeDeg=%.0f Seated=%d Win=%.0fx%.0f Div=%d\\n",
         g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
         g_duoHingeStatus.load(std::memory_order_acquire),
         g_duoHingeAngleDeg.load(std::memory_order_acquire),
-        g_duoSeatedModeActive.load(std::memory_order_acquire) ? 1 : 0);
+        g_duoSeatedModeActive.load(std::memory_order_acquire) ? 1 : 0,
+        static_cast<double>(g_duoLastWinW.load(std::memory_order_acquire)),
+        static_cast<double>(g_duoLastWinH.load(std::memory_order_acquire)),
+        g_duoHasDivRegion.load(std::memory_order_acquire) ? 1 : 0);
 
     @autoreleasepool {
         NSArray<GCController *> *pads = GetExtendedGamepads();
@@ -15008,6 +15133,10 @@ void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMot
 
 bool MarathonIOS_IsFoldableDevice(void) {
     if (g_isFoldableDevice.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (IsKnownFoldablePhoneModel()) {
+        g_isFoldableDevice.store(true, std::memory_order_release);
         return true;
     }
     if ([NSThread isMainThread] && ProbeFoldableDeviceFromActiveScenes()) {

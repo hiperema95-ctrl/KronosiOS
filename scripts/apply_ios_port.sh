@@ -14912,10 +14912,10 @@ extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
 {
     (void)application;
     (void)window;
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware; keep standard iPhones/iPads strictly Landscape-only! */
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait unconditionally on foldable iPhone Duo (NEVER gated on HingeSt); keep standard iPhones/iPads strictly Landscape-only! */
     if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
         MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
     }
     return UIInterfaceOrientationMaskLandscape;
 }
@@ -14933,7 +14933,7 @@ API_AVAILABLE(ios(13.0))
     (void)window;
     if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
         MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
     }
     return UIInterfaceOrientationMaskLandscape;
 }
@@ -15002,24 +15002,48 @@ if sdl_vc.exists():
                 idx += 1
             return src_text, False
 
-        old_vc_ret = "    return UIKit_GetSupportedOrientations(window);"
-        new_vc_ret = '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait ONLY on confirmed foldable iPhone Duo hardware;
+        new_orient_method = '''- (UIInterfaceOrientationMask)supportedInterfaceOrientations
+{
+#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait unconditionally on foldable iPhone Duo (NEVER gated on HingeSt);
        strictly lock standard iPhones and all iPads/iPad mini to Landscape even with Portrait in Info.plist! */
     if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
         MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait;
+        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+#else
+    return UIKit_GetSupportedOrientations(window);
+#endif
+}'''
+        assert "@implementation SDL_uikitviewcontroller" in vcsrc, "Failed to locate @implementation SDL_uikitviewcontroller in SDL_uikitviewcontroller.m"
+        vcsrc = vcsrc.replace(
+            "@implementation SDL_uikitviewcontroller",
+            "#include <stdbool.h>\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\n\n@implementation SDL_uikitviewcontroller",
+            1
+        )
+        vcsrc, replaced_orient = _replace_objc_method_body(
+            vcsrc,
+            r"-\s*\(\s*(?:UIInterfaceOrientationMask|NSUInteger)\s*\)\s*supportedInterfaceOrientations\s*\{",
+            new_orient_method
+        )
+        if not replaced_orient:
+            old_vc_ret = "return UIKit_GetSupportedOrientations(window);"
+            assert old_vc_ret in vcsrc, "Failed to locate supportedInterfaceOrientations in SDL_uikitviewcontroller.m"
+            vcsrc = vcsrc.replace(
+                old_vc_ret,
+                '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX */
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
     }
     return UIInterfaceOrientationMaskLandscape;
 #endif
-    return UIKit_GetSupportedOrientations(window);'''
-        if old_vc_ret in vcsrc and "@implementation SDL_uikitviewcontroller" in vcsrc:
-            vcsrc = vcsrc.replace(
-                "@implementation SDL_uikitviewcontroller",
-                "#include <stdbool.h>\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\n\n@implementation SDL_uikitviewcontroller",
+    return UIKit_GetSupportedOrientations(window);''',
                 1
             )
-            vcsrc = vcsrc.replace(old_vc_ret, new_vc_ret, 1)
+        if True:
 
             # Edge-to-edge full-bleed root VC overrides (prevents top status-bar black strip & home-bar intrusion on iPhone Duo + all iPhones)
             vcsrc, replaced_sb = _replace_objc_method_body(
@@ -15194,18 +15218,34 @@ if sdl_metalview.exists():
         sdl_metalview.write_text(mvsrc, encoding="utf-8")
         print("Patched SDL_uikitmetalview.m for LiveContainer scene-aligned frame + native contentsScale + scaled drawableSize.")
 
-# 8. SDL_uikitwindow.m: actively request iOS 16+ Landscape geometry update + sync UIWindow.frame in UIKit_ShowWindow
+# 8. SDL_uikitwindow.m: patch UIKit_GetSupportedOrientations (unconditional Portrait on foldable Duo, Landscape-only on standard iPhones/iPads) + UIKit_ShowWindow rotation/bounds sync
 if sdl_window.exists():
     wsrc = sdl_window.read_text(encoding="utf-8")
     if "MARATHON_IOS_WINDOW_ROTATION_FIX" not in wsrc:
+        import re as _re_win
+        wsrc = '#include <stdbool.h>\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\n\n' + wsrc
+
+        # Directly patch UIKit_GetSupportedOrientations(SDL_Window *window) so SDL3 NEVER locks foldable Duo to Landscape via SDL_HINT_ORIENTATIONS or non-resizable window flags!
+        m_gso = _re_win.search(r"(?:NSUInteger|UIInterfaceOrientationMask)\s+UIKit_GetSupportedOrientations\s*\(\s*SDL_Window\s*\*\s*window\s*\)\s*\{", wsrc)
+        if m_gso:
+            insert_gso = '''
+#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait unconditionally on foldable iPhone Duo (NEVER gated on HingeSt);
+       strictly lock standard iPhones and all iPads/iPad mini to Landscape! */
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
+        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+#endif'''
+            wsrc = wsrc[:m_gso.end()] + insert_gso + wsrc[m_gso.end():]
+
         old_show = '''void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     @autoreleasepool {
         SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
         [data.uiwindow makeKeyAndVisible];'''
-        new_show = '''extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
-
-void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
+        new_show = '''void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     @autoreleasepool {
         /* MARATHON_IOS_WINDOW_ROTATION_FIX */
@@ -15242,7 +15282,7 @@ void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
         assert old_show in wsrc, "Failed to locate UIKit_ShowWindow in SDL_uikitwindow.m"
         wsrc = wsrc.replace(old_show, new_show, 1)
         sdl_window.write_text(wsrc, encoding="utf-8")
-        print("Patched SDL_uikitwindow.m with iOS 16+ Landscape geometry request + UIWindow frame sync.")
+        print("Patched SDL_uikitwindow.m with foldable-only UIKit_GetSupportedOrientations + iOS 16+ Landscape geometry request + UIWindow frame sync.")
 
 # 10. MarathonRecomp/gpu/texture_loader.cpp: PASS 1 (Bug 1) — Null-safe LoadTexture (DDS + STB) with fallback retry & bounds checks
 #     Prevents SIGSEGV (_platform_memmove dst=0x0, size=131072) when uploadBuffer->map() returns nullptr under memory pressure!

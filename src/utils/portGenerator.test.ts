@@ -1926,7 +1926,7 @@ test('Handheld Physical Controller mode hides virtual joystick while keeping Clo
 
   // 2. applyInputDeviceVisibility hides controlsContainer while keeping self & gearButton alive with auto-fade/tap-to-wake
   assert.match(vcMm, /const BOOL overlayHidden = MarathonIOS_ShouldHideTouchOverlay\(self\.tvGamepadMode\);/);
-  assert.match(vcMm, /const BOOL gearOnly = !overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput\(self\.tvGamepadMode\);/);
+  assert.match(vcMm, /const BOOL gearOnly = duoMode \? duoPhys : \(!overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput\(self\.tvGamepadMode\)\);/);
   assert.match(vcMm, /self\.gearOnlyControllerMode = gearOnly;/);
 
   // 3. Auto-fade & tap-to-wake operate on gearButton without ever revealing controlsContainer in gearOnlyControllerMode
@@ -3767,7 +3767,7 @@ test('Native iPhone Duo Seated mode: runtime-safe iOS 27.1+ hinge observer, auto
   assert.match(vcMm, /if \(!\[self pointInside:point withEvent:event\]\) \{\s*return nil;\s*\}/);
   assert.match(vcMm, /if \(!wasActive\) \{\s*\[self resetAllInputs\];\s*\}/);
   assert.match(vcMm, /Physical controller connected in Duo Seated Mode: pure OLED black resting surface \+ Gear button/);
-  assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f Seated=%d\\n/);
+  assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f Seated=%d Win=%\.0fx%\.0f Div=%d\\n/);
 
   // 4. Foldable-only Portrait orientation support (iPhone plist allows Portrait for Duo; iPad plist strictly Landscape-only; runtime locks standard iPhones & ALL iPads to Landscape)
   assert.match(infoPlist, /<key>UISupportedInterfaceOrientations<\/key>\s*<array>[\s\S]*?<string>UIInterfaceOrientationPortrait<\/string>[\s\S]*?<\/array>/);
@@ -3778,7 +3778,7 @@ test('Native iPhone Duo Seated mode: runtime-safe iOS 27.1+ hinge observer, auto
   assert.match(patcher, /application:\(UIApplication \*\)application supportedInterfaceOrientationsForWindow:\(UIWindow \*\)window/);
   assert.match(patcher, /SDL_uikitviewcontroller\.m/);
   assert.match(patcher, /userInterfaceIdiom == UIUserInterfaceIdiomPhone &&[\s\S]*?MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)/);
-  assert.match(patcher, /return UIInterfaceOrientationMaskLandscape \| UIInterfaceOrientationMaskPortrait;/);
+  assert.match(patcher, /return UIInterfaceOrientationMaskPortrait \| UIInterfaceOrientationMaskLandscapeLeft \| UIInterfaceOrientationMaskLandscapeRight;/);
   assert.match(patcher, /if \(scene && !isFoldablePhone\)/);
 
   // 5. Top-half viewport rect alignment in both plume_apple.mm and SDL_uikitmetalview.m
@@ -5307,7 +5307,7 @@ test('Build 185 Critical Fixes: purge all DS Mode UI/branding, stop false TV Mod
   assert.ok(ipadOrient && !ipadOrient[0].includes('UIInterfaceOrientationPortrait'));
 
   assert.match(applySh, /SDL_SetHint\(SDL_HINT_ORIENTATIONS,\s*MarathonIOS_IsFoldableDevice\(\) \? "LandscapeLeft LandscapeRight Portrait" : "LandscapeLeft LandscapeRight"\);/);
-  assert.match(applySh, /if \(\[UIDevice currentDevice\]\.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&[\s\S]*?MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)\) \{\s*return UIInterfaceOrientationMaskLandscape \| UIInterfaceOrientationMaskPortrait;\s*\}\s*return UIInterfaceOrientationMaskLandscape;/);
+  assert.match(applySh, /if \(\[UIDevice currentDevice\]\.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&[\s\S]*?MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)\) \{\s*return UIInterfaceOrientationMaskPortrait \| UIInterfaceOrientationMaskLandscapeLeft \| UIInterfaceOrientationMaskLandscapeRight;\s*\}\s*return UIInterfaceOrientationMaskLandscape;/);
   assert.match(vcMm, /static BOOL ProbeFoldableDeviceFromActiveScenes\(void\)/);
   assert.match(vcMm, /angleDeg >= 45\.0f && angleDeg <= 165\.0f/);
   assert.match(vcMm, /UIInterfaceOrientationMaskPortrait/);
@@ -5318,6 +5318,63 @@ test('Build 185 Critical Fixes: purge all DS Mode UI/branding, stop false TV Mod
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Build #191 Surgical Fix: unconditional Portrait unlock on Foldable iPhone Duo across all orientation gates, HingeSt/KBM-independent automatic Seated split, UIHingeInteraction initWithUpdateHandler:, and Win/Div telemetry', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. ALL orientation gates unlock Portrait unconditionally when Foldable==1 && Phone, and strictly lock standard iPhones & ALL iPads to Landscape
+  assert.match(plist, /<key>UISupportedInterfaceOrientations<\/key>\s*<array>[\s\S]*?<string>UIInterfaceOrientationPortrait<\/string>[\s\S]*?<\/array>/);
+  const ipadOrientBlock = plist.match(/<key>UISupportedInterfaceOrientations~ipad<\/key>\s*<array>[\s\S]*?<\/array>/);
+  assert.ok(ipadOrientBlock && !ipadOrientBlock[0].includes('UIInterfaceOrientationPortrait'));
+
+  // SDL_uikitviewcontroller uses robust method-body replacement (never silently skipped) + SDL_uikitwindow directly patches UIKit_GetSupportedOrientations
+  assert.match(applySh, /supportedInterfaceOrientations\\s\*\\\{/);
+  assert.match(applySh, /UIKit_GetSupportedOrientations\\s\*\\\(\\s\*SDL_Window\\s\*\\\*\\s\*window\\s\*\\\)\\s\*\\\{/);
+  const portraitMaskMatches = applySh.match(/return UIInterfaceOrientationMaskPortrait \| UIInterfaceOrientationMaskLandscapeLeft \| UIInterfaceOrientationMaskLandscapeRight;/g) || [];
+  assert.ok(portraitMaskMatches.length >= 4, `Expected >=4 unconditional Portrait orientation gates in apply_ios_port.sh, found ${portraitMaskMatches.length}`);
+
+  // Frame-0 model probe for iPhone19,4 + dynamic SDL_IOS_ORIENTATIONS sync + setNeedsUpdateOfSupportedInterfaceOrientations
+  assert.match(vcMm, /static BOOL IsKnownFoldablePhoneModel\(void\)/);
+  assert.match(vcMm, /std::strcmp\(model, "iPhone19,4"\) == 0/);
+  assert.match(vcMm, /extern "C" bool SDL_SetHint\(const char \*name, const char \*value\) __attribute__\(\(weak\)\);/);
+  assert.match(vcMm, /- \(void\)syncDuoPortraitOrientationSupportOnWindow:\(UIWindow \*\)window/);
+  assert.match(vcMm, /SDL_SetHint\("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight Portrait"\)/);
+
+  // 2. Automatic vertical Seated split independent of HingeSt & KBM=1
+  assert.match(vcMm, /if \(minDim < 550\.0 \|\| minDim > 780\.0\) return NO;/);
+  assert.match(vcMm, /if \(maxDim < 800\.0 \|\| maxDim > 1060\.0\) return NO;/);
+  assert.match(vcMm, /\(isPortrait && \(status == 2\)\)/);
+  assert.match(vcMm, /if \(!isPortraitSeatedCanvas && !hasHorizontalDiv && !hingePartiallyOpen\)/);
+  // Seated lower controller deck remains visible even with KBM=1 (only PhysPads > 0 triggers OLED blackout)
+  assert.match(vcMm, /const BOOL gearOnly = duoMode \? duoPhys : \(!overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput\(self\.tvGamepadMode\)\);/);
+  assert.match(vcMm, /const BOOL effectiveHidden = duoMode \? NO : overlayHidden;/);
+
+  // 3. UIHingeInteraction weak-linked initWithUpdateHandler: + radians-to-degrees + Win/Div DuoFold telemetry
+  assert.match(vcMm, /NSClassFromString\(@"UIHingeInteraction"\)/);
+  assert.match(vcMm, /NSSelectorFromString\(@"initWithUpdateHandler:"\)/);
+  assert.doesNotMatch(vcMm, /\[UIHingeInteraction\s+(?:new|alloc)\]/);
+  assert.match(vcMm, /angleRaw \* \(180\.0 \/ M_PI\)/);
+  assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f Seated=%d Win=%\.0fx%\.0f Div=%d\\n/);
+
+  // 4. ZERO DS branding + TV Mode & LOG export ironclad freeze intact + 25-file byte-for-byte parity
+  assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
+  assert.match(vcMm, /logSharePresentationWindow/);
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen)\b/,
+      `Forbidden DS reference in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
