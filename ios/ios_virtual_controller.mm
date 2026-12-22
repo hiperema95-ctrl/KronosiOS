@@ -72,10 +72,9 @@ static std::atomic<uint32_t> g_stickStaleMissing{0};
 static std::atomic<uint32_t> g_stickStaleFrame{0};
 static std::atomic<uint32_t> g_stickDriftGuards{0};
 
-// Runtime-safe iPhone Duo foldable & Seated / DS mode shared state
+// Runtime-safe iPhone Duo foldable & automatic Seated split-deck shared state
 static std::atomic<bool> g_isFoldableDevice{false};
-static std::atomic<bool> g_duoDSModeEnabled{true};
-static std::atomic<bool> g_duoDSModeActive{false};
+static std::atomic<bool> g_duoSeatedModeActive{false};
 static std::atomic<int> g_duoHingeStatus{0};         // 0=unknown, 1=closed, 2=partiallyOpen, 3=fullyOpen
 static std::atomic<float> g_duoHingeAngleDeg{0.0f};
 static std::atomic<float> g_duoGameViewportX{0.0f};
@@ -132,18 +131,16 @@ static constexpr NSInteger kQuickPillTVMode     = 4;
 static constexpr NSInteger kQuickPillTVInput    = 5;
 static constexpr NSInteger kQuickPillTwoPlayers = 6;
 static constexpr NSInteger kQuickPillDiagLog    = 7;
-static constexpr NSInteger kQuickPillDuoDS      = 8;
 
 static constexpr NSTimeInterval kP2ConnectedPillAutoHideSeconds = 4.5;
 static constexpr NSTimeInterval kTVOledBlackoutDelaySeconds     = 4.0;
-static constexpr NSTimeInterval kDuoDSDebounceSeconds           = 0.25;
+static constexpr NSTimeInterval kDuoSeatedDebounceSeconds       = 0.25;
 
 static NSString *const kPrefOverlayOpacity     = @"MarathonIOS_OverlayOpacity";
 static NSString *const kPrefHapticsEnabled     = @"MarathonIOS_HapticsOn";
 static NSString *const kPrefAutoFadeSeconds    = @"MarathonIOS_AutoFadeSeconds";
 static NSString *const kPrefGenericButtonMap   = @"MarathonIOS_GenericButtonMap";
 static NSString *const kPrefGenericButtonNames = @"MarathonIOS_GenericButtonNames";
-static NSString *const kPrefDuoDSModeEnabled   = @"MarathonIOS_DuoDSModeEnabled";
 static NSString *const kMarathonExternalDisplayChangedNotification = @"MarathonIOSExternalDisplayChanged";
 static NSString *const kMarathonSceneGeometryChangedNotification   = @"MarathonIOSSceneGeometryChanged";
 
@@ -240,12 +237,8 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"diag_toast_started": @"Diagnostic log recording (10s) — tap LOG again to export early",
                 @"diag_toast_exported": @"Diagnostic log ready — save to Files or Share",
                 @"diag_toast_failed": @"Could not export diagnostic log",
-                @"duo_ds_auto": @"DS: Auto",
-                @"duo_ds_off": @"DS: Off",
-                @"duo_toast_on": @"iPhone Duo DS Mode active",
-                @"duo_toast_off": @"Fullscreen widescreen restored",
-                @"duo_toast_enabled": @"iPhone Duo DS Mode: Auto",
-                @"duo_toast_disabled": @"iPhone Duo DS Mode: Off"
+                @"duo_toast_on": @"iPhone Duo Seated Mode active",
+                @"duo_toast_off": @"Fullscreen widescreen restored"
             },
             @"it": @{
                 @"opacity_fmt": @"Opacità %d%%",
@@ -290,12 +283,8 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"diag_toast_started": @"Registrazione log diagnostico (10s) — tocca LOG per salvare subito",
                 @"diag_toast_exported": @"Log diagnostico pronto — salva su File o Condividi",
                 @"diag_toast_failed": @"Impossibile creare il log diagnostico",
-                @"duo_ds_auto": @"DS: Auto",
-                @"duo_ds_off": @"DS: No",
-                @"duo_toast_on": @"Modalità DS iPhone Duo attiva",
-                @"duo_toast_off": @"Schermo intero ripristinato",
-                @"duo_toast_enabled": @"Modalità DS iPhone Duo: Auto",
-                @"duo_toast_disabled": @"Modalità DS iPhone Duo: Disattivata"
+                @"duo_toast_on": @"Modalità Seated iPhone Duo attiva",
+                @"duo_toast_off": @"Schermo intero ripristinato"
             },
             @"ja": @{
                 @"opacity_fmt": @"透過度 %d%%",
@@ -339,12 +328,8 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"diag_toast_started": @"診断ログを記録中（10秒）— もう一度タップで即時保存",
                 @"diag_toast_exported": @"診断ログが完成しました — ファイルに保存または共有",
                 @"diag_toast_failed": @"診断ログを作成できませんでした",
-                @"duo_ds_auto": @"DS: 自動",
-                @"duo_ds_off": @"DS: オフ",
-                @"duo_toast_on": @"iPhone Duo DSモード有効",
-                @"duo_toast_off": @"フルスクリーン表示に戻しました",
-                @"duo_toast_enabled": @"iPhone Duo DSモード: 自動",
-                @"duo_toast_disabled": @"iPhone Duo DSモード: オフ"
+                @"duo_toast_on": @"iPhone Duo Seatedモード有効",
+                @"duo_toast_off": @"フルスクリーン表示に戻しました"
             },
             @"de": @{
                 @"opacity_fmt": @"Deckkraft %d%%",
@@ -388,12 +373,8 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"diag_toast_started": @"Diagnose-Log läuft (10s) — erneut tippen zum sofortigen Export",
                 @"diag_toast_exported": @"Diagnose-Log bereit — in Dateien sichern oder teilen",
                 @"diag_toast_failed": @"Diagnose-Log konnte nicht erstellt werden",
-                @"duo_ds_auto": @"DS: Auto",
-                @"duo_ds_off": @"DS: Aus",
-                @"duo_toast_on": @"iPhone Duo DS-Modus aktiv",
-                @"duo_toast_off": @"Vollbild wiederhergestellt",
-                @"duo_toast_enabled": @"iPhone Duo DS-Modus: Auto",
-                @"duo_toast_disabled": @"iPhone Duo DS-Modus: Aus"
+                @"duo_toast_on": @"iPhone Duo Seated-Modus aktiv",
+                @"duo_toast_off": @"Vollbild wiederhergestellt"
             },
             @"fr": @{
                 @"opacity_fmt": @"Opacité %d%%",
@@ -437,12 +418,8 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"diag_toast_started": @"Journal diagnostic en cours (10s) — touchez LOG pour exporter tôt",
                 @"diag_toast_exported": @"Journal diagnostic prêt — enregistrez dans Fichiers ou partagez",
                 @"diag_toast_failed": @"Impossible de créer le journal diagnostic",
-                @"duo_ds_auto": @"DS : Auto",
-                @"duo_ds_off": @"DS : Non",
-                @"duo_toast_on": @"Mode DS iPhone Duo actif",
-                @"duo_toast_off": @"Plein écran rétabli",
-                @"duo_toast_enabled": @"Mode DS iPhone Duo : Auto",
-                @"duo_toast_disabled": @"Mode DS iPhone Duo : Désactivé"
+                @"duo_toast_on": @"Mode Seated iPhone Duo actif",
+                @"duo_toast_off": @"Plein écran rétabli"
             },
             @"es": @{
                 @"opacity_fmt": @"Opacidad %d%%",
@@ -486,12 +463,8 @@ static NSString *MarathonIOSLocalizedString(NSString *key) {
                 @"diag_toast_started": @"Grabando registro diagnóstico (10s) — toca LOG para exportar antes",
                 @"diag_toast_exported": @"Registro diagnóstico listo — guarda en Archivos o comparte",
                 @"diag_toast_failed": @"No se pudo generar el registro diagnóstico",
-                @"duo_ds_auto": @"DS: Auto",
-                @"duo_ds_off": @"DS: No",
-                @"duo_toast_on": @"Modo DS iPhone Duo activo",
-                @"duo_toast_off": @"Pantalla completa restaurada",
-                @"duo_toast_enabled": @"Modo DS iPhone Duo: Auto",
-                @"duo_toast_disabled": @"Modo DS iPhone Duo: Desactivado"
+                @"duo_toast_on": @"Modo Seated iPhone Duo activo",
+                @"duo_toast_off": @"Pantalla completa restaurada"
             },
             @"pt": @{
                 @"opacity_fmt": @"Opacidade %d%%",
@@ -3004,42 +2977,33 @@ static void KronosSetExternalDisplayAccessoryEnabled(BOOL enabled) {
     }
 }
 
-static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws, UIScreen *mainScreen) {
+static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws) {
     if (!ws) return NO;
     NSString *role = ws.session.role ?: @"";
-    if ([role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] ||
-        [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"] ||
-        ![role isEqualToString:UIWindowSceneSessionRoleApplication]) {
-        // Covers UIWindowSceneSessionRoleExternalDisplayNonInteractive, legacy ExternalDisplay,
-        // and unclaimed LiveContainer iOS 27 scenes (delegateClass == nil / Unattached)
-        return YES;
-    }
-    if (ws.screen != nil && mainScreen != nil && ws.screen != mainScreen) {
-        return YES;
-    }
-    return NO;
+    // STRICTLY match external display roles ONLY — NEVER match UIWindowSceneSessionRoleApplication
+    // and NEVER fall back to ws.screen != [UIScreen mainScreen] (on Folded iPhone Duo, the app's own
+    // application scene runs on the cover panel while [UIScreen mainScreen] can still reference the
+    // internal 951x669 panel, which previously caused false extScene=1 with scenes=1 & accAvail=0!).
+    return ([role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] ||
+            [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"]);
 }
 
 static UIWindowScene *FindExternalWindowScene(void) {
     UIApplication *app = [UIApplication sharedApplication];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    UIScreen *mainScreen = [UIScreen mainScreen];
-#pragma clang diagnostic pop
 
     // 0. Prefer external scene actively delivered to KronosExternalDisplaySceneDelegate
     UIWindowScene *registered = g_registeredExternalWindowScene;
-    if (registered && IsExternalWindowSceneCandidate(registered, mainScreen) &&
+    if (registered && IsExternalWindowSceneCandidate(registered) &&
         registered.activationState != UISceneActivationStateUnattached) {
         return registered;
     }
 
-    // 1. Scan all connectedScenes (including unclaimed/unattached external display scenes under LiveContainer!)
+    // 1. Scan all connectedScenes strictly for external display scene roles
     UIWindowScene *unattachedFallback = nil;
     for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
-        if (!IsExternalWindowSceneCandidate(ws, mainScreen)) continue;
+        if (!IsExternalWindowSceneCandidate(ws)) continue;
         if (ws.activationState != UISceneActivationStateUnattached) {
             return ws;
         }
@@ -3051,22 +3015,31 @@ static UIWindowScene *FindExternalWindowScene(void) {
         return unattachedFallback;
     }
 
-    // 2. Fallback: inspect openSessions (catches scenes whose session is open even before activation)
+    // 2. Fallback: inspect openSessions (catches external display scenes before activation)
     for (UISceneSession *session in app.openSessions) {
         UIScene *scene = session.scene;
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
-        if (IsExternalWindowSceneCandidate(ws, mainScreen)) {
+        if (IsExternalWindowSceneCandidate(ws)) {
             return ws;
         }
     }
-    if (registered && IsExternalWindowSceneCandidate(registered, mainScreen)) {
+    if (registered && IsExternalWindowSceneCandidate(registered)) {
         return registered;
     }
     return nil;
 }
 
 static UIScreen *FindExternalScreen(void) {
+    // On iOS 27+, UISceneAccessory (isAvailable) and external UIWindowScene roles are authoritative.
+    // NEVER fall back to [UIScreen screens] on iOS 27+ or on foldable dual-display hardware (iPhone Duo
+    // exposes 2 internal physical panels in [UIScreen screens] even when NO TV is connected!).
+    if (@available(iOS 27.0, *)) {
+        return nil;
+    }
+    if (g_isFoldableDevice.load(std::memory_order_acquire)) {
+        return nil;
+    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIScreen *mainScreen = [UIScreen mainScreen];
@@ -3089,6 +3062,10 @@ static BOOL iosHasExternalDisplay(void) {
     }
     if (FindExternalWindowScene() != nil) {
         return YES;
+    }
+    if (@available(iOS 27.0, *)) {
+        // Authoritative iOS 27 gate: never probe [UIScreen screens] when UISceneAccessory is active
+        return NO;
     }
     if (FindExternalScreen() != nil) {
         return YES;
@@ -3222,29 +3199,61 @@ static UIView *FindGameMetalView(UIView *overlaySelf) {
 
 // Runtime-safe geometric classifiers for Unfolded iPhone Duo (hardware + Simulator fallback).
 // Strictly excludes standard iPhones (portrait width <= 450pt), Folded Duo (678x466 / 466x678),
-// Unfolded Landscape Duo (951x669 has width > height), and all non-foldable iPads (portrait height >= 1024pt + Pad idiom).
+// Unfolded Landscape Duo (951x669 has width > height), and ALL iPads / iPad minis (UIUserInterfaceIdiomPad).
 static BOOL IsDuoPortraitUnfoldedCanvasSize(CGSize sz) {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return NO;
     if (sz.height <= sz.width) return NO;
     if (sz.width < 560.0 || sz.width > 780.0) return NO;
-    if (sz.height < 820.0 || sz.height > 1060.0) return NO;
+    if (sz.height < 800.0 || sz.height > 1060.0) return NO;
     const CGFloat aspect = sz.height / MAX(1.0, sz.width);
-    if (aspect < 1.15 || aspect > 1.75) return NO;
-    // Strictly exclude ALL iPads / iPad minis (including Stage Manager / Split View windows) unless confirmed foldable hardware!
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad &&
-        !g_isFoldableDevice.load(std::memory_order_acquire)) {
-        return NO;
-    }
-    return YES;
+    return (aspect >= 1.15 && aspect <= 1.75);
 }
 
 static BOOL IsDuoLandscapeUnfoldedCanvasSize(CGSize sz) {
-    if (sz.width <= sz.height) return NO;
-    // Only iPhone idiom can distinguish Unfolded Duo landscape (~951x669pt) from iPads (~1133x744pt+)
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return NO;
-    if (sz.width < 820.0 || sz.width > 1060.0) return NO;
+    if (sz.width <= sz.height) return NO;
+    if (sz.width < 800.0 || sz.width > 1060.0) return NO;
     if (sz.height < 560.0 || sz.height > 780.0) return NO;
     const CGFloat aspect = sz.width / MAX(1.0, sz.height);
     return (aspect >= 1.15 && aspect <= 1.75);
+}
+
+static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect);
+
+// Fast cold-launch probe so UIKit supportedInterfaceOrientationsForWindow / SDL_uikitwindow
+// know iPhone Duo is foldable BEFORE the overlay finishes attaching (strictly Phone idiom only!).
+static BOOL ProbeFoldableDeviceFromActiveScenes(void) {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return NO;
+    }
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+        CGSize sz = ws.coordinateSpace.bounds.size;
+        if (IsDuoPortraitUnfoldedCanvasSize(sz) || IsDuoLandscapeUnfoldedCanvasSize(sz)) {
+            return YES;
+        }
+        for (UIWindow *w in ws.windows) {
+            UIView *rv = w.rootViewController ? w.rootViewController.view : w;
+            CGRect divRect = CGRectZero;
+            if (rv && QueryDuoFoldDivisionRectInView(rv, &divRect)) {
+                return YES;
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    // On Folded iPhone Duo, the internal unfolded panel (~951x669pt) is present in [UIScreen screens]
+    // (standard iPhones are <= 440pt wide/tall; AirPlay/HDMI TVs are >= 1280x720 / 1920x1080 / 3840x2160).
+    for (UIScreen *scr in [UIScreen screens]) {
+        CGSize sb = scr.bounds.size;
+        if (IsDuoPortraitUnfoldedCanvasSize(sb) || IsDuoLandscapeUnfoldedCanvasSize(sb)) {
+            return YES;
+        }
+    }
+#pragma clang diagnostic pop
+    return NO;
 }
 
 // Runtime-safe query for iOS 27.1+ reserved division region (fold/hinge strip) in rootView coordinates.
@@ -3412,7 +3421,6 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, strong) Sonic06QuickBarPill *pillHaptics;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillAutoFade;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillTVInput;
-@property (nonatomic, strong) Sonic06QuickBarPill *pillDuoDS;
 @property (nonatomic, strong) Sonic06TVModeButton *tvModeButton;
 @property (nonatomic, strong) Sonic06TwoPlayersButton *twoPlayersButton;
 @property (nonatomic, strong) Sonic06QuickBarPill *pillDiagLog;
@@ -3527,14 +3535,13 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)teardownLogSharePresentationWindow;
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath;
 - (void)presentDiagLogShareSheetForPath:(NSString *)filePath attempt:(int)attempt;
-// Runtime-safe iPhone Duo Seated / DS dual-screen state (no-op on non-foldable devices)
-@property (nonatomic, assign) BOOL duoDSModeActive;
-@property (nonatomic, assign) BOOL duoDSModeEnabled;
+// Runtime-safe iPhone Duo automatic Seated split-deck state (no-op on non-foldable devices & iPads)
+@property (nonatomic, assign) BOOL duoSeatedModeActive;
 @property (nonatomic, assign) BOOL duoPhysicalControllerActive;
 @property (nonatomic, strong) id duoHingeInteraction;
 @property (nonatomic, weak) UIView *duoHingeHostView;
 @property (nonatomic, strong) NSTimer *duoDebounceTimer;
-@property (nonatomic, assign) BOOL duoPendingTargetDS;
+@property (nonatomic, assign) BOOL duoPendingTargetSeated;
 @property (nonatomic, assign) BOOL duoPendingTargetValid;
 @property (nonatomic, strong) UIView *duoSplitHostView;
 @property (nonatomic, weak) UIView *duoMetalView;
@@ -3554,11 +3561,10 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)installDuoHingeObserverIfAvailableOnWindow:(UIWindow *)window;
 - (void)ensureExternalDisplayAccessoryAttachedOnWindow:(UIWindow *)window;
 - (BOOL)detectFoldableHardwareFromWindow:(UIWindow *)window;
-- (BOOL)shouldEnableDuoDSModeForWindow:(UIWindow *)window;
+- (BOOL)shouldEnableDuoSeatedModeForWindow:(UIWindow *)window;
 - (void)handleDuoHingeUpdate:(id)update;
-- (void)evaluateDuoDSModeWithDebounce:(BOOL)debounce;
-- (void)applyDuoDSModeActive:(BOOL)active;
-- (void)setDuoDSModeEnabled:(BOOL)enabled persist:(BOOL)persist showToast:(BOOL)showToast;
+- (void)evaluateDuoSeatedModeWithDebounce:(BOOL)debounce;
+- (void)applyDuoSeatedModeActive:(BOOL)active;
 @end
 
 static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView);
@@ -3705,12 +3711,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else {
         self.autoFadeSeconds = 4;
     }
-    if ([ud objectForKey:kPrefDuoDSModeEnabled] != nil) {
-        self.duoDSModeEnabled = [ud boolForKey:kPrefDuoDSModeEnabled];
-    } else {
-        self.duoDSModeEnabled = YES;
-    }
-    g_duoDSModeEnabled.store(self.duoDSModeEnabled ? true : false, std::memory_order_release);
 }
 
 - (void)setupHaptics {
@@ -3909,9 +3909,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.pillHaptics  = [self makeQuickPillWithId:kQuickPillHaptics];
     self.pillAutoFade = [self makeQuickPillWithId:kQuickPillAutoFade];
     self.pillTVInput  = [self makeQuickPillWithId:kQuickPillTVInput];
-    self.pillDuoDS    = [self makeQuickPillWithId:kQuickPillDuoDS];
-    self.pillDuoDS.hidden = YES; // Shown strictly on detected foldable devices (iPhone Duo)
-    self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade, self.pillTVInput, self.pillDuoDS ];
+    self.quickPills = @[ self.pillOpacity, self.pillHaptics, self.pillAutoFade, self.pillTVInput ];
 
     self.tvModeButton = [[Sonic06TVModeButton alloc] initWithFrame:CGRectZero];
     [self.quickBarView addSubview:self.tvModeButton];
@@ -4108,16 +4106,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)refreshQuickBarLabels {
     int pct = static_cast<int>(std::lround(self.preferredOpacity * 100.0));
 
-    // In TV Mode or Duo DS Mode hide Opacity & Auto-Fade pills (dedicated opaque controller deck)
-    const BOOL isFoldable = g_isFoldableDevice.load(std::memory_order_acquire);
+    // In TV Mode or Duo Seated Mode hide Opacity & Auto-Fade pills (dedicated opaque controller deck)
     self.pillOpacity.hidden  = self.tvGamepadMode;
     self.pillAutoFade.hidden = self.tvGamepadMode;
-    if (self.duoDSModeActive) {
+    if (self.duoSeatedModeActive) {
         self.pillOpacity.hidden  = YES;
         self.pillAutoFade.hidden = YES;
     }
     self.pillTVInput.hidden  = !self.tvGamepadMode;
-    self.pillDuoDS.hidden    = (!isFoldable || self.tvGamepadMode);
 
     self.pillOpacity.titleLabel.text = [NSString stringWithFormat:MarathonIOSLocalizedString(@"opacity_fmt"), pct];
     self.pillOpacity.activeHighlight = (pct >= 75);
@@ -4139,11 +4135,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         ? MarathonIOSLocalizedString(@"tv_input_controller")
         : MarathonIOSLocalizedString(@"tv_input_virtual");
     self.pillTVInput.activeHighlight = self.tvPhysicalControllerMode;
-
-    self.pillDuoDS.titleLabel.text = self.duoDSModeEnabled
-        ? MarathonIOSLocalizedString(@"duo_ds_auto")
-        : MarathonIOSLocalizedString(@"duo_ds_off");
-    self.pillDuoDS.activeHighlight = self.duoDSModeEnabled;
 
     self.tvModeButton.available = self.tvDisplayAvailable;
     self.tvModeButton.active = self.tvGamepadMode;
@@ -4216,7 +4207,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.controlsContainer.alpha = 0.0;
         return;
     }
-    if (self.duoDSModeActive && !self.tvGamepadMode) {
+    if (self.duoSeatedModeActive && !self.tvGamepadMode) {
         if (self.duoPhysicalControllerActive) {
             self.controlsContainer.hidden = YES;
             self.controlsContainer.alpha = 0.0;
@@ -4272,7 +4263,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
 
-    if (self.tvGamepadMode || self.duoDSModeActive || self.autoFadeSeconds <= 0 || self.hidden || self.quickBarOpen || [self hasAnyActiveTouch]) {
+    if (self.tvGamepadMode || self.duoSeatedModeActive || self.autoFadeSeconds <= 0 || self.hidden || self.quickBarOpen || [self hasAnyActiveTouch]) {
         return;
     }
 
@@ -4283,7 +4274,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         (void)timer;
         MarathonTouchOverlayView *strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (strongSelf.tvGamepadMode || strongSelf.duoDSModeActive || strongSelf.autoFadeSeconds <= 0 || strongSelf.hidden || strongSelf.quickBarOpen || [strongSelf hasAnyActiveTouch]) {
+        if (strongSelf.tvGamepadMode || strongSelf.duoSeatedModeActive || strongSelf.autoFadeSeconds <= 0 || strongSelf.hidden || strongSelf.quickBarOpen || [strongSelf hasAnyActiveTouch]) {
             return;
         }
         strongSelf.isIdleFaded = YES;
@@ -4294,13 +4285,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)wakeControlsAnimated:(BOOL)animated {
     if (self.hidden) return;
     if ((self.tvGamepadMode && self.tvPhysicalControllerMode) ||
-        (self.duoDSModeActive && self.duoPhysicalControllerActive)) {
+        (self.duoSeatedModeActive && self.duoPhysicalControllerActive)) {
         return;
     }
     [self.idleFadeTimer invalidate];
     self.idleFadeTimer = nil;
 
-    const BOOL deckMode = self.tvGamepadMode || self.duoDSModeActive;
+    const BOOL deckMode = self.tvGamepadMode || self.duoSeatedModeActive;
     CGFloat activeAlpha = deckMode ? 1.0 : self.preferredOpacity;
     const BOOL gearOnly = self.gearOnlyControllerMode && !deckMode;
     BOOL wasFaded = self.isIdleFaded ||
@@ -4599,9 +4590,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else if (pillId == kQuickPillDiagLog) {
         [self triggerFastTapHaptic:YES];
         [self toggleDiagLogRecording];
-    } else if (pillId == kQuickPillDuoDS) {
-        [self triggerFastTapHaptic:YES];
-        [self setDuoDSModeEnabled:!self.duoDSModeEnabled persist:YES showToast:YES];
     }
     [self refreshQuickBarLabels];
 }
@@ -5455,8 +5443,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)enableTVMode {
     if (self.tvGamepadMode) return;
-    if (self.duoDSModeActive) {
-        [self applyDuoDSModeActive:NO];
+    if (self.duoSeatedModeActive) {
+        [self applyDuoSeatedModeActive:NO];
     }
 
     [self ensureExternalDisplayAccessoryAttachedOnWindow:self.window];
@@ -5474,7 +5462,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // On iOS 27+, NEVER bypass extScene to a legacy UIScreen UIWindow even if screens=2!
         // Enable UISceneAccessory registration and wait for KronosExternalDisplaySceneDelegate willConnect
         // (with a safe 2.5s timeout guard so the user is NEVER trapped on a blank gamepad screen).
-        if (KronosIsSceneAccessoryAvailable() || (requiresExternalScene && extScreen != nil)) {
+        if (KronosIsSceneAccessoryAvailable()) {
             self.pendingEnableTVMode = YES;
             self.pendingEnableTVModeGeneration += 1;
             const uint64_t pendingGen = self.pendingEnableTVModeGeneration;
@@ -5743,7 +5731,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self showToast:MarathonIOSLocalizedString(@"tv_toast_off") duration:2.6];
     }
     if ([self detectFoldableHardwareFromWindow:phoneWin]) {
-        [self evaluateDuoDSModeWithDebounce:NO];
+        [self evaluateDuoSeatedModeWithDebounce:NO];
     }
 }
 
@@ -5791,10 +5779,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 // ============================================================================
-// Native iPhone Duo "DS / Seated" Dual-Screen Mode (iOS 27.1+ Runtime-Safe)
-// Complete no-op on non-foldable devices and SDKs < iOS 27.1.
+// Native iPhone Duo Automatic Seated Split-Deck Mode (iOS 27.1+ Runtime-Safe)
+// Complete no-op on non-foldable devices, all iPads, and SDKs < iOS 27.1.
 // ============================================================================
 - (BOOL)detectFoldableHardwareFromWindow:(UIWindow *)window {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        g_isFoldableDevice.store(false, std::memory_order_release);
+        return NO;
+    }
     UIWindow *win = window ?: self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
     UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : win;
     CGSize checkSz = CGSizeZero;
@@ -5810,7 +5802,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     CGRect divRect = CGRectZero;
     const BOOL hasDivision = (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
-    const BOOL isDuoGeo = IsDuoPortraitUnfoldedCanvasSize(checkSz) || IsDuoLandscapeUnfoldedCanvasSize(checkSz);
+    const BOOL isDuoGeo = IsDuoPortraitUnfoldedCanvasSize(checkSz) ||
+                          IsDuoLandscapeUnfoldedCanvasSize(checkSz) ||
+                          ProbeFoldableDeviceFromActiveScenes();
 
     if (hasDivision || isDuoGeo) {
         const bool wasFoldable = g_isFoldableDevice.exchange(true, std::memory_order_acq_rel);
@@ -5818,6 +5812,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             UIViewController *rootVC = win ? win.rootViewController : nil;
             if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
                 [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+            }
+            if (@available(iOS 16.0, *)) {
+                UIWindowScene *ws = win ? win.windowScene : nil;
+                if (ws) {
+                    UIWindowSceneGeometryPreferencesIOS *prefs =
+                        [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:(UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait)];
+                    [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+                }
             }
             [self refreshQuickBarLabels];
             [self setNeedsLayout];
@@ -5842,7 +5844,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (!hingeCls || ![hingeCls instancesRespondToSelector:initSel] || ![window respondsToSelector:addIntSel]) {
         // Do NOT wipe foldable detection if Duo geometry or division region already confirmed foldable hardware (e.g. Simulator Seated mode)!
         if (!g_isFoldableDevice.load(std::memory_order_acquire)) {
-            g_duoDSModeActive.store(false, std::memory_order_release);
+            g_duoSeatedModeActive.store(false, std::memory_order_release);
         }
         return;
     }
@@ -5874,7 +5876,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
         if (![self detectFoldableHardwareFromWindow:win]) return;
-        [self evaluateDuoDSModeWithDebounce:YES];
+        [self evaluateDuoSeatedModeWithDebounce:YES];
     });
 }
 
@@ -5895,14 +5897,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // Prevents stretching Metal vertically across portrait screen or flashing top-edge LB/LT over the HUD when entering Seated mode!
         const BOOL isFoldable = [self detectFoldableHardwareFromWindow:win];
         if (!self.tvGamepadMode && !MarathonIOS_IsTVModeActive()) {
-            const BOOL shouldSeated = [self shouldEnableDuoDSModeForWindow:win];
+            const BOOL shouldSeated = [self shouldEnableDuoSeatedModeForWindow:win];
             if (shouldSeated) {
                 self.lastSceneBoundsSize = sceneBounds.size;
-                [self applyDuoDSModeActive:YES];
+                [self applyDuoSeatedModeActive:YES];
                 return;
-            } else if (self.duoDSModeActive) {
+            } else if (self.duoSeatedModeActive) {
                 self.lastSceneBoundsSize = sceneBounds.size;
-                [self applyDuoDSModeActive:NO];
+                [self applyDuoSeatedModeActive:NO];
                 return;
             }
         }
@@ -5912,7 +5914,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
              std::fabs(sceneBounds.size.height - self.lastSceneBoundsSize.height) > 1.0);
         if (boundsChanged) {
             self.lastSceneBoundsSize = sceneBounds.size;
-            if (!self.tvGamepadMode && !self.duoDSModeActive) {
+            if (!self.tvGamepadMode && !self.duoSeatedModeActive) {
                 // PASS 2 (Task 2): Serialize Fold <-> Unfold resize against Render Thread so CAMetalLayer,
                 // Plume swapchain, and MetalFX NEVER race an active command buffer or sample stale textures!
                 MarathonIOS_VideoParkForDisplaySwap(true);
@@ -5947,7 +5949,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 if (self.superview) {
                     [self.superview bringSubviewToFront:self];
                 }
-                // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo DS Mode!
+                // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo Seated Mode!
                 self.tvBackdropView.alpha = 0.0;
                 self.tvBackdropView.hidden = YES;
                 self.tvOledBlackoutView.alpha = 0.0;
@@ -5958,13 +5960,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
         }
         if (isFoldable && !self.tvGamepadMode) {
-            [self evaluateDuoDSModeWithDebounce:YES];
+            [self evaluateDuoSeatedModeWithDebounce:YES];
         }
     });
 }
 
 - (void)handleDuoHingeUpdate:(id)update {
     if (!update) return;
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
     SEL hingeSel = NSSelectorFromString(@"hinge");
     if (![update respondsToSelector:hingeSel]) return;
 
@@ -5979,28 +5982,37 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         const BOOL stillDuoGeo = (rootView != nil) &&
             (QueryDuoFoldDivisionRectInView(rootView, &divRect) ||
              IsDuoPortraitUnfoldedCanvasSize(rootView.bounds.size) ||
-             IsDuoLandscapeUnfoldedCanvasSize(rootView.bounds.size));
+             IsDuoLandscapeUnfoldedCanvasSize(rootView.bounds.size) ||
+             ProbeFoldableDeviceFromActiveScenes());
         if (!stillDuoGeo) {
             // Non-foldable hardware: guaranteed complete no-op
             g_isFoldableDevice.store(false, std::memory_order_release);
-            if (self.duoDSModeActive) {
-                [self applyDuoDSModeActive:NO];
+            if (self.duoSeatedModeActive) {
+                [self applyDuoSeatedModeActive:NO];
             } else {
-                g_duoDSModeActive.store(false, std::memory_order_release);
+                g_duoSeatedModeActive.store(false, std::memory_order_release);
             }
         } else {
-            [self evaluateDuoDSModeWithDebounce:YES];
+            [self evaluateDuoSeatedModeWithDebounce:YES];
         }
         return;
     }
 
     const bool wasFoldable = g_isFoldableDevice.exchange(true, std::memory_order_acq_rel);
+    UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
     if (!wasFoldable) {
         // Allow foldable-only Portrait orientation dynamically now that hinge hardware is confirmed
-        UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView;
         UIViewController *rootVC = win ? win.rootViewController : nil;
         if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
             [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+        }
+        if (@available(iOS 16.0, *)) {
+            UIWindowScene *ws = win ? win.windowScene : nil;
+            if (ws) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:(UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait)];
+                [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+            }
         }
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
@@ -6022,7 +6034,27 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     g_duoHingeStatus.store(static_cast<int>(status), std::memory_order_release);
     g_duoHingeAngleDeg.store(static_cast<float>(angleDeg), std::memory_order_release);
-    [self evaluateDuoDSModeWithDebounce:YES];
+
+    // If the hinge bends into tabletop/Seated posture while the window is still horizontal Landscape,
+    // request Portrait automatically so iPhone Duo flips cleanly into vertical top/bottom Seated Split Mode!
+    const BOOL hingeSeatedPosture =
+        ((status == 1 || status == 2) && (angleDeg >= 45.0 && angleDeg <= 165.0));
+    if (@available(iOS 16.0, *)) {
+        UIWindowScene *ws = win ? win.windowScene : nil;
+        if (ws && !self.tvGamepadMode) {
+            CGRect sb = ws.coordinateSpace.bounds;
+            if (hingeSeatedPosture && sb.size.width > sb.size.height) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+                [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+            } else if (!hingeSeatedPosture && (status == 0 || status == 3 || angleDeg > 165.0)) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:(UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskPortrait)];
+                [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+            }
+        }
+    }
+    [self evaluateDuoSeatedModeWithDebounce:YES];
 }
 
 - (BOOL)computeDuoSplitRectsForRootView:(UIView *)rootView
@@ -6051,7 +6083,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             foldMaxY = midY + 10.0;
             horizontalFold = YES;
         } else {
-            // Vertical book-style fold in landscape: do NOT enter horizontal top/bottom DS mode
+            // Vertical book-style fold in landscape: do NOT enter horizontal top/bottom Seated mode
             return NO;
         }
     } else if (bounds.size.height > bounds.size.width) {
@@ -6091,8 +6123,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return YES;
 }
 
-- (BOOL)shouldEnableDuoDSModeForWindow:(UIWindow *)window {
-    if (!self.duoDSModeEnabled || self.tvGamepadMode || MarathonIOS_IsTVModeActive()) {
+- (BOOL)shouldEnableDuoSeatedModeForWindow:(UIWindow *)window {
+    // 100% automatic on foldable iPhone Duo ONLY — NEVER on iPad / iPad mini, NEVER during TV Mode, NO manual toggle!
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return NO;
+    }
+    if (self.tvGamepadMode || MarathonIOS_IsTVModeActive()) {
         return NO;
     }
     UIWindow *win = window ?: self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
@@ -6132,13 +6168,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     return [self computeDuoSplitRectsForRootView:rootView outTopRect:&topRect outBottomRect:&botRect];
 }
 
-- (void)evaluateDuoDSModeWithDebounce:(BOOL)debounce {
+- (void)evaluateDuoSeatedModeWithDebounce:(BOOL)debounce {
     UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
     [self detectFoldableHardwareFromWindow:win];
 
     if (!g_isFoldableDevice.load(std::memory_order_acquire)) {
-        if (self.duoDSModeActive) {
-            [self applyDuoDSModeActive:NO];
+        if (self.duoSeatedModeActive) {
+            [self applyDuoSeatedModeActive:NO];
         }
         return;
     }
@@ -6146,15 +6182,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : win;
     if (!rootView) return;
 
-    const BOOL shouldEnable = [self shouldEnableDuoDSModeForWindow:win];
+    const BOOL shouldEnable = [self shouldEnableDuoSeatedModeForWindow:win];
 
-    if (shouldEnable == self.duoDSModeActive) {
+    if (shouldEnable == self.duoSeatedModeActive) {
         [self.duoDebounceTimer invalidate];
         self.duoDebounceTimer = nil;
         self.duoPendingTargetValid = NO;
         // If already active and root bounds/fold rect shifted cleanly, update split frames in place
         if (shouldEnable && !CGRectEqualToRect(self.duoLastRootBounds, rootView.bounds)) {
-            [self applyDuoDSModeActive:YES];
+            [self applyDuoSeatedModeActive:YES];
         }
         return;
     }
@@ -6163,33 +6199,33 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self.duoDebounceTimer invalidate];
         self.duoDebounceTimer = nil;
         self.duoPendingTargetValid = NO;
-        [self applyDuoDSModeActive:shouldEnable];
+        [self applyDuoSeatedModeActive:shouldEnable];
         return;
     }
 
     // 250ms hysteresis debounce to avoid jitter while folding/unfolding
-    if (self.duoPendingTargetValid && self.duoPendingTargetDS == shouldEnable && self.duoDebounceTimer != nil) {
+    if (self.duoPendingTargetValid && self.duoPendingTargetSeated == shouldEnable && self.duoDebounceTimer != nil) {
         return;
     }
     [self.duoDebounceTimer invalidate];
     self.duoDebounceTimer = nil;
-    self.duoPendingTargetDS = shouldEnable;
+    self.duoPendingTargetSeated = shouldEnable;
     self.duoPendingTargetValid = YES;
 
     __weak typeof(self) weakSelf = self;
-    self.duoDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:kDuoDSDebounceSeconds
+    self.duoDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:kDuoSeatedDebounceSeconds
                                                             repeats:NO
                                                               block:^(__unused NSTimer *timer) {
         MarathonTouchOverlayView *strongSelf = weakSelf;
         if (!strongSelf) return;
-        const BOOL target = strongSelf.duoPendingTargetDS;
+        const BOOL target = strongSelf.duoPendingTargetSeated;
         strongSelf.duoDebounceTimer = nil;
         strongSelf.duoPendingTargetValid = NO;
-        [strongSelf applyDuoDSModeActive:target];
+        [strongSelf applyDuoSeatedModeActive:target];
     }];
 }
 
-- (void)applyDuoDSModeActive:(BOOL)active {
+- (void)applyDuoSeatedModeActive:(BOOL)active {
     [self.duoDebounceTimer invalidate];
     self.duoDebounceTimer = nil;
     self.duoPendingTargetValid = NO;
@@ -6221,13 +6257,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         CGRect topRect = CGRectZero;
         CGRect botRect = CGRectZero;
         if (![self computeDuoSplitRectsForRootView:hostCheck outTopRect:&topRect outBottomRect:&botRect]) {
-            if (self.duoDSModeActive) {
-                [self applyDuoDSModeActive:NO];
+            if (self.duoSeatedModeActive) {
+                [self applyDuoSeatedModeActive:NO];
             }
             return;
         }
 
-        const BOOL wasActive = self.duoDSModeActive;
+        const BOOL wasActive = self.duoSeatedModeActive;
         UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
         if (!metalView) return;
 
@@ -6299,10 +6335,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         g_duoGameViewportY.store(static_cast<float>(topRect.origin.y), std::memory_order_release);
         g_duoGameViewportW.store(static_cast<float>(topRect.size.width), std::memory_order_release);
         g_duoGameViewportH.store(static_cast<float>(topRect.size.height), std::memory_order_release);
-        g_duoDSModeActive.store(true, std::memory_order_release);
-        self.duoDSModeActive = YES;
+        g_duoSeatedModeActive.store(true, std::memory_order_release);
+        self.duoSeatedModeActive = YES;
 
-        // PASS 2 (Task 2): Serialize Duo DS split resize cleanly against Render Thread before mutating frames/layer
+        // PASS 2 (Task 2): Serialize Duo Seated split resize cleanly against Render Thread before mutating frames/layer
         MarathonIOS_VideoParkForDisplaySwap(true);
 
         metalView.autoresizingMask = UIViewAutoresizingNone;
@@ -6345,7 +6381,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (!wasActive) {
             char duoMsg[224];
             std::snprintf(duoMsg, sizeof(duoMsg),
-                "iPhone Duo DS/Seated Mode ENABLED — top16x9=(%.0f,%.0f %.0fx%.0f) bottomDeck=(%.0f,%.0f %.0fx%.0f) st=%d deg=%.0f",
+                "iPhone Duo Seated Mode ENABLED — top16x9=(%.0f,%.0f %.0fx%.0f) bottomDeck=(%.0f,%.0f %.0fx%.0f) st=%d deg=%.0f",
                 (double)topRect.origin.x, (double)topRect.origin.y, (double)topRect.size.width, (double)topRect.size.height,
                 (double)botRect.origin.x, (double)botRect.origin.y, (double)botRect.size.width, (double)botRect.size.height,
                 g_duoHingeStatus.load(std::memory_order_acquire),
@@ -6357,23 +6393,23 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     // Reverting ON -> OFF: cleanly restore full-screen widescreen Metal view + transparent overlay
-    if (!self.duoDSModeActive && !g_duoDSModeActive.load(std::memory_order_acquire)) {
+    if (!self.duoSeatedModeActive && !g_duoSeatedModeActive.load(std::memory_order_acquire)) {
         return;
     }
 
     // CRITICAL: Clear every active virtual input before restoring widescreen layout!
     [self resetAllInputs];
 
-    g_duoDSModeActive.store(false, std::memory_order_release);
+    g_duoSeatedModeActive.store(false, std::memory_order_release);
     g_duoGameViewportX.store(0.0f, std::memory_order_release);
     g_duoGameViewportY.store(0.0f, std::memory_order_release);
     g_duoGameViewportW.store(0.0f, std::memory_order_release);
     g_duoGameViewportH.store(0.0f, std::memory_order_release);
-    self.duoDSModeActive = NO;
+    self.duoSeatedModeActive = NO;
     self.duoPhysicalControllerActive = NO;
     self.duoLastRootBounds = CGRectZero;
 
-    // PASS 2 (Task 2): Serialize Duo DS exit against Render Thread & keep overlayView as permanent SIBLING of metalView!
+    // PASS 2 (Task 2): Serialize Duo Seated exit against Render Thread & keep overlayView as permanent SIBLING of metalView!
     MarathonIOS_VideoParkForDisplaySwap(true);
 
     UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
@@ -6447,30 +6483,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self scheduleIdleFadeTimer];
 
     MarathonIOS_VideoParkForDisplaySwap(false);
-    MarathonIOS_LogLine("DUO", "iPhone Duo DS Mode DISABLED — full-screen widescreen restored cleanly");
+    MarathonIOS_LogLine("DUO", "iPhone Duo Seated Mode DISABLED — full-screen widescreen restored cleanly");
     if (!self.tvGamepadMode) {
         [self showToast:MarathonIOSLocalizedString(@"duo_toast_off") duration:2.2];
-    }
-}
-
-- (void)setDuoDSModeEnabled:(BOOL)enabled persist:(BOOL)persist showToast:(BOOL)showToast {
-    const BOOL changed = (self.duoDSModeEnabled != enabled);
-    self.duoDSModeEnabled = enabled;
-    g_duoDSModeEnabled.store(enabled ? true : false, std::memory_order_release);
-    if (persist) {
-        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kPrefDuoDSModeEnabled];
-    }
-    [self refreshQuickBarLabels];
-    [self setNeedsLayout];
-    if (!enabled) {
-        if (self.duoDSModeActive) {
-            [self applyDuoDSModeActive:NO];
-        }
-    } else {
-        [self evaluateDuoDSModeWithDebounce:NO];
-    }
-    if (showToast && changed) {
-        [self showToast:MarathonIOSLocalizedString(enabled ? @"duo_toast_enabled" : @"duo_toast_disabled") duration:2.2];
     }
 }
 
@@ -6624,11 +6639,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
             if ([self detectFoldableHardwareFromWindow:win]) {
                 UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : win;
-                const BOOL wantsSeated = [self shouldEnableDuoDSModeForWindow:win];
-                if (wantsSeated != self.duoDSModeActive ||
+                const BOOL wantsSeated = [self shouldEnableDuoSeatedModeForWindow:win];
+                if (wantsSeated != self.duoSeatedModeActive ||
                     (wantsSeated && rootView && !CGRectEqualToRect(rootView.bounds, self.duoLastRootBounds))) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        [self evaluateDuoDSModeWithDebounce:NO];
+                        [self evaluateDuoSeatedModeWithDebounce:NO];
                     });
                 }
             }
@@ -6640,10 +6655,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     UIEdgeInsets safe = self.safeAreaInsets;
     const BOOL tvMode = self.tvGamepadMode;
-    const BOOL duoMode = self.duoDSModeActive && !tvMode;
+    const BOOL duoMode = self.duoSeatedModeActive && !tvMode;
     self.tvBackdropView.showsTopHingeDivider = duoMode;
 
-    // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo DS Mode!
+    // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo Seated Mode!
     if (!tvMode && !duoMode) {
         self.tvBackdropView.hidden = YES;
         self.tvBackdropView.alpha = 0.0;
@@ -6659,12 +6674,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.isCompactLayout = isCompact;
 
     // Ergonomic "Thumb Arc" shoulder/trigger layout ONLY on tall landscape screens
-    // (iPhone Duo Unfolded ~951x669pt & iPads in landscape; leaves standard iPhones, Folded Duo, DS Mode & TV Mode 100% untouched!)
+    // (iPhone Duo Unfolded ~951x669pt & iPads in landscape; leaves standard iPhones, Folded Duo, Seated Mode & TV Mode 100% untouched!)
     const BOOL thumbArcMode = (!tvMode && !duoMode && usableW > usableH && usableH >= 500.0);
     self.isThumbArcLayout = thumbArcMode;
 
     // CRITICAL: Always reset shoulder/trigger transforms to Identity BEFORE assigning frames so transitioning
-    // out of Thumb Arc mode (e.g. Duo Unfolded -> Folded / DS / TV) NEVER corrupts UIView frames or hitboxes!
+    // out of Thumb Arc mode (e.g. Duo Unfolded -> Folded / Seated / TV) NEVER corrupts UIView frames or hitboxes!
     self.btnLB.baseRotationRadians = 0.0;
     self.btnLT.baseRotationRadians = 0.0;
     self.btnRB.baseRotationRadians = 0.0;
@@ -6731,7 +6746,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             gearSize = std::floor(gearSize * sc);
         }
 
-        // 4. Top-Left & Top-Right Shoulders/Triggers (standard handheld, Folded Duo, DS Mode, TV Mode)
+        // 4. Top-Left & Top-Right Shoulders/Triggers (standard handheld, Folded Duo, Seated Mode, TV Mode)
         self.btnLB.frame = CGRectMake(leftEdge, topPad, shW, shH);
         self.btnLT.frame = CGRectMake(leftEdge + shW + shGap, topPad, shW, shH);
         self.btnRB.frame = CGRectMake(rightEdge - shW, topPad, shW, shH);
@@ -6989,8 +7004,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)updateFPSOverlayAnchor {
-    if (self.duoDSModeActive && !self.tvGamepadMode) {
-        // In Duo DS Mode the Metal game canvas lives in the top screen with zero virtual buttons overlaid on it!
+    if (self.duoSeatedModeActive && !self.tvGamepadMode) {
+        // In Duo Seated Mode the Metal game canvas lives in the top screen with zero virtual buttons overlaid on it!
         g_fpsAnchorWinX.store(16.0f, std::memory_order_release);
         g_fpsAnchorWinY.store(12.0f, std::memory_order_release);
         return;
@@ -7185,7 +7200,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
         return nil;
     }
-    // CRITICAL for Duo DS split-screen: never capture touches outside our bottom-screen frame!
+    // CRITICAL for Duo Seated split-deck: never capture touches outside our bottom-screen frame!
     if (![self pointInside:point withEvent:event]) {
         return nil;
     }
@@ -7216,8 +7231,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (CGRectContainsPoint(self.gearHitZone, point)) {
         return self;
     }
-    // In Duo DS Mode with a physical controller connected, the bottom half is a pure OLED resting surface + Gear button
-    if (self.duoDSModeActive && self.duoPhysicalControllerActive && !self.tvGamepadMode) {
+    // In Duo Seated Mode with a physical controller connected, the bottom half is a pure OLED resting surface + Gear button
+    if (self.duoSeatedModeActive && self.duoPhysicalControllerActive && !self.tvGamepadMode) {
         if (self.quickBarOpen) {
             [self toggleQuickBarOpen:NO animated:YES];
         }
@@ -7244,8 +7259,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.quickBarOpen) {
         [self toggleQuickBarOpen:NO animated:YES];
     }
-    // In TV Mode or Duo DS Mode, bottom deck is a dedicated controller surface (never pass touches through to empty black host view)
-    return (self.tvGamepadMode || self.duoDSModeActive) ? self : nil;
+    // In TV Mode or Duo Seated Mode, bottom deck is a dedicated controller surface (never pass touches through to empty black host view)
+    return (self.tvGamepadMode || self.duoSeatedModeActive) ? self : nil;
 }
 
 - (void)recomputeAtomicButtonState {
@@ -8169,7 +8184,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.tvConnectedControllerCount = currentPhysCount;
         }
     }
-    const BOOL duoMode = self.duoDSModeActive && !self.tvGamepadMode;
+    const BOOL duoMode = self.duoSeatedModeActive && !self.tvGamepadMode;
     const BOOL duoPhys = duoMode && (g_physicalControllerCount.load(std::memory_order_acquire) > 0);
     const BOOL overlayHidden = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
     const BOOL gearOnly = !overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput(self.tvGamepadMode);
@@ -8186,7 +8201,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (duoMode) {
         self.gearOnlyControllerMode = duoPhys;
         if (duoPhys) {
-            // Physical controller connected in Duo DS Mode: pure OLED black resting surface + Gear button, ZERO redundant virtual buttons!
+            // Physical controller connected in Duo Seated Mode: pure OLED black resting surface + Gear button, ZERO redundant virtual buttons!
             self.tvOledBlackoutView.hidden = NO;
             self.tvOledBlackoutView.alpha = 1.0;
             self.tvBackdropView.hidden = YES;
@@ -10461,7 +10476,7 @@ static UIWindow *FindActiveAppWindow() {
 }
 
 // PASS 2 (Task 2): Dedicated sibling root container view holding sdlView (z=0) and MarathonTouchOverlayView (z=1)
-// so overlayView is NEVER clipped inside sdlView (ovInSdl=0, sameSuper=1) during Fold <-> Unfold or Duo DS split-screen!
+// so overlayView is NEVER clipped inside sdlView (ovInSdl=0, sameSuper=1) during Fold <-> Unfold or Duo Seated split-deck!
 @interface MarathonIOSRootContainerView : UIView
 @property (nonatomic, weak) UIView *sdlMetalView;
 @property (nonatomic, weak) UIView *touchOverlayView;
@@ -10471,7 +10486,7 @@ static UIWindow *FindActiveAppWindow() {
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (self.bounds.size.width <= 0.0 || self.bounds.size.height <= 0.0) return;
-    const BOOL duoActive = g_duoDSModeActive.load(std::memory_order_acquire);
+    const BOOL duoActive = g_duoSeatedModeActive.load(std::memory_order_acquire);
     const BOOL tvActive  = MarathonIOS_IsTVModeActive();
     if (!duoActive && !tvActive) {
         UIView *mv = self.sdlMetalView;
@@ -10560,7 +10575,7 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         MarathonIOS_LoadSavedGenericButtonMap();
         MarathonIOS_RefreshConnectedInputHardware();
         if (g_overlayView) {
-            if (!g_overlayView.tvGamepadMode && !g_overlayView.duoDSModeActive && g_overlayView.superview != hostView) {
+            if (!g_overlayView.tvGamepadMode && !g_overlayView.duoSeatedModeActive && g_overlayView.superview != hostView) {
                 [g_overlayView removeFromSuperview];
                 g_overlayView.frame = hostView.bounds;
                 g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -10571,10 +10586,10 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
                 ((MarathonIOSRootContainerView *)hostView).touchOverlayView = g_overlayView;
             }
             [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
-            [g_overlayView evaluateDuoDSModeWithDebounce:NO];
+            [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
             [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
             [g_overlayView applyInputDeviceVisibility];
-            if (!g_overlayView.duoDSModeActive && g_overlayView.superview == hostView) {
+            if (!g_overlayView.duoSeatedModeActive && g_overlayView.superview == hostView) {
                 [hostView bringSubviewToFront:g_overlayView];
             }
             if (g_genericMapperView) [hostView bringSubviewToFront:g_genericMapperView];
@@ -10588,7 +10603,7 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             ((MarathonIOSRootContainerView *)hostView).touchOverlayView = g_overlayView;
         }
         [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
-        [g_overlayView evaluateDuoDSModeWithDebounce:NO];
+        [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
         [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
         [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
@@ -10906,11 +10921,11 @@ void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
         staleResets, stalePhase, staleMissing, staleFrame, driftGuards,
         liveLX, liveLY, liveRX, liveRY, liveDPad, liveBtns, mainStallMs);
     AppendCtrlDiagFmt(outBuf, outBufSize, pos,
-        "DuoFold: Foldable=%d HingeSt=%d HingeDeg=%.0f DuoDS=%d\n",
+        "DuoFold: Foldable=%d HingeSt=%d HingeDeg=%.0f Seated=%d\n",
         g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
         g_duoHingeStatus.load(std::memory_order_acquire),
         g_duoHingeAngleDeg.load(std::memory_order_acquire),
-        g_duoDSModeActive.load(std::memory_order_acquire) ? 1 : 0);
+        g_duoSeatedModeActive.load(std::memory_order_acquire) ? 1 : 0);
 
     @autoreleasepool {
         NSArray<GCController *> *pads = GetExtendedGamepads();
@@ -11255,15 +11270,22 @@ void MarathonIOS_TriggerHapticRumble(uint16_t lowFreqMotor, uint16_t highFreqMot
 }
 
 bool MarathonIOS_IsFoldableDevice(void) {
-    return g_isFoldableDevice.load(std::memory_order_acquire);
+    if (g_isFoldableDevice.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if ([NSThread isMainThread] && ProbeFoldableDeviceFromActiveScenes()) {
+        g_isFoldableDevice.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 
-bool MarathonIOS_IsDuoDSModeActive(void) {
-    return g_duoDSModeActive.load(std::memory_order_acquire);
+bool MarathonIOS_IsDuoSeatedModeActive(void) {
+    return g_duoSeatedModeActive.load(std::memory_order_acquire);
 }
 
-bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH) {
-    if (!g_duoDSModeActive.load(std::memory_order_acquire)) {
+bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH) {
+    if (!g_duoSeatedModeActive.load(std::memory_order_acquire)) {
         return false;
     }
     const float w = g_duoGameViewportW.load(std::memory_order_acquire);
@@ -11278,32 +11300,11 @@ bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW,
     return true;
 }
 
-bool MarathonIOS_GetDuoDSModeEnabled(void) {
-    return g_duoDSModeEnabled.load(std::memory_order_acquire);
-}
-
-void MarathonIOS_SetDuoDSModeEnabled(bool enabled) {
-    g_duoDSModeEnabled.store(enabled, std::memory_order_release);
-    if ([NSThread isMainThread]) {
-        [[NSUserDefaults standardUserDefaults] setBool:(enabled ? YES : NO) forKey:kPrefDuoDSModeEnabled];
-        if (g_overlayView) {
-            [g_overlayView setDuoDSModeEnabled:(enabled ? YES : NO) persist:NO showToast:NO];
-        }
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[NSUserDefaults standardUserDefaults] setBool:(enabled ? YES : NO) forKey:kPrefDuoDSModeEnabled];
-            if (g_overlayView) {
-                [g_overlayView setDuoDSModeEnabled:(enabled ? YES : NO) persist:NO showToast:NO];
-            }
-        });
-    }
-}
-
-void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outDSActive) {
+void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outSeatedActive) {
     if (outFoldable) *outFoldable = g_isFoldableDevice.load(std::memory_order_acquire);
     if (outStatus)   *outStatus   = g_duoHingeStatus.load(std::memory_order_acquire);
     if (outAngleDeg) *outAngleDeg = g_duoHingeAngleDeg.load(std::memory_order_acquire);
-    if (outDSActive) *outDSActive = g_duoDSModeActive.load(std::memory_order_acquire);
+    if (outSeatedActive) *outSeatedActive = g_duoSeatedModeActive.load(std::memory_order_acquire);
 }
 
 } // extern "C"

@@ -176,13 +176,11 @@ void MarathonIOS_ResetTouchDiagCounters(void);
 uint32_t MarathonIOS_GetTouchStickStaleResets(void);
 double MarathonIOS_GetMainRunloopMaxStallMs(void);
 
-// Runtime-safe iPhone Duo foldable hinge observer & Seated / DS dual-screen mode (iOS 27.1+ dynamic ObjC runtime)
+// Runtime-safe iPhone Duo foldable hinge observer & automatic Seated split-deck mode (iOS 27.1+ dynamic ObjC runtime)
 bool MarathonIOS_IsFoldableDevice(void);
-bool MarathonIOS_IsDuoDSModeActive(void);
-bool MarathonIOS_GetDuoDSGameViewportRect(float* outX, float* outY, float* outW, float* outH);
-bool MarathonIOS_GetDuoDSModeEnabled(void);
-void MarathonIOS_SetDuoDSModeEnabled(bool enabled);
-void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outDSActive);
+bool MarathonIOS_IsDuoSeatedModeActive(void);
+bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH);
+void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outSeatedActive);
 
 // Register 4GB guest memory arena base pointer for SA_SIGINFO signal crash diagnostics
 void MarathonIOS_SetGuestMemoryBase(const void* basePtr);

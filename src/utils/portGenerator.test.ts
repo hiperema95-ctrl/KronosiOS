@@ -3722,7 +3722,7 @@ test('True ultrawide loading screens (aspect-fill backdrops, 1:1 foreground UI &
   }
 });
 
-test('Native iPhone Duo DS / Seated dual-screen mode: runtime-safe iOS 27.1+ hinge observer, strict 4-condition gating + 250ms debounce, foldable-only Portrait orientation, clean split-screen deck, settings, and telemetry', () => {
+test('Native iPhone Duo Seated mode: runtime-safe iOS 27.1+ hinge observer, automatic gating + 250ms debounce, foldable-only Portrait orientation, clean split-deck, zero DS branding, and telemetry', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 25);
 
@@ -3744,52 +3744,55 @@ test('Native iPhone Duo DS / Seated dual-screen mode: runtime-safe iOS 27.1+ hin
   assert.doesNotMatch(vcMm, /\bUIViewReservedRegionKind\s*\*/);
   assert.doesNotMatch(vcMm, /\[UIHingeInteraction\s+alloc\]/);
 
-  // 2. C API declarations & exports for foldable detection, viewport rect, user setting, and telemetry
+  // 2. C API declarations & exports for foldable detection, viewport rect, and telemetry (NO manual DS toggle API)
   for (const sym of [
     'MarathonIOS_IsFoldableDevice',
-    'MarathonIOS_IsDuoDSModeActive',
-    'MarathonIOS_GetDuoDSGameViewportRect',
-    'MarathonIOS_GetDuoDSModeEnabled',
-    'MarathonIOS_SetDuoDSModeEnabled',
+    'MarathonIOS_IsDuoSeatedModeActive',
+    'MarathonIOS_GetDuoSeatedGameViewportRect',
     'MarathonIOS_GetDuoHingeTelemetry',
   ]) {
     assert.ok(vcHeader.includes(sym), `Missing declaration ${sym} in ios_virtual_controller.h`);
     assert.ok(vcMm.includes(sym), `Missing implementation ${sym} in ios_virtual_controller.mm`);
   }
+  assert.doesNotMatch(vcHeader, /MarathonIOS_(?:Get|Set)DuoDSModeEnabled/);
+  assert.doesNotMatch(vcMm, /MarathonIOS_(?:Get|Set)DuoDSModeEnabled/);
 
-  // 3. Strict 4-condition gating, horizontal fold + 20pt gutter fallback, 250ms debounce, and resetAllInputs on transition
-  assert.match(vcMm, /kDuoDSDebounceSeconds\s*=\s*0\.25/);
+  // 3. Automatic Seated gating, horizontal fold + 20pt gutter fallback, 250ms debounce, and resetAllInputs on transition
+  assert.match(vcMm, /kDuoSeatedDebounceSeconds\s*=\s*0\.25/);
   assert.match(vcMm, /\(status == 2\)/);
   assert.match(vcMm, /angleDeg >= 55\.0f && angleDeg <= 155\.0f/);
-  assert.match(vcMm, /!self\.tvGamepadMode &&[\s\S]*?!MarathonIOS_IsTVModeActive\(\)/);
+  assert.match(vcMm, /self\.tvGamepadMode \|\| MarathonIOS_IsTVModeActive\(\)/);
   assert.match(vcMm, /divRect\.size\.width > divRect\.size\.height/);
   assert.match(vcMm, /foldMinY = midY - 10\.0;\s*foldMaxY = midY \+ 10\.0;/);
   assert.match(vcMm, /if \(!\[self pointInside:point withEvent:event\]\) \{\s*return nil;\s*\}/);
   assert.match(vcMm, /if \(!wasActive\) \{\s*\[self resetAllInputs\];\s*\}/);
-  assert.match(vcMm, /Physical controller connected in Duo DS Mode: pure OLED black resting surface \+ Gear button/);
-  assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f DuoDS=%d\\n/);
+  assert.match(vcMm, /Physical controller connected in Duo Seated Mode: pure OLED black resting surface \+ Gear button/);
+  assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f Seated=%d\\n/);
 
-  // 4. Foldable-only Portrait orientation support (Info.plist remains strictly Landscape-only untouched!)
-  assert.doesNotMatch(infoPlist, /UIInterfaceOrientationPortrait/);
+  // 4. Foldable-only Portrait orientation support (iPhone plist allows Portrait for Duo; iPad plist strictly Landscape-only; runtime locks standard iPhones & ALL iPads to Landscape)
+  assert.match(infoPlist, /<key>UISupportedInterfaceOrientations<\/key>\s*<array>[\s\S]*?<string>UIInterfaceOrientationPortrait<\/string>[\s\S]*?<\/array>/);
+  const ipadOrientMatch = infoPlist.match(/<key>UISupportedInterfaceOrientations~ipad<\/key>\s*<array>[\s\S]*?<\/array>/);
+  assert.ok(ipadOrientMatch, 'Missing UISupportedInterfaceOrientations~ipad in Info.plist');
+  assert.doesNotMatch(ipadOrientMatch[0], /UIInterfaceOrientationPortrait/, 'iPad Info.plist must remain strictly Landscape-only');
   assert.match(patcher, /MARATHON_IOS_DUO_ORIENTATION_FIX/);
   assert.match(patcher, /application:\(UIApplication \*\)application supportedInterfaceOrientationsForWindow:\(UIWindow \*\)window/);
   assert.match(patcher, /SDL_uikitviewcontroller\.m/);
-  assert.match(patcher, /if \(MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)\) \{\s*return UIInterfaceOrientationMaskLandscape \| UIInterfaceOrientationMaskPortrait;\s*\}/);
-  assert.match(patcher, /if \(!isTVExternal && !MarathonIOS_IsFoldableDevice\(\)\)/);
+  assert.match(patcher, /userInterfaceIdiom == UIUserInterfaceIdiomPhone &&[\s\S]*?MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)/);
+  assert.match(patcher, /return UIInterfaceOrientationMaskLandscape \| UIInterfaceOrientationMaskPortrait;/);
+  assert.match(patcher, /if \(scene && !isFoldablePhone\)/);
 
   // 5. Top-half viewport rect alignment in both plume_apple.mm and SDL_uikitmetalview.m
-  assert.match(patcher, /if \(!isTVExternal && MarathonIOS_GetDuoDSGameViewportRect\(&duoX, &duoY, &duoW, &duoH\)\)/);
-  assert.match(patcher, /if \(!isTVExtLayout && MarathonIOS_GetDuoDSGameViewportRect != NULL &&[\s\S]*?MarathonIOS_GetDuoDSGameViewportRect\(&duoX, &duoY, &duoW, &duoH\)\)/);
+  assert.match(patcher, /if \(!isTVExternal && MarathonIOS_GetDuoSeatedGameViewportRect\(&duoX, &duoY, &duoW, &duoH\)\)/);
+  assert.match(patcher, /if \(!isTVExtLayout && MarathonIOS_GetDuoSeatedGameViewportRect != NULL &&[\s\S]*?MarathonIOS_GetDuoSeatedGameViewportRect\(&duoX, &duoY, &duoW, &duoH\)\)/);
 
-  // 6. Persisted DuoDSMode user setting in Input Options menu (foldable-only, 6 languages) + Quick-HUD Gear pill
-  assert.match(patcher, /enum class EDuoDSMode : uint32_t/);
-  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALISED\("Input", EDuoDSMode, DuoDSMode, EDuoDSMode::Auto, false\);/);
-  assert.match(patcher, /if \(MarathonIOS_IsFoldableDevice\(\)\)\s*DrawOption\(rowCount\+\+, &Config::DuoDSMode, true\);/);
-  assert.match(patcher, /CONFIG_DEFINE_LOCALE\(DuoDSMode\)/);
-  assert.match(patcher, /CONFIG_DEFINE_ENUM_LOCALE\(EDuoDSMode\)/);
-  assert.match(patcher, /Config::DuoDSMode\.Callback/);
-  assert.match(vcMm, /kPrefDuoDSModeEnabled\s*=\s*@"MarathonIOS_DuoDSModeEnabled"/);
-  assert.match(vcMm, /self\.pillDuoDS\.hidden\s*=\s*\(!isFoldable \|\| self\.tvGamepadMode\);/);
+  // 6. ZERO "DS Mode" / "DuoDS" / "Dual-Screen" UI, buttons, settings, or branding anywhere in generated files
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen)\b/,
+      `Forbidden DS branding or manual DS toggle found in ${file.path}`
+    );
+  }
 
   // 7. Forbidden trademark guard + ObjC++ block hygiene + strict 23-file byte-for-byte parity
   for (const file of files) {
@@ -3836,7 +3839,9 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   assert.match(plist, /<key>UILaunchStoryboardName<\/key>\s*<string>LaunchScreen<\/string>/);
   assert.match(plist, /<key>UIStatusBarHidden<\/key>\s*<true\/>/);
   assert.match(plist, /<key>UIViewControllerBasedStatusBarAppearance<\/key>\s*<true\/>/);
-  assert.doesNotMatch(plist, /UIInterfaceOrientationPortrait/);
+  assert.match(plist, /<key>UISupportedInterfaceOrientations<\/key>\s*<array>[\s\S]*?<string>UIInterfaceOrientationPortrait<\/string>[\s\S]*?<\/array>/);
+  const ipadOrient69 = plist.match(/<key>UISupportedInterfaceOrientations~ipad<\/key>\s*<array>[\s\S]*?<\/array>/);
+  assert.ok(ipadOrient69 && !ipadOrient69[0].includes('UIInterfaceOrientationPortrait'));
 
   // 3. SDL3 SDLUIKitSceneDelegate orientation + live coordinateSpace geometry sync, and SDL_uikitviewcontroller full-bleed overrides
   assert.match(patcher, /@interface SDLUIKitSceneDelegate \(MarathonIOSDuoScene\)/);
@@ -4180,8 +4185,8 @@ test('Pass 2: iOS background Metal/audio/watchdog barrier, sibling overlay hiera
 
   const cases: DeviceCase[] = [
     { label: 'Folded iPhone Duo', bw: 678, bh: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, duoDS: false, expectCompact: true },
-    { label: 'Duo DS Half-Screen', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
-    { label: 'Duo DS Compact Split', bw: 466, bh: 330, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
+    { label: 'Duo Seated Half-Screen', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
+    { label: 'Duo Seated Compact Split', bw: 466, bh: 330, safe: { t: 0, l: 0, b: 20, r: 0 }, duoDS: true, expectCompact: true },
     { label: 'iPhone 16 Pro Landscape', bw: 874, bh: 402, safe: { t: 0, l: 62, b: 21, r: 62 }, duoDS: false, expectCompact: true },
   ];
 
@@ -4231,7 +4236,7 @@ test('Final Polish: Ergonomic Thumb Arc shoulder/trigger layout for tall landsca
   assert.match(vcMm, /- \(CGAffineTransform\)restTransform \{/);
   assert.match(vcMm, /CGAffineTransformScale\(baseT, 0\.91, 0\.91\)/);
 
-  // 2. Strict activation condition ONLY for tall landscape screens (leaves standard iPhones, Folded Duo, Duo DS Mode, TV Mode untouched)
+  // 2. Strict activation condition ONLY for tall landscape screens (leaves standard iPhones, Folded Duo, Duo Seated Mode, TV Mode untouched)
   assert.match(vcMm, /const BOOL thumbArcMode = \(!tvMode && !duoMode && usableW > usableH && usableH >= 500\.0\);/);
   assert.match(vcMm, /self\.isThumbArcLayout = thumbArcMode;/);
 
@@ -4269,7 +4274,7 @@ test('Final Polish: Ergonomic Thumb Arc shoulder/trigger layout for tall landsca
   const nonTallCases = [
     { label: 'Folded iPhone Duo', bw: 678, bh: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, duoMode: false },
     { label: 'iPhone 16 Pro Landscape', bw: 874, bh: 402, safe: { t: 0, l: 62, b: 21, r: 62 }, duoMode: false },
-    { label: 'Duo DS Mode Bottom Deck', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoMode: true },
+    { label: 'Duo Seated Mode Bottom Deck', bw: 669, bh: 450, safe: { t: 0, l: 0, b: 20, r: 0 }, duoMode: true },
   ];
 
   for (const c of nonTallCases) {
@@ -4604,7 +4609,7 @@ test('Minimal Contextual RT Toggle Button (Silver Psychokinesis / Solaris 7 Chao
   assert.match(vcMm, /const uint8_t expectedLatchedRT = self\.rtToggleActive \? 255 : 0;/);
   assert.match(vcMm, /void MarathonIOS_SetContextualRTMode\(int mode, uint32_t actorIdentityHash\)/);
 
-  // 5. Geometric non-overlap verification across iPhone 16 Pro, Folded Duo, Unfolded Duo (Thumb Arc), Duo DS Mode, TV Mode & iPad
+  // 5. Geometric non-overlap verification across iPhone 16 Pro, Folded Duo, Unfolded Duo (Thumb Arc), Duo Seated Mode, TV Mode & iPad
   type Rect = { x: number; y: number; w: number; h: number };
   const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
   const intersects = (a: Rect, b: Rect) =>
@@ -4614,7 +4619,7 @@ test('Minimal Contextual RT Toggle Button (Silver Psychokinesis / Solaris 7 Chao
     { name: 'iPhone 16 Pro', w: 874, h: 402, safe: { t: 0, l: 59, b: 21, r: 59 }, tvMode: false, duoMode: false },
     { name: 'Folded Duo', w: 678, h: 466, safe: { t: 0, l: 84, b: 34, r: 0 }, tvMode: false, duoMode: false },
     { name: 'Unfolded Duo (Thumb Arc)', w: 951, h: 669, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: false },
-    { name: 'Duo DS Mode Bottom Deck', w: 669, h: 455, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: true },
+    { name: 'Duo Seated Mode Bottom Deck', w: 669, h: 455, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: true },
     { name: 'iPad Pro 11 (Thumb Arc)', w: 1194, h: 834, safe: { t: 0, l: 0, b: 20, r: 0 }, tvMode: false, duoMode: false },
     { name: 'TV Mode Virtual Pad', w: 874, h: 402, safe: { t: 0, l: 59, b: 21, r: 59 }, tvMode: true, duoMode: false },
   ];
@@ -4875,16 +4880,16 @@ test('Critical Fix: iPhone Duo Seated mode activates top 16:9 Metal viewport + T
   assert.match(vcMm, /static BOOL IsDuoPortraitUnfoldedCanvasSize\(CGSize sz\)/);
   assert.match(vcMm, /static BOOL IsDuoLandscapeUnfoldedCanvasSize\(CGSize sz\)/);
   assert.match(vcMm, /- \(BOOL\)detectFoldableHardwareFromWindow:\(UIWindow \*\)window/);
-  assert.match(vcMm, /- \(BOOL\)shouldEnableDuoDSModeForWindow:\(UIWindow \*\)window/);
+  assert.match(vcMm, /- \(BOOL\)shouldEnableDuoSeatedModeForWindow:\(UIWindow \*\)window/);
   assert.match(vcMm, /const BOOL isThinHorizontalCrease =/);
   // Synchronous pre-stretch evaluation in onSceneGeometryChanged (never stretches fullscreen portrait first)
   assert.match(
     vcMm,
-    /const BOOL shouldSeated = \[self shouldEnableDuoDSModeForWindow:win\];\s*if \(shouldSeated\)\s*\{\s*self\.lastSceneBoundsSize = sceneBounds\.size;\s*\[self applyDuoDSModeActive:YES\];\s*return;/
+    /const BOOL shouldSeated = \[self shouldEnableDuoSeatedModeForWindow:win\];\s*if \(shouldSeated\)\s*\{\s*self\.lastSceneBoundsSize = sceneBounds\.size;\s*\[self applyDuoSeatedModeActive:YES\];\s*return;/
   );
   // Immediate Seated evaluation on overlay attach & TV Mode exit
-  assert.match(vcMm, /\[g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin\];\s*\[g_overlayView evaluateDuoDSModeWithDebounce:NO\];/);
-  assert.match(vcMm, /if \(\[self detectFoldableHardwareFromWindow:phoneWin\]\)\s*\{\s*\[self evaluateDuoDSModeWithDebounce:NO\];\s*\}/);
+  assert.match(vcMm, /\[g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin\];\s*\[g_overlayView evaluateDuoSeatedModeWithDebounce:NO\];/);
+  assert.match(vcMm, /if \(\[self detectFoldableHardwareFromWindow:phoneWin\]\)\s*\{\s*\[self evaluateDuoSeatedModeWithDebounce:NO\];\s*\}/);
 
   // 2. Exact 16:9 top-half Metal viewport (never stretched vertically) + TV-Mode style lower deck backdrop & lip
   assert.match(vcMm, /const CGFloat targetAspect = 16\.0 \/ 9\.0;/);
@@ -4893,23 +4898,22 @@ test('Critical Fix: iPhone Duo Seated mode activates top 16:9 Metal viewport + T
   assert.match(vcMm, /self\.tvBackdropView\.showsTopHingeDivider = duoMode;/);
   assert.match(vcMm, /Full TV-Mode style controller deck ergonomics on the lower half of iPhone Duo Seated/);
 
-  // 3. Geometric classifier simulation: Seated Duo triggers, ALL other devices/orientations stay untouched!
-  const isDuoPortraitUnfolded = (w: number, h: number, idiom: 'phone' | 'pad', alreadyFoldable = false): boolean => {
+  // 3. Geometric classifier simulation: Seated Duo triggers on UIUserInterfaceIdiomPhone ONLY, ALL iPads & other devices stay untouched!
+  const isDuoPortraitUnfolded = (w: number, h: number, idiom: 'phone' | 'pad'): boolean => {
+    if (idiom !== 'phone') return false;
     if (h <= w) return false;
     if (w < 560 || w > 780) return false;
-    if (h < 820 || h > 1060) return false;
+    if (h < 800 || h > 1060) return false;
     const aspect = h / Math.max(1, w);
     if (aspect < 1.15 || aspect > 1.75) return false;
-    if (idiom === 'pad' && !alreadyFoldable) return false;
     return true;
   };
   // Positive cases (iPhone Duo Seated / Portrait Unfolded — hardware & Simulator)
   assert.equal(isDuoPortraitUnfolded(669, 951, 'phone'), true);
-  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad', true), true);
-  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad', false), false); // Non-foldable iPad / Stage Manager strictly excluded!
   assert.equal(isDuoPortraitUnfolded(620, 880, 'phone'), true);
   assert.equal(isDuoPortraitUnfolded(740, 1000, 'phone'), true);
-  // Negative cases (ZERO false positives on standard iPhones, Folded Duo, Unfolded Landscape Duo, iPads!)
+  // Negative cases (ZERO false positives on ALL iPads, standard iPhones, Folded Duo, Unfolded Landscape Duo!)
+  assert.equal(isDuoPortraitUnfolded(669, 951, 'pad'), false);     // ALL iPads strictly excluded!
   assert.equal(isDuoPortraitUnfolded(874, 402, 'phone'), false);  // iPhone 16 Pro landscape
   assert.equal(isDuoPortraitUnfolded(402, 874, 'phone'), false);  // iPhone 16 Pro launch portrait
   assert.equal(isDuoPortraitUnfolded(440, 956, 'phone'), false);  // iPhone 16 Pro Max launch portrait
@@ -5228,8 +5232,8 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(vcMm, /\[self refreshExternalDisplayAvailabilitySilent:YES\];[\s\S]{0,400}0\.50 \* NSEC_PER_SEC[\s\S]{0,400}1\.50 \* NSEC_PER_SEC/);
   assert.match(vcMm, /self\.tvModeButton\.available = hasExt;\s*self\.tvModeButton\.active = self\.tvGamepadMode;\s*\[self\.tvModeButton setNeedsDisplay\];/);
 
-  // 5. Strict iPad / iPad mini exclusion from Duo Seated mode (no height > 1020 loophole)
-  assert.match(vcMm, /if \(\[UIDevice currentDevice\]\.userInterfaceIdiom == UIUserInterfaceIdiomPad &&\s*!g_isFoldableDevice\.load\(std::memory_order_acquire\)\)\s*\{\s*return NO;\s*\}/);
+  // 5. Strict iPad / iPad mini exclusion from Duo Seated mode (UIUserInterfaceIdiomPhone ONLY)
+  assert.match(vcMm, /if \(\[UIDevice currentDevice\]\.userInterfaceIdiom != UIUserInterfaceIdiomPhone\)\s*\{\s*return NO;\s*\}/);
 
   // 6. Strict 25-file byte-for-byte parity + ObjC++ hygiene
   assert.equal(files.length, 25);
@@ -5244,6 +5248,77 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Build 185 Critical Fixes: purge all DS Mode UI/branding, stop false TV Mode on Folded iPhone Duo, and auto-activate vertical Seated split on iPhone Duo (standard iPhones & ALL iPads strictly Landscape-locked)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Complete purge of "DS Mode" / "DuoDS" / manual Seated button across ALL 25 generated files
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen)\b/,
+      `Leftover DS Mode / DuoDS reference in ${file.path}`
+    );
+  }
+  assert.doesNotMatch(vcH, /MarathonIOS_(?:Get|Set)DuoDSModeEnabled/);
+  assert.doesNotMatch(vcMm, /duo_toast_enabled|duo_toast_disabled/);
+  assert.match(vcMm, /duo_toast_on/);
+
+  // 2. Folded iPhone Duo false TV Mode fix:
+  // IsExternalWindowSceneCandidate MUST strictly check external roles ONLY (NEVER ws.screen != mainScreen or application role)
+  const extCandStart = vcMm.indexOf('static BOOL IsExternalWindowSceneCandidate(UIWindowScene *ws)');
+  const extCandEnd = vcMm.indexOf('static UIWindowScene *FindExternalWindowScene(void)', extCandStart);
+  assert.ok(extCandStart > 0 && extCandEnd > extCandStart);
+  const extCandBlock = vcMm.slice(extCandStart, extCandEnd);
+  assert.match(extCandBlock, /\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"\]/);
+  assert.match(extCandBlock, /\[role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"\]/);
+  const extCandCodeOnly = extCandBlock.replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(extCandCodeOnly, /ws\.screen\s*!=\s*mainScreen/);
+  assert.doesNotMatch(extCandCodeOnly, /!\[role isEqualToString:UIWindowSceneSessionRoleApplication\]/);
+
+  // FindExternalScreen & iosHasExternalDisplay MUST NOT fall back to [UIScreen screens] on iOS 27+ or foldable hardware
+  const findScrStart = vcMm.indexOf('static UIScreen *FindExternalScreen(void)');
+  assert.ok(findScrStart > 0);
+  const findScrBlock = vcMm.slice(findScrStart, findScrStart + 600);
+  assert.match(findScrBlock, /if \(@available\(iOS 27\.0, \*\)\)\s*\{\s*return nil;\s*\}/);
+  assert.match(findScrBlock, /if \(g_isFoldableDevice\.load\(std::memory_order_acquire\)\)\s*\{\s*return nil;\s*\}/);
+
+  const hasExtStart = vcMm.indexOf('static BOOL iosHasExternalDisplay(void)');
+  assert.ok(hasExtStart > 0);
+  const hasExtBlock = vcMm.slice(hasExtStart, hasExtStart + 650);
+  assert.match(hasExtBlock, /if \(KronosIsSceneAccessoryAvailable\(\)\)\s*\{\s*return YES;\s*\}/);
+  assert.match(hasExtBlock, /if \(FindExternalWindowScene\(\) != nil\)\s*\{\s*return YES;\s*\}/);
+  assert.match(hasExtBlock, /if \(@available\(iOS 27\.0, \*\)\)\s*\{[\s\S]*?return NO;\s*\}/);
+
+  // Real iPhone 16 Pro iOS 27 TV Mode handoff remains completely intact
+  assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
+  assert.match(vcMm, /KronosExternalDisplaySceneDelegate/);
+  assert.match(vcMm, /registerSceneAccessory:/);
+
+  // 3. Automatic vertical Seated split on iPhone Duo (standard iPhones & ALL iPads strictly Landscape-locked)
+  assert.match(plist, /<key>UISupportedInterfaceOrientations<\/key>\s*<array>[\s\S]*?<string>UIInterfaceOrientationPortrait<\/string>[\s\S]*?<\/array>/);
+  const ipadOrient = plist.match(/<key>UISupportedInterfaceOrientations~ipad<\/key>\s*<array>[\s\S]*?<\/array>/);
+  assert.ok(ipadOrient && !ipadOrient[0].includes('UIInterfaceOrientationPortrait'));
+
+  assert.match(applySh, /SDL_SetHint\(SDL_HINT_ORIENTATIONS,\s*MarathonIOS_IsFoldableDevice\(\) \? "LandscapeLeft LandscapeRight Portrait" : "LandscapeLeft LandscapeRight"\);/);
+  assert.match(applySh, /if \(\[UIDevice currentDevice\]\.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&[\s\S]*?MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice\(\)\) \{\s*return UIInterfaceOrientationMaskLandscape \| UIInterfaceOrientationMaskPortrait;\s*\}\s*return UIInterfaceOrientationMaskLandscape;/);
+  assert.match(vcMm, /static BOOL ProbeFoldableDeviceFromActiveScenes\(void\)/);
+  assert.match(vcMm, /angleDeg >= 45\.0f && angleDeg <= 165\.0f/);
+  assert.match(vcMm, /UIInterfaceOrientationMaskPortrait/);
+
+  // 4. Strict 25-file byte-for-byte parity
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
