@@ -1,0 +1,485 @@
+workflows:
+  kronos-ios-ipa:
+    name: Build KronosiOS v1.0.0 iOS IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      groups:
+        # Crea su Codemagic il gruppo "kronos_secrets" con gli stessi nomi di GitHub:
+        # GAME_FILES_ARCHIVE_URL (oppure DEFAULT_XEX_URL + SHADER_ARC_URL + SHADER_LT_ARC_URL)
+        # e KRONOS_GDRIVE_CLIENT_ID
+        - kronos_secrets
+      vars:
+        IOS_DEPLOYMENT_TARGET: "17.0"
+        FREETYPE_VERSION: "2.13.3"
+        FFMPEG_VERSION: "7.1"
+        APP_DISPLAY_NAME: "KronosiOS"
+        APP_BUNDLE_ID: "com.hiperema.kronos06.ios"
+        APP_VERSION: "1.0.0"
+        UPSTREAM_REF: "048de7b788f575286277352c7c51b337dc24a68c"
+        BUILD_CONFIGURATION: "Release"
+        WORK_ROOT: "/Users/builder/kronos-work"
+        DEPS_ROOT: "/Users/builder/kronos-deps"
+        CCACHE_DIR: "/Users/builder/kronos-ccache"
+        CCACHE_MAXSIZE: "2G"
+        CCACHE_COMPRESS: "1"
+        CCACHE_COMPRESSLEVEL: "6"
+        CCACHE_SLOPPINESS: "pch_defines,time_macros,include_file_mtime"
+      xcode: 27.2
+    cache:
+      cache_paths:
+        - /Users/builder/kronos-ccache
+        - /Users/builder/kronos-deps/freetype-install
+        - /Users/builder/kronos-deps/ffmpeg-install
+        - /Users/builder/kronos-deps/host-tools-bin
+    scripts:
+      - name: 1. Setup workspace & Audit sicurezza repo
+        script: |
+          set -euo pipefail
+          rm -rf "${WORK_ROOT}"
+          mkdir -p "${WORK_ROOT}" "${DEPS_ROOT}" "${CCACHE_DIR}"
+          ln -s "${CM_BUILD_DIR}" "${WORK_ROOT}/ios-port"
+
+          FORBIDDEN="$(find "${WORK_ROOT}/ios-port" -maxdepth 5 \( -iname '*.xex' -o -iname '*.xbe' -o -iname '*.iso' -o -iname '*.xiso' -o -iname 'shader.arc' -o -iname 'shader_lt.arc' \) -not -path '*/.git/*')"
+          if [ -n "${FORBIDDEN}" ]; then
+            echo "ERRORE: trovati file binari protetti da copyright:"
+            echo "${FORBIDDEN}"
+            exit 1
+          fi
+          echo "OK: Repository pulito."
+
+      - name: 2. Clone Upstream sonicnext-dev/MarathonRecomp
+        script: |
+          set -euo pipefail
+          cd "${WORK_ROOT}"
+          CLONED=0
+          for ATTEMPT in 1 2 3; do
+            echo "==> Clone upstream (tentativo ${ATTEMPT}/3, ref=${UPSTREAM_REF})..."
+            rm -rf MarathonRecomp-Upstream
+            if git init MarathonRecomp-Upstream && \
+               git -C MarathonRecomp-Upstream remote add origin "https://github.com/sonicnext-dev/MarathonRecomp.git" && \
+               git -C MarathonRecomp-Upstream fetch --depth 1 origin "${UPSTREAM_REF}" && \
+               git -C MarathonRecomp-Upstream checkout --detach FETCH_HEAD && \
+               git -C MarathonRecomp-Upstream config submodule.thirdparty/vcpkg.update none && \
+               git -C MarathonRecomp-Upstream submodule sync --recursive && \
+               (git -C MarathonRecomp-Upstream submodule update --init --recursive --depth 1 || \
+                git -C MarathonRecomp-Upstream submodule update --init --recursive --force); then
+              CLONED=1
+              break
+            fi
+            sleep 5
+          done
+          [ "${CLONED}" -eq 1 ] || { echo "Clone upstream fallito"; exit 1; }
+
+      - name: 3. Fetch effimero Private Build Inputs
+        script: |
+          set -euo pipefail
+          download_ephemeral() {
+            local RAW_URL="$1"
+            local OUT_FILE="$2"
+            local DL_URL="${RAW_URL}"
+            if echo "${RAW_URL}" | grep -qE "drive\.google\.com|drive\.usercontent\.google\.com"; then
+              local GID=""
+              GID="$(echo "${RAW_URL}" | sed -nE 's#.*drive\.google\.com/file/d/([a-zA-Z0-9_-]+).*#\1#p')"
+              [ -n "${GID}" ] || GID="$(echo "${RAW_URL}" | sed -nE 's#.*[?&]id=([a-zA-Z0-9_-]+).*#\1#p')"
+              if [ -n "${GID}" ]; then
+                DL_URL="https://drive.usercontent.google.com/download?id=${GID}&export=download&confirm=t"
+              fi
+            fi
+            curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 240 -A "Mozilla/5.0" "${DL_URL}" -o "${OUT_FILE}"
+            if file "${OUT_FILE}" | grep -qi "HTML"; then
+              echo "ERRORE: Il link ha restituito HTML invece del file!"
+              exit 1
+            fi
+          }
+
+          PRIVATE_DIR="${WORK_ROOT}/MarathonRecomp-Upstream/MarathonRecompLib/private"
+          TMP_DL="/tmp/ephemeral-game-inputs"
+          rm -rf "${TMP_DL}"
+          mkdir -p "${PRIVATE_DIR}" "${TMP_DL}"
+
+          if [ -n "${GAME_FILES_ARCHIVE_URL:-}" ]; then
+            download_ephemeral "${GAME_FILES_ARCHIVE_URL}" "${TMP_DL}/inputs.archive"
+            if file "${TMP_DL}/inputs.archive" | grep -qi "zip"; then
+              unzip -o "${TMP_DL}/inputs.archive" -d "${TMP_DL}/extracted"
+            else
+              mkdir -p "${TMP_DL}/extracted"
+              tar -xf "${TMP_DL}/inputs.archive" -C "${TMP_DL}/extracted"
+            fi
+            for REQ in default.xex shader.arc shader_lt.arc; do
+              FOUND="$(find "${TMP_DL}/extracted" -iname "${REQ}" -type f | head -n 1)"
+              [ -n "${FOUND}" ] || { echo "Mancante ${REQ} nell'archivio!"; exit 1; }
+              cp "${FOUND}" "${PRIVATE_DIR}/${REQ}"
+            done
+          elif [ -n "${DEFAULT_XEX_URL:-}" ] && [ -n "${SHADER_ARC_URL:-}" ] && [ -n "${SHADER_LT_ARC_URL:-}" ]; then
+            download_ephemeral "${DEFAULT_XEX_URL}" "${PRIVATE_DIR}/default.xex"
+            download_ephemeral "${SHADER_ARC_URL}" "${PRIVATE_DIR}/shader.arc"
+            download_ephemeral "${SHADER_LT_ARC_URL}" "${PRIVATE_DIR}/shader_lt.arc"
+          else
+            echo "ERRORE: configura GAME_FILES_ARCHIVE_URL o i 3 secret singoli nel gruppo kronos_secrets!"
+            exit 1
+          fi
+          rm -rf "${TMP_DL}"
+          ls -lh "${PRIVATE_DIR}"
+
+      - name: 4. Verifica Xcode 27, Metal Toolchain & Tool precompilati
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          if ! xcrun -k --sdk iphoneos metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain || true
+            sudo xcodebuild -runFirstLaunch || true
+            xcrun -k
+          fi
+          xcrun -k --sdk iphoneos metal -v
+
+          TOOLS_BIN="${WORK_ROOT}/tools-bin"
+          mkdir -p "${TOOLS_BIN}"
+
+          if ! command -v cmake >/dev/null 2>&1; then
+            curl -fSL "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" -o /tmp/cmake.tar.gz
+            tar -xzf /tmp/cmake.tar.gz -C "${WORK_ROOT}"
+            ln -sf "${WORK_ROOT}/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake" "${TOOLS_BIN}/cmake"
+            rm -f /tmp/cmake.tar.gz
+          fi
+          if ! command -v ninja >/dev/null 2>&1; then
+            curl -fSL "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip" -o /tmp/ninja.zip
+            unzip -qo /tmp/ninja.zip -d "${TOOLS_BIN}"
+            chmod +x "${TOOLS_BIN}/ninja"
+            rm -f /tmp/ninja.zip
+          fi
+          if ! command -v ccache >/dev/null 2>&1; then
+            curl -fSL "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz" -o /tmp/ccache.tar.gz
+            tar -xzf /tmp/ccache.tar.gz -C /tmp
+            cp /tmp/ccache-4.14.4-darwin/ccache "${TOOLS_BIN}/ccache"
+            chmod +x "${TOOLS_BIN}/ccache"
+            rm -rf /tmp/ccache.tar.gz /tmp/ccache-4.14.4-darwin
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            curl -fSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64" -o "${TOOLS_BIN}/ldid"
+            chmod +x "${TOOLS_BIN}/ldid"
+          fi
+          xattr -dr com.apple.quarantine "${TOOLS_BIN}" 2>/dev/null || true
+
+      - name: 5. Applica Patch Clean-Room iOS & Compila Host Tools (con cache)
+        script: |
+          set -euo pipefail
+          export PATH="${WORK_ROOT}/tools-bin:${PATH}"
+          chmod +x "${WORK_ROOT}/ios-port/scripts/apply_ios_port.sh"
+          "${WORK_ROOT}/ios-port/scripts/apply_ios_port.sh" \
+            "${WORK_ROOT}/MarathonRecomp-Upstream" \
+            "${WORK_ROOT}/ios-port" \
+            "${DEPS_ROOT}"
+
+          TOOLS_HASH="$({
+            echo "${UPSTREAM_REF}"
+            xcodebuild -version | head -n 1
+            git -C "${WORK_ROOT}/MarathonRecomp-Upstream" diff -- tools/ CMakeLists.txt
+          } | shasum -a 256 | awk '{print substr($1,1,16)}')"
+
+          BIN_DIR="${DEPS_ROOT}/host-tools-bin"
+          if [ -f "${BIN_DIR}/.tools_hash" ] && [ "$(cat "${BIN_DIR}/.tools_hash")" = "${TOOLS_HASH}" ] && [ -x "${BIN_DIR}/XenonRecomp" ] && [ -x "${BIN_DIR}/XenosRecomp" ]; then
+            echo "==> Host tools trovati in cache (${TOOLS_HASH}), salto la compilazione!"
+          else
+            rm -rf "${BIN_DIR}"
+            mkdir -p "${BIN_DIR}"
+            cd "${WORK_ROOT}/MarathonRecomp-Upstream"
+            VCPKG_ROOT="${DEPS_ROOT}/vcpkg-ios-stub" cmake -S . -B "${WORK_ROOT}/build-host" -G Ninja \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DMARATHON_IOS_HOST_TOOLS_ONLY=ON \
+              -DXENOS_RECOMP_METAL_IOS=ON
+            cmake --build "${WORK_ROOT}/build-host" \
+              --target XenonRecomp XenosRecomp u8extract file_to_c xexshaderextract --parallel
+            for TOOL in XenonRecomp XenosRecomp u8extract file_to_c xexshaderextract; do
+              FOUND="$(find "${WORK_ROOT}/build-host" -type f -name "${TOOL}" -perm +111 | head -n 1)"
+              cp "${FOUND}" "${BIN_DIR}/${TOOL}"
+              chmod +x "${BIN_DIR}/${TOOL}"
+            done
+            echo "${TOOLS_HASH}" > "${BIN_DIR}/.tools_hash"
+          fi
+
+      - name: 6. FreeType + FFmpeg XMAFRAMES statici iOS arm64 (con cache)
+        script: |
+          set -euo pipefail
+          export PATH="${WORK_ROOT}/tools-bin:${PATH}"
+          if [ -f "${DEPS_ROOT}/freetype-install/lib/libfreetype.a" ] && \
+             [ -f "${DEPS_ROOT}/ffmpeg-install/lib/libavcodec.a" ] && \
+             nm "${DEPS_ROOT}/ffmpeg-install/lib/libavcodec.a" | grep -q "ff_xmaframes_decoder"; then
+            echo "==> FreeType + FFmpeg (XMAFRAMES) trovati in cache, salto la compilazione!"
+            exit 0
+          fi
+
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "${WORK_ROOT}/freetype-src" "${DEPS_ROOT}/freetype-install"
+          FT_TAG="VER-${FREETYPE_VERSION//./-}"
+          curl -fSL "https://github.com/freetype/freetype/archive/refs/tags/${FT_TAG}.tar.gz" -o /tmp/freetype.tar.gz
+          tar -xzf /tmp/freetype.tar.gz -C "${WORK_ROOT}/freetype-src" --strip-components=1
+          cmake -S "${WORK_ROOT}/freetype-src" -B "${WORK_ROOT}/freetype-build" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="${IOS_SDK}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_PNG=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_BROTLI=ON \
+            -DCMAKE_INSTALL_PREFIX="${DEPS_ROOT}/freetype-install"
+          cmake --build "${WORK_ROOT}/freetype-build" --parallel
+          cmake --install "${WORK_ROOT}/freetype-build"
+
+          mkdir -p "${WORK_ROOT}/ffmpeg-src" "${DEPS_ROOT}/ffmpeg-install"
+          curl -fSL "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n${FFMPEG_VERSION}.tar.gz" -o /tmp/ffmpeg.tar.gz
+          tar -xf /tmp/ffmpeg.tar.gz -C "${WORK_ROOT}/ffmpeg-src" --strip-components=1
+          cd "${WORK_ROOT}/ffmpeg-src"
+
+          python3 - << 'PY_XMAFRAMES'
+          import pathlib
+          def patch_once(rel_path, anchor, replacement):
+              p = pathlib.Path(rel_path)
+              src = p.read_text(encoding="utf-8")
+              if "xmaframes" in src or "AV_CODEC_ID_XMAFRAMES" in src:
+                  return
+              assert anchor in src, f"Anchor not found in {rel_path}"
+              p.write_text(src.replace(anchor, replacement, 1), encoding="utf-8")
+
+          patch_once("configure", 'xma2_decoder_select="wmapro_decoder"', 'xma2_decoder_select="wmapro_decoder"\nxmaframes_decoder_select="wmapro_decoder"')
+          patch_once("libavcodec/Makefile", "OBJS-$(CONFIG_XMA2_DECODER)            += wmaprodec.o wma.o wma_common.o", "OBJS-$(CONFIG_XMA2_DECODER)            += wmaprodec.o wma.o wma_common.o\nOBJS-$(CONFIG_XMAFRAMES_DECODER)       += wmaprodec.o wma.o wma_common.o")
+          patch_once("libavcodec/allcodecs.c", "extern const FFCodec ff_xma2_decoder;", "extern const FFCodec ff_xma2_decoder;\nextern const FFCodec ff_xmaframes_decoder;")
+          patch_once("libavcodec/codec_desc.c", "    /* subtitle codecs */", """    {
+                  .id        = AV_CODEC_ID_XMAFRAMES,
+                  .type      = AVMEDIA_TYPE_AUDIO,
+                  .name      = "xmaframes",
+                  .long_name = NULL_IF_CONFIG_SMALL("Xbox Media Audio raw frames"),
+                  .props     = AV_CODEC_PROP_INTRA_ONLY | AV_CODEC_PROP_LOSSY,
+              },
+
+              /* subtitle codecs */""")
+          patch_once("libavcodec/codec_id.h", "    /* subtitle codecs */", "    AV_CODEC_ID_XMAFRAMES,\n\n    /* subtitle codecs */")
+
+          wma_path = pathlib.Path("libavcodec/wmaprodec.c")
+          wma_src = wma_path.read_text(encoding="utf-8")
+          if "AV_CODEC_ID_XMAFRAMES" not in wma_src:
+              init_anchor = "    } else if (avctx->codec_id == AV_CODEC_ID_WMAPRO && avctx->extradata_size >= 18) {"
+              wma_src = wma_src.replace(init_anchor, """    } else if (avctx->codec_id == AV_CODEC_ID_XMAFRAMES) {
+                  s->decode_flags    = 0x10d6;
+                  s->bits_per_sample = 16;
+                  channel_mask       = 0;
+                  s->nb_channels     = avctx->ch_layout.nb_channels;
+          """ + init_anchor, 1)
+              xmaframes_impl = r"""
+          static av_cold int xmaframes_decode_init(AVCodecContext* avctx)
+          {
+              WMAProDecodeCtx *s = avctx->priv_data;
+              avctx->block_align = 2048;
+              return decode_init(s, avctx, 0);
+          }
+          static av_cold int xmaframes_decode_end(AVCodecContext* avctx)
+          {
+              WMAProDecodeCtx *s = avctx->priv_data;
+              decode_end(s);
+              return 0;
+          }
+          static int xmaframes_decode_packet(AVCodecContext *avctx, AVFrame *frame, int *got_frame_ptr, AVPacket *avpkt)
+          {
+              WMAProDecodeCtx *s = avctx->priv_data;
+              GetBitContext* gb = &s->gb;
+              int ret, xma_frame_len = 0;
+              uint8_t padding_start, padding_end = 0;
+              if (avpkt->size < 3) return AVERROR_INVALIDDATA;
+              s->buf_bit_size = avpkt->size << 3;
+              init_get_bits(gb, avpkt->data, s->buf_bit_size);
+              padding_start = get_bits(gb, 3);
+              padding_end = get_bits(gb, 3);
+              skip_bits(gb, 2);
+              skip_bits(gb, padding_start);
+              xma_frame_len = show_bits(gb, s->log2_frame_size);
+              if (s->buf_bit_size != 8 + padding_start + xma_frame_len + padding_end) return AVERROR_INVALIDDATA;
+              save_bits(s, gb, xma_frame_len, 0);
+              frame->nb_samples = s->samples_per_frame;
+              if ((ret = ff_get_buffer(avctx, frame, 0)) < 0) { s->packet_loss = 1; return 0; }
+              decode_frame(s, frame, got_frame_ptr);
+              return avpkt->size;
+          }
+          const FFCodec ff_xmaframes_decoder = {
+              .p.name         = "xmaframes",
+              CODEC_LONG_NAME("Xbox Media Audio raw frames"),
+              .p.type         = AVMEDIA_TYPE_AUDIO,
+              .p.id           = AV_CODEC_ID_XMAFRAMES,
+              .priv_data_size = sizeof(WMAProDecodeCtx),
+              .init           = xmaframes_decode_init,
+              .close          = xmaframes_decode_end,
+              FF_CODEC_DECODE_CB(xmaframes_decode_packet),
+              .flush          = wmapro_flush,
+              .p.capabilities = AV_CODEC_CAP_DR1,
+              .p.sample_fmts  = (const enum AVSampleFormat[]) { AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_NONE },
+              .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+          };
+          """
+              wma_path.write_text(wma_src + xmaframes_impl, encoding="utf-8")
+          PY_XMAFRAMES
+
+          ./configure \
+            --prefix="${DEPS_ROOT}/ffmpeg-install" \
+            --enable-cross-compile --target-os=darwin --arch=arm64 \
+            --cc="xcrun -sdk iphoneos clang" \
+            --extra-cflags="-arch arm64 -miphoneos-version-min=${IOS_DEPLOYMENT_TARGET} -fPIC" \
+            --extra-ldflags="-arch arm64 -miphoneos-version-min=${IOS_DEPLOYMENT_TARGET}" \
+            --disable-programs --disable-doc --disable-network --disable-everything \
+            --disable-avdevice --disable-avfilter \
+            --enable-avformat --enable-avcodec --enable-swscale --enable-avutil --enable-swresample \
+            --enable-decoder=xmaframes,xma1,xma2,wmv1,wmv2,wmv3,wmav2,wmapro,theora,vorbis,h264,aac,flac,opus,mp3float,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,adpcm_ms,adpcm_adx,mpeg1video,mpeg2video,mpeg4,vc1 \
+            --enable-demuxer=asf,ogg,mov,wav,flac,mp3,xmv,mpegps \
+            --enable-parser=vorbis,h264,aac,flac,opus,mpegaudio,vc1,mpegvideo,mpeg4video \
+            --enable-protocol=file \
+            --enable-static --disable-shared
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: 7. Cross-Compila MarathonRecomp iOS arm64 & Impacchetta .ipa
+        script: |
+          set -euo pipefail
+          export PATH="${WORK_ROOT}/tools-bin:${PATH}"
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          FREETYPE_ROOT="${DEPS_ROOT}/freetype-install"
+          FFMPEG_ROOT="${DEPS_ROOT}/ffmpeg-install"
+          BIN_DIR="${DEPS_ROOT}/host-tools-bin"
+
+          cd "${WORK_ROOT}/MarathonRecomp-Upstream"
+          VCPKG_ROOT="${DEPS_ROOT}/vcpkg-ios-stub" cmake -S . -B "${WORK_ROOT}/build-ios" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="${IOS_SDK}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DCMAKE_BUILD_TYPE="${BUILD_CONFIGURATION}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_FIND_ROOT_PATH="${IOS_SDK};${FREETYPE_ROOT};${FFMPEG_ROOT}" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+            -DFREETYPE_LIBRARY="${FREETYPE_ROOT}/lib/libfreetype.a" \
+            -DFREETYPE_INCLUDE_DIRS="${FREETYPE_ROOT}/include/freetype2" \
+            -DFREETYPE_INCLUDE_DIR_ft2build="${FREETYPE_ROOT}/include/freetype2" \
+            -DFREETYPE_INCLUDE_DIR_freetype2="${FREETYPE_ROOT}/include/freetype2" \
+            -DMARATHON_IOS_PORT=ON \
+            -DMARATHON_RECOMP_METAL=ON \
+            -DSDL_HIDAPI_LIBUSB=OFF \
+            -DSDL_HIDAPI_LIBUSB_SHARED=OFF \
+            -DSDL_HIDAPI_JOYSTICK=OFF \
+            -DSDL_VULKAN=OFF \
+            -DSDL_RENDER_VULKAN=OFF \
+            -DMARATHON_HOST_XENON_RECOMP="${BIN_DIR}/XenonRecomp" \
+            -DMARATHON_HOST_XENOS_RECOMP="${BIN_DIR}/XenosRecomp" \
+            -DMARATHON_HOST_U8EXTRACT="${BIN_DIR}/u8extract" \
+            -DMARATHON_HOST_FILE_TO_C="${BIN_DIR}/file_to_c" \
+            -DMARATHON_HOST_XEXSHADEREXTRACT="${BIN_DIR}/xexshaderextract" \
+            -DMARATHON_IOS_FFMPEG_ROOT="${FFMPEG_ROOT}" \
+            -DMARATHON_IOS_FREETYPE_ROOT="${FREETYPE_ROOT}" \
+            -DKRONOS_GDRIVE_CLIENT_ID="${KRONOS_GDRIVE_CLIENT_ID:-}" \
+            -DCMAKE_PREFIX_PATH="${FREETYPE_ROOT};${FFMPEG_ROOT}"
+
+          cmake --build "${WORK_ROOT}/build-ios" --target MarathonRecomp --parallel
+          ccache --show-stats || true
+
+          OUT_DIR="${CM_BUILD_DIR}/dist-ipa"
+          APP_DIR="${OUT_DIR}/Payload/${APP_DISPLAY_NAME}.app"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${APP_DIR}"
+
+          BIN_PATH="$(find "${WORK_ROOT}/build-ios" -type f -name "MarathonRecomp" -perm +111 | head -n 1)"
+          cp "${BIN_PATH}" "${APP_DIR}/MarathonRecomp"
+          chmod +x "${APP_DIR}/MarathonRecomp"
+          cp "${WORK_ROOT}/ios-port/ios/Info.plist" "${APP_DIR}/Info.plist"
+          plutil -replace CFBundleDisplayName -string "${APP_DISPLAY_NAME}" "${APP_DIR}/Info.plist"
+          plutil -replace CFBundleName -string "${APP_DISPLAY_NAME}" "${APP_DIR}/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "${APP_VERSION}" "${APP_DIR}/Info.plist"
+          plutil -replace CFBundleVersion -string "${CM_BUILD_NUMBER:-1}" "${APP_DIR}/Info.plist"
+
+          if [ -n "${KRONOS_GDRIVE_CLIENT_ID:-}" ]; then
+            python3 - "${APP_DIR}/Info.plist" "${KRONOS_GDRIVE_CLIENT_ID}" << 'PY_GDRIVE_PLIST'
+          import plistlib, sys
+          plist_path, client_id = sys.argv[1], sys.argv[2].strip()
+          suffix = ".apps.googleusercontent.com"
+          if client_id.endswith(suffix) and len(client_id) > len(suffix):
+              scheme = "com.googleusercontent.apps." + client_id[:-len(suffix)]
+              with open(plist_path, "rb") as f:
+                  data = plistlib.load(f)
+              url_types = list(data.get("CFBundleURLTypes") or [])
+              url_types.append({
+                  "CFBundleTypeRole": "Editor",
+                  "CFBundleURLName": "com.hiperema.kronos06.gdrive",
+                  "CFBundleURLSchemes": [scheme],
+              })
+              data["CFBundleURLTypes"] = url_types
+              with open(plist_path, "wb") as f:
+                  plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+          PY_GDRIVE_PLIST
+          fi
+
+          ICON_SRC=""
+          for CAND in "${WORK_ROOT}/ios-port/ios/AppIcon.jpg" "${WORK_ROOT}/ios-port/ios/AppIcon.png" "${WORK_ROOT}/MarathonRecomp-Upstream/MarathonRecompResources/images/game_icon_mac.png"; do
+            [ -f "${CAND}" ] && ICON_SRC="${CAND}" && break
+          done
+          if [ -n "${ICON_SRC}" ]; then
+            ICON_TMP="/tmp/MarathonAppIconAssets/Assets.xcassets/AppIcon.appiconset"
+            rm -rf /tmp/MarathonAppIconAssets
+            mkdir -p "${ICON_TMP}"
+            sips -s format png -z 120 120 "${ICON_SRC}" --out "${APP_DIR}/AppIcon60x60@2x.png" >/dev/null
+            sips -s format png -z 180 180 "${ICON_SRC}" --out "${APP_DIR}/AppIcon60x60@3x.png" >/dev/null
+            sips -s format png -z 152 152 "${ICON_SRC}" --out "${APP_DIR}/AppIcon76x76@2x~ipad.png" >/dev/null
+            sips -s format png -z 167 167 "${ICON_SRC}" --out "${APP_DIR}/AppIcon83.5x83.5@2x~ipad.png" >/dev/null
+            sips -s format png -z 1024 1024 "${ICON_SRC}" --out "${APP_DIR}/AppIcon1024x1024.png" >/dev/null
+            cp "${APP_DIR}"/AppIcon*.png "${ICON_TMP}/"
+            cat << 'EOF_ICON_JSON' > "${ICON_TMP}/Contents.json"
+          {
+            "images": [
+              { "filename": "AppIcon60x60@2x.png", "idiom": "iphone", "scale": "2x", "size": "60x60" },
+              { "filename": "AppIcon60x60@3x.png", "idiom": "iphone", "scale": "3x", "size": "60x60" },
+              { "filename": "AppIcon76x76@2x~ipad.png", "idiom": "ipad", "scale": "2x", "size": "76x76" },
+              { "filename": "AppIcon83.5x83.5@2x~ipad.png", "idiom": "ipad", "scale": "2x", "size": "83.5x83.5" },
+              { "filename": "AppIcon1024x1024.png", "idiom": "ios-marketing", "scale": "1x", "size": "1024x1024" }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          EOF_ICON_JSON
+            xcrun actool --compile "${APP_DIR}" --platform iphoneos --minimum-deployment-target "${IOS_DEPLOYMENT_TARGET}" --app-icon AppIcon --output-partial-info-plist /tmp/icon-info.plist /tmp/MarathonAppIconAssets/Assets.xcassets || true
+          fi
+
+          cat << 'EOF_LAUNCH_SB' > /tmp/LaunchScreen.storyboard
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="23507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <color key="backgroundColor" red="0.0" green="0.0" blue="0.0" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                  </scene>
+              </scenes>
+          </document>
+          EOF_LAUNCH_SB
+          xcrun ibtool --compile "${APP_DIR}/LaunchScreen.storyboardc" /tmp/LaunchScreen.storyboard || true
+          rm -f /tmp/LaunchScreen.storyboard
+
+          xcrun vtool -show-build "${APP_DIR}/MarathonRecomp"
+          rm -rf "${WORK_ROOT}/MarathonRecomp-Upstream/MarathonRecompLib/private" "${APP_DIR}/_CodeSignature"
+          ldid -S"${WORK_ROOT}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
+
+          cd "${OUT_DIR}"
+          zip -qry "KronosiOS-v1.0.0-iOS-arm64.ipa" Payload
+          ls -lh "KronosiOS-v1.0.0-iOS-arm64.ipa"
+    artifacts:
+      - dist-ipa/*.ipa
