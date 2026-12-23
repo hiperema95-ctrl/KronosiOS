@@ -89,6 +89,8 @@ static std::atomic<float> g_duoGameViewportH{0.0f};
 static std::atomic<float> g_duoLastWinW{0.0f};
 static std::atomic<float> g_duoLastWinH{0.0f};
 static std::atomic<bool> g_duoHasDivRegion{false};
+static std::atomic<long> g_duoLastDevOri{0};
+static std::atomic<long> g_duoLastCurOri{0};
 
 enum StaleTouchReason : int {
     kStaleNone = 0,
@@ -3281,6 +3283,94 @@ static BOOL IsKnownFoldablePhoneModel(void) {
     return s_isFoldableModel;
 }
 
+// Bulletproof native-pixel inner vs. Folded cover display classifier for iPhone Duo:
+// - Strictly requires Foldable == 1 && UIUserInterfaceIdiomPhone (rejects standard iPhones & ALL iPads immediately!)
+// - Matches iPhone19,4 inner display (2007x2853 px: MAX >= 2500 && MIN >= 1800)
+// - Rejects Folded cover display (1398x2034 px) AND standard iPhones (e.g. 1206x2622 px)!
+static BOOL IsDuoInnerDisplay(UIWindow *window) {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return NO;
+    }
+    const BOOL isFoldable = g_isFoldableDevice.load(std::memory_order_acquire) || IsKnownFoldablePhoneModel();
+    if (!isFoldable) {
+        return NO;
+    }
+    UIScreen *scr = nil;
+    if (window) {
+        if (window.windowScene && window.windowScene.screen) {
+            scr = window.windowScene.screen;
+        } else if (window.screen) {
+            scr = window.screen;
+        }
+    }
+    if (!scr) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)s;
+            if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+            if (ws.screen) {
+                scr = ws.screen;
+                break;
+            }
+        }
+    }
+    if (!scr) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        scr = [UIScreen mainScreen];
+#pragma clang diagnostic pop
+    }
+    if (!scr) return NO;
+    const CGSize nb = scr.nativeBounds.size;
+    if (!std::isfinite(nb.width) || !std::isfinite(nb.height) || nb.width <= 0.0 || nb.height <= 0.0) {
+        return NO;
+    }
+    const CGFloat maxPx = MAX(nb.width, nb.height);
+    const CGFloat minPx = MIN(nb.width, nb.height);
+    return (maxPx >= 2500.0 && minPx >= 1800.0);
+}
+
+// Single source of truth for ALL UIKit / SDL3 orientation gates:
+// - Standard iPhone (Foldable == 0), ALL iPads (UIUserInterfaceIdiomPad), Folded Cover (!isInnerScreen),
+//   Unfolded Flat (hingeStatus == 3 || angleDeg > 155.0), or Transition Frame (hingeStatus == 0):
+//     -> UIInterfaceOrientationMaskLandscape (0x18)
+// - Inner Screen Partially Folded (isInnerScreen && hingeStatus == 2 && angleDeg >= 55.0 && angleDeg <= 155.0):
+//     -> Book pose (UIDeviceOrientationPortrait / PortraitUpsideDown): UIInterfaceOrientationMaskLandscape (0x18)
+//     -> Seated pose (LandscapeLeft / LandscapeRight / Unknown / FaceUp / FaceDown): UIInterfaceOrientationMaskPortrait (0x02)
+static UIInterfaceOrientationMask KronosAllowedOrientations(UIWindow *window) {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return UIInterfaceOrientationMaskLandscape;
+    }
+    const BOOL isFoldable = g_isFoldableDevice.load(std::memory_order_acquire) || IsKnownFoldablePhoneModel();
+    if (!isFoldable) {
+        return UIInterfaceOrientationMaskLandscape;
+    }
+    if (!IsDuoInnerDisplay(window)) {
+        return UIInterfaceOrientationMaskLandscape;
+    }
+
+    const int hingeStatus = g_duoHingeStatus.load(std::memory_order_acquire);
+    const float angleDeg = g_duoHingeAngleDeg.load(std::memory_order_acquire);
+
+    // Unfolded Flat or initial transition frame stays strictly Landscape
+    if (hingeStatus == 3 || angleDeg > 155.0f || hingeStatus == 0) {
+        return UIInterfaceOrientationMaskLandscape;
+    }
+
+    // Inner Screen Partially Folded -> Seated vs Book pose
+    if (hingeStatus == 2 && angleDeg >= 55.0f && angleDeg <= 155.0f) {
+        const UIDeviceOrientation devOri = [UIDevice currentDevice].orientation;
+        g_duoLastDevOri.store(static_cast<long>(devOri), std::memory_order_release);
+        if (devOri == UIDeviceOrientationPortrait || devOri == UIDeviceOrientationPortraitUpsideDown) {
+            return UIInterfaceOrientationMaskLandscape;
+        }
+        return UIInterfaceOrientationMaskPortrait;
+    }
+
+    return UIInterfaceOrientationMaskLandscape;
+}
+
+static BOOL QueryDuoFoldDivisionRectInViewWithCount(UIView *rootView, CGRect *outRect, NSUInteger *outCount);
 static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect);
 
 // Fast cold-launch probe so UIKit supportedInterfaceOrientationsForWindow / SDL_uikitwindow
@@ -3325,7 +3415,8 @@ static BOOL ProbeFoldableDeviceFromActiveScenes(void) {
 // Runtime-safe query for iOS 27.1+ reserved division region (fold/hinge strip) in rootView coordinates.
 // Always passes UIViewReservedRegionKind.divisionRegionKind object (NEVER an integer enum) inside @try/@catch.
 // Returns NO on non-foldable devices or SDKs < iOS 27.1. Supports both non-zero strip rects and thin 0..1pt horizontal creases.
-static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
+static BOOL QueryDuoFoldDivisionRectInViewWithCount(UIView *rootView, CGRect *outRect, NSUInteger *outCount) {
+    if (outCount) *outCount = 0;
     if (!rootView || !outRect) return NO;
     @try {
         Class kindCls = NSClassFromString(@"UIViewReservedRegionKind");
@@ -3340,6 +3431,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
         if (![regionsObj isKindOfClass:[NSArray class]]) return NO;
 
         NSArray *regions = (NSArray *)regionsObj;
+        if (outCount) *outCount = regions.count;
         SEL frameSel = NSSelectorFromString(@"frame");
         SEL rectSel  = NSSelectorFromString(@"rect");
         CGRect fallbackRect = CGRectZero;
@@ -3421,6 +3513,10 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
         MarathonIOS_LogLine("DUO", errMsg);
         return NO;
     }
+}
+
+static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
+    return QueryDuoFoldDivisionRectInViewWithCount(rootView, outRect, nullptr);
 }
 
 // ============================================================================
@@ -5854,6 +5950,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [nc addObserver:self selector:@selector(onAppWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(onAppDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(onAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    if (![UIDevice currentDevice].generatesDeviceOrientationNotifications) {
+        [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
+    }
     [nc addObserver:self selector:@selector(onDuoDeviceOrientationDidChange:) name:UIDeviceOrientationDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onSceneGeometryChanged:) name:kMarathonSceneGeometryChangedNotification object:nil];
 }
@@ -5907,29 +6006,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)syncDuoPortraitOrientationSupportOnWindow:(UIWindow *)window {
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
-    if (!g_isFoldableDevice.load(std::memory_order_acquire)) return;
+    if (!g_isFoldableDevice.load(std::memory_order_acquire) && !IsKnownFoldablePhoneModel()) return;
 
-    UIWindow *win = window ?: self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
-    const CGSize liveSz = ResolveWindowDisplaySizePt(win);
-    if (liveSz.width < 64.0 || liveSz.height < 64.0) return;
-
-    // CRITICAL: Folded cover display (~466x678pt) MUST NEVER unlock Portrait!
-    // Only the large Duo inner display (~951x669pt / 669x951pt) unlocks Portrait.
-    const BOOL isInner = IsDuoInnerDisplaySize(liveSz);
-    const NSInteger nextState = isInner ? 1 : 0;
-    const BOOL stuckFoldedPortrait = (!isInner && liveSz.height > liveSz.width);
-
-    if (self.duoLastInnerDisplayState == nextState && !stuckFoldedPortrait) {
-        return;
-    }
-    self.duoLastInnerDisplayState = nextState;
-
+    (void)window;
+    // Keep SDL3's static orientation ceiling unlocked; dynamic KronosAllowedOrientations(window) enforces all locks!
     if (SDL_SetHint != NULL) {
-        SDL_SetHint("SDL_IOS_ORIENTATIONS",
-                    isInner ? "LandscapeLeft LandscapeRight Portrait" : "LandscapeLeft LandscapeRight");
+        SDL_SetHint("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight Portrait");
     }
 
-    // Debounced async orientation update — NEVER recurse inside layoutSubviews or UIHingeInteraction callback!
+    // Debounced async posture + geometry sync — NEVER synchronously inside layoutSubviews or UIHingeInteraction callback!
     if (!self.duoOrientationRefreshPending) {
         self.duoOrientationRefreshPending = YES;
         __weak typeof(self) weakSelf = self;
@@ -5940,19 +6025,51 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             @try {
                 UIWindow *targetWin = strongSelf.window ?: (UIWindow *)strongSelf.duoHingeHostView ?: FindActiveAppWindow();
                 if (!targetWin) return;
-                const CGSize curSz = ResolveWindowDisplaySizePt(targetWin);
-                const BOOL curInner = IsDuoInnerDisplaySize(curSz);
+
                 UIViewController *rootVC = targetWin.rootViewController;
                 if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
                     [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
                 }
+                if (rootVC && rootVC.parentViewController &&
+                    [rootVC.parentViewController respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+                    [rootVC.parentViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+                }
+
+                const UIInterfaceOrientationMask targetMask = KronosAllowedOrientations(targetWin);
+                const UIDeviceOrientation devOri = [UIDevice currentDevice].orientation;
+                g_duoLastDevOri.store(static_cast<long>(devOri), std::memory_order_release);
+
                 if (@available(iOS 16.0, *)) {
                     UIWindowScene *ws = targetWin.windowScene;
-                    if (ws && !strongSelf.tvGamepadMode && !curInner && curSz.height > curSz.width) {
-                        // Folded cover display is strictly Landscape ONLY — snap back out of Portrait immediately!
-                        UIWindowSceneGeometryPreferencesIOS *prefs =
-                            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
-                        [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+                    if (ws) {
+                        const UIInterfaceOrientation curOri = ws.interfaceOrientation;
+                        g_duoLastCurOri.store(static_cast<long>(curOri), std::memory_order_release);
+                        if (!strongSelf.tvGamepadMode && !MarathonIOS_IsTVModeActive()) {
+                            const BOOL curIsPortrait = UIInterfaceOrientationIsPortrait(curOri);
+                            const BOOL wantPortrait = (targetMask == UIInterfaceOrientationMaskPortrait && !curIsPortrait);
+                            const BOOL wantLandscape = (targetMask == UIInterfaceOrientationMaskLandscape && curIsPortrait);
+                            if (wantPortrait || wantLandscape) {
+                                static UIInterfaceOrientationMask s_lastReqMask = 0;
+                                static CFAbsoluteTime s_lastReqSec = 0.0;
+                                const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                                if (s_lastReqMask != targetMask || (now - s_lastReqSec) >= 0.15) {
+                                    s_lastReqMask = targetMask;
+                                    s_lastReqSec = now;
+                                    UIWindowSceneGeometryPreferencesIOS *prefs =
+                                        [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:targetMask];
+                                    [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
+                                        if (err) {
+                                            char errMsg[224];
+                                            std::snprintf(errMsg, sizeof(errMsg),
+                                                "requestGeometryUpdate(%s) err: %s",
+                                                wantPortrait ? "Portrait" : "Landscape",
+                                                err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
+                                            MarathonIOS_LogLine("DUO", errMsg);
+                                        }
+                                    }];
+                                }
+                            }
+                        }
                     }
                 }
             } @catch (NSException *ex) {
@@ -6205,70 +6322,60 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (!rootView || !outTopRect || !outBottomRect) return NO;
     CGRect bounds = rootView.bounds;
     if (bounds.size.width < 200.0 || bounds.size.height < 320.0) return NO;
-    if (!IsDuoInnerDisplaySize(bounds.size)) return NO;
+    if (bounds.size.height <= bounds.size.width) return NO;
 
-    CGFloat topSafe = rootView.safeAreaInsets.top;
+    UIWindow *win = rootView.window ?: self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+    if (!IsDuoInnerDisplay(win) && !IsDuoInnerDisplaySize(bounds.size)) return NO;
+
+    const CGFloat W = bounds.size.width;
+    const CGFloat H = bounds.size.height;
+    const UIEdgeInsets safe = rootView.safeAreaInsets;
     CGFloat foldMinY = 0.0;
     CGFloat foldMaxY = 0.0;
-    BOOL horizontalFold = NO;
 
-    // Query iOS 27.1+ division reserved region dynamically (with safe portrait horizontal-split fallback)
+    // Query iOS 27.1+ division reserved region dynamically (fallback to mid-screen horizontal crease when empty in Portrait Seated)
     CGRect divRect = CGRectZero;
-    if (QueryDuoFoldDivisionRectInView(rootView, &divRect)) {
-        if (divRect.size.width > divRect.size.height) {
-            foldMinY = CGRectGetMinY(divRect);
-            foldMaxY = CGRectGetMaxY(divRect);
-            horizontalFold = YES;
-        } else if (IsDuoPortraitUnfoldedCanvasSize(bounds.size)) {
-            // Portrait Seated pose: always use clean horizontal mid-screen split even if division rect lags rotation
-            const CGFloat midY = std::floor(bounds.size.height * 0.5);
-            foldMinY = midY - 10.0;
-            foldMaxY = midY + 10.0;
-            horizontalFold = YES;
-        } else {
-            // Vertical book-style fold in landscape: do NOT enter horizontal top/bottom Seated mode
-            return NO;
-        }
-    } else if (bounds.size.height > bounds.size.width) {
-        // Fallback horizontal split when division region is unavailable in portrait seated pose (Device & Simulator)
-        const CGFloat midY = std::floor(bounds.size.height * 0.5);
+    NSUInteger divRegionsCount = 0;
+    const BOOL hasDiv = QueryDuoFoldDivisionRectInViewWithCount(rootView, &divRect, &divRegionsCount);
+    if (hasDiv && divRect.size.width > divRect.size.height) {
+        foldMinY = CGRectGetMinY(divRect);
+        foldMaxY = CGRectGetMaxY(divRect);
+    } else if (divRegionsCount == 0) {
+        // Fallback horizontal split when division region is unavailable in Portrait Seated pose (Device & Simulator)
+        const CGFloat midY = std::floor(H * 0.5);
+        divRect = CGRectMake(0.0, midY, W, 0.0);
         foldMinY = midY - 10.0;
         foldMaxY = midY + 10.0;
-        horizontalFold = YES;
+    } else {
+        // Non-empty division region is vertical (not horizontal): do NOT enter top/bottom Seated split!
+        return NO;
     }
 
-    if (!horizontalFold) return NO;
-
-    const CGFloat topY = std::floor(topSafe);
-    const CGFloat upperH = std::floor(foldMinY - topY);
+    const CGFloat topY = std::floor(safe.top);
+    const CGRect topZone = CGRectMake(0.0, topY, W, MAX(1.0, std::floor(foldMinY - topY)));
     const CGFloat botY = std::ceil(foldMaxY);
-    const CGFloat botH = std::floor(bounds.size.height - botY);
-    if (upperH < 120.0 || botH < 140.0) return NO;
+    const CGFloat botH = std::floor(MAX(1.0, H - botY - safe.bottom));
+    if (topZone.size.height < 120.0 || botH < 140.0) return NO;
 
-    // Fit an EXACT 16:9 game viewport inside the upper half (centered cleanly in black — NEVER stretched vertically!)
-    const CGFloat targetAspect = 16.0 / 9.0;
-    CGFloat vpW = std::floor(bounds.size.width);
-    CGFloat vpH = std::floor(vpW / targetAspect);
-    if (vpH > upperH) {
-        vpH = upperH;
-        vpW = std::floor(vpH * targetAspect);
-    }
+    // Fit an EXACT 16:9 game viewport centered inside topZone on a pure black background (zero vertical stretching!)
+    CGFloat fitW = MIN(topZone.size.width, topZone.size.height * (16.0 / 9.0));
+    CGFloat fitH = fitW * (9.0 / 16.0);
     // Even-align point dimensions for crisp Metal swapchain & MetalFX scaling
-    vpW = std::floor(vpW * 0.5) * 2.0;
-    vpH = std::floor(vpH * 0.5) * 2.0;
-    if (vpW < 160.0 || vpH < 90.0) return NO;
+    fitW = std::floor(fitW * 0.5) * 2.0;
+    fitH = std::floor(fitH * 0.5) * 2.0;
+    if (fitW < 160.0 || fitH < 90.0) return NO;
 
-    const CGFloat vpX = std::floor((bounds.size.width - vpW) * 0.5);
-    const CGFloat vpY = std::floor(topY + (upperH - vpH) * 0.5);
+    const CGFloat vpX = std::floor((W - fitW) * 0.5);
+    const CGFloat vpY = std::floor(topZone.origin.y + (topZone.size.height - fitH) * 0.5);
 
-    *outTopRect = CGRectMake(vpX, vpY, vpW, vpH);
-    *outBottomRect = CGRectMake(0.0, botY, bounds.size.width, botH);
+    *outTopRect = CGRectMake(vpX, vpY, fitW, fitH);
+    *outBottomRect = CGRectMake(0.0, botY, W, botH);
     return YES;
 }
 
 - (BOOL)shouldEnableDuoSeatedModeForWindow:(UIWindow *)window {
-    // 100% automatic on foldable iPhone Duo INNER DISPLAY ONLY — NEVER on Folded cover screen (~466x678pt),
-    // NEVER on Unfolded Landscape (~951x669pt), NEVER on iPad / iPad mini, NEVER during TV Mode, NO manual toggle!
+    // 100% automatic on foldable iPhone Duo INNER DISPLAY ONLY — NEVER on Folded cover screen (1398x2034 px),
+    // NEVER on Unfolded Landscape (951x669 pt), NEVER on iPad / iPad mini, NEVER during TV Mode, NO manual toggle!
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
         return NO;
     }
@@ -6285,7 +6392,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (sb.size.width >= 64.0 && sb.size.height >= 64.0 && !CGRectEqualToRect(rootView.frame, sb)) {
             rootView.frame = sb;
         }
+        g_duoLastCurOri.store(static_cast<long>(win.windowScene.interfaceOrientation), std::memory_order_release);
     }
+    g_duoLastDevOri.store(static_cast<long>([UIDevice currentDevice].orientation), std::memory_order_release);
 
     const CGSize rsz = rootView.bounds.size;
     if (rsz.width < 64.0 || rsz.height < 64.0) {
@@ -6294,21 +6403,24 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     g_duoLastWinW.store(static_cast<float>(rsz.width), std::memory_order_release);
     g_duoLastWinH.store(static_cast<float>(rsz.height), std::memory_order_release);
 
-    // STRICT INNER-DISPLAY GATE: Folded cover screen (466x678pt), standard iPhones, and iPads return NO immediately!
-    if (!IsDuoInnerDisplaySize(rsz)) {
+    // STRICT INNER-DISPLAY GATE: nativeBounds >= 2500x1800 on Foldable Phone ONLY!
+    const BOOL isInnerScreen = IsDuoInnerDisplay(win);
+    if (!isInnerScreen) {
         g_duoHasDivRegion.store(false, std::memory_order_release);
         return NO;
     }
 
+    const int hingeStatus = g_duoHingeStatus.load(std::memory_order_acquire);
     CGRect divRect = CGRectZero;
-    const BOOL hasAnyDiv = QueryDuoFoldDivisionRectInView(rootView, &divRect);
-    g_duoHasDivRegion.store(hasAnyDiv ? true : false, std::memory_order_release);
-    const BOOL hasHorizontalDiv = hasAnyDiv && (divRect.size.width > divRect.size.height);
-    const BOOL isPortrait = (rsz.height > rsz.width);
+    NSUInteger divRegionsCount = 0;
+    const BOOL hasAnyDiv = QueryDuoFoldDivisionRectInViewWithCount(rootView, &divRect, &divRegionsCount);
+    g_duoHasDivRegion.store((hasAnyDiv || divRegionsCount > 0) ? true : false, std::memory_order_release);
 
-    // Activate Seated automatically ONLY when the Duo inner display is Portrait (669x951pt) OR has a horizontal fold crease!
-    // Unfolded Landscape (951x669pt, vertical crease) strictly stays fullscreen widescreen!
-    if (!isPortrait && !hasHorizontalDiv) {
+    // Activate Top/Bottom Seated Split ONLY once Portrait (669x951) is live with hingeStatus == 2 and horizontal crease (or empty fallback)!
+    const BOOL isSeatedSplit = isInnerScreen && (hingeStatus == 2) &&
+                               (rootView.bounds.size.height > rootView.bounds.size.width) &&
+                               (divRegionsCount == 0 || divRect.size.width > divRect.size.height);
+    if (!isSeatedSplit) {
         return NO;
     }
 
@@ -11116,17 +11228,23 @@ void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
             if (diagRoot) {
                 g_duoHasDivRegion.store(QueryDuoFoldDivisionRectInView(diagRoot, &diagDiv) ? true : false, std::memory_order_release);
             }
+            if (diagWin.windowScene) {
+                g_duoLastCurOri.store(static_cast<long>(diagWin.windowScene.interfaceOrientation), std::memory_order_release);
+            }
+            g_duoLastDevOri.store(static_cast<long>([UIDevice currentDevice].orientation), std::memory_order_release);
         }
     }
     AppendCtrlDiagFmt(outBuf, outBufSize, pos,
-        "DuoFold: Foldable=%d HingeSt=%d HingeDeg=%.0f Seated=%d Win=%.0fx%.0f Div=%d\n",
+        "DuoFold: Foldable=%d HingeSt=%d HingeDeg=%.0f Seated=%d Win=%.0fx%.0f Div=%d DevOri=%ld CurOri=%ld\n",
         g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
         g_duoHingeStatus.load(std::memory_order_acquire),
         g_duoHingeAngleDeg.load(std::memory_order_acquire),
         g_duoSeatedModeActive.load(std::memory_order_acquire) ? 1 : 0,
         static_cast<double>(g_duoLastWinW.load(std::memory_order_acquire)),
         static_cast<double>(g_duoLastWinH.load(std::memory_order_acquire)),
-        g_duoHasDivRegion.load(std::memory_order_acquire) ? 1 : 0);
+        g_duoHasDivRegion.load(std::memory_order_acquire) ? 1 : 0,
+        g_duoLastDevOri.load(std::memory_order_acquire),
+        g_duoLastCurOri.load(std::memory_order_acquire));
 
     @autoreleasepool {
         NSArray<GCController *> *pads = GetExtendedGamepads();
@@ -11489,18 +11607,18 @@ bool MarathonIOS_IsDuoInnerDisplaySize(float widthPt, float heightPt) {
     return IsDuoInnerDisplaySize(CGSizeMake(static_cast<CGFloat>(widthPt), static_cast<CGFloat>(heightPt))) ? true : false;
 }
 
-bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr) {
-    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
-        return false;
-    }
+unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void* uiWindowPtr) {
     if (![NSThread isMainThread]) {
-        const float cachedW = g_duoLastWinW.load(std::memory_order_acquire);
-        const float cachedH = g_duoLastWinH.load(std::memory_order_acquire);
-        return IsDuoInnerDisplaySize(CGSizeMake(static_cast<CGFloat>(cachedW), static_cast<CGFloat>(cachedH))) ? true : false;
+        return static_cast<unsigned long>(UIInterfaceOrientationMaskLandscape);
     }
     UIWindow *win = uiWindowPtr ? (__bridge UIWindow *)uiWindowPtr : nil;
-    const CGSize sz = ResolveWindowDisplaySizePt(win);
-    return IsDuoInnerDisplaySize(sz) ? true : false;
+    return static_cast<unsigned long>(KronosAllowedOrientations(win));
+}
+
+bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr) {
+    const UIInterfaceOrientationMask mask =
+        static_cast<UIInterfaceOrientationMask>(MarathonIOS_GetAllowedInterfaceOrientationsForWindow(uiWindowPtr));
+    return ((mask & UIInterfaceOrientationMaskPortrait) != 0);
 }
 
 bool MarathonIOS_IsDuoSeatedModeActive(void) {

@@ -9164,6 +9164,7 @@ extern "C" void MarathonIOS_PerfLogEvent(const char* tag, const char* msg);
 extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);
 extern "C" bool MarathonIOS_IsTVModeActive(void);
 extern "C" bool MarathonIOS_IsFoldableDevice(void);
+extern "C" bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr);
 extern "C" bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH);
 
 namespace plume {
@@ -9271,9 +9272,9 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         UIWindowScene *scene = win ? win.windowScene : nil;
         if (scene) {
             CGRect sceneBounds = scene.coordinateSpace.bounds;
-            // On iOS 16+ inside LiveContainer, host phone scene may still be Portrait right after launch; gently request Landscape.
-            // Never request forced Landscape on an external AirPlay/HDMI TV scene OR on confirmed foldable iPhone Duo hardware!
-            if (!isTVExternal && !MarathonIOS_IsFoldableDevice()) {
+            // On iOS 16+ inside LiveContainer or Folded Duo cover display, gently request Landscape if scene is Portrait.
+            // Never force Landscape on an external AirPlay/HDMI TV scene OR on iPhone Duo's large inner display (~951x669pt)!
+            if (!isTVExternal && !MarathonIOS_ShouldAllowDuoPortraitForWindow((__bridge void *)win)) {
                 if (@available(iOS 16.0, *)) {
                     if (sceneBounds.size.height > sceneBounds.size.width) {
                         static int s_rotateAttempts = 0;
@@ -12512,7 +12513,7 @@ if gw_cpp.exists():
         gsrc = gsrc.replace(
             "    if (!SDL_InitSubSystem(SDL_INIT_VIDEO) && sdlVideoDriver)",
             "#if defined(MARATHON_IOS_PORT)\\n"
-            '    SDL_SetHint(SDL_HINT_ORIENTATIONS, MarathonIOS_IsFoldableDevice() ? "LandscapeLeft LandscapeRight Portrait" : "LandscapeLeft LandscapeRight");\\n'
+            '    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight Portrait");\\n'
             '    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");\\n'
             '    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");\\n'
             '    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");\\n'
@@ -15925,6 +15926,8 @@ if sdl_appdel.exists():
 #if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
 #include <stdbool.h>
 extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
+extern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));
+extern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));
 
 @interface SDLUIKitDelegate (MarathonIOSDuoOrientation)
 @end
@@ -15933,11 +15936,11 @@ extern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));
 - (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
 {
     (void)application;
-    (void)window;
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait unconditionally on foldable iPhone Duo (NEVER gated on HingeSt); keep standard iPhones/iPads strictly Landscape-only! */
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: single source of truth KronosAllowedOrientations(window);
+       strictly locks standard iPhones, ALL iPads, Folded Duo cover, and Unfolded Flat to Landscape (0x18),
+       and returns UIInterfaceOrientationMaskPortrait (0x02) when iPhone Duo inner screen enters Seated! */
+    if (MarathonIOS_GetAllowedInterfaceOrientationsForWindow != NULL) {
+        return (UIInterfaceOrientationMask)MarathonIOS_GetAllowedInterfaceOrientationsForWindow((__bridge void *)window);
     }
     return UIInterfaceOrientationMaskLandscape;
 }
@@ -15952,10 +15955,8 @@ API_AVAILABLE(ios(13.0))
 - (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
 {
     (void)application;
-    (void)window;
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    if (MarathonIOS_GetAllowedInterfaceOrientationsForWindow != NULL) {
+        return (UIInterfaceOrientationMask)MarathonIOS_GetAllowedInterfaceOrientationsForWindow((__bridge void *)window);
     }
     return UIInterfaceOrientationMaskLandscape;
 }
@@ -16027,11 +16028,10 @@ if sdl_vc.exists():
         new_orient_method = '''- (UIInterfaceOrientationMask)supportedInterfaceOrientations
 {
 #if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait unconditionally on foldable iPhone Duo (NEVER gated on HingeSt);
-       strictly lock standard iPhones and all iPads/iPad mini to Landscape even with Portrait in Info.plist! */
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: route to single source of truth KronosAllowedOrientations(window) */
+    UIWindow *vcWin = self.viewIfLoaded ? self.viewIfLoaded.window : nil;
+    if (MarathonIOS_GetAllowedInterfaceOrientationsForWindow != NULL) {
+        return (UIInterfaceOrientationMask)MarathonIOS_GetAllowedInterfaceOrientationsForWindow((__bridge void *)vcWin);
     }
     return UIInterfaceOrientationMaskLandscape;
 #else
@@ -16041,7 +16041,7 @@ if sdl_vc.exists():
         assert "@implementation SDL_uikitviewcontroller" in vcsrc, "Failed to locate @implementation SDL_uikitviewcontroller in SDL_uikitviewcontroller.m"
         vcsrc = vcsrc.replace(
             "@implementation SDL_uikitviewcontroller",
-            "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
+            "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
             1
         )
         vcsrc, replaced_orient = _replace_objc_method_body(
@@ -16056,9 +16056,9 @@ if sdl_vc.exists():
                 old_vc_ret,
                 '''#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
     /* MARATHON_IOS_DUO_ORIENTATION_FIX */
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    UIWindow *vcWin = self.viewIfLoaded ? self.viewIfLoaded.window : nil;
+    if (MarathonIOS_GetAllowedInterfaceOrientationsForWindow != NULL) {
+        return (UIInterfaceOrientationMask)MarathonIOS_GetAllowedInterfaceOrientationsForWindow((__bridge void *)vcWin);
     }
     return UIInterfaceOrientationMaskLandscape;
 #endif
@@ -16240,23 +16240,23 @@ if sdl_metalview.exists():
         sdl_metalview.write_text(mvsrc, encoding="utf-8")
         print("Patched SDL_uikitmetalview.m for LiveContainer scene-aligned frame + native contentsScale + scaled drawableSize.")
 
-# 8. SDL_uikitwindow.m: patch UIKit_GetSupportedOrientations (unconditional Portrait on foldable Duo, Landscape-only on standard iPhones/iPads) + UIKit_ShowWindow rotation/bounds sync
+# 8. SDL_uikitwindow.m: patch UIKit_GetSupportedOrientations (strict inner-screen Portrait on foldable Duo, Landscape-only on Folded cover / standard iPhones / iPads) + UIKit_ShowWindow rotation/bounds sync
 if sdl_window.exists():
     wsrc = sdl_window.read_text(encoding="utf-8")
     if "MARATHON_IOS_WINDOW_ROTATION_FIX" not in wsrc:
         import re as _re_win
-        wsrc = '#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\n\\n' + wsrc
+        wsrc = '#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\n\\n' + wsrc
 
-        # Directly patch UIKit_GetSupportedOrientations(SDL_Window *window) so SDL3 NEVER locks foldable Duo to Landscape via SDL_HINT_ORIENTATIONS or non-resizable window flags!
+        # Directly patch UIKit_GetSupportedOrientations(SDL_Window *window) to delegate to KronosAllowedOrientations(window)!
         m_gso = _re_win.search(r"(?:NSUInteger|UIInterfaceOrientationMask)\\s+UIKit_GetSupportedOrientations\\s*\\(\\s*SDL_Window\\s*\\*\\s*window\\s*\\)\\s*\\{", wsrc)
         if m_gso:
             insert_gso = '''
 #if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
-    /* MARATHON_IOS_DUO_ORIENTATION_FIX: allow Portrait unconditionally on foldable iPhone Duo (NEVER gated on HingeSt);
-       strictly lock standard iPhones and all iPads/iPad mini to Landscape! */
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-        MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice()) {
-        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight;
+    /* MARATHON_IOS_DUO_ORIENTATION_FIX: single source of truth KronosAllowedOrientations(window) */
+    SDL_UIKitWindowData *gsoData = (window && window->internal) ? (__bridge SDL_UIKitWindowData *)window->internal : nil;
+    UIWindow *gsoWin = gsoData ? gsoData.uiwindow : nil;
+    if (MarathonIOS_GetAllowedInterfaceOrientationsForWindow != NULL) {
+        return (UIInterfaceOrientationMask)MarathonIOS_GetAllowedInterfaceOrientationsForWindow((__bridge void *)gsoWin);
     }
     return UIInterfaceOrientationMaskLandscape;
 #endif'''
@@ -16277,12 +16277,20 @@ if sdl_window.exists():
         if (@available(iOS 16.0, *)) {
             [data.viewcontroller setNeedsUpdateOfSupportedInterfaceOrientations];
             UIWindowScene *scene = data.uiwindow.windowScene;
-            const BOOL isFoldablePhone =
-                ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-                 MarathonIOS_IsFoldableDevice != NULL && MarathonIOS_IsFoldableDevice());
-            if (scene && !isFoldablePhone) {
+            const UIInterfaceOrientationMask allowedMask =
+                (MarathonIOS_GetAllowedInterfaceOrientationsForWindow != NULL)
+                    ? (UIInterfaceOrientationMask)MarathonIOS_GetAllowedInterfaceOrientationsForWindow((__bridge void *)data.uiwindow)
+                    : UIInterfaceOrientationMaskLandscape;
+            const BOOL allowDuoPortrait = ((allowedMask & UIInterfaceOrientationMaskPortrait) != 0);
+            if (scene && !allowDuoPortrait) {
                 UIWindowSceneGeometryPreferencesIOS *prefs =
                     [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+                [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
+                    (void)error;
+                }];
+            } else if (scene && allowedMask == UIInterfaceOrientationMaskPortrait) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
                 [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
                     (void)error;
                 }];
