@@ -981,7 +981,7 @@ static void SignalCrashHandler(int sig, siginfo_t* info, void* uctx) {
 
         char hdr[320];
         std::snprintf(hdr, sizeof(hdr),
-                      "\n================ FATAL SIGNAL %d ================\n"
+                      "\n[CRASH] ================ FATAL SIGNAL %d ================\n"
                       "FaultAddr=0x%llx GuestOffset=0x%llx (inGuest=%d) si_code=%d\n"
                       "MainPhase=%s | RenderPhase=%s | Frames=%llu\n",
                       sig,
@@ -1394,11 +1394,15 @@ static void EnsureDiagnosticsInitialized() {
         std::lock_guard<std::mutex> lock(g_logFileMutex);
         std::string info = std::string(ex.name ? ex.name.UTF8String : "NSException") + ": " +
                            (ex.reason ? ex.reason.UTF8String : "(no reason)");
+        WriteRawLogLocked("CRASH", info.c_str());
         WriteRawLogLocked("NS_EXC", info.c_str());
         for (NSString *sym in ex.callStackSymbols) {
-            WriteRawLogLocked("NS_EXC", sym.UTF8String);
+            WriteRawLogLocked("CRASH", sym.UTF8String);
         }
-        if (g_logFd >= 0) fsync(g_logFd);
+        if (g_logFd >= 0) {
+            SafeWriteFd(g_logFd, "[CRASH] Uncaught NSException flushed to ios_debug.log\n");
+            fsync(g_logFd);
+        }
     });
 
     RegisterIOSLifecycleObservers();

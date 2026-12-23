@@ -178,6 +178,8 @@ double MarathonIOS_GetMainRunloopMaxStallMs(void);
 
 // Runtime-safe iPhone Duo foldable hinge observer & automatic Seated split-deck mode (iOS 27.1+ dynamic ObjC runtime)
 bool MarathonIOS_IsFoldableDevice(void);
+bool MarathonIOS_IsDuoInnerDisplaySize(float widthPt, float heightPt);
+bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr);
 bool MarathonIOS_IsDuoSeatedModeActive(void);
 bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH);
 void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outSeatedActive);
