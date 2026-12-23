@@ -3175,13 +3175,24 @@ static CAMetalLayer *FindCAMetalLayerInView(UIView *view) {
 
 static UIView *FindMetalLayerViewInTree(UIView *root, UIView *excluded) {
     if (!root || root == excluded) return nil;
-    if (FindCAMetalLayerInView(root) != nil) {
+    // 1. Exact match: this UIView's OWN backing layer is a CAMetalLayer (e.g., SDL_uikitmetalview).
+    if ([root.layer isKindOfClass:[CAMetalLayer class]]) {
         return root;
     }
+    // 2. Recurse into child UIViews BEFORE checking raw sublayers!
+    //    Checking root.layer.sublayers first would wrongly return rootVC.view (the parent container)
+    //    because a child SDL_uikitmetalview's CAMetalLayer appears in its parent's layer.sublayers!
     for (UIView *sub in root.subviews) {
         if (sub == excluded) continue;
         UIView *nested = FindMetalLayerViewInTree(sub, excluded);
         if (nested) return nested;
+    }
+    // 3. Fallback ONLY for standalone (non-UIView-backed) CAMetalLayer sublayers directly hosted on root.layer.
+    for (CALayer *sublayer in root.layer.sublayers) {
+        if ([sublayer isKindOfClass:[CAMetalLayer class]] &&
+            ![sublayer.delegate isKindOfClass:[UIView class]]) {
+            return root;
+        }
     }
     return nil;
 }
@@ -6635,7 +6646,24 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)applyDuoSeatedModeActive:(BOOL)active {
-    BOOL parkedVideo = NO;
+    // C++ RAII scope guard + @finally: guarantees MarathonIOS_VideoParkForDisplaySwap(false) ALWAYS runs on any return or exception!
+    struct DuoSeatedVideoParkGuard {
+        bool parked = false;
+        void park() {
+            if (!parked) {
+                MarathonIOS_VideoParkForDisplaySwap(true);
+                parked = true;
+            }
+        }
+        void unpark() {
+            if (parked) {
+                MarathonIOS_VideoParkForDisplaySwap(false);
+                parked = false;
+            }
+        }
+        ~DuoSeatedVideoParkGuard() { unpark(); }
+    } parkGuard;
+
     @try {
         [self.duoDebounceTimer invalidate];
         self.duoDebounceTimer = nil;
@@ -6658,17 +6686,41 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             win.frame = liveSceneBounds;
         }
 
+        // ZERO REPARENTING of rootVC.view, sdlView, or metalView: leave SDL3's view hierarchy 100% intact!
+        UIView *rootView = phoneVC.view ?: win;
+        if (!rootView) return;
+
         if (active) {
             if (self.tvGamepadMode || MarathonIOS_IsTVModeActive()) {
                 return;
             }
-            UIView *hostCheck = self.duoSplitHostView ?: phoneVC.view ?: win;
-            if (!CGRectEqualToRect(hostCheck.frame, liveSceneBounds)) {
-                hostCheck.frame = liveSceneBounds;
+            if (!CGRectEqualToRect(rootView.frame, liveSceneBounds)) {
+                rootView.frame = liveSceneBounds;
             }
+
+            UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
+            // Defer cleanly during early boot before SDL_uikitmetalview is attached or laid out
+            if (!metalView || metalView == self ||
+                rootView.bounds.size.width < 64.0 || rootView.bounds.size.height < 64.0 ||
+                (metalView.bounds.size.width < 1.0 && metalView.bounds.size.height < 1.0 &&
+                 metalView.frame.size.width < 1.0 && metalView.frame.size.height < 1.0)) {
+                static int s_earlyDeferRetries = 0;
+                if (s_earlyDeferRetries < 12) {
+                    s_earlyDeferRetries++;
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        MarathonTouchOverlayView *strongSelf = weakSelf;
+                        if (!strongSelf || strongSelf.tvGamepadMode || MarathonIOS_IsTVModeActive()) return;
+                        [strongSelf evaluateDuoSeatedModeWithDebounce:NO];
+                    });
+                }
+                return;
+            }
+
             CGRect topRect = CGRectZero;
             CGRect botRect = CGRectZero;
-            if (![self computeDuoSplitRectsForRootView:hostCheck outTopRect:&topRect outBottomRect:&botRect] ||
+            if (![self computeDuoSplitRectsForRootView:rootView outTopRect:&topRect outBottomRect:&botRect] ||
                 topRect.size.width < 64.0 || topRect.size.height < 64.0 ||
                 botRect.size.width < 64.0 || botRect.size.height < 64.0) {
                 if (self.duoSeatedModeActive) {
@@ -6678,13 +6730,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
 
             const BOOL wasActive = self.duoSeatedModeActive;
-            UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
-            if (!metalView) return;
+            const BOOL metalIsRootView = (metalView == rootView);
+            const CGRect targetMetalFrame = (!metalIsRootView && metalView.superview != nil && metalView.superview != rootView)
+                ? [rootView convertRect:topRect toView:metalView.superview]
+                : topRect;
 
             // Avoid redundant Metal park/resync when already active with identical split rects
             if (wasActive &&
-                CGRectEqualToRect(self.duoLastRootBounds, hostCheck.bounds) &&
-                CGRectEqualToRect(metalView.frame, topRect) &&
+                CGRectEqualToRect(self.duoLastRootBounds, rootView.bounds) &&
+                (metalIsRootView || CGRectEqualToRect(metalView.frame, targetMetalFrame)) &&
                 CGRectEqualToRect(self.frame, botRect)) {
                 return;
             }
@@ -6695,56 +6749,24 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 self.duoRootVC = phoneVC;
                 self.duoMetalView = metalView;
                 self.duoOriginalMetalSuperview = metalView.superview;
-                self.duoMetalWasRootVCView = (phoneVC.view == metalView);
+                self.duoMetalWasRootVCView = metalIsRootView;
                 self.duoOverlayWasInMetalView = (self.superview == metalView);
                 self.duoOriginalMetalFrame = metalView.frame;
                 self.duoOriginalMetalAutoresizing = metalView.autoresizingMask;
+                self.duoOriginalHostBgColor = rootView.backgroundColor;
             }
 
-            // Keep sdlView and touchOverlayView inside the SAME UIWindow's sibling container (NEVER recreate/reparent UIWindow!)
-            UIView *hostView = nil;
-            if (self.duoMetalWasRootVCView) {
-                if (!self.duoSplitHostView) {
-                    UIView *host = [[UIView alloc] initWithFrame:liveSceneBounds];
-                    host.backgroundColor = [UIColor blackColor];
-                    host.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                    host.multipleTouchEnabled = YES;
-                    self.duoSplitHostView = host;
+            // Clean black background on rootVC.view (NEVER insert a full-screen opaque subview on top of metalView!)
+            rootView.backgroundColor = [UIColor blackColor];
 
-                    [self removeFromSuperview];
-                    phoneVC.view = host;
-                    [host addSubview:metalView];
-                    [host addSubview:self];
-                }
-                hostView = self.duoSplitHostView;
-                hostView.backgroundColor = [UIColor blackColor];
-            } else {
-                hostView = phoneVC.view ?: win;
-                if (!wasActive) {
-                    self.duoOriginalHostBgColor = hostView.backgroundColor;
-                }
-                hostView.backgroundColor = [UIColor blackColor];
-                if (self.superview != hostView) {
-                    [self removeFromSuperview];
-                    [hostView addSubview:self];
-                }
-                if (metalView.superview != hostView) {
-                    [metalView removeFromSuperview];
-                    [hostView insertSubview:metalView atIndex:0];
-                }
+            // Attach ONLY the bottom controller deck (self) inside rootView with strict anti-cycle ancestor check!
+            // NEVER call removeFromSuperview / addSubview: / insertSubview: on rootVC.view, sdlView, or metalView!
+            if (self != rootView && ![rootView isDescendantOfView:self] && self.superview != rootView) {
+                [self removeFromSuperview];
+                [rootView addSubview:self];
             }
 
-            if (!CGRectEqualToRect(hostView.frame, liveSceneBounds)) {
-                hostView.frame = liveSceneBounds;
-            }
-
-            // Recompute against final hostView bounds and guard against degenerate rects
-            if (![self computeDuoSplitRectsForRootView:hostView outTopRect:&topRect outBottomRect:&botRect] ||
-                topRect.size.width < 64.0 || topRect.size.height < 64.0 ||
-                botRect.size.width < 64.0 || botRect.size.height < 64.0) {
-                return;
-            }
-            self.duoLastRootBounds = hostView.bounds;
+            self.duoLastRootBounds = rootView.bounds;
 
             g_duoGameViewportX.store(static_cast<float>(topRect.origin.x), std::memory_order_release);
             g_duoGameViewportY.store(static_cast<float>(topRect.origin.y), std::memory_order_release);
@@ -6754,41 +6776,54 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.duoSeatedModeActive = YES;
 
             const BOOL metalDimsChanged =
-                (std::fabs(metalView.frame.size.width - topRect.size.width) > 0.5 ||
-                 std::fabs(metalView.frame.size.height - topRect.size.height) > 0.5 ||
+                (metalIsRootView ||
+                 std::fabs(metalView.frame.size.width - targetMetalFrame.size.width) > 0.5 ||
+                 std::fabs(metalView.frame.size.height - targetMetalFrame.size.height) > 0.5 ||
                  !wasActive);
 
-            // PASS 2 (Task 2): Park Render Thread ONLY when Metal viewport dimensions actually change!
+            // Park Render Thread ONLY when Metal viewport dimensions change (guaranteed unpark in @finally + RAII!)
             if (metalDimsChanged) {
-                MarathonIOS_VideoParkForDisplaySwap(true);
-                parkedVideo = YES;
+                parkGuard.park();
             }
 
-            metalView.autoresizingMask = UIViewAutoresizingNone;
-            metalView.frame = topRect;
+            if (!metalIsRootView) {
+                metalView.autoresizingMask = UIViewAutoresizingNone;
+                metalView.translatesAutoresizingMaskIntoConstraints = YES;
+                metalView.frame = targetMetalFrame;
+            }
+
+            // Position the opaque TV-Mode style controller deck strictly inside bottomZone (below the crease)
             self.autoresizingMask = UIViewAutoresizingNone;
+            self.translatesAutoresizingMaskIntoConstraints = YES;
             self.frame = botRect;
-            [hostView bringSubviewToFront:self];
+            if (self.superview == rootView) {
+                [rootView bringSubviewToFront:self];
+            }
 
             [self.idleFadeTimer invalidate];
             self.idleFadeTimer = nil;
             self.isIdleFaded = NO;
 
-            [metalView setNeedsLayout];
-            [metalView layoutIfNeeded];
+            if (!metalIsRootView) {
+                [metalView setNeedsLayout];
+                [metalView layoutIfNeeded];
+            }
             if (metalDimsChanged) {
                 CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
-                if (ml && metalView.bounds.size.width >= 64.0 && metalView.bounds.size.height >= 64.0) {
+                const CGRect targetLayerBounds = metalIsRootView
+                    ? topRect
+                    : metalView.bounds;
+                if (ml && targetLayerBounds.size.width >= 64.0 && targetLayerBounds.size.height >= 64.0) {
                     UIScreen *scr = (win && win.windowScene && win.windowScene.screen) ? win.windowScene.screen
                         : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
                     CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
                         : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
                     CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
                     if (effScale <= 0.0) effScale = nativeScale;
-                    const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
-                    const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
+                    const uint32_t drwW = static_cast<uint32_t>(std::lround(targetLayerBounds.size.width * effScale));
+                    const uint32_t drwH = static_cast<uint32_t>(std::lround(targetLayerBounds.size.height * effScale));
                     if (drwW >= 64 && drwH >= 64) {
-                        ml.frame = metalView.bounds;
+                        ml.frame = targetLayerBounds;
                         MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
                     }
                 }
@@ -6798,10 +6833,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             [self setNeedsLayout];
             [self layoutIfNeeded];
 
-            if (parkedVideo) {
-                MarathonIOS_VideoParkForDisplaySwap(false);
-                parkedVideo = NO;
-            }
+            parkGuard.unpark();
 
             if (!wasActive) {
                 char duoMsg[224];
@@ -6817,7 +6849,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             return;
         }
 
-        // Reverting ON -> OFF: cleanly restore full-screen widescreen Metal view + transparent overlay
+        // Reverting ON -> OFF: cleanly restore full-screen widescreen Metal view + transparent overlay (ZERO reparenting!)
         if (!self.duoSeatedModeActive && !g_duoSeatedModeActive.load(std::memory_order_acquire)) {
             return;
         }
@@ -6834,57 +6866,61 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.duoPhysicalControllerActive = NO;
         self.duoLastRootBounds = CGRectZero;
 
-        // PASS 2 (Task 2): Serialize Duo Seated exit against Render Thread & keep overlayView as permanent SIBLING of metalView!
-        MarathonIOS_VideoParkForDisplaySwap(true);
-        parkedVideo = YES;
+        // Park Render Thread across widescreen restore (guaranteed unpark in @finally + RAII!)
+        parkGuard.park();
+
+        if (self.duoOriginalHostBgColor) {
+            rootView.backgroundColor = self.duoOriginalHostBgColor;
+        }
+        if (!CGRectEqualToRect(rootView.frame, liveSceneBounds)) {
+            rootView.frame = liveSceneBounds;
+        }
 
         UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
         if (metalView) {
-            UIView *hostView = self.duoSplitHostView ?: self.duoOriginalMetalSuperview ?: (phoneVC ? phoneVC.view : win);
-            if (hostView) {
-                if (self.duoOriginalHostBgColor && hostView != self.duoSplitHostView) {
-                    hostView.backgroundColor = self.duoOriginalHostBgColor;
-                }
-                if (!CGRectEqualToRect(hostView.frame, liveSceneBounds)) {
-                    hostView.frame = liveSceneBounds;
-                }
-                CGRect targetBounds = hostView.bounds;
-                if (targetBounds.size.width < 64.0 || targetBounds.size.height < 64.0) {
-                    targetBounds = liveSceneBounds;
-                }
-                if (metalView.superview != hostView) {
-                    [metalView removeFromSuperview];
-                    [hostView insertSubview:metalView atIndex:0];
+            const BOOL metalIsRootView = (metalView == rootView);
+            if (!metalIsRootView) {
+                CGRect restoreBounds = (metalView.superview &&
+                                        metalView.superview.bounds.size.width >= 64.0 &&
+                                        metalView.superview.bounds.size.height >= 64.0)
+                    ? metalView.superview.bounds
+                    : rootView.bounds;
+                if (restoreBounds.size.width < 64.0 || restoreBounds.size.height < 64.0) {
+                    restoreBounds = liveSceneBounds;
                 }
                 metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                metalView.frame = (targetBounds.size.width >= 64.0 && targetBounds.size.height >= 64.0)
-                    ? targetBounds
-                    : self.duoOriginalMetalFrame;
-                if (self.superview != hostView) {
-                    [self removeFromSuperview];
-                    [hostView addSubview:self];
-                }
-                self.frame = hostView.bounds;
-                self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                [hostView bringSubviewToFront:self];
+                metalView.translatesAutoresizingMaskIntoConstraints = YES;
+                metalView.frame = restoreBounds;
+                [metalView setNeedsLayout];
+                [metalView layoutIfNeeded];
             }
-            [metalView setNeedsLayout];
-            [metalView layoutIfNeeded];
             CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
-            if (ml && metalView.bounds.size.width >= 64.0 && metalView.bounds.size.height >= 64.0) {
+            const CGRect restoreLayerBounds = metalIsRootView ? rootView.bounds : metalView.bounds;
+            if (ml && restoreLayerBounds.size.width >= 64.0 && restoreLayerBounds.size.height >= 64.0) {
                 UIScreen *scr = (win && win.windowScene && win.windowScene.screen) ? win.windowScene.screen
                     : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
                 CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
                     : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
                 CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
                 if (effScale <= 0.0) effScale = nativeScale;
-                const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
-                const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
+                const uint32_t drwW = static_cast<uint32_t>(std::lround(restoreLayerBounds.size.width * effScale));
+                const uint32_t drwH = static_cast<uint32_t>(std::lround(restoreLayerBounds.size.height * effScale));
                 if (drwW >= 64 && drwH >= 64) {
-                    ml.frame = metalView.bounds;
+                    ml.frame = restoreLayerBounds;
                     MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
                 }
             }
+        }
+
+        // Restore overlay to full-screen transparent Landscape frame inside rootView (strict anti-cycle guard)
+        if (self != rootView && ![rootView isDescendantOfView:self]) {
+            if (self.superview != rootView) {
+                [self removeFromSuperview];
+                [rootView addSubview:self];
+            }
+            self.frame = rootView.bounds;
+            self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [rootView bringSubviewToFront:self];
         }
 
         self.duoMetalView = nil;
@@ -6905,24 +6941,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self layoutIfNeeded];
         [self scheduleIdleFadeTimer];
 
-        if (parkedVideo) {
-            MarathonIOS_VideoParkForDisplaySwap(false);
-            parkedVideo = NO;
-        }
+        parkGuard.unpark();
+
         MarathonIOS_LogLine("DUO", "iPhone Duo Seated Mode DISABLED — full-screen widescreen restored cleanly");
         if (!self.tvGamepadMode) {
             [self showToast:MarathonIOSLocalizedString(@"duo_toast_off") duration:2.2];
         }
     } @catch (NSException *ex) {
-        if (parkedVideo) {
-            MarathonIOS_VideoParkForDisplaySwap(false);
-        }
         char errMsg[224];
         std::snprintf(errMsg, sizeof(errMsg),
             "applyDuoSeatedModeActive caught NSException: %s (%s)",
             ex.name ? ex.name.UTF8String : "unknown",
             ex.reason ? ex.reason.UTF8String : "none");
         MarathonIOS_LogLine("DUO", errMsg);
+    } @finally {
+        parkGuard.unpark();
     }
 }
 
@@ -11067,7 +11100,7 @@ static UIView *EnsureSiblingRootContainerForWindow(UIWindow *keyWin, UIView * __
     if (rootVC) {
         if ([rootVC.view isKindOfClass:[MarathonIOSRootContainerView class]]) {
             MarathonIOSRootContainerView *container = (MarathonIOSRootContainerView *)rootVC.view;
-            if (sdlView) {
+            if (sdlView && sdlView != container && ![container isDescendantOfView:sdlView]) {
                 container.sdlMetalView = sdlView;
                 if (sdlView.superview != container && !MarathonIOS_IsTVModeActive()) {
                     [sdlView removeFromSuperview];

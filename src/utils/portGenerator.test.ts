@@ -5436,7 +5436,7 @@ test('Build #194 Regression Fix: Folded Duo strictly Landscape-locked (Portrait 
   assert.match(applyBlock, /@try \{[\s\S]*?@catch \(NSException \*ex\)/);
   assert.match(applyBlock, /topRect\.size\.width < 64\.0 \|\| topRect\.size\.height < 64\.0/);
   assert.match(applyBlock, /if \(drwW >= 64 && drwH >= 64\)/);
-  assert.match(applyBlock, /if \(parkedVideo\) \{\s*MarathonIOS_VideoParkForDisplaySwap\(false\);/);
+  assert.match(applyBlock, /@finally \{\s*parkGuard\.unpark\(\);\s*\}/);
 
   // 5. Uncaught Objective-C exception + fatal signal [CRASH] logging with SafeWriteFd + fsync to ios_debug.log
   assert.match(platformMm, /\[CRASH\] ================ FATAL SIGNAL %d ================/);
@@ -5586,6 +5586,67 @@ test('iOS 27 TN3192 / Safari-Matching Duo Inner Display Fix: 4-way ~ipad Info.pl
   assert.match(vcMm, /DuoFold: Foldable=%d HingeSt=%d HingeDeg=%\.0f Seated=%d Win=%\.0fx%\.0f Div=%d DevOri=%ld CurOri=%ld Inner=%d Mask=0x%lx\\n/);
 
   // 7. Zero DS/NDS branding, macos-26 runtime safety, TV Mode & LOG export freeze, and 100% 25-file byte-for-byte parity
+  assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
+  assert.match(vcMm, /logSharePresentationWindow/);
+  assert.doesNotMatch(vcMm, /\bUIHingeInteraction\s*\*/);
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen|NDS)\b/,
+      `Forbidden DS/NDS reference in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Surgical Fix: applyDuoSeatedModeActive NEVER reparents rootVC.view/sdlView/metalView (CALayerInvalid cycle structurally impossible) + @finally/RAII Metal park/resume guard + true CAMetalLayer leaf view lookup', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. FindMetalLayerViewInTree MUST return the actual CAMetalLayer leaf view (recursing subviews BEFORE raw sublayers)
+  const findStart = vcMm.indexOf('static UIView *FindMetalLayerViewInTree(UIView *root, UIView *excluded) {');
+  const findEnd = vcMm.indexOf('static UIView *FindGameMetalView(', findStart);
+  assert.ok(findStart > 0 && findEnd > findStart);
+  const findBlock = vcMm.slice(findStart, findEnd);
+  const ownLayerIdx = findBlock.indexOf('[root.layer isKindOfClass:[CAMetalLayer class]]');
+  const subviewsIdx = findBlock.indexOf('for (UIView *sub in root.subviews)');
+  const sublayersIdx = findBlock.indexOf('for (CALayer *sublayer in root.layer.sublayers)');
+  assert.ok(ownLayerIdx > 0 && subviewsIdx > ownLayerIdx && sublayersIdx > subviewsIdx,
+    'FindMetalLayerViewInTree must check root.layer first, then recurse root.subviews BEFORE inspecting raw sublayers');
+  assert.match(findBlock, /!\[sublayer\.delegate isKindOfClass:\[UIView class\]\]/);
+
+  // 2. applyDuoSeatedModeActive NEVER reparents rootVC.view, sdlView, or metalView (making CALayerInvalid cycle impossible!)
+  const applyStart = vcMm.indexOf('- (void)applyDuoSeatedModeActive:(BOOL)active {');
+  const applyEnd = vcMm.indexOf('- (void)onExternalDisplayChanged:', applyStart);
+  assert.ok(applyStart > 0 && applyEnd > applyStart);
+  const applyBlock = vcMm.slice(applyStart, applyEnd);
+  const applyCodeOnly = applyBlock.replace(/\/\/.*$/gm, '');
+
+  assert.doesNotMatch(applyCodeOnly, /\[metalView removeFromSuperview\]/, 'applyDuoSeatedModeActive must NEVER detach metalView');
+  assert.doesNotMatch(applyCodeOnly, /insertSubview:\s*metalView/, 'applyDuoSeatedModeActive must NEVER reparent metalView');
+  assert.doesNotMatch(applyCodeOnly, /addSubview:\s*metalView/, 'applyDuoSeatedModeActive must NEVER reparent metalView');
+  assert.doesNotMatch(applyCodeOnly, /phoneVC\.view\s*=/, 'applyDuoSeatedModeActive must NEVER reassign phoneVC.view');
+  assert.doesNotMatch(applyCodeOnly, /duoSplitHostView/, 'applyDuoSeatedModeActive must NEVER wrap rootVC.view in a new host container');
+
+  // Only attaches bottom controller deck (self) inside rootView with explicit anti-cycle ancestor check
+  assert.match(applyCodeOnly, /rootView\.backgroundColor = \[UIColor blackColor\];/);
+  assert.match(applyCodeOnly, /if \(self != rootView && !\[rootView isDescendantOfView:self\] && self\.superview != rootView\)/);
+  assert.match(applyCodeOnly, /metalView\.autoresizingMask = UIViewAutoresizingNone;/);
+  assert.match(applyCodeOnly, /metalView\.translatesAutoresizingMaskIntoConstraints = YES;/);
+  assert.match(applyCodeOnly, /metalView\.frame = targetMetalFrame;/);
+  assert.match(applyCodeOnly, /metalView\.autoresizingMask = UIViewAutoresizingFlexibleWidth \| UIViewAutoresizingFlexibleHeight;/);
+
+  // 3. Bulletproof Metal park/resume with BOTH C++ RAII scope guard AND @finally + early-boot metalView deferral
+  assert.match(applyCodeOnly, /struct DuoSeatedVideoParkGuard/);
+  assert.match(applyCodeOnly, /~DuoSeatedVideoParkGuard\(\)\s*\{\s*unpark\(\);\s*\}/);
+  assert.match(applyCodeOnly, /@try \{[\s\S]*?@catch \(NSException \*ex\)[\s\S]*?@finally \{\s*parkGuard\.unpark\(\);\s*\}/);
+  assert.match(applyCodeOnly, /s_earlyDeferRetries < 12/);
+
+  // 4. Anti-cycle guard in EnsureSiblingRootContainerForWindow + ironclad freezes + 25-file byte-for-byte parity
+  assert.match(vcMm, /if \(sdlView && sdlView != container && !\[container isDescendantOfView:sdlView\]\)/);
   assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
   assert.match(vcMm, /logSharePresentationWindow/);
   assert.doesNotMatch(vcMm, /\bUIHingeInteraction\s*\*/);
