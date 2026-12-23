@@ -16245,7 +16245,7 @@ if sdl_window.exists():
     wsrc = sdl_window.read_text(encoding="utf-8")
     if "MARATHON_IOS_WINDOW_ROTATION_FIX" not in wsrc:
         import re as _re_win
-        wsrc = '#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\n\\n' + wsrc
+        wsrc = '#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern void MarathonIOS_InstallEarlyDuoHingeObserver(void *uiWindowPtr) __attribute__((weak));\\n\\n' + wsrc
 
         # Directly patch UIKit_GetSupportedOrientations(SDL_Window *window) to delegate to KronosAllowedOrientations(window)!
         m_gso = _re_win.search(r"(?:NSUInteger|UIInterfaceOrientationMask)\\s+UIKit_GetSupportedOrientations\\s*\\(\\s*SDL_Window\\s*\\*\\s*window\\s*\\)\\s*\\{", wsrc)
@@ -16274,6 +16274,9 @@ if sdl_window.exists():
         SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
         [data.uiwindow makeKeyAndVisible];
 #if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)
+        if (MarathonIOS_InstallEarlyDuoHingeObserver != NULL) {
+            MarathonIOS_InstallEarlyDuoHingeObserver((__bridge void *)data.uiwindow);
+        }
         if (@available(iOS 16.0, *)) {
             [data.viewcontroller setNeedsUpdateOfSupportedInterfaceOrientations];
             UIWindowScene *scene = data.uiwindow.windowScene;

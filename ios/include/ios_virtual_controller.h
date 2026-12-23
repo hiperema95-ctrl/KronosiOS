@@ -181,6 +181,7 @@ bool MarathonIOS_IsFoldableDevice(void);
 bool MarathonIOS_IsDuoInnerDisplaySize(float widthPt, float heightPt);
 bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr);
 unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void* uiWindowPtr);
+void MarathonIOS_InstallEarlyDuoHingeObserver(void* uiWindowPtr);
 bool MarathonIOS_IsDuoSeatedModeActive(void);
 bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH);
 void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* outAngleDeg, bool* outSeatedActive);
