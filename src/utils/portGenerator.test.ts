@@ -5661,12 +5661,74 @@ test('Surgical Fix: applyDuoSeatedModeActive NEVER reparents rootVC.view/sdlView
   }
 });
 
+test('UI Polish: Seated Mode Dedicated Kronos Clamshell Handheld Chassis (cached UIGraphicsImageRenderer backdrop below metalView, side speaker grilles, KRONOS gear emblem, hinge barrel, sculpted lower deck wells, dynamic themes & contextual RT preserved)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
 
+  // 1. Unified KronosSeatedChassisBackdropView exists, is non-interactive, and caches once via UIGraphicsImageRenderer (zero per-frame redraws)
+  const chassisStart = vcMm.indexOf('@interface KronosSeatedChassisBackdropView : UIView');
+  const chassisEnd = vcMm.indexOf('@end', vcMm.indexOf('@implementation KronosSeatedChassisBackdropView')) + 4;
+  assert.ok(chassisStart > 0 && chassisEnd > chassisStart, 'KronosSeatedChassisBackdropView must exist');
+  const chassisBlock = vcMm.slice(chassisStart, chassisEnd);
+  assert.match(chassisBlock, /self\.userInteractionEnabled = NO;/);
+  assert.match(chassisBlock, /UIGraphicsImageRenderer/);
+  assert.match(chassisBlock, /self\.layer\.contents = \(__bridge id\)img\.CGImage;/);
+  // Framed screen housing, symmetrical side speaker grilles guarded by sideMargin >= 15.0, centered gear + KRONOS emblem, corner screws, clamshell hinge barrel
+  assert.match(chassisBlock, /KronosDrawRecessedScrew/);
+  assert.match(chassisBlock, /KronosChassisAccentForTheme/);
+  assert.match(chassisBlock, /if \(sideMargin >= 15\.0\)/);
+  assert.match(chassisBlock, /initWithString:@"KRONOS"/);
+  // Strictly NO fake Wi-Fi, battery, or speaker/volume status icons in code
+  const chassisCodeOnly = chassisBlock.replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(chassisCodeOnly, /wifi|battery|speaker\.wave/i);
 
+  // 2. Sculpted Seated lower deck in Sonic06TVGamepadBackdropView (cached UIGraphicsImageRenderer when showsTopHingeDivider == YES, TV Mode OLED spotlight untouched when NO)
+  const deckStart = vcMm.indexOf('@implementation Sonic06TVGamepadBackdropView');
+  const deckEnd = vcMm.indexOf('@end', deckStart) + 4;
+  assert.ok(deckStart > 0 && deckEnd > deckStart);
+  const deckBlock = vcMm.slice(deckStart, deckEnd);
+  assert.match(deckBlock, /rebuildSeatedDeckImageIfNeeded/);
+  assert.match(deckBlock, /updateSeatedWellRectsLeftShoulder:/);
+  assert.match(deckBlock, /if \(self\.showsTopHingeDivider && rect\.size\.width > 0\.0/);
+  assert.match(deckBlock, /\[self\.cachedSeatedDeckImage drawInRect:self\.bounds\];/);
+  assert.match(deckBlock, /UIGraphicsImageRenderer/);
+  assert.match(deckBlock, /KronosDrawRecessedScrew/);
+  assert.match(deckBlock, /CGContextDrawRadialGradient\(ctx, grad, center, 10\.0, center, MAX\(W, H\) \* 0\.56, 0\);/, 'TV Mode OLED spotlight must remain preserved when showsTopHingeDivider is NO');
 
+  // 3. applyDuoSeatedModeActive inserts seatedChassisBackdropView strictly BELOW metalView (zero reparenting of rootVC.view/sdlView/metalView) and cleans it up on exit
+  const applyStart = vcMm.indexOf('- (void)applyDuoSeatedModeActive:(BOOL)active {');
+  const applyEnd = vcMm.indexOf('- (void)onExternalDisplayChanged:', applyStart);
+  assert.ok(applyStart > 0 && applyEnd > applyStart);
+  const applyBlock = vcMm.slice(applyStart, applyEnd);
+  const applyCodeOnly = applyBlock.replace(/\/\/.*$/gm, '');
+  assert.match(applyCodeOnly, /\[rootView insertSubview:self\.seatedChassisBackdropView belowSubview:metalView\];/);
+  assert.match(applyCodeOnly, /\[self\.seatedChassisBackdropView configureWithScreenFrame:topRect hingeRect:hingeRect theme:self\.activeTheme\];/);
+  assert.match(applyCodeOnly, /metalView\.layer\.cornerRadius = 6\.0;/);
+  assert.match(applyCodeOnly, /metalView\.layer\.cornerRadius = 0\.0;/);
+  assert.match(applyCodeOnly, /\[self\.seatedChassisBackdropView removeFromSuperview\];/);
+  assert.doesNotMatch(applyCodeOnly, /\[metalView removeFromSuperview\]/);
+  assert.doesNotMatch(applyCodeOnly, /insertSubview:\s*metalView/);
+  assert.doesNotMatch(applyCodeOnly, /addSubview:\s*metalView/);
 
+  // 4. Dynamic character themes propagate to seatedChassisBackdropView, live button wells update in layoutSubviews, and contextual RT button is untouched
+  assert.match(vcMm, /\[self\.seatedChassisBackdropView applyTheme:theme\];/);
+  assert.match(vcMm, /\[self\.tvBackdropView updateSeatedWellRectsLeftShoulder:leftShUnion/);
+  assert.match(vcMm, /MARATHON_CTX_RT_SILVER_PK/);
+  assert.match(vcMm, /MARATHON_CTX_RT_SOLARIS_SUPER/);
+  assert.match(vcMm, /MARATHON_CTX_RT_ELISE_SHIELD/);
 
-
-
-
-
+  // 5. Ironclad freezes (TV Mode, LOG export, Xcode 26/27 compat, zero DS/NDS references, 25-file byte-for-byte parity)
+  assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
+  assert.match(vcMm, /logSharePresentationWindow/);
+  assert.doesNotMatch(vcMm, /\bUIHingeInteraction\s*\*/);
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen|NDS)\b/,
+      `Forbidden DS/NDS reference in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

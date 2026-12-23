@@ -2565,13 +2565,68 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
 }
 
 // ============================================================================
-// Dedicated Full-Screen Controller Backdrop for iPhone when TV Mode is Active
+// Dedicated Controller Backdrop (TV Mode OLED Spotlight + Duo Seated Sculpted Clamshell Deck)
+// Cached via UIGraphicsImageRenderer — ZERO per-frame rendering overhead!
 // ============================================================================
 @interface Sonic06TVGamepadBackdropView : UIView
 @property (nonatomic, assign) int themeMode;
 @property (nonatomic, assign) BOOL showsTopHingeDivider;
+@property (nonatomic, assign) CGRect wellLeftShoulder;
+@property (nonatomic, assign) CGRect wellCenterMenu;
+@property (nonatomic, assign) CGRect wellRightShoulder;
+@property (nonatomic, assign) CGRect wellLeftStick;
+@property (nonatomic, assign) CGRect wellDPad;
+@property (nonatomic, assign) CGRect wellBtnA;
+@property (nonatomic, assign) CGRect wellBtnB;
+@property (nonatomic, assign) CGRect wellBtnX;
+@property (nonatomic, assign) CGRect wellBtnY;
+@property (nonatomic, strong) UIImage *cachedSeatedDeckImage;
+@property (nonatomic, assign) CGSize cachedSeatedSize;
+@property (nonatomic, assign) int cachedSeatedTheme;
+@property (nonatomic, assign) BOOL seatedWellsDirty;
 - (void)applyTheme:(int)theme;
+- (void)updateSeatedWellRectsLeftShoulder:(CGRect)leftSh
+                               centerMenu:(CGRect)centerMenu
+                            rightShoulder:(CGRect)rightSh
+                                    stick:(CGRect)stick
+                                     dpad:(CGRect)dpad
+                                     btnA:(CGRect)btnA
+                                     btnB:(CGRect)btnB
+                                     btnX:(CGRect)btnX
+                                     btnY:(CGRect)btnY;
 @end
+
+static void KronosDrawRecessedScrew(CGContextRef ctx, CGPoint center, CGFloat radius) {
+    CGRect outer = CGRectMake(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0);
+    CGContextSaveGState(ctx);
+    [[UIColor colorWithRed:0.035 green:0.055 blue:0.095 alpha:0.95] setFill];
+    CGContextFillEllipseInRect(ctx, outer);
+    [[UIColor colorWithRed:0.42 green:0.56 blue:0.78 alpha:0.20] setStroke];
+    CGContextSetLineWidth(ctx, 0.75);
+    CGContextStrokeEllipseInRect(ctx, CGRectInset(outer, 0.4, 0.4));
+    // Subtle machined cross slot
+    const CGFloat arm = radius * 0.52;
+    [[UIColor colorWithRed:0.14 green:0.20 blue:0.30 alpha:0.85] setStroke];
+    CGContextSetLineWidth(ctx, 0.85);
+    CGContextMoveToPoint(ctx, center.x - arm, center.y);
+    CGContextAddLineToPoint(ctx, center.x + arm, center.y);
+    CGContextMoveToPoint(ctx, center.x, center.y - arm);
+    CGContextAddLineToPoint(ctx, center.x, center.y + arm);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+static UIColor *KronosChassisAccentForTheme(int theme, CGFloat alpha) {
+    switch (theme) {
+        case MARATHON_THEME_SHADOW:
+            return [UIColor colorWithRed:0.92 green:0.24 blue:0.30 alpha:alpha];
+        case MARATHON_THEME_SILVER:
+            return [UIColor colorWithRed:0.34 green:0.88 blue:1.00 alpha:alpha];
+        case MARATHON_THEME_SONIC:
+        default:
+            return [UIColor colorWithRed:0.47 green:0.69 blue:1.00 alpha:alpha];
+    }
+}
 
 @implementation Sonic06TVGamepadBackdropView
 
@@ -2583,6 +2638,8 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
         self.userInteractionEnabled = NO;
         _themeMode = MARATHON_THEME_SONIC;
         _showsTopHingeDivider = NO;
+        _cachedSeatedTheme = -1;
+        _seatedWellsDirty = YES;
     }
     return self;
 }
@@ -2590,6 +2647,10 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
 - (void)setShowsTopHingeDivider:(BOOL)showsTopHingeDivider {
     if (_showsTopHingeDivider != showsTopHingeDivider) {
         _showsTopHingeDivider = showsTopHingeDivider;
+        _seatedWellsDirty = YES;
+        if (!showsTopHingeDivider) {
+            self.cachedSeatedDeckImage = nil;
+        }
         [self setNeedsDisplay];
     }
 }
@@ -2597,49 +2658,277 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
 - (void)applyTheme:(int)theme {
     if (_themeMode != theme) {
         _themeMode = theme;
+        _seatedWellsDirty = YES;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)updateSeatedWellRectsLeftShoulder:(CGRect)leftSh
+                               centerMenu:(CGRect)centerMenu
+                            rightShoulder:(CGRect)rightSh
+                                    stick:(CGRect)stick
+                                     dpad:(CGRect)dpad
+                                     btnA:(CGRect)btnA
+                                     btnB:(CGRect)btnB
+                                     btnX:(CGRect)btnX
+                                     btnY:(CGRect)btnY {
+    if (CGRectEqualToRect(self.wellLeftShoulder, leftSh) &&
+        CGRectEqualToRect(self.wellCenterMenu, centerMenu) &&
+        CGRectEqualToRect(self.wellRightShoulder, rightSh) &&
+        CGRectEqualToRect(self.wellLeftStick, stick) &&
+        CGRectEqualToRect(self.wellDPad, dpad) &&
+        CGRectEqualToRect(self.wellBtnA, btnA) &&
+        CGRectEqualToRect(self.wellBtnB, btnB) &&
+        CGRectEqualToRect(self.wellBtnX, btnX) &&
+        CGRectEqualToRect(self.wellBtnY, btnY)) {
+        return;
+    }
+    self.wellLeftShoulder = leftSh;
+    self.wellCenterMenu = centerMenu;
+    self.wellRightShoulder = rightSh;
+    self.wellLeftStick = stick;
+    self.wellDPad = dpad;
+    self.wellBtnA = btnA;
+    self.wellBtnB = btnB;
+    self.wellBtnX = btnX;
+    self.wellBtnY = btnY;
+    self.seatedWellsDirty = YES;
+    if (self.showsTopHingeDivider) {
         [self setNeedsDisplay];
     }
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    [self setNeedsDisplay];
+    if (std::fabs(self.bounds.size.width - self.cachedSeatedSize.width) > 0.5 ||
+        std::fabs(self.bounds.size.height - self.cachedSeatedSize.height) > 0.5) {
+        self.seatedWellsDirty = YES;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)rebuildSeatedDeckImageIfNeeded {
+    const CGSize sz = self.bounds.size;
+    if (sz.width < 32.0 || sz.height < 32.0) return;
+    if (!self.seatedWellsDirty &&
+        self.cachedSeatedDeckImage != nil &&
+        self.cachedSeatedTheme == self.themeMode &&
+        std::fabs(self.cachedSeatedSize.width - sz.width) < 0.5 &&
+        std::fabs(self.cachedSeatedSize.height - sz.height) < 0.5) {
+        return;
+    }
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = MarathonOverlayRasterScale();
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+    const int theme = self.themeMode;
+    const CGRect leftSh = self.wellLeftShoulder;
+    const CGRect centerMenu = self.wellCenterMenu;
+    const CGRect rightSh = self.wellRightShoulder;
+    const CGRect stickR = self.wellLeftStick;
+    const CGRect dpadR = self.wellDPad;
+    const CGRect aR = self.wellBtnA;
+    const CGRect bR = self.wellBtnB;
+    const CGRect xR = self.wellBtnX;
+    const CGRect yR = self.wellBtnY;
+
+    self.cachedSeatedDeckImage = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull rctx) {
+        CGContextRef ctx = rctx.CGContext;
+        const CGFloat W = sz.width;
+        const CGFloat H = sz.height;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+
+        // 1. Matte anodized midnight-navy surface (#162133 -> #101928 -> #0D1523) matching upper clamshell lid
+        NSArray *bgColors = @[
+            (__bridge id)[UIColor colorWithRed:0.086 green:0.129 blue:0.200 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.067 green:0.102 blue:0.165 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.055 green:0.086 blue:0.141 alpha:1.0].CGColor
+        ];
+        CGFloat bgLocs[] = { 0.0, 0.45, 1.0 };
+        CGGradientRef bgGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bgColors, bgLocs);
+        CGContextDrawLinearGradient(ctx, bgGrad, CGPointMake(0, 0), CGPointMake(0, H), 0);
+        CGGradientRelease(bgGrad);
+
+        // Subtle center anodized metallic sheen
+        UIColor *accentGlow = KronosChassisAccentForTheme(theme, 0.06);
+        NSArray *sheenCols = @[
+            (__bridge id)accentGlow.CGColor,
+            (__bridge id)[UIColor colorWithRed:0.08 green:0.12 blue:0.20 alpha:0.0].CGColor
+        ];
+        CGFloat sheenLocs[] = { 0.0, 1.0 };
+        CGGradientRef sheenGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)sheenCols, sheenLocs);
+        CGContextDrawRadialGradient(ctx, sheenGrad, CGPointMake(W * 0.5, H * 0.42), 12.0, CGPointMake(W * 0.5, H * 0.42), MAX(W, H) * 0.60, 0);
+        CGGradientRelease(sheenGrad);
+
+        // 2. Top hinge seam drop shadow & molded top bevel edge
+        NSArray *topShadowCols = @[
+            (__bridge id)[UIColor colorWithRed:0.015 green:0.024 blue:0.045 alpha:0.82].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.015 green:0.024 blue:0.045 alpha:0.0].CGColor
+        ];
+        CGFloat tsLocs[] = { 0.0, 1.0 };
+        CGGradientRef tsGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)topShadowCols, tsLocs);
+        CGContextDrawLinearGradient(ctx, tsGrad, CGPointMake(0, 0), CGPointMake(0, 10.0), 0);
+        CGGradientRelease(tsGrad);
+
+        UIColor *lipHighlight = KronosChassisAccentForTheme(theme, 0.24);
+        [lipHighlight setFill];
+        CGContextFillRect(ctx, CGRectMake(0.0, 0.0, W, 1.0));
+
+        // 3. Molded outer panel contour lines & chamfered side rails matching reference clamshell lower half
+        const CGFloat railInset = 8.0;
+        const CGFloat sideStepY = MIN(H * 0.22, 92.0);
+        UIBezierPath *deckContour = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(railInset, 4.0, W - railInset * 2.0, H - 12.0) cornerRadius:14.0];
+        [[UIColor colorWithRed:0.03 green:0.05 blue:0.09 alpha:0.62] setStroke];
+        deckContour.lineWidth = 1.5;
+        [deckContour stroke];
+
+        UIBezierPath *deckHi = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(railInset + 1.0, 5.0, W - (railInset + 1.0) * 2.0, H - 14.0) cornerRadius:13.0];
+        [[UIColor colorWithRed:0.56 green:0.74 blue:0.98 alpha:0.10] setStroke];
+        deckHi.lineWidth = 0.75;
+        [deckHi stroke];
+
+        // Subtle side grip seam step lines (below shoulder row, matching reference chassis side chamfer)
+        if (sideStepY > 36.0 && H > 180.0) {
+            UIBezierPath *leftRail = [UIBezierPath bezierPath];
+            [leftRail moveToPoint:CGPointMake(railInset, sideStepY)];
+            [leftRail addLineToPoint:CGPointMake(railInset + 5.0, sideStepY + 10.0)];
+            [leftRail addLineToPoint:CGPointMake(railInset + 5.0, H - 28.0)];
+            [leftRail addLineToPoint:CGPointMake(railInset, H - 18.0)];
+            [[UIColor colorWithRed:0.03 green:0.05 blue:0.09 alpha:0.50] setStroke];
+            leftRail.lineWidth = 1.2;
+            [leftRail stroke];
+
+            UIBezierPath *rightRail = [UIBezierPath bezierPath];
+            [rightRail moveToPoint:CGPointMake(W - railInset, sideStepY)];
+            [rightRail addLineToPoint:CGPointMake(W - railInset - 5.0, sideStepY + 10.0)];
+            [rightRail addLineToPoint:CGPointMake(W - railInset - 5.0, H - 28.0)];
+            [rightRail addLineToPoint:CGPointMake(W - railInset, H - 18.0)];
+            [rightRail stroke];
+        }
+
+        // 4. Sculpted dark recessed pill wells behind top shoulder & menu row ([LB LT], [BACK Gear START], [RT RB])
+        auto drawPillWell = ^(CGRect rawRect, CGFloat padX, CGFloat padY) {
+            if (CGRectIsEmpty(rawRect) || rawRect.size.width < 20.0 || rawRect.size.height < 16.0) return;
+            CGRect r = CGRectInset(rawRect, -padX, -padY);
+            CGFloat cr = MIN(r.size.height * 0.5, 24.0);
+            UIBezierPath *wellPath = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:cr];
+
+            CGContextSaveGState(ctx);
+            [wellPath addClip];
+            NSArray *wellCols = @[
+                (__bridge id)[UIColor colorWithRed:0.038 green:0.062 blue:0.108 alpha:1.0].CGColor,
+                (__bridge id)[UIColor colorWithRed:0.058 green:0.090 blue:0.148 alpha:1.0].CGColor
+            ];
+            CGFloat wLocs[] = { 0.0, 1.0 };
+            CGGradientRef wGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)wellCols, wLocs);
+            CGContextDrawLinearGradient(ctx, wGrad, CGPointMake(0, CGRectGetMinY(r)), CGPointMake(0, CGRectGetMaxY(r)), 0);
+            CGGradientRelease(wGrad);
+            CGContextRestoreGState(ctx);
+
+            // Deep inner rim + crisp subtle anodized highlight border
+            [[UIColor colorWithRed:0.02 green:0.035 blue:0.065 alpha:0.85] setStroke];
+            wellPath.lineWidth = 1.6;
+            [wellPath stroke];
+
+            UIBezierPath *outerHi = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(r, -1.0, -1.0) cornerRadius:cr + 1.0];
+            [KronosChassisAccentForTheme(theme, 0.16) setStroke];
+            outerHi.lineWidth = 0.85;
+            [outerHi stroke];
+        };
+
+        drawPillWell(leftSh, 7.0, 5.5);
+        drawPillWell(centerMenu, 8.0, 5.5);
+        drawPillWell(rightSh, 7.0, 5.5);
+
+        // 5. Subtle sculpted recessed circular wells under Left Analog Stick and ABXY buttons
+        auto drawRoundWell = ^(CGRect rawRect, CGFloat pad) {
+            if (CGRectIsEmpty(rawRect) || rawRect.size.width < 20.0 || rawRect.size.height < 20.0) return;
+            CGRect r = CGRectInset(rawRect, -pad, -pad);
+            UIBezierPath *p = [UIBezierPath bezierPathWithOvalInRect:r];
+            [[UIColor colorWithRed:0.042 green:0.068 blue:0.118 alpha:0.92] setFill];
+            [p fill];
+            [[UIColor colorWithRed:0.02 green:0.035 blue:0.065 alpha:0.80] setStroke];
+            p.lineWidth = 1.4;
+            [p stroke];
+            UIBezierPath *hi = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(r, -1.0, -1.0)];
+            [KronosChassisAccentForTheme(theme, 0.14) setStroke];
+            hi.lineWidth = 0.8;
+            [hi stroke];
+        };
+
+        drawRoundWell(stickR, 7.0);
+        drawRoundWell(aR, 5.0);
+        drawRoundWell(bR, 5.0);
+        drawRoundWell(xR, 5.0);
+        drawRoundWell(yR, 5.0);
+
+        // Subtle sculpted cross-well behind D-Pad
+        if (!CGRectIsEmpty(dpadR) && dpadR.size.width >= 36.0 && dpadR.size.height >= 36.0) {
+            CGRect dr = CGRectInset(dpadR, -5.0, -5.0);
+            CGFloat armW = dr.size.width * 0.36;
+            CGFloat armH = dr.size.height * 0.36;
+            UIBezierPath *cross = [UIBezierPath bezierPath];
+            [cross appendPath:[UIBezierPath bezierPathWithRoundedRect:CGRectMake(CGRectGetMidX(dr) - armW * 0.5, CGRectGetMinY(dr), armW, dr.size.height) cornerRadius:8.0]];
+            [cross appendPath:[UIBezierPath bezierPathWithRoundedRect:CGRectMake(CGRectGetMinX(dr), CGRectGetMidY(dr) - armH * 0.5, dr.size.width, armH) cornerRadius:8.0]];
+            [[UIColor colorWithRed:0.040 green:0.065 blue:0.112 alpha:0.88] setFill];
+            [cross fill];
+            [KronosChassisAccentForTheme(theme, 0.14) setStroke];
+            cross.lineWidth = 0.85;
+            [cross stroke];
+        }
+
+        // 6. Subtle bottom recessed corner screws
+        KronosDrawRecessedScrew(ctx, CGPointMake(19.0, H - 19.0), 3.3);
+        KronosDrawRecessedScrew(ctx, CGPointMake(W - 19.0, H - 19.0), 3.3);
+
+        CGColorSpaceRelease(cs);
+    }];
+
+    self.cachedSeatedSize = sz;
+    self.cachedSeatedTheme = self.themeMode;
+    self.seatedWellsDirty = NO;
 }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
+    // Duo Seated Mode: draw pre-rendered matte anodized clamshell deck image (zero per-frame path/gradient cost!)
+    if (self.showsTopHingeDivider && rect.size.width > 0.0 && rect.size.height > 0.0) {
+        [self rebuildSeatedDeckImageIfNeeded];
+        if (self.cachedSeatedDeckImage) {
+            [self.cachedSeatedDeckImage drawInRect:self.bounds];
+            return;
+        }
+    }
+
+    // TV Mode (iPhone 16 Pro AirPlay/HDMI): preserve exact existing OLED-friendly radial spotlight!
     CGFloat W = rect.size.width;
     CGFloat H = rect.size.height;
     CGPoint center = CGPointMake(W * 0.5, H * 0.5);
 
     UIColor *baseCol = nil;
     UIColor *glowCol = nil;
-    UIColor *lipCol  = nil;
     switch (self.themeMode) {
         case MARATHON_THEME_SHADOW:
             baseCol = [UIColor colorWithRed:0.032 green:0.020 blue:0.026 alpha:1.0];
             glowCol = [UIColor colorWithRed:0.24 green:0.03 blue:0.06 alpha:0.38];
-            lipCol  = [UIColor colorWithRed:0.86 green:0.18 blue:0.26 alpha:0.38];
             break;
         case MARATHON_THEME_SILVER:
             baseCol = [UIColor colorWithRed:0.020 green:0.042 blue:0.058 alpha:1.0];
             glowCol = [UIColor colorWithRed:0.06 green:0.22 blue:0.30 alpha:0.36];
-            lipCol  = [UIColor colorWithRed:0.30 green:0.86 blue:0.96 alpha:0.38];
             break;
         case MARATHON_THEME_SONIC:
         default:
             baseCol = [UIColor colorWithRed:0.018 green:0.030 blue:0.060 alpha:1.0];
             glowCol = [UIColor colorWithRed:0.04 green:0.13 blue:0.32 alpha:0.38];
-            lipCol  = [UIColor colorWithRed:0.28 green:0.58 blue:1.00 alpha:0.38];
             break;
     }
 
     [baseCol setFill];
     CGContextFillRect(ctx, rect);
 
-    // Clean OLED-friendly radial spotlight centered on the controller pad (zero distracting text/lines)
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     NSArray *colors = @[
         (__bridge id)glowCol.CGColor,
@@ -2651,12 +2940,286 @@ static UIImage *GenerateQRCodeImage(NSString *text, CGFloat sizePx) {
     CGContextDrawRadialGradient(ctx, grad, center, 10.0, center, MAX(W, H) * 0.56, 0);
     CGGradientRelease(grad);
     CGColorSpaceRelease(cs);
+}
 
-    // Subtle console hinge lip at the top edge of the lower deck in Duo Seated mode ONLY (never in TV Mode)
-    if (self.showsTopHingeDivider && W > 0.0) {
-        [lipCol setFill];
-        CGContextFillRect(ctx, CGRectMake(0.0, 0.0, W, 1.5));
+@end
+
+// ============================================================================
+// Unified Kronos Clamshell Handheld Chassis Backdrop (Duo Seated Mode ONLY)
+// Inserted strictly BELOW metalView inside rootVC.view (ZERO reparenting!).
+// Rendered ONCE via cached UIGraphicsImageRenderer on Seated enter/resize/theme change.
+// ============================================================================
+@interface KronosSeatedChassisBackdropView : UIView
+@property (nonatomic, assign) CGRect screenFrame;
+@property (nonatomic, assign) CGRect hingeRect;
+@property (nonatomic, assign) int themeMode;
+@property (nonatomic, assign) CGSize lastRenderedSize;
+@property (nonatomic, assign) CGRect lastRenderedScreenFrame;
+@property (nonatomic, assign) CGRect lastRenderedHingeRect;
+@property (nonatomic, assign) int lastRenderedTheme;
+@property (nonatomic, strong) UIImage *cachedChassisImage;
+- (void)configureWithScreenFrame:(CGRect)screenFrame hingeRect:(CGRect)hingeRect theme:(int)theme;
+- (void)applyTheme:(int)theme;
+@end
+
+@implementation KronosSeatedChassisBackdropView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:0.086 green:0.129 blue:0.200 alpha:1.0];
+        self.opaque = YES;
+        self.userInteractionEnabled = NO;
+        _themeMode = MARATHON_THEME_SONIC;
+        _lastRenderedTheme = -1;
     }
+    return self;
+}
+
+- (void)configureWithScreenFrame:(CGRect)screenFrame hingeRect:(CGRect)hingeRect theme:(int)theme {
+    self.screenFrame = screenFrame;
+    self.hingeRect = hingeRect;
+    self.themeMode = theme;
+    [self rebuildChassisImageIfNeeded];
+}
+
+- (void)applyTheme:(int)theme {
+    if (_themeMode != theme) {
+        _themeMode = theme;
+        [self rebuildChassisImageIfNeeded];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self rebuildChassisImageIfNeeded];
+}
+
+- (void)rebuildChassisImageIfNeeded {
+    const CGSize sz = self.bounds.size;
+    if (sz.width < 64.0 || sz.height < 64.0) return;
+    if (self.cachedChassisImage != nil &&
+        self.lastRenderedTheme == self.themeMode &&
+        std::fabs(self.lastRenderedSize.width - sz.width) < 0.5 &&
+        std::fabs(self.lastRenderedSize.height - sz.height) < 0.5 &&
+        CGRectEqualToRect(self.lastRenderedScreenFrame, self.screenFrame) &&
+        CGRectEqualToRect(self.lastRenderedHingeRect, self.hingeRect)) {
+        return;
+    }
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = MarathonOverlayRasterScale();
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+    const CGRect scrF = self.screenFrame;
+    const CGRect hngF = self.hingeRect;
+    const int theme = self.themeMode;
+
+    UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull rctx) {
+        CGContextRef ctx = rctx.CGContext;
+        const CGFloat W = sz.width;
+        const CGFloat H = sz.height;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+
+        // 1. Unified matte anodized midnight-navy surface (#162133 -> #101928) across entire clamshell
+        NSArray *chassisCols = @[
+            (__bridge id)[UIColor colorWithRed:0.086 green:0.129 blue:0.200 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.071 green:0.106 blue:0.169 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.063 green:0.098 blue:0.157 alpha:1.0].CGColor
+        ];
+        CGFloat chLocs[] = { 0.0, 0.50, 1.0 };
+        CGGradientRef chGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)chassisCols, chLocs);
+        CGContextDrawLinearGradient(ctx, chGrad, CGPointMake(0, 0), CGPointMake(0, H), 0);
+        CGGradientRelease(chGrad);
+
+        const CGFloat hingeTop = (hngF.size.height > 0.0) ? CGRectGetMinY(hngF) : std::floor(H * 0.5 - 10.0);
+        const CGFloat hingeH   = (hngF.size.height > 0.0) ? MIN(22.0, MAX(16.0, hngF.size.height)) : 20.0;
+        const CGFloat hingeBot = hingeTop + hingeH;
+
+        // 2. Top lid beveled outer contour with clean symmetrical top-center chamfer notch (no fake status icons!)
+        const CGFloat lidInset = 8.0;
+        const CGFloat lidH = MAX(40.0, hingeTop - 8.0);
+        UIBezierPath *lidContour = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(lidInset, 6.0, W - lidInset * 2.0, lidH) cornerRadius:14.0];
+        [[UIColor colorWithRed:0.035 green:0.055 blue:0.095 alpha:0.65] setStroke];
+        lidContour.lineWidth = 1.5;
+        [lidContour stroke];
+
+        UIBezierPath *lidHighlight = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(lidInset + 1.0, 7.0, W - (lidInset + 1.0) * 2.0, lidH - 2.0) cornerRadius:13.0];
+        [[UIColor colorWithRed:0.58 green:0.76 blue:1.00 alpha:0.13] setStroke];
+        lidHighlight.lineWidth = 0.85;
+        [lidHighlight stroke];
+
+        // Subtle architectural trapezoidal latch chamfer at top center of lid
+        if (W >= 260.0) {
+            const CGFloat notchW = MIN(180.0, W * 0.28);
+            const CGFloat nx1 = (W - notchW) * 0.5;
+            const CGFloat nx2 = nx1 + notchW;
+            UIBezierPath *notchPath = [UIBezierPath bezierPath];
+            [notchPath moveToPoint:CGPointMake(nx1 - 12.0, 6.0)];
+            [notchPath addLineToPoint:CGPointMake(nx1, 14.0)];
+            [notchPath addLineToPoint:CGPointMake(nx2, 14.0)];
+            [notchPath addLineToPoint:CGPointMake(nx2 + 12.0, 6.0)];
+            [[UIColor colorWithRed:0.03 green:0.05 blue:0.09 alpha:0.55] setStroke];
+            notchPath.lineWidth = 1.25;
+            [notchPath stroke];
+        }
+
+        // Subtle tiny corner screws & 2 minimal top-left pinhole dots (ZERO fake Wi-Fi/battery/volume icons!)
+        KronosDrawRecessedScrew(ctx, CGPointMake(19.0, 19.0), 3.2);
+        KronosDrawRecessedScrew(ctx, CGPointMake(W - 19.0, 19.0), 3.2);
+        if (hingeTop > 70.0) {
+            KronosDrawRecessedScrew(ctx, CGPointMake(19.0, hingeTop - 16.0), 3.2);
+            KronosDrawRecessedScrew(ctx, CGPointMake(W - 19.0, hingeTop - 16.0), 3.2);
+        }
+        // Two subtle tiny pinhole indicator dots near top-left bezel edge
+        [[UIColor colorWithRed:0.04 green:0.07 blue:0.12 alpha:0.90] setFill];
+        CGContextFillEllipseInRect(ctx, CGRectMake(34.0, 17.5, 3.0, 3.0));
+        CGContextFillEllipseInRect(ctx, CGRectMake(41.0, 17.5, 3.0, 3.0));
+
+        // 3. Framed handheld screen housing around 16:9 metalView.frame
+        if (!CGRectIsEmpty(scrF) && scrF.size.width >= 64.0 && scrF.size.height >= 64.0) {
+            const CGRect housingRect = CGRectInset(scrF, -9.0, -9.0);
+            const CGRect outerLipRect = CGRectInset(housingRect, -1.5, -1.5);
+
+            // Outer molded bezel bevel
+            UIBezierPath *outerLip = [UIBezierPath bezierPathWithRoundedRect:outerLipRect cornerRadius:12.5];
+            [[UIColor colorWithRed:0.11 green:0.17 blue:0.26 alpha:0.95] setFill];
+            [outerLip fill];
+            [KronosChassisAccentForTheme(theme, 0.22) setStroke];
+            outerLip.lineWidth = 1.0;
+            [outerLip stroke];
+
+            // Dark recessed screen bay
+            UIBezierPath *housingPath = [UIBezierPath bezierPathWithRoundedRect:housingRect cornerRadius:11.0];
+            [[UIColor colorWithRed:0.035 green:0.055 blue:0.090 alpha:1.0] setFill];
+            [housingPath fill];
+
+            // Crisp hairline inner rim around recessed glass housing
+            UIBezierPath *innerHairline = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(housingRect, 1.0, 1.0) cornerRadius:10.0];
+            [[UIColor colorWithRed:0.47 green:0.69 blue:1.00 alpha:0.22] setStroke];
+            innerHairline.lineWidth = 0.85;
+            [innerHairline stroke];
+
+            // Pure obsidian recess directly behind metalView
+            UIBezierPath *screenRecess = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(scrF, -2.0, -2.0) cornerRadius:7.5];
+            [[UIColor colorWithRed:0.012 green:0.018 blue:0.032 alpha:1.0] setFill];
+            [screenRecess fill];
+
+            // 4. Symmetrical minimalist side speaker grilles (ONLY when side bezel margin >= 15pt — zero overlap with metalView!)
+            const CGFloat sideMargin = CGRectGetMinX(housingRect) - lidInset;
+            if (sideMargin >= 15.0) {
+                const CGFloat grilleW = MIN(9.0, MAX(6.0, sideMargin - 8.0));
+                const CGFloat grilleH = MIN(scrF.size.height * 0.42, 146.0);
+                const CGFloat grilleY = std::floor(CGRectGetMidY(scrF) - grilleH * 0.5);
+                const CGFloat leftGX  = std::floor(lidInset + (sideMargin - grilleW) * 0.5);
+                const CGFloat rightGX = std::floor(W - lidInset - sideMargin + (sideMargin - grilleW) * 0.5);
+
+                auto drawSpeakerGrille = ^(CGFloat gx) {
+                    CGRect gr = CGRectMake(gx, grilleY, grilleW, grilleH);
+                    UIBezierPath *slot = [UIBezierPath bezierPathWithRoundedRect:gr cornerRadius:grilleW * 0.5];
+                    [[UIColor colorWithRed:0.042 green:0.065 blue:0.108 alpha:0.92] setFill];
+                    [slot fill];
+                    [[UIColor colorWithRed:0.52 green:0.70 blue:0.96 alpha:0.12] setStroke];
+                    slot.lineWidth = 0.7;
+                    [slot stroke];
+
+                    // 2-column perforated micro-dot matrix inside pill
+                    const CGFloat dotD = 1.7;
+                    const CGFloat colOff = grilleW * 0.23;
+                    const CGFloat cx = CGRectGetMidX(gr);
+                    const CGFloat stepY = 4.6;
+                    for (CGFloat py = CGRectGetMinY(gr) + 6.0; py <= CGRectGetMaxY(gr) - 6.0; py += stepY) {
+                        [[UIColor colorWithRed:0.015 green:0.022 blue:0.040 alpha:0.98] setFill];
+                        CGContextFillEllipseInRect(ctx, CGRectMake(cx - colOff - dotD * 0.5, py - dotD * 0.5, dotD, dotD));
+                        CGContextFillEllipseInRect(ctx, CGRectMake(cx + colOff - dotD * 0.5, py - dotD * 0.5, dotD, dotD));
+                    }
+                };
+                drawSpeakerGrille(leftGX);
+                drawSpeakerGrille(rightGX);
+            }
+
+            // 5. Centered minimalist Kronos emblem (tiny gear + tracked KRONOS wordmark) in upper chin above hinge
+            const CGFloat chinTop = CGRectGetMaxY(housingRect);
+            const CGFloat chinH = hingeTop - chinTop;
+            if (chinH >= 24.0) {
+                const CGFloat emblemMidY = chinTop + chinH * 0.5;
+                const CGFloat gearCY = emblemMidY - 5.5;
+                const CGFloat gearCX = W * 0.5;
+                const CGFloat gearR  = 4.6;
+                UIColor *emblemCol = [UIColor colorWithRed:0.68 green:0.79 blue:0.92 alpha:0.76];
+
+                // Crisp 8-tooth minimalist gear glyph
+                CGContextSaveGState(ctx);
+                [emblemCol setStroke];
+                CGContextSetLineWidth(ctx, 1.25);
+                CGContextStrokeEllipseInRect(ctx, CGRectMake(gearCX - gearR * 0.58, gearCY - gearR * 0.58, gearR * 1.16, gearR * 1.16));
+                for (int t = 0; t < 8; ++t) {
+                    const CGFloat ang = static_cast<CGFloat>(t) * static_cast<CGFloat>(M_PI * 0.25);
+                    CGContextMoveToPoint(ctx, gearCX + std::cos(ang) * (gearR * 0.62), gearCY + std::sin(ang) * (gearR * 0.62));
+                    CGContextAddLineToPoint(ctx, gearCX + std::cos(ang) * (gearR * 1.08), gearCY + std::sin(ang) * (gearR * 1.08));
+                }
+                CGContextStrokePath(ctx);
+                CGContextRestoreGState(ctx);
+
+                // Clean tracked KRONOS wordmark right below the gear
+                NSDictionary *attrs = @{
+                    NSFontAttributeName: [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold],
+                    NSForegroundColorAttributeName: emblemCol,
+                    NSKernAttributeName: @(2.2)
+                };
+                NSAttributedString *wordmark = [[NSAttributedString alloc] initWithString:@"KRONOS" attributes:attrs];
+                const CGSize textSz = [wordmark size];
+                [wordmark drawAtPoint:CGPointMake(std::floor(W * 0.5 - textSz.width * 0.5), std::floor(gearCY + gearR + 2.5))];
+            }
+        }
+
+        // 6. Realistic horizontal recessed clamshell hinge barrel aligned to divRect / 50% crease
+        // Deep crease shadow grooves above & below barrel
+        [[UIColor colorWithRed:0.016 green:0.025 blue:0.048 alpha:1.0] setFill];
+        CGContextFillRect(ctx, CGRectMake(0.0, hingeTop - 2.0, W, hingeH + 4.0));
+
+        // Cylindrical metallic barrel gradient
+        CGRect barrelRect = CGRectMake(0.0, hingeTop, W, hingeH);
+        CGContextSaveGState(ctx);
+        CGContextClipToRect(ctx, barrelRect);
+        NSArray *barrelCols = @[
+            (__bridge id)[UIColor colorWithRed:0.038 green:0.060 blue:0.105 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.145 green:0.208 blue:0.306 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.215 green:0.298 blue:0.424 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.094 green:0.141 blue:0.216 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.048 green:0.075 blue:0.125 alpha:1.0].CGColor,
+            (__bridge id)[UIColor colorWithRed:0.024 green:0.038 blue:0.070 alpha:1.0].CGColor
+        ];
+        CGFloat bLocs[] = { 0.0, 0.18, 0.34, 0.62, 0.85, 1.0 };
+        CGGradientRef bGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)barrelCols, bLocs);
+        CGContextDrawLinearGradient(ctx, bGrad, CGPointMake(0, hingeTop), CGPointMake(0, hingeBot), 0);
+        CGGradientRelease(bGrad);
+
+        // Machined left & right hinge barrel endcap collars separated by crisp dark recessed vertical seam notches
+        const CGFloat endcapW = std::floor(W * 0.148);
+        [[UIColor colorWithRed:0.02 green:0.035 blue:0.065 alpha:0.92] setFill];
+        CGContextFillRect(ctx, CGRectMake(endcapW - 1.5, hingeTop, 3.0, hingeH));
+        CGContextFillRect(ctx, CGRectMake(W - endcapW - 1.5, hingeTop, 3.0, hingeH));
+
+        [[UIColor colorWithRed:0.58 green:0.76 blue:1.00 alpha:0.18] setFill];
+        CGContextFillRect(ctx, CGRectMake(endcapW + 1.5, hingeTop + 2.0, 1.0, hingeH - 4.0));
+        CGContextFillRect(ctx, CGRectMake(W - endcapW - 2.5, hingeTop + 2.0, 1.0, hingeH - 4.0));
+        CGContextRestoreGState(ctx);
+
+        // Crisp hairline specular along top lip of lower deck
+        [[UIColor colorWithRed:0.45 green:0.65 blue:0.92 alpha:0.18] setFill];
+        CGContextFillRect(ctx, CGRectMake(0.0, hingeBot, W, 1.0));
+
+        CGColorSpaceRelease(cs);
+    }];
+
+    self.cachedChassisImage = img;
+    self.lastRenderedSize = sz;
+    self.lastRenderedScreenFrame = scrF;
+    self.lastRenderedHingeRect = hngF;
+    self.lastRenderedTheme = theme;
+    self.layer.contents = (__bridge id)img.CGImage;
+    self.layer.contentsScale = img.scale;
 }
 
 @end
@@ -3873,6 +4436,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) CGRect duoLastRootBounds;
 @property (nonatomic, assign) NSInteger duoLastInnerDisplayState; // -1 = unset, 0 = Folded (Landscape ONLY), 1 = Inner (Portrait + Landscape)
 @property (nonatomic, assign) BOOL duoOrientationRefreshPending;
+@property (nonatomic, strong) KronosSeatedChassisBackdropView *seatedChassisBackdropView;
 
 - (void)cancelTVOledBlackoutTimer;
 - (void)scheduleTVOledBlackoutTimer;
@@ -4401,6 +4965,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             [btn applyThemePrimary:primary secondary:secondary fill:fill pressedFill:pressedFill labelColor:label];
         }
         [self.tvBackdropView applyTheme:theme];
+        if (self.seatedChassisBackdropView && !self.seatedChassisBackdropView.hidden) {
+            [self.seatedChassisBackdropView applyTheme:theme];
+        }
         [self.gearButton applyTheme:theme];
         self.quickBarView.backgroundColor = barBg;
         self.quickBarView.layer.borderColor = [primary colorWithAlphaComponent:0.86].CGColor;
@@ -6482,7 +7049,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (BOOL)computeDuoSplitRectsForRootView:(UIView *)rootView
                              outTopRect:(CGRect *)outTopRect
-                          outBottomRect:(CGRect *)outBottomRect {
+                          outBottomRect:(CGRect *)outBottomRect
+                           outHingeRect:(CGRect *)outHingeRect {
     if (!rootView || !outTopRect || !outBottomRect) return NO;
     CGRect bounds = rootView.bounds;
     if (bounds.size.width < 200.0 || bounds.size.height < 320.0) return NO;
@@ -6502,8 +7070,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     NSUInteger divRegionsCount = 0;
     const BOOL hasDiv = QueryDuoFoldDivisionRectInViewWithCount(rootView, &divRect, &divRegionsCount);
     if (hasDiv && divRect.size.width > divRect.size.height) {
-        foldMinY = CGRectGetMinY(divRect);
-        foldMaxY = CGRectGetMaxY(divRect);
+        const CGFloat midY = std::floor(CGRectGetMidY(divRect));
+        const CGFloat halfH = MAX(10.0, std::ceil(divRect.size.height * 0.5));
+        foldMinY = midY - halfH;
+        foldMaxY = midY + halfH;
     } else {
         // Fallback horizontal split when division region is unavailable or degenerate in Portrait Seated pose (Device & Simulator)
         const CGFloat midY = std::floor(H * 0.5);
@@ -6512,13 +7082,26 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         foldMaxY = midY + 10.0;
     }
 
+    const CGFloat hingeH = MIN(22.0, MAX(16.0, std::ceil(foldMaxY - foldMinY)));
+    const CGFloat hingeMidY = std::floor((foldMinY + foldMaxY) * 0.5);
+    const CGRect hingeRect = CGRectMake(0.0, std::floor(hingeMidY - hingeH * 0.5), W, hingeH);
+    foldMinY = CGRectGetMinY(hingeRect);
+    foldMaxY = CGRectGetMaxY(hingeRect);
+
+    // Symmetrical handheld bezel margins framing the centered 16:9 game screen (room for bezel housing, side speaker grilles, and centered Kronos chin emblem)
     const CGFloat topY = std::floor(safe.top);
-    const CGRect topZone = CGRectMake(0.0, topY, W, MAX(1.0, std::floor(foldMinY - topY)));
+    const CGFloat bezelSide = std::floor(MIN(34.0, MAX(22.0, W * 0.048)));
+    const CGFloat bezelTop  = 18.0;
+    const CGFloat bezelChin = 38.0;
+    const CGRect topZone = CGRectMake(bezelSide,
+                                      topY + bezelTop,
+                                      MAX(160.0, W - bezelSide * 2.0),
+                                      MAX(1.0, std::floor(foldMinY - (topY + bezelTop) - bezelChin)));
     const CGFloat botY = std::ceil(foldMaxY);
-    const CGFloat botH = std::floor(MAX(1.0, H - botY - safe.bottom));
+    const CGFloat botH = std::floor(MAX(1.0, H - botY));
     if (topZone.size.height < 120.0 || botH < 140.0) return NO;
 
-    // Fit an EXACT 16:9 game viewport centered inside topZone on a pure black background (zero vertical stretching!)
+    // Fit an EXACT 16:9 game viewport centered inside topZone on the framed clamshell lid (zero vertical stretching!)
     CGFloat fitW = MIN(topZone.size.width, topZone.size.height * (16.0 / 9.0));
     CGFloat fitH = fitW * (9.0 / 16.0);
     // Even-align point dimensions for crisp Metal swapchain & MetalFX scaling
@@ -6531,7 +7114,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     *outTopRect = CGRectMake(vpX, vpY, fitW, fitH);
     *outBottomRect = CGRectMake(0.0, botY, W, botH);
+    if (outHingeRect) {
+        *outHingeRect = hingeRect;
+    }
     return YES;
+}
+
+- (BOOL)computeDuoSplitRectsForRootView:(UIView *)rootView
+                             outTopRect:(CGRect *)outTopRect
+                          outBottomRect:(CGRect *)outBottomRect {
+    return [self computeDuoSplitRectsForRootView:rootView outTopRect:outTopRect outBottomRect:outBottomRect outHingeRect:NULL];
 }
 
 - (BOOL)shouldEnableDuoSeatedModeForWindow:(UIWindow *)window {
@@ -6720,7 +7312,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
             CGRect topRect = CGRectZero;
             CGRect botRect = CGRectZero;
-            if (![self computeDuoSplitRectsForRootView:rootView outTopRect:&topRect outBottomRect:&botRect] ||
+            CGRect hingeRect = CGRectZero;
+            if (![self computeDuoSplitRectsForRootView:rootView outTopRect:&topRect outBottomRect:&botRect outHingeRect:&hingeRect] ||
                 topRect.size.width < 64.0 || topRect.size.height < 64.0 ||
                 botRect.size.width < 64.0 || botRect.size.height < 64.0) {
                 if (self.duoSeatedModeActive) {
@@ -6739,7 +7332,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             if (wasActive &&
                 CGRectEqualToRect(self.duoLastRootBounds, rootView.bounds) &&
                 (metalIsRootView || CGRectEqualToRect(metalView.frame, targetMetalFrame)) &&
-                CGRectEqualToRect(self.frame, botRect)) {
+                CGRectEqualToRect(self.frame, botRect) &&
+                self.seatedChassisBackdropView != nil &&
+                self.seatedChassisBackdropView.superview == rootView &&
+                !self.seatedChassisBackdropView.hidden) {
                 return;
             }
 
@@ -6756,11 +7352,30 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 self.duoOriginalHostBgColor = rootView.backgroundColor;
             }
 
-            // Clean black background on rootVC.view (NEVER insert a full-screen opaque subview on top of metalView!)
-            rootView.backgroundColor = [UIColor blackColor];
+            // Clean matte navy base on rootVC.view + non-interactive Kronos clamshell chassis strictly BELOW metalView!
+            // NEVER call removeFromSuperview / addSubview: / insertSubview: on rootVC.view, sdlView, or metalView!
+            rootView.backgroundColor = [UIColor colorWithRed:0.086 green:0.129 blue:0.200 alpha:1.0];
+
+            if (!self.seatedChassisBackdropView) {
+                KronosSeatedChassisBackdropView *chassis = [[KronosSeatedChassisBackdropView alloc] initWithFrame:rootView.bounds];
+                chassis.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                self.seatedChassisBackdropView = chassis;
+            }
+            self.seatedChassisBackdropView.frame = rootView.bounds;
+            self.seatedChassisBackdropView.hidden = NO;
+            if (self.seatedChassisBackdropView != rootView &&
+                ![rootView isDescendantOfView:self.seatedChassisBackdropView] &&
+                self.seatedChassisBackdropView.superview != rootView) {
+                [self.seatedChassisBackdropView removeFromSuperview];
+                if (!metalIsRootView && metalView.superview == rootView) {
+                    [rootView insertSubview:self.seatedChassisBackdropView belowSubview:metalView];
+                } else {
+                    [rootView insertSubview:self.seatedChassisBackdropView atIndex:0];
+                }
+            }
+            [self.seatedChassisBackdropView configureWithScreenFrame:topRect hingeRect:hingeRect theme:self.activeTheme];
 
             // Attach ONLY the bottom controller deck (self) inside rootView with strict anti-cycle ancestor check!
-            // NEVER call removeFromSuperview / addSubview: / insertSubview: on rootVC.view, sdlView, or metalView!
             if (self != rootView && ![rootView isDescendantOfView:self] && self.superview != rootView) {
                 [self removeFromSuperview];
                 [rootView addSubview:self];
@@ -6790,6 +7405,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 metalView.autoresizingMask = UIViewAutoresizingNone;
                 metalView.translatesAutoresizingMaskIntoConstraints = YES;
                 metalView.frame = targetMetalFrame;
+                metalView.layer.cornerRadius = 6.0;
+                metalView.layer.masksToBounds = YES;
             }
 
             // Position the opaque TV-Mode style controller deck strictly inside bottomZone (below the crease)
@@ -6851,6 +7468,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         // Reverting ON -> OFF: cleanly restore full-screen widescreen Metal view + transparent overlay (ZERO reparenting!)
         if (!self.duoSeatedModeActive && !g_duoSeatedModeActive.load(std::memory_order_acquire)) {
+            if (self.seatedChassisBackdropView) {
+                self.seatedChassisBackdropView.hidden = YES;
+                [self.seatedChassisBackdropView removeFromSuperview];
+            }
             return;
         }
 
@@ -6866,11 +7487,19 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         self.duoPhysicalControllerActive = NO;
         self.duoLastRootBounds = CGRectZero;
 
+        // Hide & detach ONLY the Seated clamshell chassis backdrop (NEVER touch metalView/rootVC.view hierarchy!)
+        if (self.seatedChassisBackdropView) {
+            self.seatedChassisBackdropView.hidden = YES;
+            [self.seatedChassisBackdropView removeFromSuperview];
+        }
+
         // Park Render Thread across widescreen restore (guaranteed unpark in @finally + RAII!)
         parkGuard.park();
 
         if (self.duoOriginalHostBgColor) {
             rootView.backgroundColor = self.duoOriginalHostBgColor;
+        } else {
+            rootView.backgroundColor = [UIColor blackColor];
         }
         if (!CGRectEqualToRect(rootView.frame, liveSceneBounds)) {
             rootView.frame = liveSceneBounds;
@@ -6888,6 +7517,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 if (restoreBounds.size.width < 64.0 || restoreBounds.size.height < 64.0) {
                     restoreBounds = liveSceneBounds;
                 }
+                metalView.layer.cornerRadius = 0.0;
+                metalView.layer.masksToBounds = NO;
                 metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
                 metalView.translatesAutoresizingMaskIntoConstraints = YES;
                 metalView.frame = restoreBounds;
@@ -7463,6 +8094,22 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     if (!self.toastLabel.hidden) {
         [self updateToastFrame];
+    }
+
+    // 6c. In Duo Seated Mode, update sculpted recessed pill wells & control bowls on cached lower deck image
+    if (duoMode) {
+        const CGRect leftShUnion = CGRectUnion(self.btnLB.frame, self.btnLT.frame);
+        const CGRect centerUnion = CGRectUnion(CGRectUnion(self.btnBack.frame, self.gearButton.frame), self.btnStart.frame);
+        const CGRect rightShUnion = CGRectUnion(self.btnRT.frame, self.btnRB.frame);
+        [self.tvBackdropView updateSeatedWellRectsLeftShoulder:leftShUnion
+                                                    centerMenu:centerUnion
+                                                 rightShoulder:rightShUnion
+                                                         stick:self.leftStickView.frame
+                                                          dpad:self.dpadView.frame
+                                                          btnA:self.btnA.frame
+                                                          btnB:self.btnB.frame
+                                                          btnX:self.btnX.frame
+                                                          btnY:self.btnY.frame];
     }
 
     // 7. Right-side camera swipe zone (recomputed cleanly from live D-Pad & top-bar frames)
