@@ -6885,7 +6885,7 @@ static UIColor *KronosChassisAccentForTheme(int theme, CGFloat alpha) {
                 drawSpeakerGrille(rightGX);
             }
 
-            // 5. Centered minimalist Kronos emblem (tiny gear + tracked KRONOS wordmark) in upper chin above hinge
+            // 5. Centered minimalist KronosiOS emblem (tiny gear + tracked KronosiOS wordmark) in upper chin above hinge
             const CGFloat chinTop = CGRectGetMaxY(housingRect);
             const CGFloat chinH = hingeTop - chinTop;
             if (chinH >= 24.0) {
@@ -6908,13 +6908,13 @@ static UIColor *KronosChassisAccentForTheme(int theme, CGFloat alpha) {
                 CGContextStrokePath(ctx);
                 CGContextRestoreGState(ctx);
 
-                // Clean tracked KRONOS wordmark right below the gear
+                // Clean tracked KronosiOS wordmark right below the gear
                 NSDictionary *attrs = @{
-                    NSFontAttributeName: [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold],
+                    NSFontAttributeName: [UIFont systemFontOfSize:9.0 weight:UIFontWeightSemibold],
                     NSForegroundColorAttributeName: emblemCol,
-                    NSKernAttributeName: @(2.2)
+                    NSKernAttributeName: @(1.2)
                 };
-                NSAttributedString *wordmark = [[NSAttributedString alloc] initWithString:@"KRONOS" attributes:attrs];
+                NSAttributedString *wordmark = [[NSAttributedString alloc] initWithString:@"KronosiOS" attributes:attrs];
                 const CGSize textSz = [wordmark size];
                 [wordmark drawAtPoint:CGPointMake(std::floor(W * 0.5 - textSz.width * 0.5), std::floor(gearCY + gearR + 2.5))];
             }
@@ -8845,6 +8845,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         return;
     }
     if (self.duoSeatedModeActive && !self.tvGamepadMode) {
+        [self.gearButton.layer removeAllAnimations];
         if (self.duoPhysicalControllerActive) {
             self.controlsContainer.hidden = YES;
             self.controlsContainer.alpha = 0.0;
@@ -8854,6 +8855,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
         self.gearButton.hidden = NO;
         self.gearButton.alpha = 1.0;
+        [self bringSubviewToFront:self.gearButton];
+        [self bringSubviewToFront:self.quickBarView];
         return;
     }
     CGFloat activeAlpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
@@ -8879,7 +8882,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
         self.gearButton.alpha = targetAlpha;
     } completion:^(BOOL finished) {
-        if (finished && self.isIdleFaded && !self.tvGamepadMode &&
+        if (finished && self.isIdleFaded && !self.tvGamepadMode && !self.duoSeatedModeActive &&
             ((gearOnly && self.gearButton.alpha < 0.01) || (!gearOnly && self.controlsContainer.alpha < 0.01))) {
             // Hiding the faded container/gear lets backboardd bypass UIKit compositing & enter Direct-to-Display scanout!
             self.controlsContainer.hidden = YES;
@@ -8931,10 +8934,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     const BOOL deckMode = self.tvGamepadMode || self.duoSeatedModeActive;
     CGFloat activeAlpha = deckMode ? 1.0 : self.preferredOpacity;
     const BOOL gearOnly = self.gearOnlyControllerMode && !deckMode;
-    BOOL wasFaded = self.isIdleFaded ||
-        (gearOnly
-            ? (self.gearButton.hidden || self.gearButton.alpha < activeAlpha - 0.03)
-            : (self.controlsContainer.hidden || self.controlsContainer.alpha < activeAlpha - 0.03));
+    const BOOL gearFaded = (self.gearButton.hidden || self.gearButton.alpha < activeAlpha - 0.03);
+    BOOL wasFaded = self.isIdleFaded || gearFaded ||
+        (!gearOnly && (self.controlsContainer.hidden || self.controlsContainer.alpha < activeAlpha - 0.03));
     self.isIdleFaded = NO;
     if (wasFaded) {
         [self applyControlsOpacityAnimated:animated];
@@ -9112,6 +9114,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
         [self layoutIfNeeded];
+        if (self.duoSeatedModeActive && self.superview) {
+            [self.superview bringSubviewToFront:self];
+        }
+        self.gearButton.hidden = NO;
+        self.gearButton.alpha = (self.tvGamepadMode || self.duoSeatedModeActive) ? 1.0 : self.preferredOpacity;
+        [self bringSubviewToFront:self.gearButton];
+        [self bringSubviewToFront:self.quickBarView];
         self.quickBarView.hidden = NO;
         self.quickBarView.userInteractionEnabled = YES;
         if (animated) {
@@ -11193,9 +11202,18 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 }
             }
             [self applyInputDeviceVisibility];
+            [self.gearButton.layer removeAllAnimations];
+            self.gearButton.hidden = NO;
+            self.gearButton.alpha = 1.0;
+            [self bringSubviewToFront:self.gearButton];
+            [self bringSubviewToFront:self.quickBarView];
             [self refreshQuickBarLabels];
             [self setNeedsLayout];
             [self layoutIfNeeded];
+            [self.gearButton setNeedsLayout];
+            [self.gearButton layoutIfNeeded];
+            [self.gearButton.gearRingView setNeedsDisplay];
+            [self.gearButton.emblemView setNeedsDisplay];
 
             parkGuard.unpark();
 
@@ -11566,7 +11584,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         shH      = std::round(clampF(usableH * 0.135, 36.0, isCompact ? 46.0 : 52.0));
         menuW    = std::round(clampF(topSpanW * 0.105, 50.0, isCompact ? 74.0 : 84.0));
         menuH    = isCompact ? 36.0 : 40.0;
-        gearSize = std::round(clampF(topSpanW * 0.072, 42.0, isCompact ? 46.0 : 52.0));
+        gearSize = std::round(clampF(topSpanW * 0.068, 40.0, 44.0));
         shGap    = 8.0;
         gearGap  = 10.0;
     } else {
@@ -11621,6 +11639,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.gearButton.frame = CGRectMake(gearX, gearY, gearSize, gearSize);
     self.gearButton.transform = prevGearT;
     self.gearHitZone = CGRectInset(self.gearButton.frame, -10.0, -10.0);
+    if (duoMode) {
+        self.gearButton.hidden = NO;
+        self.gearButton.alpha = 1.0;
+        [self bringSubviewToFront:self.gearButton];
+        [self bringSubviewToFront:self.quickBarView];
+    }
 
     self.btnBack.frame  = CGRectMake(gearX - gearGap - menuW, topPad + 2.0, menuW, menuH);
     self.btnStart.frame = CGRectMake(gearX + gearSize + gearGap, topPad + 2.0, menuW, menuH);
@@ -13082,6 +13106,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.controlsContainer.hidden = NO;
             self.controlsContainer.alpha = 1.0;
         }
+        [self.gearButton.layer removeAllAnimations];
+        self.gearButton.hidden = NO;
+        self.gearButton.alpha = 1.0;
         [self bringSubviewToFront:self.gearButton];
         [self bringSubviewToFront:self.quickBarView];
         if (self.twoPlayerEnabled) {
@@ -13104,6 +13131,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         } else {
             self.controlsContainer.hidden = NO;
             self.controlsContainer.alpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
+        }
+        if (!self.isIdleFaded || self.tvGamepadMode) {
+            self.gearButton.hidden = NO;
+            self.gearButton.alpha = self.tvGamepadMode ? 1.0 : self.preferredOpacity;
         }
         [self bringSubviewToFront:self.gearButton];
         [self bringSubviewToFront:self.quickBarView];

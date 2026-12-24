@@ -5661,7 +5661,7 @@ test('Surgical Fix: applyDuoSeatedModeActive NEVER reparents rootVC.view/sdlView
   }
 });
 
-test('UI Polish: Seated Mode Dedicated Kronos Clamshell Handheld Chassis (cached UIGraphicsImageRenderer backdrop below metalView, side speaker grilles, KRONOS gear emblem, hinge barrel, sculpted lower deck wells, dynamic themes & contextual RT preserved)', () => {
+test('UI Polish: Seated Mode Dedicated KronosiOS Clamshell Handheld Chassis (cached UIGraphicsImageRenderer backdrop below metalView, side speaker grilles, KronosiOS gear emblem, hinge barrel, interactive Gear button between BACK & START, sculpted lower deck wells, dynamic themes & contextual RT preserved)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 25);
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
@@ -5674,11 +5674,12 @@ test('UI Polish: Seated Mode Dedicated Kronos Clamshell Handheld Chassis (cached
   assert.match(chassisBlock, /self\.userInteractionEnabled = NO;/);
   assert.match(chassisBlock, /UIGraphicsImageRenderer/);
   assert.match(chassisBlock, /self\.layer\.contents = \(__bridge id\)img\.CGImage;/);
-  // Framed screen housing, symmetrical side speaker grilles guarded by sideMargin >= 15.0, centered gear + KRONOS emblem, corner screws, clamshell hinge barrel
+  // Framed screen housing, symmetrical side speaker grilles guarded by sideMargin >= 15.0, centered gear + exact "KronosiOS" chin emblem (NEVER standalone "KRONOS"), corner screws, clamshell hinge barrel
   assert.match(chassisBlock, /KronosDrawRecessedScrew/);
   assert.match(chassisBlock, /KronosChassisAccentForTheme/);
   assert.match(chassisBlock, /if \(sideMargin >= 15\.0\)/);
-  assert.match(chassisBlock, /initWithString:@"KRONOS"/);
+  assert.match(chassisBlock, /initWithString:@"KronosiOS"/);
+  assert.doesNotMatch(chassisBlock, /@"KRONOS"/, 'Seated chassis must NEVER render standalone "KRONOS"');
   // Strictly NO fake Wi-Fi, battery, or speaker/volume status icons in code
   const chassisCodeOnly = chassisBlock.replace(/\/\/.*$/gm, '');
   assert.doesNotMatch(chassisCodeOnly, /wifi|battery|speaker\.wave/i);
@@ -5696,7 +5697,7 @@ test('UI Polish: Seated Mode Dedicated Kronos Clamshell Handheld Chassis (cached
   assert.match(deckBlock, /KronosDrawRecessedScrew/);
   assert.match(deckBlock, /CGContextDrawRadialGradient\(ctx, grad, center, 10\.0, center, MAX\(W, H\) \* 0\.56, 0\);/, 'TV Mode OLED spotlight must remain preserved when showsTopHingeDivider is NO');
 
-  // 3. applyDuoSeatedModeActive inserts seatedChassisBackdropView strictly BELOW metalView (zero reparenting of rootVC.view/sdlView/metalView) and cleans it up on exit
+  // 3. applyDuoSeatedModeActive inserts seatedChassisBackdropView strictly BELOW metalView (zero reparenting of rootVC.view/sdlView/metalView), unhides/brings Gear button & quickBar to front, and cleans up on exit
   const applyStart = vcMm.indexOf('- (void)applyDuoSeatedModeActive:(BOOL)active {');
   const applyEnd = vcMm.indexOf('- (void)onExternalDisplayChanged:', applyStart);
   assert.ok(applyStart > 0 && applyEnd > applyStart);
@@ -5707,9 +5708,18 @@ test('UI Polish: Seated Mode Dedicated Kronos Clamshell Handheld Chassis (cached
   assert.match(applyCodeOnly, /metalView\.layer\.cornerRadius = 6\.0;/);
   assert.match(applyCodeOnly, /metalView\.layer\.cornerRadius = 0\.0;/);
   assert.match(applyCodeOnly, /\[self\.seatedChassisBackdropView removeFromSuperview\];/);
+  assert.match(applyCodeOnly, /\[self\.gearButton\.layer removeAllAnimations\];[\s\S]*?self\.gearButton\.hidden = NO;[\s\S]*?self\.gearButton\.alpha = 1\.0;[\s\S]*?\[self bringSubviewToFront:self\.gearButton\];[\s\S]*?\[self bringSubviewToFront:self\.quickBarView\];/);
   assert.doesNotMatch(applyCodeOnly, /\[metalView removeFromSuperview\]/);
   assert.doesNotMatch(applyCodeOnly, /insertSubview:\s*metalView/);
   assert.doesNotMatch(applyCodeOnly, /addSubview:\s*metalView/);
+
+  // 3b. Interactive Gear Settings button is explicitly centered between BACK & START, kept unhidden/opaque above the Seated deck, protected from idle-fade completion races, and opens quickBarView on top
+  assert.match(vcMm, /if \(duoMode\) \{\s*self\.gearButton\.hidden = NO;\s*self\.gearButton\.alpha = 1\.0;\s*\[self bringSubviewToFront:self\.gearButton\];\s*\[self bringSubviewToFront:self\.quickBarView\];\s*\}/);
+  assert.match(vcMm, /self\.btnBack\.frame\s*=\s*CGRectMake\(gearX - gearGap - menuW/);
+  assert.match(vcMm, /self\.btnStart\.frame\s*=\s*CGRectMake\(gearX \+ gearSize \+ gearGap/);
+  assert.match(vcMm, /if \(finished && self\.isIdleFaded && !self\.tvGamepadMode && !self\.duoSeatedModeActive &&/);
+  assert.match(vcMm, /const BOOL gearFaded = \(self\.gearButton\.hidden \|\| self\.gearButton\.alpha < activeAlpha - 0\.03\);/);
+  assert.match(vcMm, /if \(self\.duoSeatedModeActive && self\.superview\) \{\s*\[self\.superview bringSubviewToFront:self\];\s*\}/);
 
   // 4. Dynamic character themes propagate to seatedChassisBackdropView, live button wells update in layoutSubviews, and contextual RT button is untouched
   assert.match(vcMm, /\[self\.seatedChassisBackdropView applyTheme:theme\];/);
