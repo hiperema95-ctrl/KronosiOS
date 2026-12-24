@@ -4103,7 +4103,7 @@ static BOOL ProbeFoldableDeviceFromActiveScenes(void) {
         for (UIWindow *w in ws.windows) {
             UIView *rv = w.rootViewController ? w.rootViewController.view : w;
             CGRect divRect = CGRectZero;
-            if (rv && QueryDuoFoldDivisionRectInView(rv, &divRect)) {
+            if (rv && IsDuoInnerDisplaySize(rv.bounds.size) && QueryDuoFoldDivisionRectInView(rv, &divRect)) {
                 return YES;
             }
         }
@@ -4120,6 +4120,33 @@ static BOOL ProbeFoldableDeviceFromActiveScenes(void) {
     }
 #pragma clang diagnostic pop
     return NO;
+}
+
+// Defensive iOS 27.3 hardware/geometry gate: strictly requires Phone idiom AND either a known
+// foldable phone model identifier (e.g. iPhone19,4) OR genuine Duo inner display geometry (~951x669pt).
+// Keeps standard non-foldable iPhones (e.g. iPhone SE 3, iPhone 16 Pro) and ALL iPads 100% immune
+// to the iOS 27.3 UIKit bug where UIHingeInteraction can fire callbacks on non-foldable iPhones.
+static BOOL IsRealFoldableHardwareOrDuoGeometry(UIWindow *window) {
+    if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return NO;
+    }
+    if (IsKnownFoldablePhoneModel()) {
+        return YES;
+    }
+    const CGSize ptSz = ResolveDuoActivePointSize(window, nullptr);
+    if (IsDuoInnerDisplaySize(ptSz)) {
+        return YES;
+    }
+    if (window) {
+        UIView *rv = window.rootViewController ? window.rootViewController.view : window;
+        if (rv && IsDuoInnerDisplaySize(rv.bounds.size)) {
+            return YES;
+        }
+        if (IsDuoInnerDisplaySize(window.bounds.size)) {
+            return YES;
+        }
+    }
+    return ProbeFoldableDeviceFromActiveScenes();
 }
 
 // Runtime-safe query for iOS 27.1+ reserved division region (fold/hinge strip) in rootView coordinates.
@@ -6707,15 +6734,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         g_duoLastWinH.store(static_cast<float>(checkSz.height), std::memory_order_release);
     }
 
-    CGRect divRect = CGRectZero;
-    const BOOL hasDivision = (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
-    g_duoHasDivRegion.store(hasDivision ? true : false, std::memory_order_release);
-    const BOOL isDuoGeo = IsKnownFoldablePhoneModel() ||
+    const BOOL isDuoGeo = IsRealFoldableHardwareOrDuoGeometry(win) ||
                           IsDuoPortraitUnfoldedCanvasSize(checkSz) ||
-                          IsDuoLandscapeUnfoldedCanvasSize(checkSz) ||
-                          ProbeFoldableDeviceFromActiveScenes();
+                          IsDuoLandscapeUnfoldedCanvasSize(checkSz);
+    CGRect divRect = CGRectZero;
+    const BOOL hasDivision = isDuoGeo && (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
+    g_duoHasDivRegion.store(hasDivision ? true : false, std::memory_order_release);
 
-    if (hasDivision || isDuoGeo) {
+    if (isDuoGeo) {
         const bool wasFoldable = g_isFoldableDevice.exchange(true, std::memory_order_acq_rel);
         [self syncDuoPortraitOrientationSupportOnWindow:win];
         if (!wasFoldable) {
@@ -6817,10 +6843,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)installDuoHingeObserverIfAvailableOnWindow:(UIWindow *)window {
     if (!window) return;
     InstallDuoOrientationSwizzleGuardIfNeeded();
+    // iOS 27.3 defensive guard: NEVER attach UIHingeInteraction on non-foldable iPhones (e.g. iPhone SE 3) or iPads!
+    const BOOL isRealFoldable = [self detectFoldableHardwareFromWindow:window] && IsRealFoldableHardwareOrDuoGeometry(window);
+    if (!isRealFoldable) {
+        return;
+    }
     if (!self.duoHingeHostView) {
         self.duoHingeHostView = window;
     }
-    [self detectFoldableHardwareFromWindow:window];
 
     // Reuse early UIHingeInteraction already attached at UIKit_ShowWindow time (no duplicate observer!)
     if (g_earlyDuoHingeInteraction != nil && g_earlyDuoHingeHostWindow == window) {
@@ -6915,6 +6945,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // and evaluate Seated split mode BEFORE any fullscreen stretch!
         const BOOL isFoldable = [self detectFoldableHardwareFromWindow:win];
         if (isFoldable) {
+            if (self.duoHingeInteraction == nil && win != nil) {
+                [self installDuoHingeObserverIfAvailableOnWindow:win];
+            }
             [self syncDuoPortraitOrientationSupportOnWindow:win];
         }
         if (!self.tvGamepadMode && !MarathonIOS_IsTVModeActive()) {
@@ -6990,6 +7023,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     @try {
         if (!update) return;
         if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
+        UIWindow *guardWin = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+        if (!IsRealFoldableHardwareOrDuoGeometry(guardWin)) {
+            return;
+        }
 
         // UIHingeInteractionUpdate exposes .hinge (UIHinge *). Guard strictly before messaging!
         SEL hingeSel = NSSelectorFromString(@"hinge");
@@ -7029,8 +7066,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
         }
 
+        // NEVER set g_isFoldableDevice = true from a UIHingeInteraction callback (iOS 27.3 fires it on non-Duo iPhones!).
         // Store ONLY atomic hinge state synchronously inside UIKit's callback — ZERO synchronous layout/window/Metal mutations!
-        const bool wasFoldable = g_isFoldableDevice.exchange(true, std::memory_order_acq_rel);
+        if (!g_isFoldableDevice.load(std::memory_order_acquire)) {
+            return;
+        }
         g_duoHingeStatus.store(static_cast<int>(status), std::memory_order_release);
         g_duoHingeAngleDeg.store(static_cast<float>(angleDeg), std::memory_order_release);
 
@@ -7040,10 +7080,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             if (!strongSelf) return;
             UIWindow *win = strongSelf.window ?: (UIWindow *)strongSelf.duoHingeHostView ?: FindActiveAppWindow();
             [strongSelf syncDuoPortraitOrientationSupportOnWindow:win];
-            if (!wasFoldable) {
-                [strongSelf refreshQuickBarLabels];
-                [strongSelf setNeedsLayout];
-            }
             [strongSelf evaluateDuoSeatedModeWithDebounce:YES];
         });
     } @catch (NSException *ex) {
@@ -9456,11 +9492,16 @@ static std::atomic<bool> g_edgeDeferralInstalled{false};
 static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
     InstallDuoOrientationSwizzleGuardIfNeeded();
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
+    if (!window) return;
+    // iOS 27.3 defensive guard: NEVER attach UIHingeInteraction or set Foldable=1 on non-foldable iPhones or iPads!
+    if (!IsRealFoldableHardwareOrDuoGeometry(window)) {
+        return;
+    }
+    g_isFoldableDevice.store(true, std::memory_order_release);
     static dispatch_once_t s_devOriOnce;
     dispatch_once(&s_devOriOnce, ^{
         [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
     });
-    if (!window) return;
     if (g_earlyDuoHingeInteraction != nil && g_earlyDuoHingeHostWindow == window) return;
 
     @try {
@@ -9475,6 +9516,10 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
             @try {
                 (void)interaction;
                 if (!update) return;
+                UIWindow *guardWin = weakWin ?: FindActiveAppWindow();
+                if (!IsRealFoldableHardwareOrDuoGeometry(guardWin)) {
+                    return;
+                }
                 if (g_overlayView) {
                     [g_overlayView handleDuoHingeUpdate:update];
                     return;
@@ -9500,7 +9545,10 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
                         angleDeg = (angleRaw <= 6.5) ? (angleRaw * (180.0 / M_PI)) : angleRaw;
                     }
                 }
-                g_isFoldableDevice.store(true, std::memory_order_release);
+                // NEVER set g_isFoldableDevice = true from a UIHingeInteraction callback!
+                if (!g_isFoldableDevice.load(std::memory_order_acquire)) {
+                    return;
+                }
                 g_duoHingeStatus.store(static_cast<int>(status), std::memory_order_release);
                 g_duoHingeAngleDeg.store(static_cast<float>(angleDeg), std::memory_order_release);
 

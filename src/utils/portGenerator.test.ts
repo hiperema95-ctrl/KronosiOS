@@ -5742,3 +5742,66 @@ test('UI Polish: Seated Mode Dedicated KronosiOS Clamshell Handheld Chassis (cac
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Defensive Guard (iOS 27.3 UIHingeInteraction bug): NEVER attach UIHingeInteraction or set Foldable=1 on non-foldable iPhones (e.g. iPhone SE 3) or iPads', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Hardware / Duo display geometry gate rejects all iPads and non-Duo standard iPhones
+  const gateStart = vcMm.indexOf('static BOOL IsRealFoldableHardwareOrDuoGeometry(UIWindow *window) {');
+  const gateEnd = vcMm.indexOf('static BOOL QueryDuoFoldDivisionRectInViewWithCount(', gateStart);
+  assert.ok(gateStart > 0 && gateEnd > gateStart, 'IsRealFoldableHardwareOrDuoGeometry must exist');
+  const gateBlock = vcMm.slice(gateStart, gateEnd);
+  assert.match(gateBlock, /userInterfaceIdiom != UIUserInterfaceIdiomPhone/);
+  assert.match(gateBlock, /IsKnownFoldablePhoneModel\(\)/);
+  assert.match(gateBlock, /IsDuoInnerDisplaySize\(ptSz\)/);
+  assert.match(gateBlock, /ProbeFoldableDeviceFromActiveScenes\(\)/);
+
+  // 2. Both UIHingeInteraction attachment sites check IsRealFoldableHardwareOrDuoGeometry BEFORE NSClassFromString(@"UIHingeInteraction")
+  const installStart = vcMm.indexOf('- (void)installDuoHingeObserverIfAvailableOnWindow:(UIWindow *)window {');
+  const installEnd = vcMm.indexOf('- (void)onDuoDeviceOrientationDidChange:', installStart);
+  assert.ok(installStart > 0 && installEnd > installStart);
+  const installBlock = vcMm.slice(installStart, installEnd);
+  const installGateIdx = installBlock.indexOf('IsRealFoldableHardwareOrDuoGeometry(window)');
+  const installClsIdx = installBlock.indexOf('NSClassFromString(@"UIHingeInteraction")');
+  assert.ok(installGateIdx > 0 && installClsIdx > installGateIdx,
+    'installDuoHingeObserverIfAvailableOnWindow: must gate on IsRealFoldableHardwareOrDuoGeometry BEFORE looking up UIHingeInteraction');
+
+  const earlyStart = vcMm.indexOf('static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {');
+  const earlyEnd = vcMm.indexOf('static inline void AtomicAddFloat(', earlyStart);
+  assert.ok(earlyStart > 0 && earlyEnd > earlyStart);
+  const earlyBlock = vcMm.slice(earlyStart, earlyEnd);
+  const earlyGateIdx = earlyBlock.indexOf('IsRealFoldableHardwareOrDuoGeometry(window)');
+  const earlyClsIdx = earlyBlock.indexOf('NSClassFromString(@"UIHingeInteraction")');
+  assert.ok(earlyGateIdx > 0 && earlyClsIdx > earlyGateIdx,
+    'KronosInstallEarlyDuoHingeObserverOnWindow must gate on IsRealFoldableHardwareOrDuoGeometry BEFORE looking up UIHingeInteraction');
+
+  // 3. UIHingeInteraction callbacks NEVER set g_isFoldableDevice = true
+  const earlyCbStart = earlyBlock.indexOf('void (^updateBlock)(id, id)');
+  assert.ok(earlyCbStart > 0);
+  const earlyCbCodeOnly = earlyBlock.slice(earlyCbStart).replace(/\/\/.*$/gm, '');
+  assert.match(earlyCbCodeOnly, /if \(!IsRealFoldableHardwareOrDuoGeometry\(guardWin\)\)/);
+  assert.doesNotMatch(earlyCbCodeOnly, /g_isFoldableDevice\.(store|exchange)\(true/, 'Early UIHingeInteraction callback must NEVER set Foldable=1');
+
+  const handleStart = vcMm.indexOf('- (void)handleDuoHingeUpdate:(id)update {');
+  const handleEnd = vcMm.indexOf('- (BOOL)computeDuoSplitRectsForRootView:', handleStart);
+  assert.ok(handleStart > 0 && handleEnd > handleStart);
+  const handleCodeOnly = vcMm.slice(handleStart, handleEnd).replace(/\/\/.*$/gm, '');
+  assert.match(handleCodeOnly, /if \(!IsRealFoldableHardwareOrDuoGeometry\(guardWin\)\)/);
+  assert.doesNotMatch(handleCodeOnly, /g_isFoldableDevice\.(store|exchange)\(true/, 'handleDuoHingeUpdate: must NEVER set Foldable=1');
+
+  // 4. detectFoldableHardwareFromWindow: gates Foldable=1 strictly on isDuoGeo (never bare hasDivision) + 25-file parity
+  const detectStart = vcMm.indexOf('- (BOOL)detectFoldableHardwareFromWindow:(UIWindow *)window {');
+  const detectEnd = vcMm.indexOf('- (void)syncDuoPortraitOrientationSupportOnWindow:', detectStart);
+  assert.ok(detectStart > 0 && detectEnd > detectStart);
+  const detectBlock = vcMm.slice(detectStart, detectEnd);
+  assert.match(detectBlock, /const BOOL isDuoGeo = IsRealFoldableHardwareOrDuoGeometry\(win\)/);
+  assert.doesNotMatch(detectBlock, /if \(hasDivision \|\| isDuoGeo\)/);
+  assert.match(detectBlock, /if \(isDuoGeo\)/);
+
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
