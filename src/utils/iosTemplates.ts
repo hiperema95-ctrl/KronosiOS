@@ -3823,6 +3823,8 @@ static std::atomic<uint32_t> g_stickStalePhase{0};
 static std::atomic<uint32_t> g_stickStaleMissing{0};
 static std::atomic<uint32_t> g_stickStaleFrame{0};
 static std::atomic<uint32_t> g_stickDriftGuards{0};
+static std::atomic<bool> g_hapticsInGameplay{false};
+static std::atomic<bool> g_hapticsPlayerTalking{false};
 
 // Runtime-safe iPhone Duo foldable & automatic Seated split-deck shared state
 static std::atomic<bool> g_isFoldableDevice{false};
@@ -14440,10 +14442,8 @@ static std::atomic<int> g_activeHUDChar{MARATHON_HUD_CHAR_NONE};
 static std::atomic<int> g_p2ControllerTheme{MARATHON_THEME_SONIC};
 static std::atomic<int> g_p2HUDChar{MARATHON_HUD_CHAR_NONE};
 static std::atomic<bool> g_controllerVibrationEnabled{true};
-static std::atomic<bool> g_hapticsInGameplay{false};
 static std::atomic<bool> g_hapticsInCutscene{false};
 static std::atomic<bool> g_hapticsPausedOrMenu{true};
-static std::atomic<bool> g_hapticsPlayerTalking{false};
 static std::atomic<uint64_t> g_lastAudioHapticDispatchMs{0};
 static std::atomic<uint64_t> g_lastNativeRumbleActiveMs{0};
 static std::atomic<uint64_t> g_lastActionHapticMs[2] = {0, 0};
