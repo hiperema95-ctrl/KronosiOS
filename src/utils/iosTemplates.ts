@@ -3866,6 +3866,400 @@ static inline uint64_t TouchMonotonicNowMs() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
 }
 
+static inline uint64_t TouchMonotonicNowUs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+}
+
+// ============================================================================
+// Zero-Overhead Full-Session Input Forensic Tracer (kronos_input_trace.log)
+// - Strictly ZERO main-thread / render-thread disk I/O (lock-free atomic ring buffer)
+// - Dedicated background serial queue flushes every ~1.5s, on resignActive, and on LOG export
+// - Hard-capped at 3 MB or 35,000 lines so an entire 30+ min session fits safely in Files app
+// ============================================================================
+static constexpr uint32_t kInputTraceRingCapacity = 1024u;
+static constexpr uint32_t kInputTraceRingMask     = kInputTraceRingCapacity - 1u;
+static constexpr size_t   kInputTraceMaxLineBytes = 208u;
+static constexpr size_t   kInputTraceMaxFileBytes = 3u * 1024u * 1024u;
+static constexpr uint32_t kInputTraceMaxLines     = 35000u;
+static constexpr int      kInputTraceButtonChans  = 18; // bits 0..15 + 16=LT + 17=RT
+
+struct KronosInputTraceSlot {
+    std::atomic<uint64_t> readySeq{0};
+    uint16_t len{0};
+    char text[kInputTraceMaxLineBytes];
+};
+
+struct KronosInputButtonChannel {
+    std::atomic<uint64_t> downTimeUs{0};
+    std::atomic<uint32_t> downPollSeq{0};
+    std::atomic<bool> pressedSinceLastGuestPoll{false};
+    std::atomic<bool> seenByGuestPoll{true};
+};
+
+static KronosInputTraceSlot g_inputTraceRing[kInputTraceRingCapacity];
+static std::atomic<uint64_t> g_inputTraceWriteSeq{0};
+static std::atomic<uint64_t> g_inputTraceReadSeq{0};
+static std::atomic<uint64_t> g_inputTraceStartUs{0};
+static std::atomic<bool>     g_inputTraceCapped{false};
+static std::atomic<bool>     g_inputTraceHeaderQueued{false};
+static std::atomic<uint32_t> g_inputTracePrevFullMask{0};
+static std::atomic<uint32_t> g_inputTraceGuestPollSeq{0};
+static std::atomic<uint64_t> g_inputTraceLastGuestPollUs{0};
+static KronosInputButtonChannel g_inputTraceBtnChans[kInputTraceButtonChans];
+
+// Summary counters surfaced inside kronos_diag_*.log ([CONTROLLERS, INPUT & HAPTICS])
+static std::atomic<uint32_t> g_traceDownCount{0};
+static std::atomic<uint32_t> g_traceUpCount{0};
+static std::atomic<uint32_t> g_traceCancelCount{0};
+static std::atomic<uint32_t> g_traceHitMissNearCount{0};
+static std::atomic<uint32_t> g_traceOwnRejectCount{0};
+static std::atomic<uint32_t> g_traceSwallowedTapsCount{0};
+static std::atomic<uint32_t> g_tracePollGaps40msCount{0};
+static std::atomic<uint64_t> g_traceMaxUI2GuestUs{0};
+static std::atomic<uint64_t> g_traceSumUI2GuestUs{0};
+static std::atomic<uint32_t> g_traceUI2GuestSamples{0};
+
+// File writer state — strictly owned by GetInputTraceIOQueue() serial background queue!
+static FILE*    g_inputTraceFile = nullptr;
+static bool     g_inputTraceFileInitAttempted = false;
+static size_t   g_inputTraceBytesWritten = 0;
+static uint32_t g_inputTraceLinesWritten = 0;
+static char     g_inputTraceFilePath[1024] = {};
+
+static const char* KronosInputBitName(int bitIdx) {
+    switch (bitIdx) {
+        case 0:  return "DPAD_UP";
+        case 1:  return "DPAD_DOWN";
+        case 2:  return "DPAD_LEFT";
+        case 3:  return "DPAD_RIGHT";
+        case 4:  return "BTN_START";
+        case 5:  return "BTN_BACK";
+        case 6:  return "BTN_L3";
+        case 7:  return "BTN_R3";
+        case 8:  return "BTN_LB";
+        case 9:  return "BTN_RB";
+        case 12: return "BTN_A";
+        case 13: return "BTN_B";
+        case 14: return "BTN_X";
+        case 15: return "BTN_Y";
+        case 16: return "BTN_LT";
+        case 17: return "BTN_RT";
+        default: return "BTN_UNK";
+    }
+}
+
+static inline double KronosInputTraceUptimeSec(uint64_t nowUs) {
+    uint64_t startUs = g_inputTraceStartUs.load(std::memory_order_acquire);
+    if (startUs == 0) {
+        uint64_t expected = 0;
+        if (g_inputTraceStartUs.compare_exchange_strong(expected, nowUs, std::memory_order_acq_rel)) {
+            startUs = nowUs;
+        } else {
+            startUs = expected;
+        }
+    }
+    return (nowUs >= startUs) ? (static_cast<double>(nowUs - startUs) / 1000000.0) : 0.0;
+}
+
+static dispatch_queue_t GetInputTraceIOQueue() {
+    static dispatch_queue_t s_queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+        s_queue = dispatch_queue_create("com.kronosios.input.trace.io", attr);
+    });
+    return s_queue;
+}
+
+static void KronosInputTraceDrainToDiskOnIOQueue() {
+    if (!g_inputTraceFileInitAttempted) {
+        g_inputTraceFileInitAttempted = true;
+        @autoreleasepool {
+            NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            NSString *docDir = (docs.count > 0) ? docs[0] : NSTemporaryDirectory();
+            NSString *rootDir = [docDir stringByAppendingPathComponent:@"MarathonRecomp"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:rootDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            NSString *tracePath = [rootDir stringByAppendingPathComponent:@"kronos_input_trace.log"];
+            std::snprintf(g_inputTraceFilePath, sizeof(g_inputTraceFilePath), "%s", tracePath.UTF8String);
+            // Truncate/recreate cleanly at app launch
+            g_inputTraceFile = std::fopen(g_inputTraceFilePath, "wb");
+            g_inputTraceBytesWritten = 0;
+            g_inputTraceLinesWritten = 0;
+        }
+    }
+
+    uint64_t r = g_inputTraceReadSeq.load(std::memory_order_relaxed);
+    bool wroteAny = false;
+    while (true) {
+        KronosInputTraceSlot& slot = g_inputTraceRing[r & kInputTraceRingMask];
+        const uint64_t expectedReady = r + 1u;
+        if (slot.readySeq.load(std::memory_order_acquire) != expectedReady) {
+            break;
+        }
+        const size_t len = static_cast<size_t>(slot.len);
+        if (g_inputTraceFile && !g_inputTraceCapped.load(std::memory_order_relaxed) && len > 0) {
+            if (g_inputTraceBytesWritten + len > kInputTraceMaxFileBytes ||
+                g_inputTraceLinesWritten >= kInputTraceMaxLines) {
+                g_inputTraceCapped.store(true, std::memory_order_release);
+                char capLine[128];
+                const int capLen = std::snprintf(capLine, sizeof(capLine),
+                    "[+%07.3f][CAP] Trace cap reached (3MB / %u lines); stopping trace writes\\n",
+                    KronosInputTraceUptimeSec(TouchMonotonicNowUs()), kInputTraceMaxLines);
+                if (capLen > 0) {
+                    std::fwrite(capLine, 1, static_cast<size_t>(capLen), g_inputTraceFile);
+                    wroteAny = true;
+                }
+            } else {
+                std::fwrite(slot.text, 1, len, g_inputTraceFile);
+                g_inputTraceBytesWritten += len;
+                g_inputTraceLinesWritten += 1u;
+                wroteAny = true;
+            }
+        }
+        r += 1u;
+        g_inputTraceReadSeq.store(r, std::memory_order_release);
+    }
+    if (wroteAny && g_inputTraceFile) {
+        std::fflush(g_inputTraceFile);
+    }
+}
+
+static void KronosInputTraceEnsureTimerStarted() {
+    static dispatch_source_t s_flushTimer = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        (void)KronosInputTraceUptimeSec(TouchMonotonicNowUs());
+        dispatch_queue_t q = GetInputTraceIOQueue();
+        s_flushTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        dispatch_source_set_timer(
+            s_flushTimer,
+            dispatch_time(DISPATCH_TIME_NOW, 1500LL * NSEC_PER_MSEC),
+            1500ULL * NSEC_PER_MSEC,
+            250ULL * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(s_flushTimer, ^{
+            if (g_inputTraceWriteSeq.load(std::memory_order_acquire) !=
+                g_inputTraceReadSeq.load(std::memory_order_relaxed) ||
+                !g_inputTraceFileInitAttempted) {
+                KronosInputTraceDrainToDiskOnIOQueue();
+            }
+        });
+        dispatch_resume(s_flushTimer);
+    });
+}
+
+static void KronosInputTraceFlushAsync() {
+    KronosInputTraceEnsureTimerStarted();
+    dispatch_async(GetInputTraceIOQueue(), ^{
+        KronosInputTraceDrainToDiskOnIOQueue();
+    });
+}
+
+static void KronosInputTraceFlushSyncFromBackground() {
+    KronosInputTraceEnsureTimerStarted();
+    if ([NSThread isMainThread]) {
+        // NEVER block main thread on disk I/O!
+        KronosInputTraceFlushAsync();
+        return;
+    }
+    dispatch_sync(GetInputTraceIOQueue(), ^{
+        KronosInputTraceDrainToDiskOnIOQueue();
+    });
+}
+
+static void KronosInputTracePushRawLine(const char* line, int len) {
+    if (!line || len <= 0 || g_inputTraceCapped.load(std::memory_order_relaxed)) {
+        return;
+    }
+    KronosInputTraceEnsureTimerStarted();
+    const uint64_t r = g_inputTraceReadSeq.load(std::memory_order_acquire);
+    const uint64_t w = g_inputTraceWriteSeq.load(std::memory_order_relaxed);
+    if (w >= r && (w - r) >= (kInputTraceRingCapacity - 4u)) {
+        // Ring temporarily full under extreme burst — drop gracefully without blocking UI/guest thread!
+        return;
+    }
+    const uint64_t seq = g_inputTraceWriteSeq.fetch_add(1u, std::memory_order_acq_rel);
+    KronosInputTraceSlot& slot = g_inputTraceRing[seq & kInputTraceRingMask];
+    size_t copyLen = static_cast<size_t>(len);
+    if (copyLen >= kInputTraceMaxLineBytes) {
+        copyLen = kInputTraceMaxLineBytes - 1u;
+    }
+    std::memcpy(slot.text, line, copyLen);
+    if (slot.text[copyLen - 1u] != '\\n') {
+        if (copyLen < kInputTraceMaxLineBytes - 1u) {
+            slot.text[copyLen++] = '\\n';
+        } else {
+            slot.text[copyLen - 1u] = '\\n';
+        }
+    }
+    slot.text[copyLen] = '\\0';
+    slot.len = static_cast<uint16_t>(copyLen);
+    slot.readySeq.store(seq + 1u, std::memory_order_release);
+}
+
+static void KronosInputTracePushFmt(const char* tag, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static void KronosInputTracePushFmt(const char* tag, const char* fmt, ...) {
+    if (g_inputTraceCapped.load(std::memory_order_relaxed)) return;
+    const uint64_t nowUs = TouchMonotonicNowUs();
+    const double upSec = KronosInputTraceUptimeSec(nowUs);
+    char buf[kInputTraceMaxLineBytes];
+    int prefixLen = std::snprintf(buf, sizeof(buf), "[+%07.3f][%s] ", upSec, tag ? tag : "TRACE");
+    if (prefixLen < 0) return;
+    size_t pos = static_cast<size_t>(prefixLen);
+    if (pos < sizeof(buf) - 2u) {
+        va_list ap;
+        va_start(ap, fmt);
+        int bodyLen = std::vsnprintf(buf + pos, sizeof(buf) - pos - 1u, fmt, ap);
+        va_end(ap);
+        if (bodyLen > 0) {
+            size_t avail = sizeof(buf) - pos - 2u;
+            pos += (static_cast<size_t>(bodyLen) < avail) ? static_cast<size_t>(bodyLen) : avail;
+        }
+    }
+    buf[pos++] = '\\n';
+    buf[pos] = '\\0';
+    KronosInputTracePushRawLine(buf, static_cast<int>(pos));
+}
+
+static void KronosInputTraceWriteHeaderIfNeeded(UIWindow *mainWin, UIWindow *accWin) {
+    if (g_inputTraceHeaderQueued.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    @autoreleasepool {
+        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+        NSString *ver = info[@"CFBundleShortVersionString"] ?: @"?";
+        NSString *bld = info[@"CFBundleVersion"] ?: @"?";
+        char hwModel[64] = {};
+        size_t hwLen = sizeof(hwModel) - 1;
+        if (sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0) != 0) {
+            std::snprintf(hwModel, sizeof(hwModel), "iOS");
+        }
+        NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+        MarathonIOSMetalFXConfig mfxCfg{};
+        MarathonIOS_MetalFXGetConfig(&mfxCfg);
+        const int perfMode = MarathonIOS_GetPerformanceMode();
+        const CGRect wb = mainWin ? mainWin.bounds : CGRectZero;
+        const BOOL hasAcc = (accWin != nil);
+        const BOOL accHidden = hasAcc ? accWin.hidden : YES;
+        const BOOL accUserInt = hasAcc ? accWin.userInteractionEnabled : NO;
+        const double accLvl = hasAcc ? static_cast<double>(accWin.windowLevel) : 0.0;
+        const CGRect accFrame = hasAcc ? accWin.frame : CGRectZero;
+
+        KronosInputTracePushFmt("HEADER",
+            "KronosiOS v%s(%s) dev=%s iOS=%ld.%ld.%ld FG=%d PerfMode=%d win=%.0fx%.0fpt accWin=(present=%d hidden=%d userInt=%d lvl=%.0f frame=%.0fx%.0f)",
+            ver.UTF8String, bld.UTF8String, hwModel,
+            static_cast<long>(osVer.majorVersion),
+            static_cast<long>(osVer.minorVersion),
+            static_cast<long>(osVer.patchVersion),
+            mfxCfg.frameGenEnabled ? 1 : 0, perfMode,
+            static_cast<double>(wb.size.width), static_cast<double>(wb.size.height),
+            hasAcc ? 1 : 0, accHidden ? 1 : 0, accUserInt ? 1 : 0, accLvl,
+            static_cast<double>(accFrame.size.width), static_cast<double>(accFrame.size.height));
+        KronosInputTraceFlushAsync();
+    }
+}
+
+static void KronosInputTraceRecordUIButtonTransition(uint32_t newBtnMask, uint8_t newLT, uint8_t newRT) {
+    const uint32_t newFull = (newBtnMask & 0xFFFFu) |
+                             (newLT != 0 ? (1u << 16) : 0u) |
+                             (newRT != 0 ? (1u << 17) : 0u);
+    const uint32_t oldFull = g_inputTracePrevFullMask.exchange(newFull, std::memory_order_acq_rel);
+    if (newFull == oldFull) return;
+
+    const uint64_t nowUs = TouchMonotonicNowUs();
+    const uint32_t pollSeqNow = g_inputTraceGuestPollSeq.load(std::memory_order_acquire);
+    const uint32_t pressedBits  = newFull & ~oldFull;
+    const uint32_t releasedBits = oldFull & ~newFull;
+    double lastReleaseHoldMs = -1.0;
+
+    for (int bit = 0; bit < kInputTraceButtonChans; ++bit) {
+        const uint32_t mask = (1u << bit);
+        if (pressedBits & mask) {
+            KronosInputButtonChannel& ch = g_inputTraceBtnChans[bit];
+            ch.downTimeUs.store(nowUs, std::memory_order_release);
+            ch.downPollSeq.store(pollSeqNow, std::memory_order_release);
+            ch.seenByGuestPoll.store(false, std::memory_order_release);
+            ch.pressedSinceLastGuestPoll.store(true, std::memory_order_release);
+        }
+        if (releasedBits & mask) {
+            KronosInputButtonChannel& ch = g_inputTraceBtnChans[bit];
+            const uint64_t downUs = ch.downTimeUs.load(std::memory_order_acquire);
+            const double holdMs = (downUs != 0 && nowUs >= downUs)
+                ? (static_cast<double>(nowUs - downUs) / 1000.0)
+                : 0.0;
+            lastReleaseHoldMs = holdMs;
+            const bool wasSeen = ch.seenByGuestPoll.load(std::memory_order_acquire);
+            const bool wasPressed = ch.pressedSinceLastGuestPoll.exchange(false, std::memory_order_acq_rel);
+            if (wasPressed && !wasSeen) {
+                const uint32_t downSeq = ch.downPollSeq.load(std::memory_order_acquire);
+                const uint32_t pollsSince = (pollSeqNow >= downSeq) ? (pollSeqNow - downSeq) : 0u;
+                g_traceSwallowedTapsCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("SWALLOWED_TAP", "ctrl=%s holdMs=%.1f pollsSinceDown=%u",
+                                        KronosInputBitName(bit), holdMs, pollsSince);
+            }
+        }
+    }
+
+    if (releasedBits != 0 && lastReleaseHoldMs >= 0.0) {
+        KronosInputTracePushFmt("BTN_CHG", "mask=0x%04x -> 0x%04x lt=%u rt=%u durMs=%.1f",
+                                (oldFull & 0xFFFFu), (newFull & 0xFFFFu),
+                                static_cast<unsigned>(newLT), static_cast<unsigned>(newRT),
+                                lastReleaseHoldMs);
+    } else {
+        KronosInputTracePushFmt("BTN_CHG", "mask=0x%04x -> 0x%04x lt=%u rt=%u",
+                                (oldFull & 0xFFFFu), (newFull & 0xFFFFu),
+                                static_cast<unsigned>(newLT), static_cast<unsigned>(newRT));
+    }
+}
+
+static void KronosInputTraceOnGuestPoll(const MarathonTouchGamepadState& st, bool inGameplay) {
+    const uint64_t nowUs = TouchMonotonicNowUs();
+    g_inputTraceGuestPollSeq.fetch_add(1u, std::memory_order_acq_rel);
+
+    const uint64_t prevUs = g_inputTraceLastGuestPollUs.exchange(nowUs, std::memory_order_acq_rel);
+    if (prevUs != 0 && nowUs > prevUs && inGameplay) {
+        const uint64_t gapUs = nowUs - prevUs;
+        if (gapUs > 40000ULL) {
+            g_tracePollGaps40msCount.fetch_add(1u, std::memory_order_relaxed);
+            KronosInputTracePushFmt("GUEST_POLL_GAP", "gapMs=%.1f", static_cast<double>(gapUs) / 1000.0);
+        }
+    }
+
+    const uint32_t guestFull = (st.buttons & 0xFFFFu) |
+                               (st.leftTrigger != 0 ? (1u << 16) : 0u) |
+                               (st.rightTrigger != 0 ? (1u << 17) : 0u);
+    if (guestFull == 0) return;
+
+    uint32_t bits = guestFull;
+    while (bits != 0) {
+        const int bit = __builtin_ctz(bits);
+        bits &= (bits - 1u);
+        if (bit >= kInputTraceButtonChans) continue;
+        KronosInputButtonChannel& ch = g_inputTraceBtnChans[bit];
+        if (!ch.seenByGuestPoll.exchange(true, std::memory_order_acq_rel)) {
+            ch.pressedSinceLastGuestPoll.store(false, std::memory_order_release);
+            const uint64_t downUs = ch.downTimeUs.load(std::memory_order_acquire);
+            if (downUs != 0 && nowUs >= downUs) {
+                const uint64_t lagUs = nowUs - downUs;
+                g_traceSumUI2GuestUs.fetch_add(lagUs, std::memory_order_relaxed);
+                g_traceUI2GuestSamples.fetch_add(1u, std::memory_order_relaxed);
+                uint64_t curMax = g_traceMaxUI2GuestUs.load(std::memory_order_relaxed);
+                while (lagUs > curMax &&
+                       !g_traceMaxUI2GuestUs.compare_exchange_weak(curMax, lagUs, std::memory_order_relaxed)) {}
+                if (lagUs > 25000ULL) {
+                    KronosInputTracePushFmt("INPUT_LAG", "ctrl=%s lagMs=%.1f",
+                                            KronosInputBitName(bit), static_cast<double>(lagUs) / 1000.0);
+                }
+            }
+        }
+    }
+}
+
 // Standard XAMINPUT_GAMEPAD_* bitmask constants (matching MarathonRecomp/hid)
 static constexpr uint32_t kBtnDPadUp    = 0x0001;
 static constexpr uint32_t kBtnDPadDown  = 0x0002;
@@ -8211,6 +8605,13 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) NSInteger duoLastInnerDisplayState; // -1 = unset, 0 = Folded (Landscape ONLY), 1 = Inner (Portrait + Landscape)
 @property (nonatomic, assign) BOOL duoOrientationRefreshPending;
 @property (nonatomic, strong) KronosSeatedChassisBackdropView *seatedChassisBackdropView;
+// Forensic input trace deduplication & stick throttle state (diagnostics ONLY — zero gameplay impact)
+@property (nonatomic, assign) NSTimeInterval traceLastHitMissTs;
+@property (nonatomic, assign) CGPoint traceLastHitMissPt;
+@property (nonatomic, assign) BOOL traceStickEngaged;
+@property (nonatomic, assign) CGFloat traceStickLastX;
+@property (nonatomic, assign) CGFloat traceStickLastY;
+@property (nonatomic, assign) uint64_t traceStickLastLogUs;
 
 - (void)cancelTVOledBlackoutTimer;
 - (void)scheduleTVOledBlackoutTimer;
@@ -9274,6 +9675,20 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.logSharePresentationWindow != nil) {
         return;
     }
+    // Forensic [MARKER] + immediate async flush so kronos_input_trace.log marks the exact user LOG tap!
+    {
+        MarathonIOSMetalFXConfig mfxCfg{};
+        MarathonIOS_MetalFXGetConfig(&mfxCfg);
+        const bool fgRt = MarathonIOS_IsFrameGenRuntimeActive();
+        const double outFps = MarathonIOS_GetMeasuredOutputFPS();
+        const double baseFps = (fgRt && outFps > 0.0) ? (outFps * 0.5) : outFps;
+        KronosInputTracePushFmt("MARKER", "USER_LOG_TRIGGER (inGame=%d talk=%d FG=%d baseFPS=%.1f)",
+                                g_hapticsInGameplay.load(std::memory_order_acquire) ? 1 : 0,
+                                g_hapticsPlayerTalking.load(std::memory_order_acquire) ? 1 : 0,
+                                mfxCfg.frameGenEnabled ? 1 : 0,
+                                baseFps);
+        KronosInputTraceFlushAsync();
+    }
     if (self.diagLogRecording) {
         [self finishDiagLogAndPresentShareSheet];
         return;
@@ -9320,6 +9735,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char pathBuf[1024] = {};
         const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
+        KronosInputTraceFlushSyncFromBackground();
         NSString *filePath = (ok && pathBuf[0] != '\\0') ? [NSString stringWithUTF8String:pathBuf] : nil;
         unsigned long long fileSizeBytes = 0ULL;
         if (filePath.length > 0) {
@@ -11465,6 +11881,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)onAppWillResignActive:(NSNotification *)note {
     (void)note;
     [self resetAllInputs];
+    KronosInputTraceFlushAsync();
 }
 
 - (void)onAppDidEnterBackground:(NSNotification *)note {
@@ -12118,6 +12535,191 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+// ============================================================================
+// Input Forensic Tracer Helpers (strictly read-only observation — ZERO gameplay/UI behavior changes)
+// ============================================================================
+- (const char *)traceControlNameForButton:(Sonic06PadButton *)btn {
+    if (!btn) return "NONE";
+    switch (btn.padTag) {
+        case kBtnA:     return "BTN_A";
+        case kBtnB:     return "BTN_B";
+        case kBtnX:     return "BTN_X";
+        case kBtnY:     return "BTN_Y";
+        case kBtnLB:    return "BTN_LB";
+        case kBtnRB:    return "BTN_RB";
+        case kTagLT:    return "BTN_LT";
+        case kTagRT:    return "BTN_RT";
+        case kBtnBack:  return "BTN_BACK";
+        case kBtnStart: return "BTN_START";
+        default:        return "BTN_UNK";
+    }
+}
+
+- (const char *)traceControlNameForRole:(TouchRole)role button:(Sonic06PadButton *)btn {
+    switch (role) {
+        case kRoleABXY:
+        case kRoleButton:      return [self traceControlNameForButton:btn];
+        case kRoleContextRT:   return "CTX_RT";
+        case kRoleLeftStick:   return "STICK_L";
+        case kRoleDPad:        return "DPAD";
+        case kRoleRightCamera: return "CAM_R";
+        case kRoleGearMenu:    return "GEAR";
+        case kRoleQuickBar:    return "QUICKBAR";
+        case kRoleP2Modal:     return "P2_MODAL";
+        case kRoleP2Pill:      return "P2_PILL";
+        case kRoleNone:
+        default:               return "NONE";
+    }
+}
+
+- (int)traceActiveTouchCount {
+    int cnt = 0;
+    for (int i = 0; i < kMaxTrackedTouches; ++i) {
+        if (self.touchSlots[i].role != kRoleNone && self.touchSlots[i].touch != nil) {
+            cnt += 1;
+        }
+    }
+    return cnt;
+}
+
+- (CGPoint)traceWindowPointForLocalPoint:(CGPoint)pt {
+    if (self.window) {
+        return [self convertPoint:pt toView:self.window];
+    }
+    return pt;
+}
+
+- (void)traceLogTouchPhase:(const char *)tag
+                     touch:(UITouch *)t
+                   localPt:(CGPoint)pt
+                     event:(UIEvent *)event
+                      ctrl:(const char *)ctrl {
+    const uint16_t tid = static_cast<uint16_t>((reinterpret_cast<uintptr_t>(t) >> 4) & 0xFFFFu);
+    const CGPoint winPt = [self traceWindowPointForLocalPoint:pt];
+    const int act = [self traceActiveTouchCount];
+    const double evTs = event ? event.timestamp : (t ? t.timestamp : 0.0);
+    const double lagMs = (evTs > 0.0) ? ((CACurrentMediaTime() - evTs) * 1000.0) : 0.0;
+    if (lagMs > 8.0) {
+        KronosInputTracePushFmt(tag, "tid=0x%04x pt=(%.1f,%.1f) ctrl=%s act=%d uikitLagMs=%.1f",
+                                static_cast<unsigned>(tid),
+                                static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                                ctrl ? ctrl : "NONE", act, lagMs);
+    } else {
+        KronosInputTracePushFmt(tag, "tid=0x%04x pt=(%.1f,%.1f) ctrl=%s act=%d",
+                                static_cast<unsigned>(tid),
+                                static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                                ctrl ? ctrl : "NONE", act);
+    }
+}
+
+- (void)traceCheckNearHitMissAtLocalPoint:(CGPoint)pt tid:(uint16_t)tid source:(const char *)src {
+    const char *nearestName = nullptr;
+    CGFloat nearestDist = CGFLOAT_MAX;
+
+    auto distToRectEdge = [](CGPoint p, CGRect r) -> CGFloat {
+        if (CGRectIsEmpty(r) || r.size.width < 1.0 || r.size.height < 1.0) return CGFLOAT_MAX;
+        const CGFloat dx = MAX(MAX(CGRectGetMinX(r) - p.x, 0.0), p.x - CGRectGetMaxX(r));
+        const CGFloat dy = MAX(MAX(CGRectGetMinY(r) - p.y, 0.0), p.y - CGRectGetMaxY(r));
+        return std::hypot(dx, dy);
+    };
+
+    for (Sonic06PadButton *btn in self.allButtons) {
+        if (btn.hidden) continue;
+        const CGFloat d = distToRectEdge(pt, btn.frame);
+        if (d < nearestDist) {
+            nearestDist = d;
+            nearestName = [self traceControlNameForButton:btn];
+        }
+    }
+    if (self.contextRTButton && !self.contextRTButton.hidden && self.contextRTMode != MARATHON_CTX_RT_NONE) {
+        const CGFloat d = distToRectEdge(pt, self.contextRTButton.frame);
+        if (d < nearestDist) {
+            nearestDist = d;
+            nearestName = "CTX_RT";
+        }
+    }
+    if (self.dpadView && !self.dpadView.hidden) {
+        const CGFloat d = distToRectEdge(pt, self.dpadView.frame);
+        if (d < nearestDist) {
+            nearestDist = d;
+            nearestName = "DPAD";
+        }
+    }
+    if (self.leftStickView && !self.leftStickView.hidden && self.leftStickView.bounds.size.width >= 10.0) {
+        const CGPoint c = self.leftStickView.center;
+        const CGFloat r = self.leftStickView.bounds.size.width * 0.5;
+        const CGFloat d = MAX(0.0, std::hypot(pt.x - c.x, pt.y - c.y) - r);
+        if (d < nearestDist) {
+            nearestDist = d;
+            nearestName = "STICK_L";
+        }
+    }
+    if (self.gearButton && !self.gearButton.hidden) {
+        const CGFloat d = distToRectEdge(pt, self.gearButton.frame);
+        if (d < nearestDist) {
+            nearestDist = d;
+            nearestName = "GEAR";
+        }
+    }
+
+    if (nearestName != nullptr && nearestDist <= 35.0) {
+        g_traceHitMissNearCount.fetch_add(1u, std::memory_order_relaxed);
+        const CGPoint winPt = [self traceWindowPointForLocalPoint:pt];
+        KronosInputTracePushFmt("HIT_MISS", "tid=0x%04x pt=(%.1f,%.1f) nearest=%s dist=%.1fpt src=%s",
+                                static_cast<unsigned>(tid),
+                                static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                                nearestName, static_cast<double>(nearestDist),
+                                src ? src : "none");
+    }
+}
+
+- (void)traceInspectAccWinAndGesturesForCancelTouch:(UITouch *)t winPt:(CGPoint)winPt ctrl:(const char *)ctrl {
+    if (self.tvGamepadMode) return;
+    const uint16_t tid = static_cast<uint16_t>((reinterpret_cast<uintptr_t>(t) >> 4) & 0xFFFFu);
+
+    UIWindow *accWin = self.externalDisplayAccessoryWindow;
+    if (accWin != nil && (accWin.userInteractionEnabled || (!accWin.hidden && CGRectContainsPoint(accWin.frame, winPt)))) {
+        KronosInputTracePushFmt("ACCWIN_HIT",
+            "tid=0x%04x pt=(%.1f,%.1f) ctrl=%s accHidden=%d accUserInt=%d accLvl=%.0f tvMode=0",
+            static_cast<unsigned>(tid),
+            static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+            ctrl ? ctrl : "NONE",
+            accWin.hidden ? 1 : 0,
+            accWin.userInteractionEnabled ? 1 : 0,
+            static_cast<double>(accWin.windowLevel));
+    }
+
+    // Inspect active UIGestureRecognizers across overlay / superview / rootVC / window / accWin
+    NSMutableString *activeGRs = [NSMutableString string];
+    NSArray<UIView *> *viewsToCheck = @[
+        self,
+        self.superview ?: (id)[NSNull null],
+        (self.window && self.window.rootViewController) ? (self.window.rootViewController.view ?: (id)[NSNull null]) : (id)[NSNull null],
+        self.window ?: (id)[NSNull null],
+        accWin ?: (id)[NSNull null]
+    ];
+    for (id obj in viewsToCheck) {
+        if (![obj isKindOfClass:[UIView class]]) continue;
+        UIView *v = (UIView *)obj;
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            const UIGestureRecognizerState st = gr.state;
+            if (st == UIGestureRecognizerStateBegan ||
+                st == UIGestureRecognizerStateChanged ||
+                st == UIGestureRecognizerStateEnded) {
+                if (activeGRs.length > 0) [activeGRs appendString:@","];
+                [activeGRs appendFormat:@"%@(st=%ld)", NSStringFromClass([gr class]), static_cast<long>(st)];
+                if (activeGRs.length > 96) break;
+            }
+        }
+        if (activeGRs.length > 96) break;
+    }
+    KronosInputTracePushFmt("GESTURE_CANCEL", "tid=0x%04x pt=(%.1f,%.1f) ctrl=%s activeGR=%s tvMode=0",
+                            static_cast<unsigned>(tid),
+                            static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                            ctrl ? ctrl : "NONE",
+                            (activeGRs.length > 0) ? activeGRs.UTF8String : "system_or_edge");
+}
+
 // Pass-through center touches outside controls/zones so ImGui menus remain tappable,
 // while ALWAYS waking auto-faded controls on any touch anywhere on screen!
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -12127,6 +12729,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     // CRITICAL for Duo Seated split-deck: never capture touches outside our bottom-screen frame!
     if (![self pointInside:point withEvent:event]) {
         return nil;
+    }
+    if (!self.tvGamepadMode && self.externalDisplayAccessoryWindow != nil &&
+        self.externalDisplayAccessoryWindow.userInteractionEnabled &&
+        event != nil && event.type == UIEventTypeTouches &&
+        std::fabs(event.timestamp - self.traceLastHitMissTs) > 0.0005) {
+        const CGPoint winPt = [self traceWindowPointForLocalPoint:point];
+        KronosInputTracePushFmt("ACCWIN_HIT", "hitTest pt=(%.1f,%.1f) accHidden=%d accUserInt=1 accLvl=%.0f tvMode=0",
+                                static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                                self.externalDisplayAccessoryWindow.hidden ? 1 : 0,
+                                static_cast<double>(self.externalDisplayAccessoryWindow.windowLevel));
     }
     if (self.tvGamepadMode && self.tvPhysicalControllerMode) {
         // In TV Physical Controller mode, capture all taps on iPhone so tapping wakes OLED blackout or interacts with Gear/Quick-HUD
@@ -12164,6 +12776,19 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
     // When physical controller / KB+M hides the virtual joystick, only the Gear/Quick-HUD/2P controls capture touches;
     // any tap elsewhere wakes the auto-faded Gear button cleanly and passes through to the game / ImGui!
+    if (self.gearOnlyControllerMode && !self.tvGamepadMode &&
+        event != nil && event.type == UIEventTypeTouches &&
+        (std::fabs(event.timestamp - self.traceLastHitMissTs) > 0.0005 ||
+         std::hypot(point.x - self.traceLastHitMissPt.x, point.y - self.traceLastHitMissPt.y) > 2.0)) {
+        self.traceLastHitMissTs = event.timestamp;
+        self.traceLastHitMissPt = point;
+        g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+        const CGPoint winPt = [self traceWindowPointForLocalPoint:point];
+        KronosInputTracePushFmt("OWN_REJECT", "reason=gear_only_mode pt=(%.1f,%.1f) kbm=%d phys=%d",
+                                static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                                g_hasKeyboardOrMouse.load(std::memory_order_acquire) ? 1 : 0,
+                                g_physicalControllerCount.load(std::memory_order_acquire));
+    }
     if (self.gearOnlyControllerMode && !self.tvGamepadMode) {
         if (self.quickBarOpen) {
             [self toggleQuickBarOpen:NO animated:YES];
@@ -12184,6 +12809,14 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self toggleQuickBarOpen:NO animated:YES];
     }
     // In TV Mode or Duo Seated Mode, bottom deck is a dedicated controller surface (never pass touches through to empty black host view)
+    if (!(self.tvGamepadMode || self.duoSeatedModeActive) &&
+        event != nil && event.type == UIEventTypeTouches &&
+        (std::fabs(event.timestamp - self.traceLastHitMissTs) > 0.0005 ||
+         std::hypot(point.x - self.traceLastHitMissPt.x, point.y - self.traceLastHitMissPt.y) > 2.0)) {
+        self.traceLastHitMissTs = event.timestamp;
+        self.traceLastHitMissPt = point;
+        [self traceCheckNearHitMissAtLocalPoint:point tid:0u source:"hitTest_nil"];
+    }
     return (self.tvGamepadMode || self.duoSeatedModeActive) ? self : nil;
 }
 
@@ -12232,6 +12865,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     g_manualRT.store(rt, std::memory_order_release);
     g_rtToggleLatched.store(self.rtToggleActive ? true : false, std::memory_order_release);
     g_rt.store(effectiveRT, std::memory_order_release);
+    KronosInputTraceRecordUIButtonTransition(btnMask, lt, effectiveRT);
 
     // 2. Update button visuals AFTER atomic state is already visible to the game thread!
     for (NSUInteger b = 0; b < count; ++b) {
@@ -12337,6 +12971,41 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     g_lx.store(static_cast<int16_t>(std::lround(nx * 32767.0)), std::memory_order_release);
     g_ly.store(static_cast<int16_t>(std::lround(ny * 32767.0)), std::memory_order_release);
     [self.leftStickView setStickVectorX:visX y:visY animated:NO];
+
+    // Throttled [STICK] telemetry (ENGAGE / RELEASE / SNAP_REVERSAL / <=8Hz on delta > 0.15 — ZERO spam!)
+    const BOOL nowEngaged = (std::fabs(nx) > 0.01 || std::fabs(ny) > 0.01);
+    const uint64_t stickNowUs = TouchMonotonicNowUs();
+    if (!self.traceStickEngaged && nowEngaged) {
+        self.traceStickEngaged = YES;
+        self.traceStickLastX = nx;
+        self.traceStickLastY = ny;
+        self.traceStickLastLogUs = stickNowUs;
+        KronosInputTracePushFmt("STICK", "ENGAGE v=(%.2f,%.2f)", static_cast<double>(nx), static_cast<double>(ny));
+    } else if (self.traceStickEngaged && !nowEngaged) {
+        self.traceStickEngaged = NO;
+        self.traceStickLastX = 0.0;
+        self.traceStickLastY = 0.0;
+        self.traceStickLastLogUs = stickNowUs;
+        KronosInputTracePushFmt("STICK", "RELEASE v=(0.00,0.00)");
+    } else if (nowEngaged) {
+        const CGFloat prevMag = std::hypot(self.traceStickLastX, self.traceStickLastY);
+        const CGFloat currMag = std::hypot(nx, ny);
+        const CGFloat dot = (prevMag > 0.01 && currMag > 0.01)
+            ? ((self.traceStickLastX * nx + self.traceStickLastY * ny) / (prevMag * currMag))
+            : 1.0;
+        const CGFloat delta = std::hypot(nx - self.traceStickLastX, ny - self.traceStickLastY);
+        if (prevMag > 0.35 && currMag > 0.35 && dot < -0.50) {
+            self.traceStickLastX = nx;
+            self.traceStickLastY = ny;
+            self.traceStickLastLogUs = stickNowUs;
+            KronosInputTracePushFmt("STICK", "SNAP_REVERSAL v=(%.2f,%.2f)", static_cast<double>(nx), static_cast<double>(ny));
+        } else if (delta > 0.15 && (stickNowUs - self.traceStickLastLogUs) >= 125000ULL) {
+            self.traceStickLastX = nx;
+            self.traceStickLastY = ny;
+            self.traceStickLastLogUs = stickNowUs;
+            KronosInputTracePushFmt("STICK", "HOLD v=(%.2f,%.2f)", static_cast<double>(nx), static_cast<double>(ny));
+        }
+    }
 }
 
 - (void)updateRightCameraForPoint:(CGPoint)pt {
@@ -12573,6 +13242,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                       static_cast<double>(pt.x), static_cast<double>(pt.y));
     }
     MarathonIOS_LogLine("TOUCH", msg);
+    if (kind && std::strstr(kind, "LeftStick") != nullptr) {
+        KronosInputTracePushFmt("STICK", "STALE_RESET reason=%s phase=%ld pt=(%.0f,%.0f)",
+                                reason ? reason : "stale",
+                                static_cast<long>(phase),
+                                static_cast<double>(pt.x), static_cast<double>(pt.y));
+    }
 }
 
 - (void)resetLeftStickVisualAndAtomicsAnimated:(BOOL)animated {
@@ -12580,6 +13255,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     g_lx.store(0, std::memory_order_release);
     g_ly.store(0, std::memory_order_release);
     [self.leftStickView setStickVectorX:0 y:0 animated:animated];
+    if (self.traceStickEngaged) {
+        self.traceStickEngaged = NO;
+        self.traceStickLastX = 0.0;
+        self.traceStickLastY = 0.0;
+        self.traceStickLastLogUs = TouchMonotonicNowUs();
+        KronosInputTracePushFmt("STICK", "RELEASE v=(0.00,0.00)");
+    }
 }
 
 - (void)resetRightCameraVisualAndAtomics {
@@ -12786,10 +13468,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     for (UITouch *t in touches) {
         if ([self findSlotForTouch:t] >= 0) continue;
         CGPoint pt = [t locationInView:self];
+        g_traceDownCount.fetch_add(1u, std::memory_order_relaxed);
+        const uint16_t tid = static_cast<uint16_t>((reinterpret_cast<uintptr_t>(t) >> 4) & 0xFFFFu);
 
         // -1. QR Pairing Modal captures all touches cleanly when open (Copy Link / Close / outside dismiss)
         if (self.p2PairingModalOpen && !self.p2PairingBackdropView.hidden) {
             [self allocSlotForTouch:t role:kRoleP2Modal button:nil atPoint:pt];
+            [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"P2_MODAL"];
             CGPoint cardPt = [self convertPoint:pt toView:self.p2PairingCardView];
             if (CGRectContainsPoint(CGRectInset(self.p2CardCopyBtn.frame, -8.0, -8.0), cardPt)) {
                 [self copyP2LinkToPasteboard];
@@ -12807,6 +13492,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.twoPlayerEnabled && !self.p2StatusPillView.hidden && self.p2StatusPillView.alpha > 0.25 &&
             CGRectContainsPoint(CGRectInset(self.p2StatusPillView.frame, -8.0, -8.0), pt)) {
             [self allocSlotForTouch:t role:kRoleP2Pill button:nil atPoint:pt];
+            [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"P2_PILL"];
             [self triggerFastTapHaptic:YES];
             [self setP2PairingModalOpen:YES animated:YES];
             continue;
@@ -12816,6 +13502,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.quickBarOpen && CGRectContainsPoint(CGRectInset(self.quickBarView.frame, -8.0, -8.0), pt)) {
             NSInteger itemId = [self hitQuickBarItemIdAtPoint:pt];
             int slot = [self allocSlotForTouch:t role:kRoleQuickBar button:nil atPoint:pt];
+            [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"QUICKBAR"];
             if (slot >= 0 && itemId != 0) {
                 self.touchSlots[slot].quickPillId = itemId;
                 if (itemId == kQuickPillTVMode) {
@@ -12840,14 +13527,29 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // 0b. Top-Center Multifunction Clockwork Gear Button
         if (CGRectContainsPoint(self.gearHitZone, pt)) {
             if ([self allocSlotForTouch:t role:kRoleGearMenu button:nil atPoint:pt] >= 0) {
+                [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"GEAR"];
                 [self.gearButton setPressedVisual:YES];
                 [self toggleQuickBarOpen:!self.quickBarOpen animated:YES];
                 if (pendingHaptic == 0) pendingHaptic = 1;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=GEAR reason=slots_full", static_cast<unsigned>(tid));
             }
             continue;
         }
 
         // In TV Physical Controller mode or Handheld/Duo Controller-Only mode, virtual gamepad controls are hidden & disabled
+        if ((self.tvGamepadMode && self.tvPhysicalControllerMode) || (self.gearOnlyControllerMode && !self.tvGamepadMode)) {
+            g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+            const CGPoint winPt = [self traceWindowPointForLocalPoint:pt];
+            KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x pt=(%.1f,%.1f) reason=%s kbm=%d phys=%d",
+                                    static_cast<unsigned>(tid),
+                                    static_cast<double>(winPt.x), static_cast<double>(winPt.y),
+                                    (self.tvGamepadMode && self.tvPhysicalControllerMode) ? "tv_phys_mode" : "gear_only_mode",
+                                    g_hasKeyboardOrMouse.load(std::memory_order_acquire) ? 1 : 0,
+                                    g_physicalControllerCount.load(std::memory_order_acquire));
+            [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"NONE"];
+        }
         if ((self.tvGamepadMode && self.tvPhysicalControllerMode) || (self.gearOnlyControllerMode && !self.tvGamepadMode)) {
             continue;
         }
@@ -12855,7 +13557,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // 1. Check shoulders / triggers / BACK / START (expanded +16pt hit rect)
         Sonic06PadButton *otherBtn = [self hitOtherButtonAtPoint:pt];
         if (otherBtn) {
+            const char *bName = [self traceControlNameForButton:otherBtn];
             if ([self allocSlotForTouch:t role:kRoleButton button:otherBtn atPoint:pt] >= 0) {
+                [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:bName];
                 if (otherBtn.padTag == kBtnStart && self.rtToggleActive) {
                     [self setRTToggleActive:NO];
                 }
@@ -12865,6 +13569,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                     pendingHaptic = 1;
                 }
                 needButtonRecompute = YES;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=%s reason=slots_full", static_cast<unsigned>(tid), bName);
             }
             continue;
         }
@@ -12872,9 +13579,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // 1b. Minimal Contextual RT Toggle Button (hit-tested BEFORE ABXY diamond fallback & RightCamera!)
         if ([self hitContextRTButtonAtPoint:pt]) {
             if ([self allocSlotForTouch:t role:kRoleContextRT button:nil atPoint:pt] >= 0) {
+                [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"CTX_RT"];
                 [self.contextRTButton setPressedVisual:YES];
                 [self setRTToggleActive:!self.rtToggleActive];
                 if (pendingHaptic == 0) pendingHaptic = 1;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=CTX_RT reason=slots_full", static_cast<unsigned>(tid));
             }
             continue;
         }
@@ -12882,57 +13593,102 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // 2. Check ABXY face buttons (zero dead gaps inside diamond + supports thumb-sliding!)
         Sonic06PadButton *abxyBtn = [self hitABXYButtonAtPoint:pt allowDiamondFallback:YES];
         if (abxyBtn) {
+            const char *bName = [self traceControlNameForButton:abxyBtn];
             if ([self allocSlotForTouch:t role:kRoleABXY button:abxyBtn atPoint:pt] >= 0) {
+                [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:bName];
                 pendingHaptic = 2;
                 needButtonRecompute = YES;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=%s reason=slots_full", static_cast<unsigned>(tid), bName);
             }
             continue;
         }
 
         // 2b. Prioritize direct touches on/around the Left Analog Stick ring BEFORE D-Pad
         // so pushing right on the joystick NEVER gets accidentally captured as D-Pad!
-        if ([self isPointNearLeftStickRing:pt] &&
-            [self canClaimOrTakeoverLeftStickForTouch:t atPoint:pt withEvent:event]) {
-            if ([self beginLeftStickForTouch:t atPoint:pt]) {
-                if (pendingHaptic == 0) pendingHaptic = 1;
+        const BOOL nearLeftRing = [self isPointNearLeftStickRing:pt];
+        if (nearLeftRing) {
+            if ([self canClaimOrTakeoverLeftStickForTouch:t atPoint:pt withEvent:event]) {
+                if ([self beginLeftStickForTouch:t atPoint:pt]) {
+                    [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"STICK_L"];
+                    if (pendingHaptic == 0) pendingHaptic = 1;
+                } else {
+                    g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                    KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=STICK_L reason=stick_alloc_failed", static_cast<unsigned>(tid));
+                }
+                continue;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=STICK_L reason=stick_owned_ring", static_cast<unsigned>(tid));
             }
-            continue;
         }
 
         // 3. Check 8-way D-Pad (tight left edge so stick never loses right-side touches)
-        if (![self hasActiveRole:kRoleDPad] && CGRectContainsPoint(self.dpadHitZone, pt)) {
-            if ([self allocSlotForTouch:t role:kRoleDPad button:nil atPoint:pt] >= 0) {
-                CGPoint localPt = [self convertPoint:pt toView:self.dpadView];
-                uint32_t newMask = [self.dpadView directionMaskForLocalPoint:localPt];
-                [self.dpadView setVisualMask:newMask];
-                if (newMask != 0 && pendingHaptic == 0) pendingHaptic = 1;
-                needButtonRecompute = YES;
+        if (CGRectContainsPoint(self.dpadHitZone, pt)) {
+            if (![self hasActiveRole:kRoleDPad]) {
+                if ([self allocSlotForTouch:t role:kRoleDPad button:nil atPoint:pt] >= 0) {
+                    [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"DPAD"];
+                    CGPoint localPt = [self convertPoint:pt toView:self.dpadView];
+                    uint32_t newMask = [self.dpadView directionMaskForLocalPoint:localPt];
+                    [self.dpadView setVisualMask:newMask];
+                    if (newMask != 0 && pendingHaptic == 0) pendingHaptic = 1;
+                    needButtonRecompute = YES;
+                } else {
+                    g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                    KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=DPAD reason=slots_full", static_cast<unsigned>(tid));
+                }
+                continue;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=DPAD reason=dpad_owned", static_cast<unsigned>(tid));
             }
-            continue;
         }
 
         // 4. Check Left Analog Stick outer floating capture zone (with palm/bezel rejection + smart handoff!)
-        if (CGRectContainsPoint(self.leftStickZone, pt) &&
-            [self canClaimOrTakeoverLeftStickForTouch:t atPoint:pt withEvent:event]) {
-            if ([self beginLeftStickForTouch:t atPoint:pt]) {
-                if (pendingHaptic == 0) pendingHaptic = 1;
+        if (CGRectContainsPoint(self.leftStickZone, pt)) {
+            if ([self canClaimOrTakeoverLeftStickForTouch:t atPoint:pt withEvent:event]) {
+                if ([self beginLeftStickForTouch:t atPoint:pt]) {
+                    [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"STICK_L"];
+                    if (pendingHaptic == 0) pendingHaptic = 1;
+                } else {
+                    g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                    KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=STICK_L reason=stick_alloc_failed", static_cast<unsigned>(tid));
+                }
+                continue;
+            } else if (!nearLeftRing) {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=STICK_L reason=stick_owned_zone", static_cast<unsigned>(tid));
             }
-            continue;
         }
 
         // 5. Right camera swipe zone
-        if (![self hasActiveRole:kRoleRightCamera] && CGRectContainsPoint(self.rightCameraZone, pt)) {
-            if ([self allocSlotForTouch:t role:kRoleRightCamera button:nil atPoint:pt] >= 0) {
-                self.rightStickOrigin = pt;
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                self.cameraGhostRing.hidden = NO;
-                self.cameraGhostRing.center = pt;
-                self.cameraGhostRing.alpha = 0.55;
-                [CATransaction commit];
-                [self updateStickFrameWatchdogState];
+        if (CGRectContainsPoint(self.rightCameraZone, pt)) {
+            if (![self hasActiveRole:kRoleRightCamera]) {
+                if ([self allocSlotForTouch:t role:kRoleRightCamera button:nil atPoint:pt] >= 0) {
+                    [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"CAM_R"];
+                    self.rightStickOrigin = pt;
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    self.cameraGhostRing.hidden = NO;
+                    self.cameraGhostRing.center = pt;
+                    self.cameraGhostRing.alpha = 0.55;
+                    [CATransaction commit];
+                    [self updateStickFrameWatchdogState];
+                } else {
+                    g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                    KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=CAM_R reason=slots_full", static_cast<unsigned>(tid));
+                }
+                continue;
+            } else {
+                g_traceOwnRejectCount.fetch_add(1u, std::memory_order_relaxed);
+                KronosInputTracePushFmt("OWN_REJECT", "tid=0x%04x ctrl=CAM_R reason=cam_owned", static_cast<unsigned>(tid));
             }
         }
+
+        // Unmatched touch landed on NONE — log TOUCH_DOWN + check 35pt near-miss to any control!
+        [self traceLogTouchPhase:"TOUCH_DOWN" touch:t localPt:pt event:event ctrl:"NONE"];
+        [self traceCheckNearHitMissAtLocalPoint:pt tid:tid source:"touchesBegan_none"];
     }
 
     // Commit atomic button state BEFORE triggering haptics so game thread sees press with zero delay!
@@ -13028,7 +13784,23 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     // CRITICAL FIX: Process every explicitly ended/cancelled touch in \`touches\` FIRST so normal
     // finger lifts are cleanly released (never misclassified as stale before this loop runs!).
     for (UITouch *t in touches) {
+        const CGPoint pt = [t locationInView:self];
         int idx = [self findSlotForTouch:t];
+        const char *ctrlName = (idx >= 0)
+            ? [self traceControlNameForRole:self.touchSlots[idx].role button:self.touchSlots[idx].activeButton]
+            : "NONE";
+
+        if (t.phase == UITouchPhaseCancelled) {
+            g_traceCancelCount.fetch_add(1u, std::memory_order_relaxed);
+            [self traceLogTouchPhase:"TOUCH_CANCEL" touch:t localPt:pt event:event ctrl:ctrlName];
+            [self traceInspectAccWinAndGesturesForCancelTouch:t
+                                                        winPt:[self traceWindowPointForLocalPoint:pt]
+                                                         ctrl:ctrlName];
+        } else {
+            g_traceUpCount.fetch_add(1u, std::memory_order_relaxed);
+            [self traceLogTouchPhase:"TOUCH_UP" touch:t localPt:pt event:event ctrl:ctrlName];
+        }
+
         if (idx < 0) continue;
 
         const TouchRole role = self.touchSlots[idx].role;
@@ -15648,6 +16420,7 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
             [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
             [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
+            KronosInputTraceWriteHeaderIfNeeded(keyWin, g_overlayView.externalDisplayAccessoryWindow);
             [g_overlayView applyInputDeviceVisibility];
             if (!g_overlayView.duoSeatedModeActive && g_overlayView.superview == hostView) {
                 [hostView bringSubviewToFront:g_overlayView];
@@ -15665,6 +16438,7 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
         [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
         [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
+        KronosInputTraceWriteHeaderIfNeeded(keyWin, g_overlayView.externalDisplayAccessoryWindow);
         [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
@@ -15980,6 +16754,23 @@ void MarathonIOS_AppendControllerDiagSummary(char* outBuf, size_t outBufSize) {
         "TouchHealth: StickStaleResets=%u(phase=%u,missing=%u,frame=%u,driftGuard=%u) LiveL=(%.2f,%.2f) LiveR=(%.2f,%.2f) DPad=0x%X Btn=0x%X MainStallMs=%.1f\\n",
         staleResets, stalePhase, staleMissing, staleFrame, driftGuards,
         liveLX, liveLY, liveRX, liveRY, liveDPad, liveBtns, mainStallMs);
+    {
+        const uint32_t trDown     = g_traceDownCount.load(std::memory_order_acquire);
+        const uint32_t trUp       = g_traceUpCount.load(std::memory_order_acquire);
+        const uint32_t trCancel   = g_traceCancelCount.load(std::memory_order_acquire);
+        const uint32_t trHitMiss  = g_traceHitMissNearCount.load(std::memory_order_acquire);
+        const uint32_t trOwnRej   = g_traceOwnRejectCount.load(std::memory_order_acquire);
+        const uint32_t trSwallow  = g_traceSwallowedTapsCount.load(std::memory_order_acquire);
+        const uint32_t trPollGaps = g_tracePollGaps40msCount.load(std::memory_order_acquire);
+        const double maxUI2GuestMs = static_cast<double>(g_traceMaxUI2GuestUs.load(std::memory_order_acquire)) / 1000.0;
+        const uint32_t samples     = g_traceUI2GuestSamples.load(std::memory_order_acquire);
+        const double avgUI2GuestMs = (samples > 0u)
+            ? (static_cast<double>(g_traceSumUI2GuestUs.load(std::memory_order_acquire)) / 1000.0 / static_cast<double>(samples))
+            : 0.0;
+        AppendCtrlDiagFmt(outBuf, outBufSize, pos,
+            "InputTrace: Down=%u Up=%u Cancel=%u HitMissNear=%u OwnReject=%u SwallowedTaps=%u PollGaps40ms=%u MaxUI2GuestMs=%.1f AvgUI2GuestMs=%.1f TraceFile=kronos_input_trace.log\\n",
+            trDown, trUp, trCancel, trHitMiss, trOwnRej, trSwallow, trPollGaps, maxUI2GuestMs, avgUI2GuestMs);
+    }
     if ([NSThread isMainThread]) {
         UIWindow *diagWin = FindActiveAppWindow();
         if (diagWin) {
@@ -16314,6 +17105,7 @@ void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) 
     outState->thumbLY      = g_ly.load(std::memory_order_acquire);
     outState->thumbRX      = g_rx.load(std::memory_order_acquire);
     outState->thumbRY      = g_ry.load(std::memory_order_acquire);
+    KronosInputTraceOnGuestPoll(*outState, g_hapticsInGameplay.load(std::memory_order_acquire));
     ProcessGameplayActionHaptics(0, *outState);
 }
 

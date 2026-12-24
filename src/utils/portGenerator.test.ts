@@ -5805,3 +5805,69 @@ test('Defensive Guard (iOS 27.3 UIHingeInteraction bug): NEVER attach UIHingeInt
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Diagnostic Instrumentation: zero-overhead lock-free async Input Forensic Tracer (kronos_input_trace.log) + InputTrace summary + zero behavior changes', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Lock-free ring buffer (1024 slots) + background-only GCD queue + 1.5s flush timer + 3 MB / 35,000-line cap
+  assert.match(vcMm, /kInputTraceRingCapacity\s*=\s*1024u/);
+  assert.match(vcMm, /kInputTraceMaxFileBytes\s*=\s*3u\s*\*\s*1024u\s*\*\s*1024u/);
+  assert.match(vcMm, /kInputTraceMaxLines\s*=\s*35000u/);
+  assert.match(vcMm, /DISPATCH_QUEUE_SERIAL,\s*QOS_CLASS_BACKGROUND,\s*0/);
+  assert.match(vcMm, /1500ULL\s*\*\s*NSEC_PER_MSEC/);
+  assert.match(vcMm, /kronos_input_trace\.log/);
+  assert.match(vcMm, /KronosInputTraceFlushSyncFromBackground\(\)\s*\{[\s\S]*?if\s*\(\[NSThread isMainThread\]\)[\s\S]*?KronosInputTraceFlushAsync\(\);\s*return;/);
+
+  // 2. All required forensic event tags + session header + LOG marker
+  assert.match(vcMm, /\[%s\]/);
+  const requiredTags = [
+    '"HEADER"',
+    '"TOUCH_DOWN"',
+    '"TOUCH_UP"',
+    '"TOUCH_CANCEL"',
+    '"HIT_MISS"',
+    '"ACCWIN_HIT"',
+    '"GESTURE_CANCEL"',
+    '"OWN_REJECT"',
+    '"BTN_CHG"',
+    '"SWALLOWED_TAP"',
+    '"GUEST_POLL_GAP"',
+    '"INPUT_LAG"',
+    '"STICK"',
+    '"MARKER"',
+    'USER_LOG_TRIGGER',
+  ];
+  for (const tag of requiredTags) {
+    assert.ok(vcMm.includes(tag), `Missing required forensic trace tag: ${tag}`);
+  }
+
+  // 3. Near-miss radius (35 pt), poll gap threshold (40 ms), UI-to-guest lag threshold (25 ms), stick <= 8 Hz / 0.15 delta throttle
+  assert.match(vcMm, /nearestDist\s*<=\s*35\.0/);
+  assert.match(vcMm, /gapUs\s*>\s*40000ULL/);
+  assert.match(vcMm, /lagUs\s*>\s*25000ULL/);
+  assert.match(vcMm, /125000ULL/);
+  assert.match(vcMm, /delta\s*>\s*0\.15/);
+
+  // 4. Compact InputTrace summary appended into [CONTROLLERS, INPUT & HAPTICS] of kronos_diag_*.log
+  assert.match(
+    vcMm,
+    /InputTrace:\s*Down=%u Up=%u Cancel=%u HitMissNear=%u OwnReject=%u SwallowedTaps=%u PollGaps40ms=%u MaxUI2GuestMs=%\.1f AvgUI2GuestMs=%\.1f TraceFile=kronos_input_trace\.log/
+  );
+
+  // 5. Resign-active and LOG-export flush hooks wired without blocking main thread
+  assert.match(vcMm, /onAppWillResignActive:[\s\S]*?KronosInputTraceFlushAsync\(\);/);
+  assert.match(vcMm, /toggleDiagLogRecording[\s\S]*?USER_LOG_TRIGGER[\s\S]*?KronosInputTraceFlushAsync\(\);/);
+  assert.match(vcMm, /finishDiagLogAndPresentShareSheet[\s\S]*?MarathonIOS_DiagSessionStopAndExport[\s\S]*?KronosInputTraceFlushSyncFromBackground\(\);/);
+
+  // 6. Ironclad freezes untouched + 25-file byte-for-byte parity
+  assert.match(vcMm, /IsRealFoldableHardwareOrDuoGeometry/);
+  assert.match(vcMm, /KronosiOS/);
+  assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
