@@ -149,7 +149,6 @@ static std::atomic<bool> g_lowPowerMode{false};
 static std::atomic<bool> g_watchdogArmed{false};
 static std::atomic<uint64_t> g_lastMainHbMs{0};
 static std::atomic<const char*> g_lastMainPhase{"boot"};
-static std::atomic<uint64_t> g_lastMainRunLoopPumpUs{0};
 static std::atomic<CFRunLoopRef> g_cachedMainRunLoop{nullptr};
 static std::atomic<uint64_t> g_lastRenderHbMs{0};
 static std::atomic<const char*> g_lastRenderPhase{"idle"};
@@ -1438,21 +1437,6 @@ void MarathonIOS_Heartbeat(const char* phase) {
     if (!g_diagInitialized.load(std::memory_order_acquire)) {
         EnsureDiagnosticsInitialized();
     }
-    const char* prevPhase = g_lastMainPhase.load(std::memory_order_relaxed);
-    if (pthread_main_np() != 0 && !g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
-        const uint64_t nowUs = MonotonicNowUs();
-        const uint64_t prevPumpUs = g_lastMainRunLoopPumpUs.load(std::memory_order_acquire);
-        if (prevPumpUs == 0u) {
-            g_lastMainRunLoopPumpUs.store(nowUs, std::memory_order_release);
-        } else if (nowUs > prevPumpUs) {
-            const uint64_t gapUs = nowUs - prevPumpUs;
-            if (gapUs >= 30000ULL) {
-                MarathonIOS_RecordMainThreadBlock(prevPhase ? prevPhase : "MainThread",
-                                                  static_cast<double>(gapUs) / 1000.0);
-                g_lastMainRunLoopPumpUs.store(nowUs, std::memory_order_release);
-            }
-        }
-    }
     if (phase) {
         g_lastMainPhase.store(phase, std::memory_order_relaxed);
     }
@@ -1515,6 +1499,7 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
     const bool prev = g_displaySwapParked.exchange(park, std::memory_order_acq_rel);
     if (park) {
         if (!prev) {
+            MarathonIOS_DuoLayoutLogEvent("METAL_PAUSE");
             MarathonIOS_LosslessOnSuspendChanged(true);
         }
         // Synchronously drain any in-flight Metal command submission on g_renderThread (bounded wait, zero UIKit deadlock)
@@ -1539,6 +1524,7 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             if (prev) {
+                MarathonIOS_DuoLayoutLogEvent("METAL_RESUME");
                 MarathonIOS_LogLine("TVMODE", "Metal render pipeline resumed with forced swapchain resync");
             }
         }
@@ -1986,7 +1972,6 @@ void MarathonIOS_WaitUntilActive(void) {
         uint64_t now = MonotonicNowMs();
         g_lastMainHbMs.store(now, std::memory_order_release);
         g_lastRenderHbMs.store(now, std::memory_order_release);
-        g_lastMainRunLoopPumpUs.store(MonotonicNowUs(), std::memory_order_release);
     } else {
         std::unique_lock<std::mutex> lock(g_suspendMutex);
         g_suspendCv.wait(lock, []() {
@@ -2025,29 +2010,10 @@ void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds) {
         g_cachedMainRunLoop.store(CFRunLoopGetMain(), std::memory_order_release);
     }
 
-    const uint64_t tBeforeUs = MonotonicNowUs();
-    const uint64_t prevPumpUs = g_lastMainRunLoopPumpUs.load(std::memory_order_acquire);
-    if (prevPumpUs != 0u && tBeforeUs > prevPumpUs && !IsRenderingPaused()) {
-        const uint64_t gapUs = tBeforeUs - prevPumpUs;
-        if (gapUs >= 30000ULL) {
-            const char* phase = g_lastMainPhase.load(std::memory_order_relaxed);
-            MarathonIOS_RecordMainThreadBlock(phase ? phase : "MainThread",
-                                              static_cast<double>(gapUs) / 1000.0);
-        }
-    }
-
     @autoreleasepool {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, maxSeconds, true);
     }
 
-    const uint64_t tAfterUs = MonotonicNowUs();
-    g_lastMainRunLoopPumpUs.store(tAfterUs, std::memory_order_release);
-    if (tAfterUs > tBeforeUs && !IsRenderingPaused()) {
-        const double sliceMs = static_cast<double>(tAfterUs - tBeforeUs) / 1000.0;
-        if (sliceMs >= 30.0) {
-            MarathonIOS_RecordMainThreadBlock("CFRunLoopSlice", sliceMs);
-        }
-    }
     s_inRunLoopPumpSlice = false;
 }
 

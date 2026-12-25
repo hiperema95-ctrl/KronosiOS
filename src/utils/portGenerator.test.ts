@@ -5806,62 +5806,95 @@ test('Defensive Guard (iOS 27.3 UIHingeInteraction bug): NEVER attach UIHingeInt
   }
 });
 
-test('Diagnostic Instrumentation: zero-overhead lock-free async Input Forensic Tracer (kronos_input_trace.log) + InputTrace summary + zero behavior changes', () => {
+test('Cleanup + Stuck-Button Failsafe + iPhone Duo Layout & Transition Forensic Logger (kronos_duo_layout.log)', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 25);
+  const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Lock-free ring buffer (1024 slots) + background-only GCD queue + 1.5s flush timer + 3 MB / 35,000-line cap
-  assert.match(vcMm, /kInputTraceRingCapacity\s*=\s*1024u/);
-  assert.match(vcMm, /kInputTraceMaxFileBytes\s*=\s*3u\s*\*\s*1024u\s*\*\s*1024u/);
-  assert.match(vcMm, /kInputTraceMaxLines\s*=\s*35000u/);
-  assert.match(vcMm, /DISPATCH_QUEUE_SERIAL,\s*QOS_CLASS_BACKGROUND,\s*0/);
-  assert.match(vcMm, /1500ULL\s*\*\s*NSEC_PER_MSEC/);
-  assert.match(vcMm, /kronos_input_trace\.log/);
-  assert.match(vcMm, /KronosInputTraceFlushSyncFromBackground\(\)\s*\{[\s\S]*?if\s*\(\[NSThread isMainThread\]\)[\s\S]*?KronosInputTraceFlushAsync\(\);\s*return;/);
-
-  // 2. All required forensic event tags + session header + LOG marker
-  assert.match(vcMm, /\[%s\]/);
-  const requiredTags = [
-    '"HEADER"',
-    '"TOUCH_DOWN"',
-    '"TOUCH_UP"',
-    '"TOUCH_CANCEL"',
-    '"HIT_MISS"',
-    '"ACCWIN_HIT"',
-    '"GESTURE_CANCEL"',
-    '"OWN_REJECT"',
-    '"BTN_CHG"',
-    '"SWALLOWED_TAP"',
-    '"GUEST_POLL_GAP"',
-    '"INPUT_LAG"',
-    '"STICK"',
-    '"MARKER"',
-    'USER_LOG_TRIGGER',
-  ];
-  for (const tag of requiredTags) {
-    assert.ok(vcMm.includes(tag), `Missing required forensic trace tag: ${tag}`);
+  // 1. Temporary Input Forensic Logger completely removed across all 25 generated files (zero remnants)
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /kronos_input_trace\.log/, `Removed kronos_input_trace.log must not appear in ${file.path}`);
+    assert.doesNotMatch(file.content, /KronosInputTrace/, `Removed KronosInputTrace must not appear in ${file.path}`);
+    assert.doesNotMatch(file.content, /InputTrace:/, `Removed InputTrace summary must not appear in ${file.path}`);
+    assert.doesNotMatch(file.content, /MarathonIOS_RecordMainThreadBlock/, `Removed MarathonIOS_RecordMainThreadBlock must not appear in ${file.path}`);
+    assert.doesNotMatch(file.content, /"MAIN_BLOCK"/, `Removed MAIN_BLOCK trace tag must not appear in ${file.path}`);
   }
 
-  // 3. Near-miss radius (35 pt), poll gap threshold (40 ms), UI-to-guest lag threshold (25 ms), stick <= 8 Hz / 0.15 delta throttle
-  assert.match(vcMm, /nearestDist\s*<=\s*35\.0/);
-  assert.match(vcMm, /gapUs\s*>\s*40000ULL/);
-  assert.match(vcMm, /lagUs\s*>\s*25000ULL/);
-  assert.match(vcMm, /125000ULL/);
-  assert.match(vcMm, /delta\s*>\s*0\.15/);
+  // 2. Stuck-Button Failsafe in ios_virtual_controller.mm:
+  //    - Active phase filtering (UITouchPhaseBegan / Moved / Stationary) in isSlotTouchActive:, hasActiveRole:, recomputeAtomicButtonState
+  //    - touchesEnded: unconditionally recomputes from remaining active touches and immediately clears all buttons/D-Pad/triggers/axes when activeTouchCount == 0
+  assert.match(vcMm, /- \(BOOL\)isSlotTouchActive:\(Sonic06TrackedTouchSlot \*\)slot[\s\S]{0,400}UITouchPhaseBegan[\s\S]{0,120}UITouchPhaseMoved[\s\S]{0,120}UITouchPhaseStationary/);
+  const touchesEndedStart = vcMm.indexOf('- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {');
+  const touchesEndedEnd = vcMm.indexOf('- (void)touchesCancelled:', touchesEndedStart);
+  assert.ok(touchesEndedStart > 0 && touchesEndedEnd > touchesEndedStart);
+  const touchesEndedBlock = vcMm.slice(touchesEndedStart, touchesEndedEnd);
+  assert.match(touchesEndedBlock, /int activeTouchCount = 0;/);
+  assert.match(touchesEndedBlock, /if \(!\[self isSlotTouchActive:slot\]\)/);
+  assert.match(touchesEndedBlock, /\[self recomputeAtomicButtonState\];/);
+  assert.match(touchesEndedBlock, /if \(activeTouchCount == 0\)\s*\{[\s\S]{0,700}g_buttons\.store\(0,\s*std::memory_order_release\);[\s\S]{0,300}g_lt\.store\(0,\s*std::memory_order_release\);[\s\S]{0,450}\[self resetLeftStickVisualAndAtomicsAnimated:YES\];[\s\S]{0,200}\[self resetRightCameraVisualAndAtomics\];/);
 
-  // 4. Compact InputTrace summary appended into [CONTROLLERS, INPUT & HAPTICS] of kronos_diag_*.log
-  assert.match(
-    vcMm,
-    /InputTrace:\s*Down=%u Up=%u Cancel=%u HitMissNear=%u OwnReject=%u SwallowedTaps=%u PollGaps40ms=%u MaxUI2GuestMs=%\.1f AvgUI2GuestMs=%\.1f TraceFile=kronos_input_trace\.log/
-  );
+  // 3. Dedicated iPhone Duo Layout & Transition Forensic Logger (kronos_duo_layout.log)
+  //    - 2 MB hard cap, crash-safe fflush + fsync on critical transitions, header with version/device/iOS/Foldable/Inner/Win/Scale/Pad
+  assert.match(vcH, /void MarathonIOS_DuoLayoutLogEvent\(const char\* trigger\);/);
+  assert.match(vcH, /void MarathonIOS_DuoLayoutLogTransitionSize\(float widthPt, float heightPt, bool isCompletion\);/);
+  assert.match(vcMm, /kDuoLayoutMaxFileBytes\s*=\s*2u\s*\*\s*1024u\s*\*\s*1024u;/);
+  assert.match(vcMm, /kronos_duo_layout\.log/);
+  assert.match(vcMm, /std::fflush\(g_duoLayoutLogFile\);/);
+  assert.match(vcMm, /::fsync\(fileno\(g_duoLayoutLogFile\)\);/);
+  assert.match(vcMm, /KronosDuoLayoutWriteHeaderIfNeeded/);
+  assert.match(vcMm, /Foldable=%d Inner=%d Win=%\.0fx%\.0f Scale=%\.2f Pad=%d/);
 
-  // 5. Resign-active and LOG-export flush hooks wired without blocking main thread
-  assert.match(vcMm, /onAppWillResignActive:[\s\S]*?KronosInputTraceFlushAsync\(\);/);
-  assert.match(vcMm, /toggleDiagLogRecording[\s\S]*?USER_LOG_TRIGGER[\s\S]*?KronosInputTraceFlushAsync\(\);/);
-  assert.match(vcMm, /finishDiagLogAndPresentShareSheet[\s\S]*?MarathonIOS_DiagSessionStopAndExport[\s\S]*?KronosInputTraceFlushSyncFromBackground\(\);/);
+  // 4. All 15 discrete Duo/layout/orientation/hinge/visibility/LOG/resign triggers wired across vcMm, platformMm, and SDL_uikitviewcontroller.m
+  const duoTriggers = [
+    'HINGE_UPDATE',
+    'SCENE_GEOMETRY',
+    'WILL_TRANSITION_SIZE',
+    'DID_LAYOUT_SUBVIEWS',
+    'TRAIT_CHANGE',
+    'SEATED_ENTER_BEGIN',
+    'SEATED_ENTER_END',
+    'SEATED_EXIT_BEGIN',
+    'SEATED_EXIT_END',
+    'ORIENTATION_REQUEST',
+    'METAL_PAUSE',
+    'METAL_RESUME',
+    'LAYOUT_CONTROLS',
+    'APP_RESIGN',
+    'USER_LOG_MARKER',
+  ];
+  const combinedSources = `${vcMm}\n${platformMm}\n${applySh}`;
+  for (const trig of duoTriggers) {
+    assert.ok(combinedSources.includes(`"${trig}"`) || combinedSources.includes(`\\"${trig}\\"`), `Missing Duo layout trigger: ${trig}`);
+  }
+  assert.match(platformMm, /MarathonIOS_DuoLayoutLogEvent\("METAL_PAUSE"\);/);
+  assert.match(platformMm, /MarathonIOS_DuoLayoutLogEvent\("METAL_RESUME"\);/);
+  assert.match(applySh, /MarathonIOS_DuoLayoutLogTransitionSize\(/);
+  assert.match(applySh, /DID_LAYOUT_SUBVIEWS/);
+  assert.match(applySh, /TRAIT_CHANGE/);
 
-  // 6. Ironclad freezes untouched + 25-file byte-for-byte parity
+  // 5. [GEOM], [CTRL_MAP], and [ANOMALY] red-flag checks + contextual RT naming + LOG button flush hook
+  assert.match(vcMm, /"DUO_EVENT"/);
+  assert.match(vcMm, /"GEOM"/);
+  assert.match(vcMm, /"CTRL_MAP"/);
+  assert.match(vcMm, /"ANOMALY"/);
+  for (const anomaly of ['OFFSCREEN_CTRL', 'BOUNDS_MISMATCH', 'SUPERVIEW_MISMATCH', 'METAL_FRAME_MISMATCH', 'OVERLAP_CTRL']) {
+    assert.ok(vcMm.includes(anomaly), `Missing Duo layout anomaly check: ${anomaly}`);
+  }
+  for (const ctrl of ['"LB"', '"LT"', '"BACK"', '"GEAR"', '"START"', '"RT"', '"RB"', '"STICK_L"', '"DPAD"', '"BTN_A"', '"BTN_B"', '"BTN_X"', '"BTN_Y"', 'CAM_R', 'SILVER_CTX_RT', 'ELISE_CTX_RT', 'SUPER_CTX_RT']) {
+    assert.ok(vcMm.includes(ctrl), `Missing [CTRL_MAP] control entry: ${ctrl}`);
+  }
+  assert.match(vcMm, /toggleDiagLogRecording[\s\S]*?USER_LOG_MARKER[\s\S]*?duoLayoutDumpGeomAndControlsForReason:"USER_LOG_MARKER" includeControls:YES forceFsync:YES/);
+  assert.match(vcMm, /finishDiagLogAndPresentShareSheet[\s\S]*?KronosDuoLayoutFlushImmediate\(true\);/);
+  assert.match(vcMm, /onAppWillResignActive:[\s\S]*?APP_RESIGN/);
+
+  // 6. Strict naming freeze (ZERO "DS" / "NDS" / "DS Mode") + ironclad feature freeze + 25-file byte-for-byte parity
+  const duoDumpStart = vcMm.indexOf('iPhone Duo Layout & Transition Forensic Logger');
+  const duoDumpEnd = vcMm.indexOf('Standard XAMINPUT_GAMEPAD_*', duoDumpStart);
+  assert.ok(duoDumpStart > 0 && duoDumpEnd > duoDumpStart);
+  assert.doesNotMatch(vcMm.slice(duoDumpStart, duoDumpEnd), /\b(NDS|DS Mode|DS)\b/);
   assert.match(vcMm, /IsRealFoldableHardwareOrDuoGeometry/);
   assert.match(vcMm, /KronosiOS/);
   assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
@@ -5871,7 +5904,7 @@ test('Diagnostic Instrumentation: zero-overhead lock-free async Input Forensic T
   }
 });
 
-test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches & off-main haptics, 1-poll button latch, edge deferral, accWin hide, and MAIN_BLOCK watchdog', () => {
+test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches & off-main haptics, 1-poll button latch, edge deferral, and accWin hide', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 25);
   const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
@@ -5884,7 +5917,6 @@ test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches 
     'MarathonIOS_IsMainThread',
     'MarathonIOS_PumpMainRunLoopSlice',
     'MarathonIOS_WakeMainRunLoop',
-    'MarathonIOS_RecordMainThreadBlock',
   ]) {
     assert.ok(vcH.includes(sym), `ios_virtual_controller.h must declare ${sym}`);
     assert.ok(platformMm.includes(sym) || vcMm.includes(sym), `iOS sources must implement ${sym}`);
@@ -5895,16 +5927,12 @@ test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches 
   assert.match(platformMm, /CFRunLoopRunInMode\(kCFRunLoopDefaultMode,\s*maxSeconds,\s*true\)/);
   assert.match(platformMm, /CFRunLoopWakeUp\(rl\)/);
   assert.match(platformMm, /MarathonIOS_RenderThreadLeave[\s\S]{0,500}MarathonIOS_WakeMainRunLoop\(\);/);
-  assert.match(platformMm, /MarathonIOS_RecordMainThreadBlock\(phase \? phase : "MainThread",/);
-  assert.match(platformMm, /MarathonIOS_RecordMainThreadBlock\("CFRunLoopSlice",\s*sliceMs\);/);
 
   // gpu/video.cpp: WaitRender + 60Hz CPU Base Pacer pump CFRunLoop instead of blocking Thread 0
   assert.match(
     applySh,
     /while\s*\(!g_executedCommandList\.load\(std::memory_order_acquire\)\)\s*\{\s*MarathonIOS_PumpMainRunLoopSlice\(0\.0015\);\s*\}/
   );
-  assert.match(applySh, /Video::Present:WaitRender/);
-  assert.match(applySh, /Video::Present:CheckSwapChain/);
   assert.match(applySh, /MarathonIOS_PumpMainRunLoopSlice\(std::min\(remSec,\s*0\.0015\)\)/);
 
   // plume_metal.cpp: waitForCommandFence pumps CFRunLoop on Thread 0 + addCompletedHandler wakes main runloop
@@ -5950,15 +5978,12 @@ test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches 
   assert.match(vcMm, /self\.externalDisplayAccessoryWindow\.hidden = NO;/);
   assert.match(vcMm, /self\.externalDisplayAccessoryWindow\.hidden = YES;/);
 
-  // 5. MAIN_BLOCK watchdog line emitted to kronos_input_trace.log for Thread-0 blocks >= 30ms
-  assert.match(vcMm, /void MarathonIOS_RecordMainThreadBlock\(const char\* phase, double blockMs\)/);
-  assert.match(vcMm, /KronosInputTracePushFmt\("MAIN_BLOCK", "phase=%s ms=%\.1f",/);
-
-  // 6. All 25 generated files maintain 100% byte-for-byte parity with disk
+  // 5. All 25 generated files maintain 100% byte-for-byte parity with disk
   for (const file of files) {
     const onDisk = fs.readFileSync(file.path, 'utf8');
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
 
 

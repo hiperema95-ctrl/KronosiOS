@@ -8345,7 +8345,6 @@ extern "C" {
 bool MarathonIOS_IsMainThread(void);
 void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds);
 void MarathonIOS_WakeMainRunLoop(void);
-void MarathonIOS_RecordMainThreadBlock(const char* phase, double blockMs);
 }
 #endif
 #endif
@@ -9661,7 +9660,6 @@ if metal_cpp.exists():
             'extern "C" bool MarathonIOS_IsMainThread(void);\\n'
             'extern "C" void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds);\\n'
             'extern "C" void MarathonIOS_WakeMainRunLoop(void);\\n'
-            'extern "C" void MarathonIOS_RecordMainThreadBlock(const char* phase, double blockMs);\\n'
             "#endif\\n"
             "namespace plume {\\n"
             "#if !PLUME_MACOS\\n"
@@ -13131,10 +13129,6 @@ static void DrawFPS()
     {
         const auto tAfterAcq = std::chrono::steady_clock::now();
         iosAcquireMs = std::chrono::duration<double, std::milli>(tAfterAcq - tAcq0).count();
-        if (iosAcquireMs >= 30.0)
-        {
-            MarathonIOS_RecordMainThreadBlock("Video::Present:CheckSwapChain", iosAcquireMs);
-        }
         static std::chrono::steady_clock::time_point s_iosPrevPresent{};
         double frameMs = 0.0;
         if (s_iosPrevPresent.time_since_epoch().count() != 0)
@@ -16120,7 +16114,7 @@ if sdl_vc.exists():
         assert "@implementation SDL_uikitviewcontroller" in vcsrc, "Failed to locate @implementation SDL_uikitviewcontroller in SDL_uikitviewcontroller.m"
         vcsrc = vcsrc.replace(
             "@implementation SDL_uikitviewcontroller",
-            "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
+            "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern void MarathonIOS_DuoLayoutLogEvent(const char *trigger) __attribute__((weak));\\nextern void MarathonIOS_DuoLayoutLogTransitionSize(float widthPt, float heightPt, bool isCompletion) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
             1
         )
         vcsrc, replaced_orient = _replace_objc_method_body(
@@ -16175,6 +16169,9 @@ if sdl_vc.exists():
                 extra_vc_methods += '''- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
 {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    if (MarathonIOS_DuoLayoutLogTransitionSize != NULL) {
+        MarathonIOS_DuoLayoutLogTransitionSize((float)size.width, (float)size.height, false);
+    }
     [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
@@ -16193,10 +16190,43 @@ if sdl_vc.exists():
         [self.view layoutIfNeeded];
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
+        if (MarathonIOS_DuoLayoutLogTransitionSize != NULL) {
+            MarathonIOS_DuoLayoutLogTransitionSize((float)size.width, (float)size.height, true);
+        }
         if (@available(iOS 13.0, *)) {
             [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:self.view.window.windowScene];
         }
     }];
+}
+'''
+            if "viewDidLayoutSubviews" in vcsrc:
+                vcsrc = vcsrc.replace(
+                    "[super viewDidLayoutSubviews];",
+                    "[super viewDidLayoutSubviews];\\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\\n    if (MarathonIOS_DuoLayoutLogEvent != NULL) {\\n        MarathonIOS_DuoLayoutLogEvent(\\"DID_LAYOUT_SUBVIEWS\\");\\n    }\\n#endif",
+                    1
+                )
+            else:
+                extra_vc_methods += '''- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    if (MarathonIOS_DuoLayoutLogEvent != NULL) {
+        MarathonIOS_DuoLayoutLogEvent("DID_LAYOUT_SUBVIEWS");
+    }
+}
+'''
+            if "traitCollectionDidChange:" in vcsrc:
+                vcsrc = vcsrc.replace(
+                    "[super traitCollectionDidChange:previousTraitCollection];",
+                    "[super traitCollectionDidChange:previousTraitCollection];\\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\\n    if (MarathonIOS_DuoLayoutLogEvent != NULL) {\\n        MarathonIOS_DuoLayoutLogEvent(\\"TRAIT_CHANGE\\");\\n    }\\n#endif",
+                    1
+                )
+            else:
+                extra_vc_methods += '''- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection
+{
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (MarathonIOS_DuoLayoutLogEvent != NULL) {
+        MarathonIOS_DuoLayoutLogEvent("TRAIT_CHANGE");
+    }
 }
 '''
             extra_vc_methods += "#endif\\n"
