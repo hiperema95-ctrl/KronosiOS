@@ -155,7 +155,7 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
         <string>metal</string>
     </array>
     <key>UIRequiresFullScreen</key>
-    <false/>
+    <true/>
     <key>UIStatusBarHidden</key>
     <true/>
     <key>UIViewControllerBasedStatusBarAppearance</key>
@@ -174,13 +174,13 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>CADisableMinimumFrameDurationOnPhone</key>
-    <${p.enable120HzProMotion ? 'true' : 'false'}/>
+    ${p.enable120HzProMotion ? '<true/>' : '<false/>'}
     <key>LSSupportsGameMode</key>
     <true/>
     <key>UIFileSharingEnabled</key>
-    <${p.enableFileSharingApp ? 'true' : 'false'}/>
+    ${p.enableFileSharingApp ? '<true/>' : '<false/>'}
     <key>LSSupportsOpeningDocumentsInPlace</key>
-    <${p.enableFileSharingApp ? 'true' : 'false'}/>
+    ${p.enableFileSharingApp ? '<true/>' : '<false/>'}
     <key>UISupportsDocumentBrowser</key>
     <false/>
     <key>GCSupportsControllerUserInteraction</key>
@@ -7329,6 +7329,8 @@ static std::atomic<bool> g_sceneAccessoryRegistered{false};
 static std::atomic<bool> g_sceneAccessoryAvailable{false};
 static std::atomic<bool> g_sceneAccessoryEnabled{false};
 
+static UIInterfaceOrientationMask KronosAllowedOrientations(UIWindow *window);
+
 @class KronosExternalDisplayAccessoryVC;
 static __weak KronosExternalDisplayAccessoryVC *g_externalDisplayAccessoryVC = nil;
 static UIWindow *g_externalDisplayAccessoryWindow = nil;
@@ -7346,6 +7348,12 @@ static UIWindow *g_externalDisplayAccessoryWindow = nil;
 @end
 
 @implementation KronosExternalDisplayAccessoryVC
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    // CRITICAL: accWin lives inside the SAME primary UIWindowScene as SDL's window.
+    // Delegate directly to KronosAllowedOrientations so accVC NEVER vetoes Seated Mask=0x02!
+    return KronosAllowedOrientations(FindActiveAppWindow());
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -7952,6 +7960,41 @@ static BOOL IsDuoInnerDisplay(UIWindow *window) {
 //     -> ALL OTHER inner display states (including launch hingeStatus == 0 AND Unfolded Flat hingeStatus == 3!):
 //          UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight (0x1A)
 //        NEVER return 0x18 on the Duo inner display so iOS 27 TN3192 resizable scenes never lock out Seated Portrait!
+// CRITICAL UIKit invariant: NEVER assign UIWindow.frame when win.transform is non-identity
+// (e.g. a 90-degree Landscape rotation transform), because setting win.frame=(W,H) through a
+// 90-degree transform SWAPS win.bounds to (H,W) (669x951 inside 951x669 or 678x466 inside 466x678)!
+static inline void KronosSyncWindowFrameSafely(UIWindow *win, CGRect sceneBounds) {
+    if (!win || sceneBounds.size.width < 64.0 || sceneBounds.size.height < 64.0) return;
+    if (!CGAffineTransformIsIdentity(win.transform)) return;
+    if (std::fabs(win.bounds.size.width - sceneBounds.size.width) > 1.0 ||
+        std::fabs(win.bounds.size.height - sceneBounds.size.height) > 1.0 ||
+        !CGRectEqualToRect(win.frame, sceneBounds)) {
+        win.frame = sceneBounds;
+    }
+}
+
+static inline void KronosSyncRootViewFrameSafely(UIView *rootView, UIWindow *win) {
+    if (!rootView || !win || rootView == win) return;
+    if (!CGAffineTransformIsIdentity(rootView.transform)) return;
+    const CGRect target = win.bounds;
+    if (target.size.width < 64.0 || target.size.height < 64.0) return;
+    if (!CGRectEqualToRect(rootView.frame, target)) {
+        rootView.frame = target;
+    }
+}
+
+static inline void KronosSyncSDLOrientationsHint(UIInterfaceOrientationMask mask) {
+    if (SDL_SetHint == NULL) return;
+    const char *hintVal = "LandscapeLeft LandscapeRight Portrait";
+    if (mask == UIInterfaceOrientationMaskPortrait) {
+        hintVal = "Portrait";
+    } else if (mask == UIInterfaceOrientationMaskLandscape) {
+        hintVal = "LandscapeLeft LandscapeRight";
+    }
+    SDL_SetHint("SDL_ORIENTATIONS", hintVal);
+    SDL_SetHint("SDL_IOS_ORIENTATIONS", hintVal);
+}
+
 static UIInterfaceOrientationMask KronosAllowedOrientations(UIWindow *window) {
     UIWindowScene *activeScene = nil;
     const CGSize winSz = ResolveDuoActivePointSize(window, &activeScene);
@@ -7981,12 +8024,13 @@ static UIInterfaceOrientationMask KronosAllowedOrientations(UIWindow *window) {
                     (UIInterfaceOrientationMaskPortrait |
                      UIInterfaceOrientationMaskLandscapeLeft |
                      UIInterfaceOrientationMaskLandscapeRight);
-                if (hingeStatus == 2 && angleDeg >= 55.0f && angleDeg <= 155.0f &&
+                if (hingeStatus == 2 && angleDeg >= 55.0f && angleDeg <= 150.0f &&
                     devOri != UIDeviceOrientationPortrait &&
                     devOri != UIDeviceOrientationPortraitUpsideDown) {
-                    resultMask = UIInterfaceOrientationIsPortrait(curOri)
-                        ? kDuoInnerAll
-                        : UIInterfaceOrientationMaskPortrait;
+                    // Stay strictly locked to Portrait (0x02) throughout Seated posture;
+                    // cleanly releases back to kDuoInnerAll (0x1A) when unfolded flat (hingeStatus==3 || angleDeg>150)
+                    // or back to Landscape (0x18) when folded closed (!isInnerScreen).
+                    resultMask = UIInterfaceOrientationMaskPortrait;
                 } else {
                     resultMask = kDuoInnerAll;
                 }
@@ -8461,6 +8505,8 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 // Duo layout forensic logger deduplication state (diagnostics ONLY — zero gameplay impact)
 @property (nonatomic, copy) NSString *duoLayoutLastKey;
 @property (nonatomic, copy) NSString *duoLayoutLastDidLayoutKey;
+@property (nonatomic, assign) BOOL layoutReentryGuard;
+@property (nonatomic, assign) const char *pendingLayoutSource;
 
 - (void)cancelTVOledBlackoutTimer;
 - (void)scheduleTVOledBlackoutTimer;
@@ -8474,6 +8520,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)handleDuoHingeUpdate:(id)update;
 - (void)evaluateDuoSeatedModeWithDebounce:(BOOL)debounce;
 - (void)applyDuoSeatedModeActive:(BOOL)active;
+- (void)syncMetalDrawableSizeIfAspectDriftedForReason:(const char *)reason;
 - (void)duoLayoutDumpGeomAndControlsForReason:(const char *)reason includeControls:(BOOL)includeControls forceFsync:(BOOL)forceFsync;
 @end
 
@@ -10792,12 +10839,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
     if (!g_isFoldableDevice.load(std::memory_order_acquire) && !IsKnownFoldablePhoneModel()) return;
 
-    (void)window;
     InstallDuoOrientationSwizzleGuardIfNeeded();
-    // Keep SDL3's static orientation ceiling unlocked; dynamic KronosAllowedOrientations(window) enforces all locks!
-    if (SDL_SetHint != NULL) {
-        SDL_SetHint("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight Portrait");
-    }
+    UIWindow *immediateWin = window ?: self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+    const UIInterfaceOrientationMask immediateMask = KronosAllowedOrientations(immediateWin);
+    KronosSyncSDLOrientationsHint(immediateMask);
 
     // Debounced async posture + geometry sync — NEVER synchronously inside layoutSubviews or UIHingeInteraction callback!
     if (!self.duoOrientationRefreshPending) {
@@ -10811,20 +10856,27 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 UIWindow *targetWin = strongSelf.window ?: (UIWindow *)strongSelf.duoHingeHostView ?: FindActiveAppWindow();
                 if (!targetWin) return;
 
-                UIViewController *rootVC = targetWin.rootViewController;
-                if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
-                    [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
-                }
-                if (rootVC && rootVC.parentViewController &&
-                    [rootVC.parentViewController respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
-                    [rootVC.parentViewController setNeedsUpdateOfSupportedInterfaceOrientations];
-                }
-
                 const BOOL isInner = IsDuoInnerDisplay(targetWin);
                 const int hingeSt = g_duoHingeStatus.load(std::memory_order_acquire);
+                const float angleDeg = g_duoHingeAngleDeg.load(std::memory_order_acquire);
                 const UIInterfaceOrientationMask targetMask = KronosAllowedOrientations(targetWin);
+                KronosSyncSDLOrientationsHint(targetMask);
+
                 const UIDeviceOrientation devOri = [UIDevice currentDevice].orientation;
                 g_duoLastDevOri.store(static_cast<long>(devOri), std::memory_order_release);
+
+                // Notify EVERY controller in the primary scene BEFORE requesting geometry update
+                // (rootVC + presentedVC + parentVC + accWin.rootViewController) so UIKit never vetoes Mask=0x02!
+                UIViewController *rootVC = targetWin.rootViewController;
+                auto notifyVC = [](UIViewController *vc) {
+                    if (vc && [vc respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+                        [vc setNeedsUpdateOfSupportedInterfaceOrientations];
+                    }
+                };
+                notifyVC(rootVC);
+                notifyVC(rootVC ? rootVC.presentedViewController : nil);
+                notifyVC(rootVC ? rootVC.parentViewController : nil);
+                notifyVC(strongSelf.externalDisplayAccessoryVC ?: g_externalDisplayAccessoryVC);
 
                 if (@available(iOS 16.0, *)) {
                     UIWindowScene *ws = targetWin.windowScene;
@@ -10833,9 +10885,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                         g_duoLastCurOri.store(static_cast<long>(curOri), std::memory_order_release);
                         if (!strongSelf.tvGamepadMode && !MarathonIOS_IsTVModeActive()) {
                             const BOOL curIsPortrait = UIInterfaceOrientationIsPortrait(curOri);
-                            // Request Portrait for direct Folded -> Seated transitions; ONLY force Landscape on Folded cover (!isInner)
                             const BOOL wantPortrait = isInner && (hingeSt == 2) && (targetMask == UIInterfaceOrientationMaskPortrait) && !curIsPortrait;
-                            const BOOL wantLandscape = (!isInner) && curIsPortrait;
+                            const BOOL wantLandscape = ((!isInner) || (isInner && (hingeSt == 3 || angleDeg > 150.0f))) && curIsPortrait;
                             if (wantPortrait || wantLandscape) {
                                 const UIInterfaceOrientationMask reqMask = wantPortrait
                                     ? UIInterfaceOrientationMaskPortrait
@@ -10854,10 +10905,20 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                                         if (err) {
                                             char errMsg[256];
                                             std::snprintf(errMsg, sizeof(errMsg),
-                                                "requestGeometryUpdate error: (%s) %s",
+                                                "requestGeometryUpdate error: (%s) code=%ld domain=%s %s",
                                                 wantPortrait ? "Portrait" : "Landscape",
+                                                static_cast<long>(err.code),
+                                                err.domain ? err.domain.UTF8String : "none",
                                                 err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
                                             MarathonIOS_LogLine("DUO", errMsg);
+                                            char duoErr[256];
+                                            std::snprintf(duoErr, sizeof(duoErr),
+                                                "req=%s code=%ld domain=%s err=%s",
+                                                wantPortrait ? "Portrait" : "Landscape",
+                                                static_cast<long>(err.code),
+                                                err.domain ? err.domain.UTF8String : "none",
+                                                err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
+                                            KronosDuoLayoutLogEventWithExtra("ORIENTATION_ERR", -1, -1, duoErr);
                                         }
                                     }];
                                 }
@@ -10963,6 +11024,108 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     });
 }
 
+- (void)syncMetalDrawableSizeIfAspectDriftedForReason:(const char *)reason {
+    if (self.tvGamepadMode || MarathonIOS_IsTVModeActive()) return;
+    if (![self isAppForegroundActive]) return;
+    UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+    if (!win) return;
+    UIView *rootView = (win.rootViewController && win.rootViewController.view) ? win.rootViewController.view : win;
+    UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
+    if (!metalView) return;
+
+    const BOOL metalIsRootView = (metalView == rootView);
+    CGRect expectedMetalFrame = CGRectZero;
+    if (self.duoSeatedModeActive) {
+        const float dx = g_duoGameViewportX.load(std::memory_order_acquire);
+        const float dy = g_duoGameViewportY.load(std::memory_order_acquire);
+        const float dw = g_duoGameViewportW.load(std::memory_order_acquire);
+        const float dh = g_duoGameViewportH.load(std::memory_order_acquire);
+        if (dw >= 64.0f && dh >= 64.0f) {
+            CGRect topRect = CGRectMake((CGFloat)dx, (CGFloat)dy, (CGFloat)dw, (CGFloat)dh);
+            expectedMetalFrame = (!metalIsRootView && metalView.superview != nil && metalView.superview != rootView && rootView != nil)
+                ? [rootView convertRect:topRect toView:metalView.superview]
+                : topRect;
+        }
+    } else if (!metalIsRootView) {
+        expectedMetalFrame = (metalView.superview && metalView.superview.bounds.size.width >= 64.0 && metalView.superview.bounds.size.height >= 64.0)
+            ? metalView.superview.bounds
+            : (rootView ? rootView.bounds : win.bounds);
+    }
+
+    const BOOL frameDrifted = (!metalIsRootView &&
+                               CGAffineTransformIsIdentity(metalView.transform) &&
+                               expectedMetalFrame.size.width >= 64.0 &&
+                               expectedMetalFrame.size.height >= 64.0 &&
+                               (std::fabs(metalView.frame.origin.x - expectedMetalFrame.origin.x) > 0.5 ||
+                                std::fabs(metalView.frame.origin.y - expectedMetalFrame.origin.y) > 0.5 ||
+                                std::fabs(metalView.frame.size.width - expectedMetalFrame.size.width) > 0.5 ||
+                                std::fabs(metalView.frame.size.height - expectedMetalFrame.size.height) > 0.5));
+
+    CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+    CGRect targetLayerBounds = metalIsRootView
+        ? (self.duoSeatedModeActive && expectedMetalFrame.size.width >= 64.0 ? expectedMetalFrame : (rootView ? rootView.bounds : metalView.bounds))
+        : (expectedMetalFrame.size.width >= 64.0 ? CGRectMake(0.0, 0.0, expectedMetalFrame.size.width, expectedMetalFrame.size.height) : metalView.bounds);
+    if (targetLayerBounds.size.width < 64.0 || targetLayerBounds.size.height < 64.0) return;
+
+    UIScreen *scr = (win.windowScene && win.windowScene.screen) ? win.windowScene.screen
+        : (win.screen ?: [UIScreen mainScreen]);
+    CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
+        : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
+    CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
+    if (effScale <= 0.0) effScale = nativeScale;
+    const uint32_t expectedDrwW = static_cast<uint32_t>(std::lround(targetLayerBounds.size.width * effScale));
+    const uint32_t expectedDrwH = static_cast<uint32_t>(std::lround(targetLayerBounds.size.height * effScale));
+    if (expectedDrwW < 64 || expectedDrwH < 64) return;
+
+    BOOL drawableDrifted = NO;
+    if (ml) {
+        const CGSize curDrw = ml.drawableSize;
+        if (curDrw.width < 1.0 || curDrw.height < 1.0) {
+            drawableDrifted = YES;
+        } else {
+            const double frameAspect = static_cast<double>(targetLayerBounds.size.width) / static_cast<double>(targetLayerBounds.size.height);
+            const double drawAspect  = static_cast<double>(curDrw.width) / static_cast<double>(curDrw.height);
+            if (std::fabs(frameAspect - drawAspect) > 0.05 ||
+                std::fabs(static_cast<double>(curDrw.width) - static_cast<double>(expectedDrwW)) > 4.0 ||
+                std::fabs(static_cast<double>(curDrw.height) - static_cast<double>(expectedDrwH)) > 4.0) {
+                drawableDrifted = YES;
+            }
+        }
+    }
+
+    if (!frameDrifted && !drawableDrifted) return;
+
+    MarathonIOS_VideoParkForDisplaySwap(true);
+    @try {
+        if (frameDrifted) {
+            metalView.frame = expectedMetalFrame;
+            [metalView setNeedsLayout];
+            [metalView layoutIfNeeded];
+            if (!CGRectEqualToRect(metalView.frame, expectedMetalFrame)) {
+                metalView.frame = expectedMetalFrame;
+            }
+        }
+        if (ml && (drawableDrifted || frameDrifted)) {
+            const CGRect finalLayerBounds = metalIsRootView ? targetLayerBounds : metalView.bounds;
+            if (finalLayerBounds.size.width >= 64.0 && finalLayerBounds.size.height >= 64.0) {
+                ml.frame = finalLayerBounds;
+                MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), expectedDrwW, expectedDrwH);
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+    } @finally {
+        MarathonIOS_VideoParkForDisplaySwap(false);
+    }
+
+    char extra[160];
+    std::snprintf(extra, sizeof(extra), "src=%s frame=(%.1f,%.1f,%.1f,%.1f) drw=%ux%u",
+        reason ? reason : "sync",
+        static_cast<double>(metalView.frame.origin.x), static_cast<double>(metalView.frame.origin.y),
+        static_cast<double>(metalView.frame.size.width), static_cast<double>(metalView.frame.size.height),
+        expectedDrwW, expectedDrwH);
+    KronosDuoLayoutLogEventWithExtra("DRAWABLE_RESYNC", -1, -1, extra);
+}
+
 - (void)onSceneGeometryChanged:(NSNotification *)note {
     UIWindowScene *notifiedScene = [note.object isKindOfClass:[UIWindowScene class]] ? (UIWindowScene *)note.object : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -10972,11 +11135,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (sceneBounds.size.width < 64.0 || sceneBounds.size.height < 64.0) {
             return;
         }
-        if (win && !CGRectEqualToRect(win.frame, sceneBounds)) {
-            win.frame = sceneBounds;
-            [win setNeedsLayout];
-            [win layoutIfNeeded];
-        }
+        KronosSyncWindowFrameSafely(win, sceneBounds);
+        UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : nil;
+        KronosSyncRootViewFrameSafely(rootView, win);
 
         // CRITICAL: Detect Duo foldable geometry, update Folded vs Inner Portrait eligibility,
         // and evaluate Seated split mode BEFORE any fullscreen stretch!
@@ -11052,11 +11213,21 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 self.tvBackdropView.hidden = YES;
                 self.tvOledBlackoutView.alpha = 0.0;
                 self.tvOledBlackoutView.hidden = YES;
+                if (!self.hidden && !self.gearOnlyControllerMode) {
+                    self.controlsContainer.hidden = NO;
+                    self.controlsContainer.alpha = self.preferredOpacity;
+                    self.gearButton.hidden = NO;
+                    self.gearButton.alpha = self.preferredOpacity;
+                    [self wakeControlsAnimated:NO];
+                }
+                self.pendingLayoutSource = "SCENE_GEOMETRY";
                 [self setNeedsLayout];
                 [self layoutIfNeeded];
                 MarathonIOS_VideoParkForDisplaySwap(false);
                 [self duoLayoutDumpGeomAndControlsForReason:"SCENE_GEOMETRY" includeControls:YES forceFsync:NO];
             }
+        } else if (!self.tvGamepadMode && !self.duoSeatedModeActive) {
+            [self syncMetalDrawableSizeIfAspectDriftedForReason:"SCENE_GEOMETRY"];
         }
         if (isFoldable && !self.tvGamepadMode) {
             [self evaluateDuoSeatedModeWithDebounce:YES];
@@ -11231,12 +11402,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : win;
     if (!rootView) return NO;
 
-    // Sync rootView frame with live scene bounds before computing split geometry
+    // Sync window & rootView safely (never mutate win.frame when rotated!) before computing split geometry
     if (win && win.windowScene) {
         CGRect sb = win.windowScene.coordinateSpace.bounds;
-        if (sb.size.width >= 64.0 && sb.size.height >= 64.0 && !CGRectEqualToRect(rootView.frame, sb)) {
-            rootView.frame = sb;
-        }
+        KronosSyncWindowFrameSafely(win, sb);
+        KronosSyncRootViewFrameSafely(rootView, win);
         g_duoLastCurOri.store(static_cast<long>(win.windowScene.interfaceOrientation), std::memory_order_release);
     }
     g_duoLastDevOri.store(static_cast<long>([UIDevice currentDevice].orientation), std::memory_order_release);
@@ -11357,7 +11527,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         UIViewController *phoneVC = self.duoRootVC ?: (win ? win.rootViewController : nil);
         if (!win || !phoneVC) return;
 
-        // Ensure window & root host frame match live UIWindowScene bounds before computing split/restore rects
+        // Ensure window & root host frame match live bounds safely (never swap W/H via rotated win.frame!)
         CGRect liveSceneBounds = (win.windowScene != nil &&
                                   win.windowScene.coordinateSpace.bounds.size.width >= 64.0 &&
                                   win.windowScene.coordinateSpace.bounds.size.height >= 64.0)
@@ -11366,9 +11536,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (liveSceneBounds.size.width < 64.0 || liveSceneBounds.size.height < 64.0) {
             return;
         }
-        if (!CGRectEqualToRect(win.frame, liveSceneBounds)) {
-            win.frame = liveSceneBounds;
-        }
+        KronosSyncWindowFrameSafely(win, liveSceneBounds);
 
         // ZERO REPARENTING of rootVC.view, sdlView, or metalView: leave SDL3's view hierarchy 100% intact!
         UIView *rootView = phoneVC.view ?: win;
@@ -11378,9 +11546,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             if (self.tvGamepadMode || MarathonIOS_IsTVModeActive()) {
                 return;
             }
-            if (!CGRectEqualToRect(rootView.frame, liveSceneBounds)) {
-                rootView.frame = liveSceneBounds;
-            }
+            KronosSyncRootViewFrameSafely(rootView, win);
 
             UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
             // Defer cleanly during early boot before SDL_uikitmetalview is attached or laid out
@@ -11485,11 +11651,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
             const BOOL metalDimsChanged =
                 (metalIsRootView ||
+                 std::fabs(metalView.frame.origin.x - targetMetalFrame.origin.x) > 0.5 ||
+                 std::fabs(metalView.frame.origin.y - targetMetalFrame.origin.y) > 0.5 ||
                  std::fabs(metalView.frame.size.width - targetMetalFrame.size.width) > 0.5 ||
                  std::fabs(metalView.frame.size.height - targetMetalFrame.size.height) > 0.5 ||
                  !wasActive);
 
-            // Park Render Thread ONLY when Metal viewport dimensions change (guaranteed unpark in @finally + RAII!)
+            // Park Render Thread ONLY when Metal viewport origin or dimensions change (guaranteed unpark in @finally + RAII!)
             if (metalDimsChanged) {
                 parkGuard.park();
             }
@@ -11517,6 +11685,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             if (!metalIsRootView) {
                 [metalView setNeedsLayout];
                 [metalView layoutIfNeeded];
+                // Re-assert exact centered Seated origin & size (32,52,604,340) BEFORE resuming Metal
+                // in case SDL_uikitmetalview / rootView layout attempted to snap origin back to (0,0)!
+                if (!CGRectEqualToRect(metalView.frame, targetMetalFrame)) {
+                    metalView.frame = targetMetalFrame;
+                }
             }
             if (metalDimsChanged) {
                 CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
@@ -11545,8 +11718,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             [self bringSubviewToFront:self.gearButton];
             [self bringSubviewToFront:self.quickBarView];
             [self refreshQuickBarLabels];
+            self.pendingLayoutSource = "SEATED_ENTER";
             [self setNeedsLayout];
             [self layoutIfNeeded];
+            if (!metalIsRootView && !CGRectEqualToRect(metalView.frame, targetMetalFrame)) {
+                metalView.frame = targetMetalFrame;
+            }
             [self.gearButton setNeedsLayout];
             [self.gearButton layoutIfNeeded];
             [self.gearButton.gearRingView setNeedsDisplay];
@@ -11607,9 +11784,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         } else {
             rootView.backgroundColor = [UIColor blackColor];
         }
-        if (!CGRectEqualToRect(rootView.frame, liveSceneBounds)) {
-            rootView.frame = liveSceneBounds;
-        }
+        KronosSyncRootViewFrameSafely(rootView, win);
 
         UIView *metalView = self.duoMetalView ?: FindGameMetalView(self);
         if (metalView) {
@@ -11673,7 +11848,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
 
         [self applyInputDeviceVisibility];
+        if (!self.hidden && !self.gearOnlyControllerMode && !self.tvGamepadMode) {
+            self.controlsContainer.hidden = NO;
+            self.controlsContainer.alpha = self.preferredOpacity;
+            self.gearButton.hidden = NO;
+            self.gearButton.alpha = self.preferredOpacity;
+            [self wakeControlsAnimated:NO];
+        }
         [self refreshQuickBarLabels];
+        self.pendingLayoutSource = "SEATED_EXIT";
         [self setNeedsLayout];
         [self layoutIfNeeded];
         [self scheduleIdleFadeTimer];
@@ -11820,23 +12003,48 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [weakActiveSelf.externalDisplayAccessoryVC requestPropertiesUpdate];
                 [weakActiveSelf refreshExternalDisplayAvailabilitySilent:NO];
             });
+            UIWindow *activeWin = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+            if ([self detectFoldableHardwareFromWindow:activeWin]) {
+                [self syncDuoPortraitOrientationSupportOnWindow:activeWin];
+                [self evaluateDuoSeatedModeWithDebounce:NO];
+            }
+            [self syncMetalDrawableSizeIfAspectDriftedForReason:"APP_ACTIVE"];
+            self.pendingLayoutSource = "APP_ACTIVE";
+            [self setNeedsLayout];
         }
     });
 }
 
 - (void)safeAreaInsetsDidChange {
     [super safeAreaInsetsDidChange];
+    self.pendingLayoutSource = "SAFE_AREA";
     [self setNeedsLayout];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    // Non-Seated full-screen mode: ALWAYS align self.frame strictly to rootVC.view.bounds BEFORE reading (W, H)
+    // so controls are NEVER laid out from stale or swapped orientation dimensions!
+    UIWindow *layoutWin = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+    UIView *layoutRootView = (layoutWin && layoutWin.rootViewController && layoutWin.rootViewController.view)
+        ? layoutWin.rootViewController.view
+        : self.superview;
+    if (!self.duoSeatedModeActive && !self.tvGamepadMode &&
+        layoutRootView && self.superview == layoutRootView &&
+        layoutRootView.bounds.size.width >= 64.0 && layoutRootView.bounds.size.height >= 64.0) {
+        if (std::fabs(self.frame.origin.x - layoutRootView.bounds.origin.x) > 1.0 ||
+            std::fabs(self.frame.origin.y - layoutRootView.bounds.origin.y) > 1.0 ||
+            std::fabs(self.frame.size.width - layoutRootView.bounds.size.width) > 1.0 ||
+            std::fabs(self.frame.size.height - layoutRootView.bounds.size.height) > 1.0) {
+            self.frame = layoutRootView.bounds;
+        }
+    }
+    // Derive (W, H) strictly from self.bounds.size (single source of truth for both Fullscreen & Seated lower deck)
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
     if (w <= 0 || h <= 0) return;
 
-    // Re-apply instant touch delivery & edge-gesture deferral after orientation/bounds changes
-    // (e.g. startup portrait 603x1311 -> landscape 1311x603 transition under LiveContainer/iOS 27)
+    // Re-apply instant touch delivery, edge-gesture deferral, control wake, & drawable sync after bounds changes
     if (std::fabs(w - self.lastConfiguredBoundsSize.width) > 1.0 ||
         std::fabs(h - self.lastConfiguredBoundsSize.height) > 1.0) {
         self.lastConfiguredBoundsSize = CGSizeMake(w, h);
@@ -11846,9 +12054,25 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (self.superview) {
             [self.superview bringSubviewToFront:self];
         }
-        // Re-evaluate Duo Seated split bounds after window resize / rotation (including geometric Seated detection!)
+        // Wake/unhide virtual controls on Folded/Unfolded/Seated transitions when Touch mode is active (no physical controller)
+        if (!self.hidden && !self.gearOnlyControllerMode && !self.tvGamepadMode &&
+            !(self.duoSeatedModeActive && self.duoPhysicalControllerActive)) {
+            const CGFloat wakeAlpha = self.duoSeatedModeActive ? 1.0 : self.preferredOpacity;
+            self.controlsContainer.hidden = NO;
+            self.controlsContainer.alpha = wakeAlpha;
+            self.gearButton.hidden = NO;
+            self.gearButton.alpha = wakeAlpha;
+            self.isIdleFaded = NO;
+        }
+        // Re-evaluate Duo Seated split bounds & check drawable aspect drift after window resize / rotation
         if (!self.tvGamepadMode) {
-            UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
+            __weak typeof(self) weakLayoutSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MarathonTouchOverlayView *strongSelf = weakLayoutSelf;
+                if (!strongSelf) return;
+                [strongSelf syncMetalDrawableSizeIfAspectDriftedForReason:"LAYOUT_BOUNDS_CHANGE"];
+            });
+            UIWindow *win = layoutWin;
             if ([self detectFoldableHardwareFromWindow:win]) {
                 UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : win;
                 const BOOL wantsSeated = [self shouldEnableDuoSeatedModeForWindow:win];
@@ -11862,8 +12086,32 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
     }
 
+    // Keep controlsContainer & backdrop strictly locked to self.bounds on EVERY layout pass!
+    self.controlsContainer.frame = self.bounds;
     self.tvBackdropView.frame = self.bounds;
     self.tvOledBlackoutView.frame = self.bounds;
+
+    // While Seated Mode is active, enforce centered 16:9 metalView origin & size (e.g. 32,52,604,340) on every layout pass
+    if (self.duoSeatedModeActive && !self.tvGamepadMode) {
+        UIView *seatedMetal = self.duoMetalView ?: FindGameMetalView(self);
+        const float dx = g_duoGameViewportX.load(std::memory_order_acquire);
+        const float dy = g_duoGameViewportY.load(std::memory_order_acquire);
+        const float dw = g_duoGameViewportW.load(std::memory_order_acquire);
+        const float dh = g_duoGameViewportH.load(std::memory_order_acquire);
+        if (seatedMetal && seatedMetal != layoutRootView && CGAffineTransformIsIdentity(seatedMetal.transform) &&
+            dw >= 64.0f && dh >= 64.0f) {
+            CGRect topRect = CGRectMake((CGFloat)dx, (CGFloat)dy, (CGFloat)dw, (CGFloat)dh);
+            CGRect targetMF = (seatedMetal.superview != nil && seatedMetal.superview != layoutRootView && layoutRootView != nil)
+                ? [layoutRootView convertRect:topRect toView:seatedMetal.superview]
+                : topRect;
+            if (std::fabs(seatedMetal.frame.origin.x - targetMF.origin.x) > 0.5 ||
+                std::fabs(seatedMetal.frame.origin.y - targetMF.origin.y) > 0.5 ||
+                std::fabs(seatedMetal.frame.size.width - targetMF.size.width) > 0.5 ||
+                std::fabs(seatedMetal.frame.size.height - targetMF.size.height) > 0.5) {
+                seatedMetal.frame = targetMF;
+            }
+        }
+    }
 
     UIEdgeInsets safe = self.safeAreaInsets;
     const BOOL tvMode = self.tvGamepadMode;
@@ -12234,11 +12482,52 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     const CGFloat camMinY = thumbArcMode ? (topBarMaxY + 10.0) : (topPad + shH + 10.0);
     self.rightCameraZone = CGRectMake(camMinX, camMinY, MAX(0.0, w - camMinX), MAX(0.0, h - camMinY));
 
+    // Post-layout bounds safety clamp: guarantee NO visible control can ever be placed outside self.bounds!
+    auto clampCtrlInsideBounds = [&](UIView *v) {
+        if (!v || v.bounds.size.width <= 0.0 || v.bounds.size.height <= 0.0) return;
+        const CGRect f = v.frame;
+        if (f.size.width <= 0.0 || f.size.height <= 0.0) return;
+        CGFloat dx = 0.0;
+        CGFloat dy = 0.0;
+        if (CGRectGetMinX(f) < 0.0) dx = -CGRectGetMinX(f);
+        else if (CGRectGetMaxX(f) > w) dx = w - CGRectGetMaxX(f);
+        if (CGRectGetMinY(f) < 0.0) dy = -CGRectGetMinY(f);
+        else if (CGRectGetMaxY(f) > h) dy = h - CGRectGetMaxY(f);
+        if (std::fabs(dx) > 0.5 || std::fabs(dy) > 0.5) {
+            v.center = CGPointMake(v.center.x + dx, v.center.y + dy);
+        }
+    };
+    for (UIView *ctrlView in @[ self.btnLB, self.btnLT, self.btnRB, self.btnRT,
+                                self.btnBack, self.btnStart, self.gearButton,
+                                self.leftStickView, self.dpadView,
+                                self.btnA, self.btnB, self.btnX, self.btnY,
+                                self.contextRTButton ]) {
+        clampCtrlInsideBounds(ctrlView);
+    }
+    self.gearHitZone = CGRectInset(self.gearButton.frame, -10.0, -10.0);
+
+    // Non-Seated mismatch safety net: if self.bounds.size still disagrees with rootVC.view.bounds.size by >1.5pt,
+    // immediately resync self.frame = rootVC.view.bounds and re-run layout once (guarded against re-entrancy)!
+    if (!duoMode && !tvMode && !self.layoutReentryGuard &&
+        layoutRootView && self.superview == layoutRootView &&
+        layoutRootView.bounds.size.width >= 64.0 && layoutRootView.bounds.size.height >= 64.0 &&
+        (std::fabs(self.bounds.size.width - layoutRootView.bounds.size.width) > 1.5 ||
+         std::fabs(self.bounds.size.height - layoutRootView.bounds.size.height) > 1.5)) {
+        self.layoutReentryGuard = YES;
+        self.frame = layoutRootView.bounds;
+        self.pendingLayoutSource = "BOUNDS_MISMATCH_RESYNC";
+        [self layoutSubviews];
+        self.layoutReentryGuard = NO;
+        return;
+    }
+
     [self updateFPSOverlayAnchor];
 
-    // Duo Layout Forensic Logger: log [DUO_EVENT] LAYOUT_CONTROLS + [GEOM] + [CTRL_MAP] + [ANOMALY]
+    // Duo Layout Forensic Logger: log [DUO_EVENT] LAYOUT_CONTROLS src=%s + [GEOM] + [CTRL_MAP] + [ANOMALY]
     // strictly when geometry, safe area, mode, or orientation changes (zero spam / zero gameplay overhead!).
     {
+        const char *layoutSrc = self.pendingLayoutSource ? self.pendingLayoutSource : "UIKit";
+        self.pendingLayoutSource = nullptr;
         UIWindow *logWin = self.window ?: FindActiveAppWindow();
         const CGRect wb = logWin ? logWin.bounds : CGRectZero;
         const long curOri = (logWin && logWin.windowScene) ? static_cast<long>(logWin.windowScene.interfaceOrientation) : g_duoLastCurOri.load(std::memory_order_acquire);
@@ -12251,7 +12540,10 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (!self.duoLayoutLastKey || ![self.duoLayoutLastKey isEqualToString:layoutKey]) {
             self.duoLayoutLastKey = layoutKey;
             KronosDuoLayoutWriteHeaderIfNeeded(logWin);
-            KronosDuoLayoutLogEventWithExtra("LAYOUT_CONTROLS", -1, -1, nullptr);
+            char srcExtra[96];
+            std::snprintf(srcExtra, sizeof(srcExtra), "src=%s bounds=%.0fx%.0f",
+                          layoutSrc, static_cast<double>(w), static_cast<double>(h));
+            KronosDuoLayoutLogEventWithExtra("LAYOUT_CONTROLS", -1, -1, srcExtra);
             [self duoLayoutDumpGeomAndControlsForReason:"LAYOUT_CONTROLS" includeControls:YES forceFsync:NO];
         }
     }
@@ -14045,26 +14337,44 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
                         [g_overlayView evaluateDuoSeatedModeWithDebounce:YES];
                         return;
                     }
+                    const UIInterfaceOrientationMask mask = KronosAllowedOrientations(w);
+                    KronosSyncSDLOrientationsHint(mask);
                     UIViewController *rootVC = w.rootViewController;
                     if (rootVC && [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
                         [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
                     }
-                    const UIInterfaceOrientationMask mask = KronosAllowedOrientations(w);
+                    if (rootVC && rootVC.presentedViewController &&
+                        [rootVC.presentedViewController respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+                        [rootVC.presentedViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+                    }
+                    if (g_externalDisplayAccessoryVC &&
+                        [g_externalDisplayAccessoryVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+                        [g_externalDisplayAccessoryVC setNeedsUpdateOfSupportedInterfaceOrientations];
+                    }
                     if (@available(iOS 16.0, *)) {
                         UIWindowScene *ws = w.windowScene;
                         if (ws && IsDuoInnerDisplay(w) &&
                             g_duoHingeStatus.load(std::memory_order_acquire) == 2 &&
                             mask == UIInterfaceOrientationMaskPortrait &&
                             !UIInterfaceOrientationIsPortrait(ws.interfaceOrientation)) {
+                            KronosDuoLayoutLogEventWithExtra("ORIENTATION_REQUEST", -1, -1, "req=Portrait(early)");
                             UIWindowSceneGeometryPreferencesIOS *prefs =
                                 [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
                             [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
                                 if (err) {
                                     char errMsg[256];
                                     std::snprintf(errMsg, sizeof(errMsg),
-                                        "requestGeometryUpdate error: (early Portrait) %s",
+                                        "requestGeometryUpdate error: (early Portrait) code=%ld %s",
+                                        static_cast<long>(err.code),
                                         err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
                                     MarathonIOS_LogLine("DUO", errMsg);
+                                    char duoErr[256];
+                                    std::snprintf(duoErr, sizeof(duoErr),
+                                        "req=Portrait(early) code=%ld domain=%s err=%s",
+                                        static_cast<long>(err.code),
+                                        err.domain ? err.domain.UTF8String : "none",
+                                        err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
+                                    KronosDuoLayoutLogEventWithExtra("ORIENTATION_ERR", -1, -1, duoErr);
                                 }
                             }];
                         }
@@ -16306,6 +16616,23 @@ static UIWindow *FindActiveAppWindow() {
         if (ov && ov.superview == self && !CGRectEqualToRect(ov.frame, self.bounds)) {
             ov.frame = self.bounds;
         }
+    } else if (duoActive && !tvActive) {
+        // Keep sdlMetalView locked to the exact centered Seated 16:9 viewport (never snapped to origin 0,0!)
+        UIView *mv = self.sdlMetalView;
+        const float dx = g_duoGameViewportX.load(std::memory_order_acquire);
+        const float dy = g_duoGameViewportY.load(std::memory_order_acquire);
+        const float dw = g_duoGameViewportW.load(std::memory_order_acquire);
+        const float dh = g_duoGameViewportH.load(std::memory_order_acquire);
+        if (mv && mv.superview == self && CGAffineTransformIsIdentity(mv.transform) &&
+            dw >= 64.0f && dh >= 64.0f) {
+            const CGRect seatedTarget = CGRectMake((CGFloat)dx, (CGFloat)dy, (CGFloat)dw, (CGFloat)dh);
+            if (std::fabs(mv.frame.origin.x - seatedTarget.origin.x) > 0.5 ||
+                std::fabs(mv.frame.origin.y - seatedTarget.origin.y) > 0.5 ||
+                std::fabs(mv.frame.size.width - seatedTarget.size.width) > 0.5 ||
+                std::fabs(mv.frame.size.height - seatedTarget.size.height) > 0.5) {
+                mv.frame = seatedTarget;
+            }
+        }
     }
     if (self.touchOverlayView && self.touchOverlayView.superview == self) {
         [self bringSubviewToFront:self.touchOverlayView];
@@ -17266,6 +17593,12 @@ void MarathonIOS_DuoLayoutLogTransitionSize(float widthPt, float heightPt, bool 
         KronosDuoLayoutWriteHeaderIfNeeded(win);
         KronosDuoLayoutLogEventWithExtra("WILL_TRANSITION_SIZE", -1, -1, extra);
         if (g_overlayView) {
+            if (isCompletion) {
+                g_overlayView.pendingLayoutSource = "WILL_TRANSITION_COMPLETE";
+                [g_overlayView setNeedsLayout];
+                [g_overlayView layoutIfNeeded];
+                [g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"];
+            }
             [g_overlayView duoLayoutDumpGeomAndControlsForReason:"WILL_TRANSITION_SIZE"
                                                  includeControls:isCompletion
                                                       forceFsync:NO];

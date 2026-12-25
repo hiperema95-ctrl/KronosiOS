@@ -8316,8 +8316,10 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
                     }
                 }
             }
-            // Keep UIWindow.frame aligned with UIWindowScene.coordinateSpace.bounds (never stuck at Portrait 402x874 on Landscape 874x402!)
+            // Keep UIWindow.frame aligned with UIWindowScene.coordinateSpace.bounds ONLY when win.transform is Identity!
+            // Setting win.frame on a 90-degree rotated UIWindow SWAPS win.bounds from (W,H) to (H,W) (669x951 inside 951x669)!
             if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                CGAffineTransformIsIdentity(win.transform) &&
                 !CGRectEqualToRect(win.frame, sceneBounds)) {
                 win.frame = sceneBounds;
                 [win setNeedsLayout];
@@ -15025,8 +15027,15 @@ API_AVAILABLE(ios(13.0))
     }
     CGRect sceneBounds = windowScene.coordinateSpace.bounds;
     if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+        Class accVCCls = NSClassFromString(@"KronosExternalDisplayAccessoryVC");
         for (UIWindow *win in windowScene.windows) {
-            if (!CGRectEqualToRect(win.frame, sceneBounds)) {
+            // Never resize the hidden 1x1 KronosExternalDisplayAccessoryVC window!
+            if (accVCCls && [win.rootViewController isKindOfClass:accVCCls]) {
+                continue;
+            }
+            // Never assign win.frame when win.transform is rotated (swaps win.bounds W/H!)
+            if (CGAffineTransformIsIdentity(win.transform) &&
+                !CGRectEqualToRect(win.frame, sceneBounds)) {
                 win.frame = sceneBounds;
                 [win setNeedsLayout];
                 [win layoutIfNeeded];
@@ -15159,6 +15168,7 @@ if sdl_vc.exists():
             if (scene) {
                 CGRect sceneBounds = scene.coordinateSpace.bounds;
                 if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                    CGAffineTransformIsIdentity(win.transform) &&
                     !CGRectEqualToRect(win.frame, sceneBounds)) {
                     win.frame = sceneBounds;
                 }
@@ -15262,6 +15272,7 @@ if sdl_metalview.exists():
         if (scene) {
             CGRect sceneBounds = scene.coordinateSpace.bounds;
             if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                CGAffineTransformIsIdentity(win.transform) &&
                 !CGRectEqualToRect(win.frame, sceneBounds)) {
                 win.frame = sceneBounds;
             }
@@ -15319,7 +15330,8 @@ if sdl_metalview.exists():
             UIWindowScene *scene = data.uiwindow.windowScene;
             if (scene && scene.coordinateSpace.bounds.size.width > 0 && scene.coordinateSpace.bounds.size.height > 0) {
                 viewFrame = scene.coordinateSpace.bounds;
-                if (!CGRectEqualToRect(data.uiwindow.frame, viewFrame)) {
+                if (CGAffineTransformIsIdentity(data.uiwindow.transform) &&
+                    !CGRectEqualToRect(data.uiwindow.frame, viewFrame)) {
                     data.uiwindow.frame = viewFrame;
                 }
             }
@@ -15399,6 +15411,7 @@ if sdl_window.exists():
             if (scene) {
                 CGRect sceneBounds = scene.coordinateSpace.bounds;
                 if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                    CGAffineTransformIsIdentity(data.uiwindow.transform) &&
                     !CGRectEqualToRect(data.uiwindow.frame, sceneBounds)) {
                     data.uiwindow.frame = sceneBounds;
                 }

@@ -3834,8 +3834,8 @@ test('Native edge-to-edge iPhone Duo support: xcode-27 / iOS 27.1+ SDK + vtool v
   assert.match(plist, /<key>UIWindowSceneSessionRoleApplication<\/key>/);
   assert.match(plist, /<key>UISceneConfigurationName<\/key>\s*<string>SDLSceneConfiguration<\/string>/);
   assert.match(plist, /<key>UISceneDelegateClassName<\/key>\s*<string>SDLUIKitSceneDelegate<\/string>/);
-  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<false\/>/);
-  assert.doesNotMatch(plist, /<key>UIRequiresFullScreen<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<true\/>/);
+  assert.doesNotMatch(plist, /<key>UIRequiresFullScreen<\/key>\s*<false\/>/);
   assert.match(plist, /<key>UILaunchStoryboardName<\/key>\s*<string>LaunchScreen<\/string>/);
   assert.match(plist, /<key>UIStatusBarHidden<\/key>\s*<true\/>/);
   assert.match(plist, /<key>UIViewControllerBasedStatusBarAppearance<\/key>\s*<true\/>/);
@@ -5343,7 +5343,9 @@ test('Build #191 Surgical Fix: Portrait unlock gated strictly to Duo inner scree
   assert.match(vcMm, /std::strcmp\(model, "iPhone19,4"\) == 0/);
   assert.match(vcMm, /extern "C" bool SDL_SetHint\(const char \*name, const char \*value\) __attribute__\(\(weak\)\);/);
   assert.match(vcMm, /- \(void\)syncDuoPortraitOrientationSupportOnWindow:\(UIWindow \*\)window/);
-  assert.match(vcMm, /SDL_SetHint\("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight Portrait"\)/);
+  assert.match(vcMm, /KronosSyncSDLOrientationsHint\(targetMask\);/);
+  assert.match(vcMm, /SDL_SetHint\("SDL_ORIENTATIONS", hintVal\);/);
+  assert.match(vcMm, /SDL_SetHint\("SDL_IOS_ORIENTATIONS", hintVal\);/);
 
   // 2. Automatic vertical Seated split strictly on Duo inner display once Portrait is live
   assert.match(vcMm, /if \(minDim < 550\.0 \|\| minDim > 780\.0\) return NO;/);
@@ -5393,8 +5395,8 @@ test('Build #194 Regression Fix: Folded Duo strictly Landscape-locked (Portrait 
   assert.match(vcMm, /bool MarathonIOS_IsDuoInnerDisplaySize\(float widthPt, float heightPt\)/);
   assert.match(vcMm, /bool MarathonIOS_ShouldAllowDuoPortraitForWindow\(void\* uiWindowPtr\)/);
   assert.match(vcMm, /unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow\(void\* uiWindowPtr\)/);
-  // Folded cover snaps back to Landscape via UIWindowSceneGeometryPreferencesIOS (NEVER forcing Landscape on Duo inner display!)
-  assert.match(vcMm, /const BOOL wantLandscape = \(!isInner\) && curIsPortrait;/);
+  // Folded cover & unfolded-flat exit snap cleanly back to Landscape via UIWindowSceneGeometryPreferencesIOS
+  assert.match(vcMm, /const BOOL wantLandscape = \(\(!isInner\) \|\| \(isInner && \(hingeSt == 3 \|\| angleDeg > 150\.0f\)\)\) && curIsPortrait;/);
   assert.match(vcMm, /requestGeometryUpdateWithPreferences:prefs errorHandler:/);
   // All orientation gates in apply_ios_port.sh route through MarathonIOS_GetAllowedInterfaceOrientationsForWindow
   const gateCount = (applySh.match(/MarathonIOS_GetAllowedInterfaceOrientationsForWindow/g) || []).length;
@@ -5469,9 +5471,9 @@ test('iOS 27 TN3192 / Safari-Matching Duo Inner Display Fix: 4-way ~ipad Info.pl
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
   const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Info.plist has Portrait+Landscape in UISupportedInterfaceOrientations AND all 4 orientations in UISupportedInterfaceOrientations~ipad, with UIRequiresFullScreen=false
-  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<false\/>/);
-  assert.doesNotMatch(plist, /<key>UIRequiresFullScreen<\/key>\s*<true\/>/);
+  // 1. Info.plist has Portrait+Landscape in UISupportedInterfaceOrientations AND all 4 orientations in UISupportedInterfaceOrientations~ipad, with UIRequiresFullScreen=true so UIKit enforces Seated Mask=0x02
+  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<true\/>/);
+  assert.doesNotMatch(plist, /<key>UIRequiresFullScreen<\/key>\s*<false\/>/);
   const iphoneOrient = plist.match(/<key>UISupportedInterfaceOrientations<\/key>\s*<array>[\s\S]*?<\/array>/);
   const ipadOrient = plist.match(/<key>UISupportedInterfaceOrientations~ipad<\/key>\s*<array>[\s\S]*?<\/array>/);
   assert.ok(
@@ -5578,7 +5580,7 @@ test('iOS 27 TN3192 / Safari-Matching Duo Inner Display Fix: 4-way ~ipad Info.pl
   assert.match(syncBlock, /dispatch_async\(dispatch_get_main_queue\(\)/);
   assert.match(syncBlock, /setNeedsUpdateOfSupportedInterfaceOrientations/);
   assert.match(syncBlock, /const BOOL wantPortrait = isInner && \(hingeSt == 2\) && \(targetMask == UIInterfaceOrientationMaskPortrait\) && !curIsPortrait;/);
-  assert.match(syncBlock, /const BOOL wantLandscape = \(!isInner\) && curIsPortrait;/);
+  assert.match(syncBlock, /const BOOL wantLandscape = \(\(!isInner\) \|\| \(isInner && \(hingeSt == 3 \|\| angleDeg > 150\.0f\)\)\) && curIsPortrait;/);
   assert.match(syncBlock, /requestGeometryUpdate error:/);
 
   // 6. Seated split activates automatically on Portrait inner display (H > W) + X-Ray Inner/Mask telemetry in DuoFold:
@@ -5984,6 +5986,58 @@ test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches 
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Definitive iPhone Duo Fix: Seated UIRequiresFullScreen/accVC/SDL_ORIENTATIONS rotation lock, identity-guarded window frame sync eliminating swapped (H,W) controls, Seated metalView origin, and aspect-drift drawableSize resync', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Bug 1 — Seated orientation lock obeys Mask=0x02 & transitions cleanly both ways
+  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<true\/>/);
+  assert.match(vcMm, /@implementation KronosExternalDisplayAccessoryVC[\s\S]{0,400}- \(UIInterfaceOrientationMask\)supportedInterfaceOrientations\s*\{[\s\S]{0,250}return KronosAllowedOrientations\(FindActiveAppWindow\(\)\);/);
+  assert.match(vcMm, /static inline void KronosSyncSDLOrientationsHint\(UIInterfaceOrientationMask mask\)/);
+  assert.match(vcMm, /SDL_SetHint\("SDL_ORIENTATIONS", hintVal\);/);
+  assert.match(vcMm, /notifyVC\(strongSelf\.externalDisplayAccessoryVC \?: g_externalDisplayAccessoryVC\);/);
+  assert.match(vcMm, /notifyVC\(rootVC \? rootVC\.presentedViewController : nil\);/);
+  assert.match(vcMm, /KronosDuoLayoutLogEventWithExtra\("ORIENTATION_ERR", -1, -1, duoErr\);/);
+  assert.match(vcMm, /const BOOL wantLandscape = \(\(!isInner\) \|\| \(isInner && \(hingeSt == 3 \|\| angleDeg > 150\.0f\)\)\) && curIsPortrait;/);
+  assert.match(applySh, /Class accVCCls = NSClassFromString\(@"KronosExternalDisplayAccessoryVC"\);[\s\S]{0,320}continue;/);
+
+  // 2. Bug 2 — Swapped (H,W) control layout eliminated (identity-guarded UIWindow.frame sync + controlsContainer.frame = self.bounds + post-layout clamp + resync + wake + src=%s)
+  assert.match(vcMm, /static inline void KronosSyncWindowFrameSafely\(UIWindow \*win, CGRect sceneBounds\)[\s\S]{0,200}if \(!CGAffineTransformIsIdentity\(win\.transform\)\) return;/);
+  assert.match(vcMm, /static inline void KronosSyncRootViewFrameSafely\(UIView \*rootView, UIWindow \*win\)/);
+  const identityWinGuards = (applySh.match(/CGAffineTransformIsIdentity\((?:win|data\.uiwindow)\.transform\)/g) || []).length;
+  assert.ok(identityWinGuards >= 6, `Expected >=6 CGAffineTransformIsIdentity guards on UIWindow.frame= in apply_ios_port.sh, found ${identityWinGuards}`);
+  assert.match(vcMm, /self\.controlsContainer\.frame = self\.bounds;/);
+  assert.match(vcMm, /auto clampCtrlInsideBounds = \[&\]\(UIView \*v\)/);
+  assert.match(vcMm, /self\.pendingLayoutSource = "BOUNDS_MISMATCH_RESYNC";/);
+  assert.match(vcMm, /std::snprintf\(srcExtra, sizeof\(srcExtra\), "src=%s bounds=%\.0fx%\.0f"/);
+
+  // 3. Bug 3 — SEATED_ENTER metalView centered origin & drawableSize aspect-drift resync
+  assert.match(vcMm, /std::fabs\(metalView\.frame\.origin\.x - targetMetalFrame\.origin\.x\) > 0\.5 \|\|\s*std::fabs\(metalView\.frame\.origin\.y - targetMetalFrame\.origin\.y\) > 0\.5/);
+  assert.match(vcMm, /- \(void\)syncMetalDrawableSizeIfAspectDriftedForReason:\(const char \*\)reason/);
+  assert.match(vcMm, /std::fabs\(frameAspect - drawAspect\) > 0\.05/);
+  assert.match(vcMm, /KronosDuoLayoutLogEventWithExtra\("DRAWABLE_RESYNC", -1, -1, extra\);/);
+  assert.match(vcMm, /\[g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"\];/);
+  assert.match(vcMm, /\[self syncMetalDrawableSizeIfAspectDriftedForReason:"APP_ACTIVE"\];/);
+  assert.match(vcMm, /\[strongSelf syncMetalDrawableSizeIfAspectDriftedForReason:"LAYOUT_BOUNDS_CHANGE"\];/);
+  assert.match(vcMm, /else if \(duoActive && !tvActive\)[\s\S]{0,1100}mv\.frame = seatedTarget;/);
+
+  // 4. Zero DS/NDS branding & 100% 25-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen|NDS)\b/,
+      `Forbidden DS/NDS string in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

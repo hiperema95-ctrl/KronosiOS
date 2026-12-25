@@ -1072,7 +1072,7 @@ cp "\${PORT_DIR}/ios/Entitlements.plist" "\${UPSTREAM_DIR}/ios/Entitlements.plis
 cp "\${PORT_DIR}/cmake/MarathonRecompIOS.cmake" "\${UPSTREAM_DIR}/cmake/MarathonRecompIOS.cmake"
 cp "\${PORT_DIR}/cmake/iOSPortTarget.cmake" "\${UPSTREAM_DIR}/cmake/iOSPortTarget.cmake"
 
-echo "==> [3/8] Patch XenosRecomp AIR Compiler per target iOS Metal SDK (-sdk iphoneos -mios-version-min=${p.deploymentTarget})..."
+echo "==> [3/8] Patch XenosRecomp AIR Compiler per target iOS Metal SDK (-sdk iphoneos -mios-version-min=17.0)..."
 python3 - "\${UPSTREAM_DIR}/tools/XenosRecomp/XenosRecomp/air_compiler.cpp" << 'PY_XENOS'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
@@ -1084,7 +1084,7 @@ if p.exists():
     if "XENOS_RECOMP_METAL_IOS" not in src:
         src = src.replace(
             '"-sdk", "macosx", "metal",',
-            '"-sdk", "iphoneos", "metal", "-mios-version-min=${p.deploymentTarget}",'
+            '"-sdk", "iphoneos", "metal", "-mios-version-min=17.0",'
         )
         src = src.replace(
             '"-sdk", "macosx", "metallib",',
@@ -9338,8 +9338,10 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
                     }
                 }
             }
-            // Keep UIWindow.frame aligned with UIWindowScene.coordinateSpace.bounds (never stuck at Portrait 402x874 on Landscape 874x402!)
+            // Keep UIWindow.frame aligned with UIWindowScene.coordinateSpace.bounds ONLY when win.transform is Identity!
+            // Setting win.frame on a 90-degree rotated UIWindow SWAPS win.bounds from (W,H) to (H,W) (669x951 inside 951x669)!
             if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                CGAffineTransformIsIdentity(win.transform) &&
                 !CGRectEqualToRect(win.frame, sceneBounds)) {
                 win.frame = sceneBounds;
                 [win setNeedsLayout];
@@ -16047,8 +16049,15 @@ API_AVAILABLE(ios(13.0))
     }
     CGRect sceneBounds = windowScene.coordinateSpace.bounds;
     if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+        Class accVCCls = NSClassFromString(@"KronosExternalDisplayAccessoryVC");
         for (UIWindow *win in windowScene.windows) {
-            if (!CGRectEqualToRect(win.frame, sceneBounds)) {
+            // Never resize the hidden 1x1 KronosExternalDisplayAccessoryVC window!
+            if (accVCCls && [win.rootViewController isKindOfClass:accVCCls]) {
+                continue;
+            }
+            // Never assign win.frame when win.transform is rotated (swaps win.bounds W/H!)
+            if (CGAffineTransformIsIdentity(win.transform) &&
+                !CGRectEqualToRect(win.frame, sceneBounds)) {
                 win.frame = sceneBounds;
                 [win setNeedsLayout];
                 [win layoutIfNeeded];
@@ -16181,6 +16190,7 @@ if sdl_vc.exists():
             if (scene) {
                 CGRect sceneBounds = scene.coordinateSpace.bounds;
                 if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                    CGAffineTransformIsIdentity(win.transform) &&
                     !CGRectEqualToRect(win.frame, sceneBounds)) {
                     win.frame = sceneBounds;
                 }
@@ -16284,6 +16294,7 @@ if sdl_metalview.exists():
         if (scene) {
             CGRect sceneBounds = scene.coordinateSpace.bounds;
             if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                CGAffineTransformIsIdentity(win.transform) &&
                 !CGRectEqualToRect(win.frame, sceneBounds)) {
                 win.frame = sceneBounds;
             }
@@ -16341,7 +16352,8 @@ if sdl_metalview.exists():
             UIWindowScene *scene = data.uiwindow.windowScene;
             if (scene && scene.coordinateSpace.bounds.size.width > 0 && scene.coordinateSpace.bounds.size.height > 0) {
                 viewFrame = scene.coordinateSpace.bounds;
-                if (!CGRectEqualToRect(data.uiwindow.frame, viewFrame)) {
+                if (CGAffineTransformIsIdentity(data.uiwindow.transform) &&
+                    !CGRectEqualToRect(data.uiwindow.frame, viewFrame)) {
                     data.uiwindow.frame = viewFrame;
                 }
             }
@@ -16421,6 +16433,7 @@ if sdl_window.exists():
             if (scene) {
                 CGRect sceneBounds = scene.coordinateSpace.bounds;
                 if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                    CGAffineTransformIsIdentity(data.uiwindow.transform) &&
                     !CGRectEqualToRect(data.uiwindow.frame, sceneBounds)) {
                     data.uiwindow.frame = sceneBounds;
                 }
@@ -16764,7 +16777,7 @@ if "os/ios/ios_platform.mm" not in asrc:
         '    set(XCRUN_TOOL "/usr/bin/xcrun")\\n'
         '    if (CMAKE_SYSTEM_NAME STREQUAL "iOS")\\n'
         '        set(MARATHON_METAL_SDK "iphoneos")\\n'
-        '        set(MARATHON_METAL_IOS_FLAG "-mios-version-min=${p.deploymentTarget}")\\n'
+        '        set(MARATHON_METAL_IOS_FLAG "-mios-version-min=17.0")\\n'
         '    else()\\n'
         '        set(MARATHON_METAL_SDK "macosx")\\n'
         '        set(MARATHON_METAL_IOS_FLAG "")\\n'
