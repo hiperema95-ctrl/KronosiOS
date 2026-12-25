@@ -84,7 +84,6 @@ namespace {
 struct CloudTokens {
     std::string accessToken;
     std::string refreshToken;
-    std::string email;
     int64_t     expiresAtEpoch = 0;
 };
 
@@ -117,6 +116,7 @@ std::atomic<bool> g_onlineAtomic{true};
 std::atomic<bool> g_autoSyncAtomic{true};
 std::atomic<bool> g_signedInAtomic{false};
 std::atomic<bool> g_dirtySaveWriteAtomic{false};
+std::atomic<bool> g_installerModeActive{false};
 
 dispatch_queue_t  g_cloudQueue = nil;
 dispatch_source_t g_debounceTimer = nil;
@@ -248,7 +248,8 @@ static void UpdateSnapshotState(MarathonCloudSaveState st, const std::string& er
     g_snapshot.online = g_onlineAtomic.load(std::memory_order_acquire);
     g_snapshot.conflictPending = g_conflictPendingAtomic.load(std::memory_order_acquire);
     g_snapshot.cloudAppliedNeedsReload = g_reloadNoticeAtomic.load(std::memory_order_acquire);
-    CopyStrSafe(g_snapshot.email, sizeof(g_snapshot.email), g_tokens.email);
+    // Privacy: never populate or expose the user's Google account email address in UI snapshots
+    g_snapshot.email[0] = '\0';
     if (!errCode.empty() || st != MARATHON_CLOUD_STATE_ERROR) {
         CopyStrSafe(g_snapshot.errorCode, sizeof(g_snapshot.errorCode), errCode);
     }
@@ -261,7 +262,6 @@ static NSData* SerializeTokens(const CloudTokens& t) {
     NSDictionary *dict = @{
         @"access_token":  [NSString stringWithUTF8String:t.accessToken.c_str()] ?: @"",
         @"refresh_token": [NSString stringWithUTF8String:t.refreshToken.c_str()] ?: @"",
-        @"email":         [NSString stringWithUTF8String:t.email.c_str()] ?: @"",
         @"expires_at":    @(t.expiresAtEpoch)
     };
     return [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
@@ -274,12 +274,10 @@ static bool DeserializeTokens(NSData* data, CloudTokens& out) {
     NSDictionary *dict = (NSDictionary *)obj;
     NSString *rt = [dict[@"refresh_token"] isKindOfClass:[NSString class]] ? dict[@"refresh_token"] : @"";
     NSString *at = [dict[@"access_token"] isKindOfClass:[NSString class]] ? dict[@"access_token"] : @"";
-    NSString *em = [dict[@"email"] isKindOfClass:[NSString class]] ? dict[@"email"] : @"";
     NSNumber *ex = [dict[@"expires_at"] isKindOfClass:[NSNumber class]] ? dict[@"expires_at"] : @(0);
     if (rt.length == 0 && at.length == 0) return false;
     out.refreshToken = rt.UTF8String ?: "";
     out.accessToken = at.UTF8String ?: "";
-    out.email = em.UTF8String ?: "";
     out.expiresAtEpoch = ex.longLongValue;
     return true;
 }
@@ -960,19 +958,6 @@ static HttpResult PerformDriveRequest(NSString *method, NSString *urlString, NSS
 // ============================================================================
 // Google Drive v3 Operations (Strictly scoped to drive.file app folder)
 // ============================================================================
-static std::string FetchAccountEmailFromDrive() {
-    HttpResult hr = PerformDriveRequest(@"GET",
-                                        @"https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
-                                        nil,
-                                        nil);
-    if (hr.statusCode != 200 || !hr.body) return {};
-    id obj = [NSJSONSerialization JSONObjectWithData:hr.body options:0 error:nil];
-    if (![obj isKindOfClass:[NSDictionary class]]) return {};
-    NSDictionary *user = [obj[@"user"] isKindOfClass:[NSDictionary class]] ? obj[@"user"] : nil;
-    NSString *email = [user[@"emailAddress"] isKindOfClass:[NSString class]] ? user[@"emailAddress"] : nil;
-    return email ? std::string(email.UTF8String ?: "") : std::string();
-}
-
 static std::string FindOrCreateDriveFolder(bool createIfMissing) {
     NSString *q = [NSString stringWithFormat:@"name='%@' and mimeType='application/vnd.google-apps.folder' and trashed=false", kCloudFolderName];
     NSString *url = [NSString stringWithFormat:@"https://www.googleapis.com/drive/v3/files?q=%@&spaces=drive&fields=files(id,name)&pageSize=5",
@@ -1220,10 +1205,14 @@ static bool PerformDownloadLocked(const RemoteMetaInfo& remote) {
         g_snapshot.pendingOfflineUpload = false;
     }
     g_conflictPendingAtomic.store(false, std::memory_order_release);
-    g_reloadNoticeAtomic.store(true, std::memory_order_release);
+    // Keep pre-boot installer restores strictly headless: the game has not started yet,
+    // so the fresh save will be loaded automatically on boot without a reload modal!
+    const bool inInstaller = g_installerModeActive.load(std::memory_order_acquire);
+    g_reloadNoticeAtomic.store(!inInstaller, std::memory_order_release);
     SaveLocalSyncState();
     UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCED);
-    CloudLog("Downloaded & installed cloud save atomically (%llu bytes).", (unsigned long long)installed.totalRawBytes);
+    CloudLog("Downloaded & installed cloud save atomically (%llu bytes, headless=%d).",
+             (unsigned long long)installed.totalRawBytes, inInstaller ? 1 : 0);
     return true;
 }
 
@@ -1349,8 +1338,10 @@ static void ExecuteSyncJobOnCloudQueue(SyncJobKind kind, bool allowConflictDialo
             PerformUploadLocked(local, remote);
         } else {
             // Either both diverged OR remote is newer than local while local save exists!
-            // Never silently overwrite local progress: surface the native Sonic '06 Conflict Dialog!
-            if (allowConflictDialog || remote.sha256Hex != dismissedHash) {
+            // Never silently overwrite local progress: surface the native Sonic '06 Conflict Dialog
+            // (deferred while the pre-boot installer wizard is running).
+            const bool inInstaller = g_installerModeActive.load(std::memory_order_acquire);
+            if (!inInstaller && (allowConflictDialog || remote.sha256Hex != dismissedHash)) {
                 {
                     std::lock_guard<std::mutex> lk(g_stateMutex);
                     g_pendingConflictRemote = remote;
@@ -1520,9 +1511,9 @@ bool MarathonIOS_CloudSaveIsSignedIn(void) {
 }
 
 void MarathonIOS_CloudSaveGetAccountEmail(char* outBuf, size_t bufSize) {
+    // Privacy: never expose personal Google account email to UI, alerts, or logs
     if (!outBuf || bufSize == 0) return;
-    std::lock_guard<std::mutex> lk(g_stateMutex);
-    CopyStrSafe(outBuf, bufSize, g_tokens.email);
+    outBuf[0] = '\0';
 }
 
 bool MarathonIOS_CloudSaveGetAutoSyncEnabled(void) {
@@ -1655,13 +1646,7 @@ void MarathonIOS_CloudSaveSignIn(void) {
                         }
                         g_signedInAtomic.store(true, std::memory_order_release);
 
-                        // Fetch Google Drive email using the single drive.file scope
-                        std::string email = FetchAccountEmailFromDrive();
-                        {
-                            std::lock_guard<std::mutex> lk(g_stateMutex);
-                            g_tokens.email = email;
-                            newTok = g_tokens;
-                        }
+                        // Privacy: do NOT fetch or store the user's personal Google email address
                         SaveTokensToSecureStore(newTok);
                         UpdateSnapshotState(MARATHON_CLOUD_STATE_IDLE);
                         CloudLog("Google Drive connected successfully.");
@@ -1774,8 +1759,24 @@ void MarathonIOS_CloudSaveResolveConflict(int32_t choice) {
     }
 }
 
+void MarathonIOS_CloudSaveSetInstallerMode(bool active) {
+    g_installerModeActive.store(active, std::memory_order_release);
+    if (active) {
+        g_reloadNoticeAtomic.store(false, std::memory_order_release);
+        g_conflictPendingAtomic.store(false, std::memory_order_release);
+    }
+}
+
 bool MarathonIOS_CloudSaveConsumeReloadNotice(void) {
+    if (g_installerModeActive.load(std::memory_order_acquire)) {
+        g_reloadNoticeAtomic.store(false, std::memory_order_release);
+        return false;
+    }
     return g_reloadNoticeAtomic.exchange(false, std::memory_order_acq_rel);
+}
+
+void MarathonIOS_CloudSaveClearReloadNotice(void) {
+    g_reloadNoticeAtomic.store(false, std::memory_order_release);
 }
 
 void MarathonIOS_CloudSaveGetStatusSnapshot(MarathonCloudSaveStatusSnapshot* outSnapshot) {

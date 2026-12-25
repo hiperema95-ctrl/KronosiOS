@@ -3891,8 +3891,8 @@ test('Final Polish: Clean removal of temporary KRONOS_DUO_SESSION_DIAG and start
   }
 
   // 2. Startup one-time cleanup of stale Documents/MarathonRecomp/duo_session_diag.log inside EnsureDiagnosticsInitialized()
-  assert.match(platformMm, /std::filesystem::path staleDuoDiagPath = root \/ "duo_session_diag\.log";/);
-  assert.match(platformMm, /::unlink\(staleDuoDiagPath\.c_str\(\)\);/);
+  assert.match(platformMm, /root \/ "duo_session_diag\.log"/);
+  assert.match(platformMm, /::unlink\(legacyPath\.c_str\(\)\);/);
 
   // 3. Standard ios_debug.log, Watchdog QOS_CLASS_BACKGROUND, and SA_SIGINFO crash handler remain intact
   assert.match(platformMm, /ios_debug\.log/);
@@ -4431,7 +4431,7 @@ test('Zero-Lag Google Drive Cloud Saves: native PKCE engine, Keychain/0600 fallb
   assert.match(cloudMm, /kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly/);
   assert.match(cloudMm, /NSFilePosixPermissions:\s*@\(0600\)/);
   assert.match(cloudMm, /https:\/\/oauth2\.googleapis\.com\/token/);
-  assert.match(cloudMm, /https:\/\/www\.googleapis\.com\/drive\/v3\/about\?fields=user\(emailAddress\)/);
+  assert.doesNotMatch(cloudMm, /drive\/v3\/about\?fields=user\(emailAddress\)/);
 
   // 2. Zero-lag offline-first background sync + Zip Slip / symlink / 64 MiB cap + atomic rollback
   assert.match(cloudMm, /QOS_CLASS_UTILITY/);
@@ -4540,7 +4540,7 @@ test('Surgical UI fix: zero DUMMY descriptions in Cloud saves (all 6 languages +
 
   // 3. MessageWindow wait-for-release + 0.22s open cooldown + rising-edge detection (gamepad + touch) + OptionsMenu accept reset + safe No/Cancel defaults
   assert.match(patcher, /kIOSMsgOpenCooldownSec = 0\.22/);
-  assert.match(patcher, /g_iosMsgWaitForRelease = App::s_isInit;/);
+  assert.match(patcher, /const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame\(\) != nullptr;\s*g_iosMsgWaitForRelease = iosGameReady;/);
   assert.match(patcher, /if \(!anyActionDown && elapsedSinceOpen >= kIOSMsgOpenCooldownSec\)\s*g_iosMsgWaitForRelease = false;/);
   assert.match(patcher, /const bool southEdge = southDown && !g_iosMsgPrevSouthDown;/);
   assert.match(patcher, /if \(App::s_isInit &&\s*\(g_iosMsgWaitForRelease \|\| \(ImGui::GetTime\(\) - g_iosMsgOpenTime\) < kIOSMsgOpenCooldownSec\)\)/);
@@ -5440,12 +5440,12 @@ test('Build #194 Regression Fix: Folded Duo strictly Landscape-locked (Portrait 
   assert.match(applyBlock, /if \(drwW >= 64 && drwH >= 64\)/);
   assert.match(applyBlock, /@finally \{\s*parkGuard\.unpark\(\);\s*\}/);
 
-  // 5. Uncaught Objective-C exception + fatal signal [CRASH] logging with SafeWriteFd + fsync to ios_debug.log
+  // 5. Uncaught Objective-C exception + fatal signal [CRASH] logging with SafeWriteFd + fsync to ios_debug.log & ios_debug_last_crash.log
   assert.match(platformMm, /\[CRASH\] ================ FATAL SIGNAL %d ================/);
-  assert.match(platformMm, /WriteRawLogLocked\("CRASH", info\.c_str\(\)\);/);
+  assert.match(platformMm, /WriteRawDebugLogLocked\("CRASH", info\.c_str\(\)\);/);
   assert.match(platformMm, /\[CRASH\] Uncaught NSException flushed to ios_debug\.log/);
   assert.match(platformMm, /NSSetUncaughtExceptionHandler/);
-  assert.match(platformMm, /fsync\(g_logFd\)/);
+  assert.match(platformMm, /fsync\(g_debugLog\.fd\)/);
 
   // 6. Ironclad freeze + zero DS branding + 25-file byte-for-byte parity
   assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
@@ -5808,7 +5808,7 @@ test('Defensive Guard (iOS 27.3 UIHingeInteraction bug): NEVER attach UIHingeInt
   }
 });
 
-test('Cleanup + Stuck-Button Failsafe + iPhone Duo Layout & Transition Forensic Logger (kronos_duo_layout.log)', () => {
+test('Cleanup + Stuck-Button Failsafe + Clean Removal of Temporary Forensic Loggers', () => {
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   assert.equal(files.length, 25);
   const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
@@ -5816,13 +5816,17 @@ test('Cleanup + Stuck-Button Failsafe + iPhone Duo Layout & Transition Forensic 
   const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
   const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
-  // 1. Temporary Input Forensic Logger completely removed across all 25 generated files (zero remnants)
+  // 1. Both temporary forensic loggers (kronos_input_trace.log + kronos_duo_layout.log) cleanly removed across repo
   for (const file of files) {
     assert.doesNotMatch(file.content, /kronos_input_trace\.log/, `Removed kronos_input_trace.log must not appear in ${file.path}`);
     assert.doesNotMatch(file.content, /KronosInputTrace/, `Removed KronosInputTrace must not appear in ${file.path}`);
     assert.doesNotMatch(file.content, /InputTrace:/, `Removed InputTrace summary must not appear in ${file.path}`);
     assert.doesNotMatch(file.content, /MarathonIOS_RecordMainThreadBlock/, `Removed MarathonIOS_RecordMainThreadBlock must not appear in ${file.path}`);
     assert.doesNotMatch(file.content, /"MAIN_BLOCK"/, `Removed MAIN_BLOCK trace tag must not appear in ${file.path}`);
+    assert.doesNotMatch(file.content, /KronosDuoLayout|duoLayoutDumpGeomAndControlsForReason|MarathonIOS_DuoLayoutLog/, `Temporary Duo layout forensic logger must be removed from ${file.path}`);
+    if (file.path !== 'ios/os/ios_platform.mm') {
+      assert.doesNotMatch(file.content, /kronos_duo_layout\.log/, `Unexpected kronos_duo_layout.log reference in ${file.path}`);
+    }
   }
 
   // 2. Stuck-Button Failsafe in ios_virtual_controller.mm:
@@ -5838,65 +5842,12 @@ test('Cleanup + Stuck-Button Failsafe + iPhone Duo Layout & Transition Forensic 
   assert.match(touchesEndedBlock, /\[self recomputeAtomicButtonState\];/);
   assert.match(touchesEndedBlock, /if \(activeTouchCount == 0\)\s*\{[\s\S]{0,700}g_buttons\.store\(0,\s*std::memory_order_release\);[\s\S]{0,300}g_lt\.store\(0,\s*std::memory_order_release\);[\s\S]{0,450}\[self resetLeftStickVisualAndAtomicsAnimated:YES\];[\s\S]{0,200}\[self resetRightCameraVisualAndAtomics\];/);
 
-  // 3. Dedicated iPhone Duo Layout & Transition Forensic Logger (kronos_duo_layout.log)
-  //    - 2 MB hard cap, crash-safe fflush + fsync on critical transitions, header with version/device/iOS/Foldable/Inner/Win/Scale/Pad
-  assert.match(vcH, /void MarathonIOS_DuoLayoutLogEvent\(const char\* trigger\);/);
-  assert.match(vcH, /void MarathonIOS_DuoLayoutLogTransitionSize\(float widthPt, float heightPt, bool isCompletion\);/);
-  assert.match(vcMm, /kDuoLayoutMaxFileBytes\s*=\s*2u\s*\*\s*1024u\s*\*\s*1024u;/);
-  assert.match(vcMm, /kronos_duo_layout\.log/);
-  assert.match(vcMm, /std::fflush\(g_duoLayoutLogFile\);/);
-  assert.match(vcMm, /::fsync\(fileno\(g_duoLayoutLogFile\)\);/);
-  assert.match(vcMm, /KronosDuoLayoutWriteHeaderIfNeeded/);
-  assert.match(vcMm, /Foldable=%d Inner=%d Win=%\.0fx%\.0f Scale=%\.2f Pad=%d/);
+  // 3. Functional post-transition relayout callback preserved cleanly without forensic dumping
+  assert.match(vcH, /void MarathonIOS_OnViewWillTransitionComplete\(float widthPt, float heightPt\);/);
+  assert.match(applySh, /MarathonIOS_OnViewWillTransitionComplete\(\(float\)size\.width, \(float\)size\.height\);/);
+  assert.match(platformMm, /logsDir \/ "kronos_duo_layout\.log"/);
 
-  // 4. All 15 discrete Duo/layout/orientation/hinge/visibility/LOG/resign triggers wired across vcMm, platformMm, and SDL_uikitviewcontroller.m
-  const duoTriggers = [
-    'HINGE_UPDATE',
-    'SCENE_GEOMETRY',
-    'WILL_TRANSITION_SIZE',
-    'DID_LAYOUT_SUBVIEWS',
-    'TRAIT_CHANGE',
-    'SEATED_ENTER_BEGIN',
-    'SEATED_ENTER_END',
-    'SEATED_EXIT_BEGIN',
-    'SEATED_EXIT_END',
-    'ORIENTATION_REQUEST',
-    'METAL_PAUSE',
-    'METAL_RESUME',
-    'LAYOUT_CONTROLS',
-    'APP_RESIGN',
-    'USER_LOG_MARKER',
-  ];
-  const combinedSources = `${vcMm}\n${platformMm}\n${applySh}`;
-  for (const trig of duoTriggers) {
-    assert.ok(combinedSources.includes(`"${trig}"`) || combinedSources.includes(`\\"${trig}\\"`), `Missing Duo layout trigger: ${trig}`);
-  }
-  assert.match(platformMm, /MarathonIOS_DuoLayoutLogEvent\("METAL_PAUSE"\);/);
-  assert.match(platformMm, /MarathonIOS_DuoLayoutLogEvent\("METAL_RESUME"\);/);
-  assert.match(applySh, /MarathonIOS_DuoLayoutLogTransitionSize\(/);
-  assert.match(applySh, /DID_LAYOUT_SUBVIEWS/);
-  assert.match(applySh, /TRAIT_CHANGE/);
-
-  // 5. [GEOM], [CTRL_MAP], and [ANOMALY] red-flag checks + contextual RT naming + LOG button flush hook
-  assert.match(vcMm, /"DUO_EVENT"/);
-  assert.match(vcMm, /"GEOM"/);
-  assert.match(vcMm, /"CTRL_MAP"/);
-  assert.match(vcMm, /"ANOMALY"/);
-  for (const anomaly of ['OFFSCREEN_CTRL', 'BOUNDS_MISMATCH', 'SUPERVIEW_MISMATCH', 'METAL_FRAME_MISMATCH', 'OVERLAP_CTRL']) {
-    assert.ok(vcMm.includes(anomaly), `Missing Duo layout anomaly check: ${anomaly}`);
-  }
-  for (const ctrl of ['"LB"', '"LT"', '"BACK"', '"GEAR"', '"START"', '"RT"', '"RB"', '"STICK_L"', '"DPAD"', '"BTN_A"', '"BTN_B"', '"BTN_X"', '"BTN_Y"', 'CAM_R', 'SILVER_CTX_RT', 'ELISE_CTX_RT', 'SUPER_CTX_RT']) {
-    assert.ok(vcMm.includes(ctrl), `Missing [CTRL_MAP] control entry: ${ctrl}`);
-  }
-  assert.match(vcMm, /toggleDiagLogRecording[\s\S]*?USER_LOG_MARKER[\s\S]*?duoLayoutDumpGeomAndControlsForReason:"USER_LOG_MARKER" includeControls:YES forceFsync:YES/);
-  assert.match(vcMm, /finishDiagLogAndPresentShareSheet[\s\S]*?KronosDuoLayoutFlushImmediate\(true\);/);
-  assert.match(vcMm, /onAppWillResignActive:[\s\S]*?APP_RESIGN/);
-
-  // 6. Strict naming freeze (ZERO "DS" / "NDS" / "DS Mode") + ironclad feature freeze + 25-file byte-for-byte parity
-  const duoDumpStart = vcMm.indexOf('iPhone Duo Layout & Transition Forensic Logger');
-  const duoDumpEnd = vcMm.indexOf('Standard XAMINPUT_GAMEPAD_*', duoDumpStart);
-  assert.ok(duoDumpStart > 0 && duoDumpEnd > duoDumpStart);
-  assert.doesNotMatch(vcMm.slice(duoDumpStart, duoDumpEnd), /\b(NDS|DS Mode|DS)\b/);
+  // 4. Ironclad feature freeze + 25-file byte-for-byte parity
   assert.match(vcMm, /IsRealFoldableHardwareOrDuoGeometry/);
   assert.match(vcMm, /KronosiOS/);
   assert.match(vcMm, /KronosExternalDisplayAccessoryVC/);
@@ -6002,11 +5953,11 @@ test('Definitive iPhone Duo Fix: Seated UIRequiresFullScreen/accVC/SDL_ORIENTATI
   assert.match(vcMm, /SDL_SetHint\("SDL_ORIENTATIONS", hintVal\);/);
   assert.match(vcMm, /notifyVC\(strongSelf\.externalDisplayAccessoryVC \?: g_externalDisplayAccessoryVC\);/);
   assert.match(vcMm, /notifyVC\(rootVC \? rootVC\.presentedViewController : nil\);/);
-  assert.match(vcMm, /KronosDuoLayoutLogEventWithExtra\("ORIENTATION_ERR", -1, -1, duoErr\);/);
+  assert.match(vcMm, /MarathonIOS_LogLine\("DUO", errMsg\);/);
   assert.match(vcMm, /const BOOL wantLandscape = \(\(!isInner\) \|\| \(isInner && \(hingeSt == 3 \|\| angleDeg > 150\.0f\)\)\) && curIsPortrait;/);
   assert.match(applySh, /Class accVCCls = NSClassFromString\(@"KronosExternalDisplayAccessoryVC"\);[\s\S]{0,320}continue;/);
 
-  // 2. Bug 2 — Swapped (H,W) control layout eliminated (identity-guarded UIWindow.frame sync + controlsContainer.frame = self.bounds + post-layout clamp + resync + wake + src=%s)
+  // 2. Bug 2 — Swapped (H,W) control layout eliminated (identity-guarded UIWindow.frame sync + controlsContainer.frame = self.bounds + post-layout clamp + resync)
   assert.match(vcMm, /static inline void KronosSyncWindowFrameSafely\(UIWindow \*win, CGRect sceneBounds\)[\s\S]{0,200}if \(!CGAffineTransformIsIdentity\(win\.transform\)\) return;/);
   assert.match(vcMm, /static inline void KronosSyncRootViewFrameSafely\(UIView \*rootView, UIWindow \*win\)/);
   const identityWinGuards = (applySh.match(/CGAffineTransformIsIdentity\((?:win|data\.uiwindow)\.transform\)/g) || []).length;
@@ -6014,13 +5965,12 @@ test('Definitive iPhone Duo Fix: Seated UIRequiresFullScreen/accVC/SDL_ORIENTATI
   assert.match(vcMm, /self\.controlsContainer\.frame = self\.bounds;/);
   assert.match(vcMm, /auto clampCtrlInsideBounds = \[&\]\(UIView \*v\)/);
   assert.match(vcMm, /self\.pendingLayoutSource = "BOUNDS_MISMATCH_RESYNC";/);
-  assert.match(vcMm, /std::snprintf\(srcExtra, sizeof\(srcExtra\), "src=%s bounds=%\.0fx%\.0f"/);
 
   // 3. Bug 3 — SEATED_ENTER metalView centered origin & drawableSize aspect-drift resync
   assert.match(vcMm, /std::fabs\(metalView\.frame\.origin\.x - targetMetalFrame\.origin\.x\) > 0\.5 \|\|\s*std::fabs\(metalView\.frame\.origin\.y - targetMetalFrame\.origin\.y\) > 0\.5/);
   assert.match(vcMm, /- \(void\)syncMetalDrawableSizeIfAspectDriftedForReason:\(const char \*\)reason/);
   assert.match(vcMm, /std::fabs\(frameAspect - drawAspect\) > 0\.05/);
-  assert.match(vcMm, /KronosDuoLayoutLogEventWithExtra\("DRAWABLE_RESYNC", -1, -1, extra\);/);
+  assert.match(vcMm, /Drawable resync src=%s frame=\(%\.1f,%\.1f,%\.1f,%\.1f\) drw=%ux%u/);
   assert.match(vcMm, /\[g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"\];/);
   assert.match(vcMm, /\[self syncMetalDrawableSizeIfAspectDriftedForReason:"APP_ACTIVE"\];/);
   assert.match(vcMm, /\[strongSelf syncMetalDrawableSizeIfAspectDriftedForReason:"LAYOUT_BOUNDS_CHANGE"\];/);
@@ -6037,6 +5987,121 @@ test('Definitive iPhone Duo Fix: Seated UIRequiresFullScreen/accVC/SDL_ORIENTATI
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('KronosiOS v1.0.0 Release Prep: Post-Installer MessageWindow::Draw() SIGSEGV Fix + 5-Channel Zero-Overhead Production Logging Suite', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const cloudH = files.find((f) => f.path === 'ios/include/ios_cloud_save.h')!.content;
+  const cloudMm = files.find((f) => f.path === 'ios/ios_cloud_save.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Part 1 — Post-Installer SIGSEGV (FaultAddr=0x180 in MessageWindow::Draw()) 4-Layer Fix
+  //    a) CloudSave installer mode keeps pre-boot restores strictly headless
+  assert.match(cloudH, /void MarathonIOS_CloudSaveSetInstallerMode\(bool active\);/);
+  assert.match(cloudH, /void MarathonIOS_CloudSaveClearReloadNotice\(void\);/);
+  assert.match(cloudMm, /std::atomic<bool> g_installerModeActive\{false\};/);
+  assert.match(cloudMm, /const bool inInstaller = g_installerModeActive\.load\(std::memory_order_acquire\);\s*g_reloadNoticeAtomic\.store\(!inInstaller, std::memory_order_release\);/);
+  assert.match(cloudMm, /if \(!inInstaller && \(allowConflictDialog \|\| remote\.sha256Hex != dismissedHash\)\)/);
+
+  //    b) Clean Installer -> KiSystemStartup() handoff in main.cpp
+  assert.match(applySh, /MarathonIOS_CloudSaveSetInstallerMode\(runInstallerWizard\);/);
+  assert.match(applySh, /MarathonIOS_CloudSaveSetInstallerMode\(false\);[\s\S]{0,120}MarathonIOS_CloudSaveClearReloadNotice\(\);[\s\S]{0,120}MarathonIOS_ResetMessageWindowState\(\);[\s\S]{0,320}KiSystemStartup\(\);/);
+
+  //    c) DrawIOSCloudSaveDialogs() requires App::s_pApp && App::s_pApp->GetGame()
+  assert.match(applySh, /const bool iosGameReady = App::s_isInit &&\s*App::s_pApp != nullptr &&\s*App::s_pApp->GetGame\(\) != nullptr;\s*if \(!iosGameReady\)/);
+
+  //    d) MessageWindow::Draw() + MessageWindow::Open() defensive null-pointer guards + reset helper
+  assert.match(applySh, /ImGui::GetCurrentContext\(\) == nullptr \|\|[\s\S]{0,120}ImGui::GetIO\(\)\.Fonts == nullptr \|\|[\s\S]{0,120}ImGui::GetBackgroundDrawList\(\) == nullptr/);
+  assert.match(applySh, /\(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame\(\) != nullptr\)/);
+  assert.match(applySh, /extern \\"C\\" void MarathonIOS_ResetMessageWindowState\(void\)/);
+
+  // 2. Part 2 — 5-Channel Zero-Overhead Production Logging Suite in Documents/MarathonRecomp/Logs/
+  assert.match(platformMm, /std::filesystem::path logsDir = root \/ "Logs";/);
+  assert.match(platformMm, /logsDir \/ "ios_debug\.log"/);
+  assert.match(platformMm, /logsDir \/ "ios_perf\.log"/);
+  assert.match(platformMm, /logsDir \/ "ios_input\.log"/);
+  assert.match(platformMm, /logsDir \/ "ios_cloud_mods\.log"/);
+  assert.match(platformMm, /logsDir \/ "ios_debug_last_crash\.log"/);
+  assert.match(platformMm, /kMaxSessionLogBytes\s*=\s*2u\s*\*\s*1024u\s*\*\s*1024u;/);
+  assert.match(platformMm, /struct SessionLogChannel/);
+  assert.match(platformMm, /ch\.capped\.load\(std::memory_order_acquire\)/);
+  assert.match(platformMm, /FlushChannelIfDirty\(g_debugLog\);[\s\S]{0,120}FlushChannelIfDirty\(g_perfLog\);[\s\S]{0,120}FlushChannelIfDirty\(g_inputLog\);[\s\S]{0,120}FlushChannelIfDirty\(g_cloudModsLog\);/);
+  assert.match(platformMm, /PreserveDebugLogAsLastCrashAsyncSafe\(\)/);
+  assert.match(platformMm, /FileTailContainsCrashMarker\(debugLogPath\)/);
+  assert.match(platformMm, /IsInputLogTag\(safeTag\)/);
+  assert.match(platformMm, /IsCloudModLogTag\(safeTag\)/);
+  // Zero old rotation or dangling WriteRawLogLocked references
+  assert.doesNotMatch(platformMm, /WriteRawLogLocked\(/);
+  assert.doesNotMatch(platformMm, /g_logFileMutex/);
+
+  // 3. Zero DS/NDS strings & strict 25-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen|NDS)\b/,
+      `Forbidden DS/NDS string in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Privacy UI Polish: Hide User Email in Google Drive Cloud Saves UI & Logs (Localized Connected Status Across All 6 Languages)', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const cloudMm = files.find((f) => f.path === 'ios/ios_cloud_save.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. All 6 KronosiOS languages define CloudSave_Status_Connected accurately
+  const connectedStart = patcher.indexOf('"CloudSave_Status_Connected"');
+  assert.ok(connectedStart !== -1, 'Missing CloudSave_Status_Connected localization entry');
+  const connectedBlock = patcher.slice(connectedStart, connectedStart + 600);
+  assert.match(connectedBlock, /ELanguage::English,\s*"Connected"/);
+  assert.match(connectedBlock, /ELanguage::Japanese,\s*"接続済み"/);
+  assert.match(connectedBlock, /ELanguage::German,\s*"Verbunden"/);
+  assert.match(connectedBlock, /ELanguage::French,\s*"Connecté"/);
+  assert.match(connectedBlock, /ELanguage::Spanish,\s*"Conectado"/);
+  assert.match(connectedBlock, /ELanguage::Italian,\s*"Connesso"/);
+
+  // 2. Options Menu CloudSaveAccount row renders Localise("CloudSave_Status_Connected") and NEVER snap.email
+  assert.match(
+    patcher,
+    /else if \(!snap\.signedIn\)\s*valueText = Localise\("CloudSave_Status_NotConnected"\);\s*else\s*valueText = Localise\("CloudSave_Status_Connected"\);/
+  );
+  assert.doesNotMatch(patcher, /snap\.email/);
+  assert.doesNotMatch(patcher, /MarathonIOS_CloudSaveGetAccountEmail/);
+
+  // 3. ios_cloud_save.mm NEVER fetches, persists, exposes, or logs the user's Google email address
+  assert.doesNotMatch(cloudMm, /FetchAccountEmailFromDrive/);
+  assert.doesNotMatch(cloudMm, /emailAddress/);
+  assert.doesNotMatch(cloudMm, /@"email"\s*:/);
+  assert.doesNotMatch(cloudMm, /g_tokens\.email/);
+  assert.match(cloudMm, /g_snapshot\.email\[0\]\s*=\s*'\\0';/);
+  assert.match(cloudMm, /void MarathonIOS_CloudSaveGetAccountEmail\(char\* outBuf, size_t bufSize\)[\s\S]{0,160}outBuf\[0\]\s*=\s*'\\0';/);
+  assert.match(cloudMm, /CloudLog\("Restored Google Drive session for account\."\);/);
+  assert.doesNotMatch(cloudMm, /(?:CloudLog|os_log|NSLog|fprintf|printf)\([^)]*email/i);
+
+  // 4. Existing Keychain OAuth token restoration (access_token, refresh_token, expires_at) & drive.file scope remain untouched
+  assert.match(cloudMm, /https:\/\/www\.googleapis\.com\/auth\/drive\.file/);
+  assert.match(cloudMm, /dict\[@"refresh_token"\]/);
+  assert.match(cloudMm, /dict\[@"access_token"\]/);
+  assert.match(cloudMm, /dict\[@"expires_at"\]/);
+
+  // 5. Zero DS/NDS strings & strict 25-file byte-for-byte parity
+  for (const file of files) {
+    assert.doesNotMatch(
+      file.content,
+      /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen|NDS)\b/,
+      `Forbidden DS/NDS string in ${file.path}`
+    );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 

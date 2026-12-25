@@ -1298,7 +1298,7 @@ python3 - \\
   "\${UPSTREAM_DIR}/MarathonRecomp/user/config.h" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/patches/text_patches.cpp" \\
   "\${UPSTREAM_DIR}/MarathonRecomp/patches/MainMenuTask_patches.cpp" << 'PY_WIZ'
-import sys, pathlib
+import sys, pathlib, re
 
 wiz_p = pathlib.Path(sys.argv[1])
 bw_h  = pathlib.Path(sys.argv[2])
@@ -1804,12 +1804,13 @@ if mw_c.exists():
         g_iosMsgTouchAccepted = false;
         g_iosMsgTouchDeclined = false;
         g_iosMsgOpenTime = ImGui::GetTime();
-        g_iosMsgWaitForRelease = App::s_isInit;
+        const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame() != nullptr;
+        g_iosMsgWaitForRelease = iosGameReady;
         g_iosMsgPrevSouthDown = true;
         g_iosMsgPrevWestDown = true;
         g_iosMsgPrevEastDown = true;
         g_iosMsgPrevStartDown = true;
-        if (App::s_isInit)
+        if (iosGameReady)
             Game_PlaySound("window_open");
 #endif
 
@@ -1842,8 +1843,63 @@ if mw_c.exists():
             "        // Invalidate index if the mouse cursor is outside of the list box.\\n        if (!g_isAccepted && !ImGui::IsMouseHoveringRect(listMin, listMax, false))\\n            g_selectedRowIndex = -1;",
             1
         )
+
+        # Post-installer Frame-1 SIGSEGV fix (FaultAddr=0x180 in MessageWindow::Draw()):
+        # 1. Guard MessageWindow::Draw() against NULL ImGui context/Fonts/BackgroundDrawList
+        # 2. Require App::s_pApp != nullptr && App::s_pApp->GetGame() != nullptr wherever MessageWindow::Draw() checks App::s_isInit
+        # 3. Export MarathonIOS_ResetMessageWindowState() for clean InstallerWizard -> KiSystemStartup() handoff
+        mw_draw_match = re.search(r'void\\s+MessageWindow::Draw\\s*\\(\\s*\\)\\s*\\{', msrc)
+        assert mw_draw_match is not None, "Failed to locate MessageWindow::Draw() in message_window.cpp"
+        draw_open_brace = mw_draw_match.end() - 1
+        depth = 0
+        draw_close_brace = -1
+        for idx in range(draw_open_brace, len(msrc)):
+            ch = msrc[idx]
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    draw_close_brace = idx
+                    break
+        assert draw_close_brace != -1, "Failed to locate closing brace of MessageWindow::Draw()"
+        draw_body = msrc[draw_open_brace + 1:draw_close_brace]
+        draw_body = re.sub(
+            r'\\bApp::s_isInit\\b',
+            '(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame() != nullptr)',
+            draw_body
+        )
+        draw_entry_guard = (
+            "\\n#if defined(MARATHON_IOS_PORT)\\n"
+            "    if (!s_isVisible)\\n"
+            "        return;\\n"
+            "    if (ImGui::GetCurrentContext() == nullptr ||\\n"
+            "        ImGui::GetIO().Fonts == nullptr ||\\n"
+            "        ImGui::GetBackgroundDrawList() == nullptr)\\n"
+            "        return;\\n"
+            "#endif\\n"
+        )
+        msrc = msrc[:draw_open_brace + 1] + draw_entry_guard + draw_body + msrc[draw_close_brace:]
+        msrc += (
+            "\\n#if defined(MARATHON_IOS_PORT)\\n"
+            "extern \\"C\\" void MarathonIOS_ResetMessageWindowState(void)\\n"
+            "{\\n"
+            "    MessageWindow::s_isVisible = false;\\n"
+            "    g_isAwaitingResult = false;\\n"
+            "    g_isAccepted = false;\\n"
+            "    g_isDeclined = false;\\n"
+            "    g_selectedRowIndex = -1;\\n"
+            "    g_result = -1;\\n"
+            "    g_buttons.clear();\\n"
+            "    g_iosMsgButtonRects.clear();\\n"
+            "    g_iosMsgTouchAccepted = false;\\n"
+            "    g_iosMsgTouchDeclined = false;\\n"
+            "    g_iosMsgWaitForRelease = false;\\n"
+            "}\\n"
+            "#endif\\n"
+        )
         mw_c.write_text(msrc, encoding="utf-8")
-        print("Patched message_window.cpp for direct 1-tap smartphone dialog confirmation (installer + in-game 3-button dialogs).")
+        print("Patched message_window.cpp for direct 1-tap smartphone dialog confirmation + post-installer null-pointer guards & clean handoff reset.")
 
 # 5d. hid/hid.cpp: cabla il virtual controller Sonic '06 (P1 + P2 LAN) + rumble CoreHaptics/WS e non blocca mai l'input su iOS
 if hid_c.exists():
@@ -2517,6 +2573,17 @@ if loc_c.exists():
             { ELanguage::French,   "Connexion Google" },
             { ELanguage::Spanish,  "Iniciar sesión" },
             { ELanguage::Italian,  "Accedi con Google" }
+        }
+    },
+    {
+        "CloudSave_Status_Connected",
+        {
+            { ELanguage::English,  "Connected" },
+            { ELanguage::Japanese, "接続済み" },
+            { ELanguage::German,   "Verbunden" },
+            { ELanguage::French,   "Connecté" },
+            { ELanguage::Spanish,  "Conectado" },
+            { ELanguage::Italian,  "Connesso" }
         }
     },
     {
@@ -3489,10 +3556,8 @@ if opt_c.exists():
                 valueText = Localise("CloudSave_Status_SigningIn");
             else if (!snap.signedIn)
                 valueText = Localise("CloudSave_Status_NotConnected");
-            else if (snap.email[0] != '\\\\0')
-                valueText = snap.email;
             else
-                valueText = "Google Drive";
+                valueText = Localise("CloudSave_Status_Connected");
             isValueCentred = true;
         }
         else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveSyncNow))
@@ -16123,7 +16188,7 @@ if sdl_vc.exists():
         assert "@implementation SDL_uikitviewcontroller" in vcsrc, "Failed to locate @implementation SDL_uikitviewcontroller in SDL_uikitviewcontroller.m"
         vcsrc = vcsrc.replace(
             "@implementation SDL_uikitviewcontroller",
-            "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern void MarathonIOS_DuoLayoutLogEvent(const char *trigger) __attribute__((weak));\\nextern void MarathonIOS_DuoLayoutLogTransitionSize(float widthPt, float heightPt, bool isCompletion) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
+            "#include <stdbool.h>\\nextern bool MarathonIOS_IsFoldableDevice(void) __attribute__((weak));\\nextern bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern unsigned long MarathonIOS_GetAllowedInterfaceOrientationsForWindow(void *uiWindowPtr) __attribute__((weak));\\nextern void MarathonIOS_OnViewWillTransitionComplete(float widthPt, float heightPt) __attribute__((weak));\\n\\n@implementation SDL_uikitviewcontroller",
             1
         )
         vcsrc, replaced_orient = _replace_objc_method_body(
@@ -16178,9 +16243,6 @@ if sdl_vc.exists():
                 extra_vc_methods += '''- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
 {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-    if (MarathonIOS_DuoLayoutLogTransitionSize != NULL) {
-        MarathonIOS_DuoLayoutLogTransitionSize((float)size.width, (float)size.height, false);
-    }
     [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
@@ -16200,43 +16262,13 @@ if sdl_vc.exists():
         [self.view layoutIfNeeded];
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
-        if (MarathonIOS_DuoLayoutLogTransitionSize != NULL) {
-            MarathonIOS_DuoLayoutLogTransitionSize((float)size.width, (float)size.height, true);
+        if (MarathonIOS_OnViewWillTransitionComplete != NULL) {
+            MarathonIOS_OnViewWillTransitionComplete((float)size.width, (float)size.height);
         }
         if (@available(iOS 13.0, *)) {
             [[NSNotificationCenter defaultCenter] postNotificationName:@"MarathonIOSSceneGeometryChanged" object:self.view.window.windowScene];
         }
     }];
-}
-'''
-            if "viewDidLayoutSubviews" in vcsrc:
-                vcsrc = vcsrc.replace(
-                    "[super viewDidLayoutSubviews];",
-                    "[super viewDidLayoutSubviews];\\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\\n    if (MarathonIOS_DuoLayoutLogEvent != NULL) {\\n        MarathonIOS_DuoLayoutLogEvent(\\"DID_LAYOUT_SUBVIEWS\\");\\n    }\\n#endif",
-                    1
-                )
-            else:
-                extra_vc_methods += '''- (void)viewDidLayoutSubviews
-{
-    [super viewDidLayoutSubviews];
-    if (MarathonIOS_DuoLayoutLogEvent != NULL) {
-        MarathonIOS_DuoLayoutLogEvent("DID_LAYOUT_SUBVIEWS");
-    }
-}
-'''
-            if "traitCollectionDidChange:" in vcsrc:
-                vcsrc = vcsrc.replace(
-                    "[super traitCollectionDidChange:previousTraitCollection];",
-                    "[super traitCollectionDidChange:previousTraitCollection];\\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\\n    if (MarathonIOS_DuoLayoutLogEvent != NULL) {\\n        MarathonIOS_DuoLayoutLogEvent(\\"TRAIT_CHANGE\\");\\n    }\\n#endif",
-                    1
-                )
-            else:
-                extra_vc_methods += '''- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection
-{
-    [super traitCollectionDidChange:previousTraitCollection];
-    if (MarathonIOS_DuoLayoutLogEvent != NULL) {
-        MarathonIOS_DuoLayoutLogEvent("TRAIT_CHANGE");
-    }
 }
 '''
             extra_vc_methods += "#endif\\n"
@@ -16837,6 +16869,8 @@ if main_cpp.exists():
             "#include <SDL3/SDL_main.h>\\n"
             "#include <pthread/qos.h>\\n"
             "#include <ios_virtual_controller.h>\\n"
+            "#include <ios_cloud_save.h>\\n"
+            "extern \\"C\\" void MarathonIOS_ResetMessageWindowState(void);\\n"
             "#endif\\n" + msrc
         )
         msrc = msrc.replace(
@@ -16887,6 +16921,8 @@ if main_cpp.exists():
             "    if (runInstallerWizard)",
             "#if defined(MARATHON_IOS_PORT)\\n"
             "    {\\n"
+            "        // Keep pre-boot CloudSave restores strictly headless while InstallerWizard runs\\n"
+            "        MarathonIOS_CloudSaveSetInstallerMode(runInstallerWizard);\\n"
             "        char bootInfo[160];\\n"
             "        snprintf(bootInfo, sizeof(bootInfo), \\"memBase=%p installed=%d runInstaller=%d\\", (void*)g_memory.base, isGameInstalled ? 1 : 0, runInstallerWizard ? 1 : 0);\\n"
             "        MarathonIOS_LogLine(\\"BOOT\\", bootInfo);\\n"
@@ -16913,6 +16949,10 @@ if main_cpp.exists():
         msrc = msrc.replace(
             "    KiSystemStartup();",
             "#if defined(MARATHON_IOS_PORT)\\n"
+            "    // Clean Installer -> Game handoff: clear any pre-boot CloudSave reload notice & reset MessageWindow state\\n"
+            "    MarathonIOS_CloudSaveSetInstallerMode(false);\\n"
+            "    MarathonIOS_CloudSaveClearReloadNotice();\\n"
+            "    MarathonIOS_ResetMessageWindowState();\\n"
             "    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\\n"
             "    MarathonIOS_LogLine(\\"BOOT\\", \\"Starting KiSystemStartup()...\\");\\n"
             "#endif\\n"
@@ -19483,9 +19523,22 @@ static void DrawIOSCloudSaveDialogs()
     if (s_reloadFadeBegun)
         return;
 
+    const bool iosGameReady = App::s_isInit &&
+                              App::s_pApp != nullptr &&
+                              App::s_pApp->GetGame() != nullptr;
+    if (!iosGameReady)
+    {
+        if (s_activeModal != ActiveCloudModal::None)
+        {
+            s_activeModal = ActiveCloudModal::None;
+            s_modalResult = -1;
+        }
+        return;
+    }
+
     if (s_activeModal == ActiveCloudModal::None)
     {
-        if (!App::s_isInit || MessageWindow::s_isVisible || InstallerWizard::s_isVisible ||
+        if (MessageWindow::s_isVisible || InstallerWizard::s_isVisible ||
             OptionsMenu::s_state == OptionsMenuState::Restarting)
         {
             return;

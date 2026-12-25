@@ -876,7 +876,8 @@ export function generateIosPlatformMm(): string {
   return `// Clean-room iOS OS Platform Implementation for MarathonRecomp v1.0.0
 // Replaces os/macos/* calls that rely on macOS-only APIs or non-writable bundle paths.
 // Includes:
-// - Persistent Documents/MarathonRecomp/ios_debug.log diagnostics & ARM64 Mach freeze watchdog
+// - 5-channel zero-overhead production logging suite in Documents/MarathonRecomp/Logs/ (2 MiB cap/file + ios_debug_last_crash.log)
+// - ARM64 Mach freeze watchdog & async-signal-safe fatal crash preservation
 // - Zero-stall UIKit lifecycle pause/resume (prevents Metal 00000006 background GPU faults on screen lock / app switch)
 // - Native ProMotion 120Hz CADisplayLink driver + event-driven Thermal Guardian (prevents thermal cliff & battery drain)
 // - First-launch iOS hardware auto-detection (Tier 3 ProMotion 120Hz flagship for iPhone 15 Pro / 16 Pro)
@@ -1011,12 +1012,36 @@ export function generateIosPlatformMm(): string {
 
 namespace {
 
-static std::mutex g_logFileMutex;
-static FILE* g_logFile = nullptr;
-static int g_logFd = -1;
-static std::atomic<bool> g_logDirty{false};
-static std::mutex g_perfLogMutex;
-static FILE* g_perfLogFile = nullptr;
+// ============================================================================
+// 5-Channel Zero-Overhead Production Logging Suite (Documents/MarathonRecomp/Logs/)
+//   1. ios_debug.log            - Core boot, lifecycle, Metal/GPU, audio, TV Mode, watchdog, errors
+//   2. ios_perf.log             - 1 Hz performance, MetalFX, FrameGen, thermal & GPU/CPU telemetry
+//   3. ios_input.log            - Touch/controller, DualSense/haptics, P2 LAN & iPhone Duo events
+//   4. ios_cloud_mods.log       - Google Drive Cloud Saves & ChaosLoaderiOS / Mod Loader events
+//   5. ios_debug_last_crash.log - Automatic crash preservation (never overwritten by clean sessions)
+// Hard 2 MiB cap per file, zero extra threads, zero per-frame disk flushes.
+// ============================================================================
+static constexpr size_t kMaxSessionLogBytes = 2u * 1024u * 1024u;
+
+struct SessionLogChannel {
+    std::mutex mutex;
+    FILE* fp = nullptr;
+    int fd = -1;
+    size_t bytesWritten = 0;
+    std::atomic<bool> capped{false};
+    std::atomic<bool> dirty{false};
+};
+
+static SessionLogChannel g_debugLog;
+static SessionLogChannel g_perfLog;
+static SessionLogChannel g_inputLog;
+static SessionLogChannel g_cloudModsLog;
+
+// Pre-populated fixed C-string paths for 100% async-signal-safe crash preservation
+static char g_logDebugPath[1024] = {};
+static char g_logLastCrashPath[1024] = {};
+static char g_logCrashMarkerPath[1024] = {};
+
 static std::atomic<uint64_t> g_bootMonotonicMs{0};
 static std::atomic<bool> g_diagInitialized{false};
 static std::atomic<bool> g_lowPowerMode{false};
@@ -1126,6 +1151,7 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "BOOT") == 0 ||
            std::strcmp(tag, "LIFECYCLE") == 0 ||
            std::strcmp(tag, "WATCHDOG") == 0 ||
+           std::strcmp(tag, "CRASH") == 0 ||
            std::strcmp(tag, "METAL_ERR") == 0 ||
            std::strcmp(tag, "METAL_WARN") == 0 ||
            std::strcmp(tag, "METAL_INFO") == 0 ||
@@ -1138,6 +1164,25 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "CTRL") == 0 ||
            std::strcmp(tag, "DIAG") == 0 ||
            std::strcmp(tag, "TVMODE") == 0;
+}
+
+static bool IsInputLogTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "CTRL") == 0 ||
+           std::strcmp(tag, "TOUCH") == 0 ||
+           std::strcmp(tag, "HAPTICS") == 0 ||
+           std::strcmp(tag, "P2") == 0 ||
+           std::strcmp(tag, "DUO") == 0;
+}
+
+static bool IsCloudModLogTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "CloudSave") == 0 ||
+           std::strcmp(tag, "MOD") == 0 ||
+           std::strcmp(tag, "MODS") == 0 ||
+           std::strcmp(tag, "MODCAM") == 0 ||
+           std::strcmp(tag, "MODCULL") == 0 ||
+           std::strcmp(tag, "U8") == 0;
 }
 
 // ============================================================================
@@ -1764,24 +1809,54 @@ static void CheckIOSAudioHealthOnForeground(const char* reason) {
     });
 }
 
-static void WriteRawLogLocked(const char* tag, const char* msg) {
+static void WriteBufferToChannelLocked(SessionLogChannel& ch, const char* data, size_t len, bool flushNow) {
+    if (!ch.fp || !data || len == 0) return;
+    if (ch.capped.load(std::memory_order_relaxed)) return;
+    if (ch.bytesWritten + len > kMaxSessionLogBytes) {
+        ch.capped.store(true, std::memory_order_release);
+        static const char kCapNotice[] = "[LOG] 2 MiB session cap reached — further writes suppressed.\\n";
+        std::fwrite(kCapNotice, 1, sizeof(kCapNotice) - 1, ch.fp);
+        std::fflush(ch.fp);
+        ch.dirty.store(false, std::memory_order_relaxed);
+        return;
+    }
+    std::fwrite(data, 1, len, ch.fp);
+    ch.bytesWritten += len;
+    if (flushNow) {
+        std::fflush(ch.fp);
+        ch.dirty.store(false, std::memory_order_relaxed);
+    } else {
+        ch.dirty.store(true, std::memory_order_relaxed);
+    }
+}
+
+static void WriteLineToChannel(SessionLogChannel& ch, const char* data, size_t len, bool flushNow) {
+    if (!data || len == 0 || ch.capped.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(ch.mutex);
+    WriteBufferToChannelLocked(ch, data, len, flushNow);
+}
+
+static void FlushChannelIfDirty(SessionLogChannel& ch) {
+    if (!ch.dirty.exchange(false, std::memory_order_acq_rel)) return;
+    std::lock_guard<std::mutex> lock(ch.mutex);
+    if (ch.fp) std::fflush(ch.fp);
+}
+
+static void WriteRawDebugLogLocked(const char* tag, const char* msg) {
     uint64_t now = MonotonicNowMs();
     uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
     double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
     DiagRecordLogLine(elapsedSec, tag, msg);
-    if (!g_logFile) return;
-    std::fprintf(g_logFile, "[+%8.3fs][T:%06llx][%s] %s\\n",
-                 elapsedSec,
-                 static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
-                 tag ? tag : "INFO",
-                 msg ? msg : "");
-    // Avoid synchronous NAND fflush() on gameplay INFO spam at 120 FPS; watchdog flushes every 2s.
-    if (IsUrgentLogTag(tag)) {
-        std::fflush(g_logFile);
-        g_logDirty.store(false, std::memory_order_relaxed);
-    } else {
-        g_logDirty.store(true, std::memory_order_relaxed);
-    }
+    if (!g_debugLog.fp) return;
+    char lineBuf[1024];
+    int n = std::snprintf(lineBuf, sizeof(lineBuf), "[+%8.3fs][T:%06llx][%s] %s\\n",
+                          elapsedSec,
+                          static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
+                          tag ? tag : "INFO",
+                          msg ? msg : "");
+    if (n <= 0) return;
+    size_t len = (static_cast<size_t>(n) < sizeof(lineBuf)) ? static_cast<size_t>(n) : (sizeof(lineBuf) - 1);
+    WriteBufferToChannelLocked(g_debugLog, lineBuf, len, IsUrgentLogTag(tag));
 }
 
 static int ComputeEffectiveTargetFps(int userFps, int thermal) {
@@ -1837,6 +1912,65 @@ static void SafeWriteFd(int fd, const char* str) {
     }
 }
 
+// 100% async-signal-safe crash preservation: marks .crash_pending and copies Logs/ios_debug.log -> Logs/ios_debug_last_crash.log (capped at 2 MiB)
+static void PreserveDebugLogAsLastCrashAsyncSafe() {
+    if (g_logCrashMarkerPath[0] != '\\0') {
+        int mfd = open(g_logCrashMarkerPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mfd >= 0) {
+            const char mark = '1';
+            (void)write(mfd, &mark, 1);
+            fsync(mfd);
+            close(mfd);
+        }
+    }
+    if (g_logDebugPath[0] == '\\0' || g_logLastCrashPath[0] == '\\0') return;
+    int srcFd = open(g_logDebugPath, O_RDONLY);
+    if (srcFd < 0) return;
+    int dstFd = open(g_logLastCrashPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (dstFd < 0) {
+        close(srcFd);
+        return;
+    }
+    char copyBuf[4096];
+    size_t totalCopied = 0;
+    while (totalCopied < kMaxSessionLogBytes) {
+        size_t chunk = kMaxSessionLogBytes - totalCopied;
+        if (chunk > sizeof(copyBuf)) chunk = sizeof(copyBuf);
+        ssize_t r = read(srcFd, copyBuf, chunk);
+        if (r <= 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(dstFd, copyBuf + off, static_cast<size_t>(r - off));
+            if (w <= 0) break;
+            off += w;
+        }
+        totalCopied += static_cast<size_t>(r);
+    }
+    fsync(dstFd);
+    close(dstFd);
+    close(srcFd);
+}
+
+static bool FileTailContainsCrashMarker(const std::filesystem::path& p) {
+    int fd = open(p.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz <= 0) {
+        close(fd);
+        return false;
+    }
+    const off_t tailSize = (sz > 8192) ? 8192 : sz;
+    lseek(fd, sz - tailSize, SEEK_SET);
+    char buf[8193];
+    ssize_t n = read(fd, buf, static_cast<size_t>(tailSize));
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\\0';
+    return (std::strstr(buf, "[CRASH]") != nullptr ||
+            std::strstr(buf, "[TERMINATE]") != nullptr ||
+            std::strstr(buf, "[NS_EXC]") != nullptr);
+}
+
 static std::atomic<uintptr_t> g_guestMemBase{0};
 
 extern "C" void MarathonIOS_SetGuestMemoryBase(const void* basePtr) {
@@ -1845,7 +1979,7 @@ extern "C" void MarathonIOS_SetGuestMemoryBase(const void* basePtr) {
 
 static void SignalCrashHandler(int sig, siginfo_t* info, void* uctx) {
     (void)uctx;
-    int fd = g_logFd;
+    int fd = g_debugLog.fd;
     if (fd >= 0) {
         const uintptr_t faultAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
         const uintptr_t memBase = g_guestMemBase.load(std::memory_order_relaxed);
@@ -1875,6 +2009,7 @@ static void SignalCrashHandler(int sig, siginfo_t* info, void* uctx) {
         SafeWriteFd(fd, "================ END SIGNAL ================\\n");
         fsync(fd);
     }
+    PreserveDebugLogAsLastCrashAsyncSafe();
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -1897,12 +2032,12 @@ static void FormatSymbol(uintptr_t addr, char* outBuf, size_t outSize) {
 }
 
 static void DumpAllThreadsToLog(uint64_t stallMs) {
-    std::lock_guard<std::mutex> lock(g_logFileMutex);
-    if (!g_logFile) return;
+    std::lock_guard<std::mutex> lock(g_debugLog.mutex);
+    if (!g_debugLog.fp) return;
 
     uint64_t now = MonotonicNowMs();
     uint64_t renderAge = now - g_lastRenderHbMs.load(std::memory_order_relaxed);
-    std::fprintf(g_logFile,
+    std::fprintf(g_debugLog.fp,
                  "\\n================ FREEZE WATCHDOG: STALL %llums (frames=%llu) ================\\n"
                  "MainPhase=%s (age=%llums) | RenderPhase=%s (age=%llums)\\n",
                  static_cast<unsigned long long>(stallMs),
@@ -1917,7 +2052,7 @@ static void DumpAllThreadsToLog(uint64_t stallMs) {
     mach_port_t selfThread = mach_thread_self();
     kern_return_t kr = task_threads(mach_task_self(), &threads, &threadCount);
     if (kr == KERN_SUCCESS && threads != nullptr) {
-        std::fprintf(g_logFile, "Active Mach threads: %u\\n", static_cast<unsigned int>(threadCount));
+        std::fprintf(g_debugLog.fp, "Active Mach threads: %u\\n", static_cast<unsigned int>(threadCount));
         for (mach_msg_type_number_t i = 0; i < threadCount; ++i) {
             if (threads[i] == selfThread) {
                 mach_port_deallocate(mach_task_self(), threads[i]);
@@ -1943,19 +2078,19 @@ static void DumpAllThreadsToLog(uint64_t stallMs) {
                 char lrSym[192]{};
                 FormatSymbol(pc, pcSym, sizeof(pcSym));
                 FormatSymbol(lr, lrSym, sizeof(lrSym));
-                std::fprintf(g_logFile,
+                std::fprintf(g_debugLog.fp,
                              "  [T#%02u port=0x%x state=%d cpu=%d] PC=%s | LR=%s\\n",
                              static_cast<unsigned int>(i),
                              static_cast<unsigned int>(threads[i]),
                              runState, cpuUsage, pcSym, lrSym);
             } else {
-                std::fprintf(g_logFile, "  [T#%02u port=0x%x state=%d cpu=%d] (thread_get_state unavailable)\\n",
+                std::fprintf(g_debugLog.fp, "  [T#%02u port=0x%x state=%d cpu=%d] (thread_get_state unavailable)\\n",
                              static_cast<unsigned int>(i),
                              static_cast<unsigned int>(threads[i]),
                              runState, cpuUsage);
             }
 #else
-            std::fprintf(g_logFile, "  [T#%02u port=0x%x state=%d cpu=%d]\\n",
+            std::fprintf(g_debugLog.fp, "  [T#%02u port=0x%x state=%d cpu=%d]\\n",
                          static_cast<unsigned int>(i),
                          static_cast<unsigned int>(threads[i]),
                          runState, cpuUsage);
@@ -1966,13 +2101,13 @@ static void DumpAllThreadsToLog(uint64_t stallMs) {
                       reinterpret_cast<vm_address_t>(threads),
                       static_cast<vm_size_t>(threadCount) * sizeof(thread_act_t));
     } else {
-        std::fprintf(g_logFile, "task_threads failed: kr=%d\\n", static_cast<int>(kr));
+        std::fprintf(g_debugLog.fp, "task_threads failed: kr=%d\\n", static_cast<int>(kr));
     }
     mach_port_deallocate(mach_task_self(), selfThread);
 
-    std::fprintf(g_logFile, "================ END FREEZE WATCHDOG ================\\n");
-    std::fflush(g_logFile);
-    if (g_logFd >= 0) fsync(g_logFd);
+    std::fprintf(g_debugLog.fp, "================ END FREEZE WATCHDOG ================\\n");
+    std::fflush(g_debugLog.fp);
+    if (g_debugLog.fd >= 0) fsync(g_debugLog.fd);
 }
 
 static void RegisterIOSLifecycleObservers() {
@@ -2115,9 +2250,11 @@ static void StartFreezeWatchdogThread() {
         while (true) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             ++tick;
-            if ((tick & 1u) == 0u && g_logDirty.exchange(false, std::memory_order_relaxed)) {
-                std::lock_guard<std::mutex> lock(g_logFileMutex);
-                if (g_logFile) std::fflush(g_logFile);
+            if ((tick & 1u) == 0u) {
+                FlushChannelIfDirty(g_debugLog);
+                FlushChannelIfDirty(g_perfLog);
+                FlushChannelIfDirty(g_inputLog);
+                FlushChannelIfDirty(g_cloudModsLog);
             }
             if (!g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
                 MarathonIOS_PerfLogTick1Hz();
@@ -2156,24 +2293,45 @@ static void EnsureDiagnosticsInitialized() {
     g_lastRenderHbMs.store(g_bootMonotonicMs.load(), std::memory_order_relaxed);
 
     std::filesystem::path root = os::process::GetExecutableRoot();
-    std::filesystem::path logPath = root / "ios_debug.log";
-    std::filesystem::path prevPath = root / "ios_debug_prev.log";
-
+    std::filesystem::path logsDir = root / "Logs";
     std::error_code ec;
-    if (std::filesystem::exists(logPath, ec)) {
-        std::filesystem::rename(logPath, prevPath, ec);
+    std::filesystem::create_directories(logsDir, ec);
+
+    std::filesystem::path debugLogPath     = logsDir / "ios_debug.log";
+    std::filesystem::path perfLogPath      = logsDir / "ios_perf.log";
+    std::filesystem::path inputLogPath     = logsDir / "ios_input.log";
+    std::filesystem::path cloudModsLogPath = logsDir / "ios_cloud_mods.log";
+    std::filesystem::path lastCrashPath    = logsDir / "ios_debug_last_crash.log";
+    std::filesystem::path crashMarkerPath  = logsDir / ".crash_pending";
+
+    std::snprintf(g_logDebugPath, sizeof(g_logDebugPath), "%s", debugLogPath.c_str());
+    std::snprintf(g_logLastCrashPath, sizeof(g_logLastCrashPath), "%s", lastCrashPath.c_str());
+    std::snprintf(g_logCrashMarkerPath, sizeof(g_logCrashMarkerPath), "%s", crashMarkerPath.c_str());
+
+    // Preserve previous crashed session BEFORE truncating Logs/ios_debug.log; never overwrite on clean launches!
+    const bool hadMarker = std::filesystem::exists(crashMarkerPath, ec);
+    if (std::filesystem::exists(debugLogPath, ec) && (hadMarker || FileTailContainsCrashMarker(debugLogPath))) {
+        std::filesystem::copy_file(debugLogPath, lastCrashPath,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    if (hadMarker) {
+        ::unlink(crashMarkerPath.c_str());
     }
 
-    std::filesystem::path perfPath = root / "ios_perf.log";
-    std::filesystem::path perfPrevPath = root / "ios_perf_prev.log";
-    if (std::filesystem::exists(perfPath, ec)) {
-        std::filesystem::rename(perfPath, perfPrevPath, ec);
-    }
-
-    // Clean up any stale temporary duo_session_diag.log left behind by earlier test builds
-    std::filesystem::path staleDuoDiagPath = root / "duo_session_diag.log";
-    if (std::filesystem::exists(staleDuoDiagPath, ec)) {
-        ::unlink(staleDuoDiagPath.c_str());
+    // Remove stale legacy root logs & temporary Duo layout logs from earlier test builds
+    const std::filesystem::path legacyPaths[] = {
+        root / "ios_debug.log",
+        root / "ios_debug_prev.log",
+        root / "ios_perf.log",
+        root / "ios_perf_prev.log",
+        root / "kronos_duo_layout.log",
+        root / "duo_session_diag.log",
+        logsDir / "kronos_duo_layout.log"
+    };
+    for (const auto& legacyPath : legacyPaths) {
+        if (std::filesystem::exists(legacyPath, ec)) {
+            ::unlink(legacyPath.c_str());
+        }
     }
 
     char hwModel[64] = "unknown";
@@ -2188,59 +2346,88 @@ static void EnsureDiagnosticsInitialized() {
     NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
     NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
 
-    {
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        g_logFile = std::fopen(logPath.c_str(), "wb");
-        if (g_logFile) {
-            g_logFd = fileno(g_logFile);
-            std::fprintf(g_logFile,
-                         "=== MarathonRecomp iOS Debug Log ===\\n"
-                         "App: v%s (build %s) | BundleID: %s\\n"
-                         "Device: %s | iOS %ld.%ld.%ld | RAM: %llu MiB\\n"
-                         "LogPath: %s\\n"
-                         "====================================\\n",
-                         appVerStr.UTF8String,
-                         buildNumStr.UTF8String,
-                         bundleIdStr.UTF8String,
-                         hwModel,
-                         static_cast<long>(osVer.majorVersion),
-                         static_cast<long>(osVer.minorVersion),
-                         static_cast<long>(osVer.patchVersion),
-                         ramMiB,
-                         logPath.c_str());
-            std::fflush(g_logFile);
+    auto openChannelWithHeader = [](SessionLogChannel& ch, const std::filesystem::path& path, const char* headerBuf) {
+        std::lock_guard<std::mutex> lock(ch.mutex);
+        ch.fp = std::fopen(path.c_str(), "wb");
+        ch.fd = ch.fp ? fileno(ch.fp) : -1;
+        ch.bytesWritten = 0;
+        ch.capped.store(false, std::memory_order_release);
+        ch.dirty.store(false, std::memory_order_release);
+        if (ch.fp && headerBuf) {
+            size_t len = std::strlen(headerBuf);
+            std::fwrite(headerBuf, 1, len, ch.fp);
+            ch.bytesWritten = len;
+            std::fflush(ch.fp);
         }
+    };
+
+    {
+        char hdr[512];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Debug Log (Cap: 2 MiB) ===\\n"
+                      "App: v%s (build %s) | BundleID: %s\\n"
+                      "Device: %s | iOS %ld.%ld.%ld | RAM: %llu MiB\\n"
+                      "LogPath: %s\\n"
+                      "========================================\\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, bundleIdStr.UTF8String,
+                      hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion),
+                      ramMiB,
+                      debugLogPath.c_str());
+        openChannelWithHeader(g_debugLog, debugLogPath, hdr);
     }
 
     {
-        std::lock_guard<std::mutex> plock(g_perfLogMutex);
-        g_perfLogFile = std::fopen(perfPath.c_str(), "wb");
-        if (g_perfLogFile) {
-            UIScreen *scr = [UIScreen mainScreen];
-            const int scrMaxHz = scr ? static_cast<int>([scr maximumFramesPerSecond]) : 60;
-            const double scrScale = scr ? static_cast<double>(scr.nativeScale) : 2.0;
-            const CGRect scrBounds = scr ? scr.bounds : CGRectZero;
-            std::fprintf(g_perfLogFile,
-                         "=== MarathonRecomp iOS Performance & FrameGen Telemetry Log ===\\n"
-                         "App=v%s (build %s) | Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB | BundleID=%s\\n"
-                         "Screen=%.0fx%.0fpt nativeScale=%.2fx (%.0fx%.0fpx) maxFPS=%dHz | Plist120Hz=%d | LowPowerMode=%d\\n"
-                         "PerfLogPath=%s\\n"
-                         "Columns: [t] baseFPS outFPS(plume/pacer) | cfgFPS tgtBase mode up fg | vsyncHz thermal lpm | res(swap/vp/int/scene/drw scale outScale resScale) | cpuMs(pace/acq/waitF/enc) gpuMs(plume/pacer) | pacer(sub/ok/ovw/early/nilL/nilD/szM/nilCb/errCb nextDrwMs=avg/max)\\n"
-                         "===============================================================\\n",
-                         appVerStr.UTF8String,
-                         buildNumStr.UTF8String,
-                         hwModel,
-                         static_cast<long>(osVer.majorVersion),
-                         static_cast<long>(osVer.minorVersion),
-                         static_cast<long>(osVer.patchVersion),
-                         ramMiB,
-                         bundleIdStr.UTF8String,
-                         scrBounds.size.width, scrBounds.size.height, scrScale,
-                         scrBounds.size.width * scrScale, scrBounds.size.height * scrScale,
-                         scrMaxHz, cadPlist ? 1 : 0, lowPower ? 1 : 0,
-                         perfPath.c_str());
-            std::fflush(g_perfLogFile);
-        }
+        UIScreen *scr = [UIScreen mainScreen];
+        const int scrMaxHz = scr ? static_cast<int>([scr maximumFramesPerSecond]) : 60;
+        const double scrScale = scr ? static_cast<double>(scr.nativeScale) : 2.0;
+        const CGRect scrBounds = scr ? scr.bounds : CGRectZero;
+        char hdr[768];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Performance & FrameGen Telemetry Log (Cap: 2 MiB) ===\\n"
+                      "App=v%s (build %s) | Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB | BundleID=%s\\n"
+                      "Screen=%.0fx%.0fpt nativeScale=%.2fx (%.0fx%.0fpx) maxFPS=%dHz | Plist120Hz=%d | LowPowerMode=%d\\n"
+                      "PerfLogPath=%s\\n"
+                      "Columns: [t] baseFPS outFPS(plume/pacer) | cfgFPS tgtBase mode up fg | vsyncHz thermal lpm | res(swap/vp/int/scene/drw scale outScale resScale) | cpuMs(pace/acq/waitF/enc) gpuMs(plume/pacer) | pacer(sub/ok/ovw/early/nilL/nilD/szM/nilCb/errCb nextDrwMs=avg/max)\\n"
+                      "===================================================================\\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion),
+                      ramMiB, bundleIdStr.UTF8String,
+                      scrBounds.size.width, scrBounds.size.height, scrScale,
+                      scrBounds.size.width * scrScale, scrBounds.size.height * scrScale,
+                      scrMaxHz, cadPlist ? 1 : 0, lowPower ? 1 : 0,
+                      perfLogPath.c_str());
+        openChannelWithHeader(g_perfLog, perfLogPath, hdr);
+    }
+
+    {
+        char hdr[384];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Input, Haptics, P2 & Duo Log (Cap: 2 MiB) ===\\n"
+                      "App: v%s (build %s) | Device: %s | iOS %ld.%ld.%ld\\n"
+                      "===========================================================\\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion));
+        openChannelWithHeader(g_inputLog, inputLogPath, hdr);
+    }
+
+    {
+        char hdr[384];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Cloud Saves & Mods Log (Cap: 2 MiB) ===\\n"
+                      "App: v%s (build %s) | Device: %s | iOS %ld.%ld.%ld\\n"
+                      "=====================================================\\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion));
+        openChannelWithHeader(g_cloudModsLog, cloudModsLogPath, hdr);
     }
 
     struct sigaction sa{};
@@ -2255,30 +2442,36 @@ static void EnsureDiagnosticsInitialized() {
     sigaction(SIGFPE,  &sa, nullptr);
 
     std::set_terminate([]() {
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        WriteRawLogLocked("TERMINATE", "std::terminate invoked (unhandled C++ exception)");
-        if (g_logFd >= 0) {
-            void* frames[48];
-            int count = backtrace(frames, 48);
-            backtrace_symbols_fd(frames, count, g_logFd);
-            fsync(g_logFd);
+        {
+            std::lock_guard<std::mutex> lock(g_debugLog.mutex);
+            WriteRawDebugLogLocked("TERMINATE", "std::terminate invoked (unhandled C++ exception)");
+            if (g_debugLog.fd >= 0) {
+                void* frames[48];
+                int count = backtrace(frames, 48);
+                backtrace_symbols_fd(frames, count, g_debugLog.fd);
+                fsync(g_debugLog.fd);
+            }
         }
+        PreserveDebugLogAsLastCrashAsyncSafe();
         std::abort();
     });
 
     NSSetUncaughtExceptionHandler([](NSException *ex) {
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        std::string info = std::string(ex.name ? ex.name.UTF8String : "NSException") + ": " +
-                           (ex.reason ? ex.reason.UTF8String : "(no reason)");
-        WriteRawLogLocked("CRASH", info.c_str());
-        WriteRawLogLocked("NS_EXC", info.c_str());
-        for (NSString *sym in ex.callStackSymbols) {
-            WriteRawLogLocked("CRASH", sym.UTF8String);
+        {
+            std::lock_guard<std::mutex> lock(g_debugLog.mutex);
+            std::string info = std::string(ex.name ? ex.name.UTF8String : "NSException") + ": " +
+                               (ex.reason ? ex.reason.UTF8String : "(no reason)");
+            WriteRawDebugLogLocked("CRASH", info.c_str());
+            WriteRawDebugLogLocked("NS_EXC", info.c_str());
+            for (NSString *sym in ex.callStackSymbols) {
+                WriteRawDebugLogLocked("CRASH", sym.UTF8String);
+            }
+            if (g_debugLog.fd >= 0) {
+                SafeWriteFd(g_debugLog.fd, "[CRASH] Uncaught NSException flushed to ios_debug.log\\n");
+                fsync(g_debugLog.fd);
+            }
         }
-        if (g_logFd >= 0) {
-            SafeWriteFd(g_logFd, "[CRASH] Uncaught NSException flushed to ios_debug.log\\n");
-            fsync(g_logFd);
-        }
+        PreserveDebugLogAsLastCrashAsyncSafe();
     });
 
     RegisterIOSLifecycleObservers();
@@ -2291,21 +2484,49 @@ extern "C" {
 
 void MarathonIOS_LogLine(const char* tag, const char* msg) {
     EnsureDiagnosticsInitialized();
-    std::lock_guard<std::mutex> lock(g_logFileMutex);
-    WriteRawLogLocked(tag, msg);
+    const char* safeTag = tag ? tag : "INFO";
+    const char* safeMsg = msg ? msg : "";
+    const uint64_t now = MonotonicNowMs();
+    const uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
+    const double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
+    DiagRecordLogLine(elapsedSec, safeTag, safeMsg);
+
+    char lineBuf[1024];
+    int n = std::snprintf(lineBuf, sizeof(lineBuf), "[+%8.3fs][T:%06llx][%s] %s\\n",
+                          elapsedSec,
+                          static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
+                          safeTag, safeMsg);
+    if (n <= 0) return;
+    const size_t len = (static_cast<size_t>(n) < sizeof(lineBuf)) ? static_cast<size_t>(n) : (sizeof(lineBuf) - 1);
+    const bool urgent = IsUrgentLogTag(safeTag);
+
+    if (IsInputLogTag(safeTag)) {
+        WriteLineToChannel(g_inputLog, lineBuf, len, urgent);
+        // Mirror uncaught exceptions/errors into ios_debug.log so crash dumps always stay complete
+        if (std::strstr(safeMsg, "NSException") != nullptr || std::strstr(safeMsg, "error:") != nullptr) {
+            WriteLineToChannel(g_debugLog, lineBuf, len, true);
+        }
+    } else if (IsCloudModLogTag(safeTag)) {
+        WriteLineToChannel(g_cloudModsLog, lineBuf, len, urgent);
+    } else {
+        WriteLineToChannel(g_debugLog, lineBuf, len, urgent);
+    }
 }
 
 void MarathonIOS_PerfLogWriteRaw(const char* line) {
     EnsureDiagnosticsInitialized();
     if (!line) return;
-    uint64_t now = MonotonicNowMs();
-    uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
-    double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
+    const uint64_t now = MonotonicNowMs();
+    const uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
+    const double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
     DiagRecordPerfLine(elapsedSec, line);
-    std::lock_guard<std::mutex> plock(g_perfLogMutex);
-    if (!g_perfLogFile) return;
-    std::fprintf(g_perfLogFile, "[+%7.2fs] %s\\n", elapsedSec, line);
-    std::fflush(g_perfLogFile);
+    if (g_perfLog.capped.load(std::memory_order_acquire)) return;
+    char lineBuf[768];
+    int n = std::snprintf(lineBuf, sizeof(lineBuf), "[+%7.2fs] %s\\n", elapsedSec, line);
+    if (n <= 0) return;
+    const size_t len = (static_cast<size_t>(n) < sizeof(lineBuf)) ? static_cast<size_t>(n) : (sizeof(lineBuf) - 1);
+    const bool isEvent = (std::strncmp(line, "EVENT", 5) == 0);
+    WriteLineToChannel(g_perfLog, lineBuf, len, isEvent);
 }
 
 void MarathonIOS_Heartbeat(const char* phase) {
@@ -2374,7 +2595,6 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
     const bool prev = g_displaySwapParked.exchange(park, std::memory_order_acq_rel);
     if (park) {
         if (!prev) {
-            MarathonIOS_DuoLayoutLogEvent("METAL_PAUSE");
             MarathonIOS_LosslessOnSuspendChanged(true);
         }
         // Synchronously drain any in-flight Metal command submission on g_renderThread (bounded wait, zero UIKit deadlock)
@@ -2399,7 +2619,6 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             if (prev) {
-                MarathonIOS_DuoLayoutLogEvent("METAL_RESUME");
                 MarathonIOS_LogLine("TVMODE", "Metal render pipeline resumed with forced swapchain resync");
             }
         }
@@ -3477,7 +3696,7 @@ void Init() {
 
 void Log(const std::string_view str, ELogType type, const char* func) {
     // Phase 2 Mod Hot-Path Log Suppressor: prevent repeated "Loading file:" asset probes from stalling
-    // the Guest Thread on os_log_with_type + g_logFileMutex during modded gameplay (vanilla untouched).
+    // the Guest Thread on os_log_with_type + SessionLogChannel during modded gameplay (vanilla untouched).
     if (MarathonIOS_IsModRuntimeActive() &&
         type != ELogType::Error && type != ELogType::Warning &&
         ((str.size() >= 14 && std::memcmp(str.data(), "Loading file: ", 14) == 0) ||
@@ -3493,14 +3712,12 @@ void Log(const std::string_view str, ELogType type, const char* func) {
                          type == ELogType::Error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_INFO,
                          "[%{public}s] %{public}s", func, msg.c_str());
         std::string full = std::string("[") + func + "] " + msg;
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        WriteRawLogLocked(level, full.c_str());
+        MarathonIOS_LogLine(level, full.c_str());
     } else {
         os_log_with_type(g_marathonLog,
                          type == ELogType::Error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_INFO,
                          "%{public}s", msg.c_str());
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        WriteRawLogLocked(level, msg.c_str());
+        MarathonIOS_LogLine(level, msg.c_str());
     }
 }
 
@@ -3713,8 +3930,7 @@ void MarathonIOS_WaitUntilActive(void);
 bool MarathonIOS_IsMainThread(void);
 void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds);
 void MarathonIOS_WakeMainRunLoop(void);
-void MarathonIOS_DuoLayoutLogEvent(const char* trigger);
-void MarathonIOS_DuoLayoutLogTransitionSize(float widthPt, float heightPt, bool isCompletion);
+void MarathonIOS_OnViewWillTransitionComplete(float widthPt, float heightPt);
 void MarathonIOS_VideoParkForDisplaySwap(bool park);
 void MarathonIOS_RenderThreadEnter(void);
 void MarathonIOS_RenderThreadLeave(void);
@@ -3934,183 +4150,6 @@ static inline uint64_t TouchMonotonicNowUs() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
-}
-
-// ============================================================================
-// iPhone Duo Layout & Transition Forensic Logger (kronos_duo_layout.log)
-// - Diagnostics ONLY: zero gameplay/render-loop overhead (logs strictly on discrete
-//   Duo/layout/orientation/hinge/visibility/LOG/resign events)
-// - Truncated/recreated cleanly at app launch, hard-capped at 2 MB
-// - Crash-safe immediate flush (fflush + fsync on critical transitions)
-// ============================================================================
-static constexpr size_t kDuoLayoutMaxFileBytes = 2u * 1024u * 1024u;
-static std::mutex g_duoLayoutLogMutex;
-static FILE*      g_duoLayoutLogFile = nullptr;
-static bool       g_duoLayoutLogInitAttempted = false;
-static bool       g_duoLayoutLogCapped = false;
-static bool       g_duoLayoutHeaderWritten = false;
-static size_t     g_duoLayoutBytesWritten = 0;
-static std::atomic<uint64_t> g_duoLayoutStartUs{0};
-
-static inline double KronosDuoLayoutUptimeSec(uint64_t nowUs) {
-    uint64_t startUs = g_duoLayoutStartUs.load(std::memory_order_acquire);
-    if (startUs == 0u) {
-        uint64_t expected = 0u;
-        if (g_duoLayoutStartUs.compare_exchange_strong(expected, nowUs, std::memory_order_acq_rel)) {
-            startUs = nowUs;
-        } else {
-            startUs = expected;
-        }
-    }
-    return (nowUs >= startUs) ? (static_cast<double>(nowUs - startUs) / 1000000.0) : 0.0;
-}
-
-static void KronosDuoLayoutEnsureOpenLocked() {
-    if (g_duoLayoutLogInitAttempted) return;
-    g_duoLayoutLogInitAttempted = true;
-    @autoreleasepool {
-        NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        NSString *docDir = (docs.count > 0) ? docs[0] : NSTemporaryDirectory();
-        NSString *rootDir = [docDir stringByAppendingPathComponent:@"MarathonRecomp"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:rootDir
-                                  withIntermediateDirectories:YES
-                                                   attributes:nil
-                                                        error:nil];
-        NSString *logPath = [rootDir stringByAppendingPathComponent:@"kronos_duo_layout.log"];
-        g_duoLayoutLogFile = std::fopen(logPath.UTF8String, "wb");
-        g_duoLayoutBytesWritten = 0;
-        g_duoLayoutLogCapped = false;
-    }
-}
-
-static void KronosDuoLayoutWriteLineLocked(const char* line, size_t len, bool forceFsync) {
-    if (!line || len == 0) return;
-    KronosDuoLayoutEnsureOpenLocked();
-    if (!g_duoLayoutLogFile || g_duoLayoutLogCapped) return;
-    if (g_duoLayoutBytesWritten + len > kDuoLayoutMaxFileBytes) {
-        g_duoLayoutLogCapped = true;
-        char capLine[128];
-        const int capLen = std::snprintf(capLine, sizeof(capLine),
-            "[+%07.3f][CAP] Duo layout log cap reached (2MB); stopping writes\\n",
-            KronosDuoLayoutUptimeSec(TouchMonotonicNowUs()));
-        if (capLen > 0) {
-            std::fwrite(capLine, 1, static_cast<size_t>(capLen), g_duoLayoutLogFile);
-            std::fflush(g_duoLayoutLogFile);
-            if (forceFsync) {
-                ::fsync(fileno(g_duoLayoutLogFile));
-            }
-        }
-        return;
-    }
-    std::fwrite(line, 1, len, g_duoLayoutLogFile);
-    g_duoLayoutBytesWritten += len;
-    std::fflush(g_duoLayoutLogFile);
-    if (forceFsync) {
-        ::fsync(fileno(g_duoLayoutLogFile));
-    }
-}
-
-static void KronosDuoLayoutLogFmt(bool forceFsync, const char* tag, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
-static void KronosDuoLayoutLogFmt(bool forceFsync, const char* tag, const char* fmt, ...) {
-    const double upSec = KronosDuoLayoutUptimeSec(TouchMonotonicNowUs());
-    char buf[768];
-    int prefixLen = std::snprintf(buf, sizeof(buf), "[+%07.3f][%s] ", upSec, tag ? tag : "DUO_EVENT");
-    if (prefixLen < 0) return;
-    size_t pos = static_cast<size_t>(prefixLen);
-    if (pos < sizeof(buf) - 2u) {
-        va_list ap;
-        va_start(ap, fmt);
-        int bodyLen = std::vsnprintf(buf + pos, sizeof(buf) - pos - 1u, fmt, ap);
-        va_end(ap);
-        if (bodyLen > 0) {
-            const size_t avail = sizeof(buf) - pos - 2u;
-            pos += (static_cast<size_t>(bodyLen) < avail) ? static_cast<size_t>(bodyLen) : avail;
-        }
-    }
-    buf[pos++] = '\\n';
-    buf[pos] = '\\0';
-    std::lock_guard<std::mutex> lock(g_duoLayoutLogMutex);
-    KronosDuoLayoutWriteLineLocked(buf, pos, forceFsync);
-}
-
-static void KronosDuoLayoutFlushImmediate(bool forceFsync) {
-    std::lock_guard<std::mutex> lock(g_duoLayoutLogMutex);
-    if (g_duoLayoutLogFile) {
-        std::fflush(g_duoLayoutLogFile);
-        if (forceFsync) {
-            ::fsync(fileno(g_duoLayoutLogFile));
-        }
-    }
-}
-
-static bool KronosDuoTriggerNeedsFsync(const char* trigger) {
-    if (!trigger) return false;
-    return (std::strcmp(trigger, "SEATED_ENTER_BEGIN") == 0 ||
-            std::strcmp(trigger, "SEATED_EXIT_BEGIN") == 0 ||
-            std::strcmp(trigger, "METAL_PAUSE") == 0 ||
-            std::strcmp(trigger, "USER_LOG_MARKER") == 0 ||
-            std::strcmp(trigger, "APP_RESIGN") == 0);
-}
-
-static void KronosDuoLayoutWriteHeaderIfNeeded(UIWindow *win) {
-    {
-        std::lock_guard<std::mutex> lock(g_duoLayoutLogMutex);
-        if (g_duoLayoutHeaderWritten) return;
-        g_duoLayoutHeaderWritten = true;
-    }
-    @autoreleasepool {
-        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-        NSString *ver = info[@"CFBundleShortVersionString"] ?: @"?";
-        NSString *bld = info[@"CFBundleVersion"] ?: @"?";
-        char hwModel[64] = {};
-        size_t hwLen = sizeof(hwModel) - 1;
-        if (sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0) != 0) {
-            std::snprintf(hwModel, sizeof(hwModel), "iOS");
-        }
-        NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
-        CGRect wb = win ? win.bounds : CGRectZero;
-        if (win && win.windowScene &&
-            win.windowScene.coordinateSpace.bounds.size.width > 0.0 &&
-            win.windowScene.coordinateSpace.bounds.size.height > 0.0) {
-            wb = win.windowScene.coordinateSpace.bounds;
-        }
-        UIScreen *scr = (win && win.windowScene && win.windowScene.screen)
-            ? win.windowScene.screen
-            : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
-        const double scale = (scr && scr.scale > 0.0) ? static_cast<double>(scr.scale) : 2.0;
-        const int isPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 1 : 0;
-        KronosDuoLayoutLogFmt(true, "HEADER",
-            "KronosiOS v%s(%s) dev=%s iOS=%ld.%ld.%ld Foldable=%d Inner=%d Win=%.0fx%.0f Scale=%.2f Pad=%d",
-            ver.UTF8String, bld.UTF8String, hwModel,
-            static_cast<long>(osVer.majorVersion),
-            static_cast<long>(osVer.minorVersion),
-            static_cast<long>(osVer.patchVersion),
-            g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
-            g_duoLastInnerScreen.load(std::memory_order_acquire) ? 1 : 0,
-            static_cast<double>(wb.size.width), static_cast<double>(wb.size.height),
-            scale, isPad);
-    }
-}
-
-static void KronosDuoLayoutLogEventWithExtra(const char* trigger, int prevSeated, int nextSeated, const char* extra) {
-    const int curSeated = g_duoSeatedModeActive.load(std::memory_order_acquire) ? 1 : 0;
-    const int s0 = (prevSeated >= 0) ? prevSeated : curSeated;
-    const int s1 = (nextSeated >= 0) ? nextSeated : curSeated;
-    const bool syncNow = KronosDuoTriggerNeedsFsync(trigger);
-    KronosDuoLayoutLogFmt(syncNow, "DUO_EVENT",
-        "%s Foldable=%d Inner=%d HingeSt=%d HingeDeg=%.1f Seated=%d->%d DevOri=%ld CurOri=%ld Mask=0x%lx inGame=%d%s%s",
-        trigger ? trigger : "UNKNOWN",
-        g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
-        g_duoLastInnerScreen.load(std::memory_order_acquire) ? 1 : 0,
-        g_duoHingeStatus.load(std::memory_order_acquire),
-        static_cast<double>(g_duoHingeAngleDeg.load(std::memory_order_acquire)),
-        s0, s1,
-        g_duoLastDevOri.load(std::memory_order_acquire),
-        g_duoLastCurOri.load(std::memory_order_acquire),
-        g_duoLastAllowedMask.load(std::memory_order_acquire),
-        g_hapticsInGameplay.load(std::memory_order_acquire) ? 1 : 0,
-        (extra && extra[0] != '\\0') ? " " : "",
-        (extra && extra[0] != '\\0') ? extra : "");
 }
 
 // Standard XAMINPUT_GAMEPAD_* bitmask constants (matching MarathonRecomp/hid)
@@ -8502,9 +8541,6 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) NSInteger duoLastInnerDisplayState; // -1 = unset, 0 = Folded (Landscape ONLY), 1 = Inner (Portrait + Landscape)
 @property (nonatomic, assign) BOOL duoOrientationRefreshPending;
 @property (nonatomic, strong) KronosSeatedChassisBackdropView *seatedChassisBackdropView;
-// Duo layout forensic logger deduplication state (diagnostics ONLY — zero gameplay impact)
-@property (nonatomic, copy) NSString *duoLayoutLastKey;
-@property (nonatomic, copy) NSString *duoLayoutLastDidLayoutKey;
 @property (nonatomic, assign) BOOL layoutReentryGuard;
 @property (nonatomic, assign) const char *pendingLayoutSource;
 
@@ -8521,7 +8557,6 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)evaluateDuoSeatedModeWithDebounce:(BOOL)debounce;
 - (void)applyDuoSeatedModeActive:(BOOL)active;
 - (void)syncMetalDrawableSizeIfAspectDriftedForReason:(const char *)reason;
-- (void)duoLayoutDumpGeomAndControlsForReason:(const char *)reason includeControls:(BOOL)includeControls forceFsync:(BOOL)forceFsync;
 @end
 
 static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView);
@@ -9585,10 +9620,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.logSharePresentationWindow != nil) {
         return;
     }
-    // Duo Layout Forensic Logger: mark exact user LOG tap + dump fresh [GEOM]/[CTRL_MAP]/[ANOMALY] & fsync!
-    KronosDuoLayoutWriteHeaderIfNeeded(self.window ?: FindActiveAppWindow());
-    KronosDuoLayoutLogEventWithExtra("USER_LOG_MARKER", -1, -1, nullptr);
-    [self duoLayoutDumpGeomAndControlsForReason:"USER_LOG_MARKER" includeControls:YES forceFsync:YES];
     if (self.diagLogRecording) {
         [self finishDiagLogAndPresentShareSheet];
         return;
@@ -9635,7 +9666,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char pathBuf[1024] = {};
         const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
-        KronosDuoLayoutFlushImmediate(true);
         NSString *filePath = (ok && pathBuf[0] != '\\0') ? [NSString stringWithUTF8String:pathBuf] : nil;
         unsigned long long fileSizeBytes = 0ULL;
         if (filePath.length > 0) {
@@ -10897,8 +10927,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                                 if (s_lastReqMask != reqMask || (now - s_lastReqSec) >= 0.15) {
                                     s_lastReqMask = reqMask;
                                     s_lastReqSec = now;
-                                    KronosDuoLayoutLogEventWithExtra("ORIENTATION_REQUEST", -1, -1,
-                                        wantPortrait ? "req=Portrait" : "req=Landscape");
                                     UIWindowSceneGeometryPreferencesIOS *prefs =
                                         [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:reqMask];
                                     [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
@@ -10911,14 +10939,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                                                 err.domain ? err.domain.UTF8String : "none",
                                                 err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
                                             MarathonIOS_LogLine("DUO", errMsg);
-                                            char duoErr[256];
-                                            std::snprintf(duoErr, sizeof(duoErr),
-                                                "req=%s code=%ld domain=%s err=%s",
-                                                wantPortrait ? "Portrait" : "Landscape",
-                                                static_cast<long>(err.code),
-                                                err.domain ? err.domain.UTF8String : "none",
-                                                err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
-                                            KronosDuoLayoutLogEventWithExtra("ORIENTATION_ERR", -1, -1, duoErr);
                                         }
                                     }];
                                 }
@@ -11117,13 +11137,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         MarathonIOS_VideoParkForDisplaySwap(false);
     }
 
-    char extra[160];
-    std::snprintf(extra, sizeof(extra), "src=%s frame=(%.1f,%.1f,%.1f,%.1f) drw=%ux%u",
+    char resyncMsg[192];
+    std::snprintf(resyncMsg, sizeof(resyncMsg), "Drawable resync src=%s frame=(%.1f,%.1f,%.1f,%.1f) drw=%ux%u",
         reason ? reason : "sync",
         static_cast<double>(metalView.frame.origin.x), static_cast<double>(metalView.frame.origin.y),
         static_cast<double>(metalView.frame.size.width), static_cast<double>(metalView.frame.size.height),
         expectedDrwW, expectedDrwH);
-    KronosDuoLayoutLogEventWithExtra("DRAWABLE_RESYNC", -1, -1, extra);
+    MarathonIOS_LogLine("DUO", resyncMsg);
 }
 
 - (void)onSceneGeometryChanged:(NSNotification *)note {
@@ -11142,13 +11162,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // CRITICAL: Detect Duo foldable geometry, update Folded vs Inner Portrait eligibility,
         // and evaluate Seated split mode BEFORE any fullscreen stretch!
         const BOOL isFoldable = [self detectFoldableHardwareFromWindow:win];
-        {
-            char szExtra[96];
-            std::snprintf(szExtra, sizeof(szExtra), "scene=(%.0fx%.0f)",
-                          static_cast<double>(sceneBounds.size.width),
-                          static_cast<double>(sceneBounds.size.height));
-            KronosDuoLayoutLogEventWithExtra("SCENE_GEOMETRY", -1, -1, szExtra);
-        }
         if (isFoldable) {
             if (self.duoHingeInteraction == nil && win != nil) {
                 [self installDuoHingeObserverIfAvailableOnWindow:win];
@@ -11224,7 +11237,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [self setNeedsLayout];
                 [self layoutIfNeeded];
                 MarathonIOS_VideoParkForDisplaySwap(false);
-                [self duoLayoutDumpGeomAndControlsForReason:"SCENE_GEOMETRY" includeControls:YES forceFsync:NO];
             }
         } else if (!self.tvGamepadMode && !self.duoSeatedModeActive) {
             [self syncMetalDrawableSizeIfAspectDriftedForReason:"SCENE_GEOMETRY"];
@@ -11254,7 +11266,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (!hinge) {
             g_duoHingeStatus.store(0, std::memory_order_release);
             g_duoHingeAngleDeg.store(0.0f, std::memory_order_release);
-            KronosDuoLayoutLogEventWithExtra("HINGE_UPDATE", -1, -1, "hinge=nil");
             __weak typeof(self) weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
                 MarathonTouchOverlayView *strongSelf = weakSelf;
@@ -11290,7 +11301,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
         g_duoHingeStatus.store(static_cast<int>(status), std::memory_order_release);
         g_duoHingeAngleDeg.store(static_cast<float>(angleDeg), std::memory_order_release);
-        KronosDuoLayoutLogEventWithExtra("HINGE_UPDATE", -1, -1, nullptr);
 
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -11598,7 +11608,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
 
             // CRITICAL: Clear every active virtual stick/button before re-laying out on transition!
-            KronosDuoLayoutLogEventWithExtra("SEATED_ENTER_BEGIN", wasActive ? 1 : 0, 1, nullptr);
             if (!wasActive) {
                 [self resetAllInputs];
                 self.duoRootVC = phoneVC;
@@ -11731,9 +11740,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
             parkGuard.unpark();
 
-            KronosDuoLayoutLogEventWithExtra("SEATED_ENTER_END", wasActive ? 1 : 0, 1, nullptr);
-            [self duoLayoutDumpGeomAndControlsForReason:"SEATED_ENTER_END" includeControls:YES forceFsync:NO];
-
             if (!wasActive) {
                 char duoMsg[224];
                 std::snprintf(duoMsg, sizeof(duoMsg),
@@ -11758,7 +11764,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
 
         // CRITICAL: Clear every active virtual input before restoring widescreen layout!
-        KronosDuoLayoutLogEventWithExtra("SEATED_EXIT_BEGIN", 1, 0, nullptr);
         [self resetAllInputs];
 
         g_duoSeatedModeActive.store(false, std::memory_order_release);
@@ -11863,9 +11868,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         parkGuard.unpark();
 
-        KronosDuoLayoutLogEventWithExtra("SEATED_EXIT_END", 1, 0, nullptr);
-        [self duoLayoutDumpGeomAndControlsForReason:"SEATED_EXIT_END" includeControls:YES forceFsync:NO];
-
         MarathonIOS_LogLine("DUO", "iPhone Duo Seated Mode DISABLED — full-screen widescreen restored cleanly");
         if (!self.tvGamepadMode) {
             [self showToast:MarathonIOSLocalizedString(@"duo_toast_off") duration:2.2];
@@ -11956,8 +11958,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)onAppWillResignActive:(NSNotification *)note {
     (void)note;
     [self resetAllInputs];
-    KronosDuoLayoutLogEventWithExtra("APP_RESIGN", -1, -1, nullptr);
-    KronosDuoLayoutFlushImmediate(true);
 }
 
 - (void)onAppDidEnterBackground:(NSNotification *)note {
@@ -12522,31 +12522,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     [self updateFPSOverlayAnchor];
-
-    // Duo Layout Forensic Logger: log [DUO_EVENT] LAYOUT_CONTROLS src=%s + [GEOM] + [CTRL_MAP] + [ANOMALY]
-    // strictly when geometry, safe area, mode, or orientation changes (zero spam / zero gameplay overhead!).
-    {
-        const char *layoutSrc = self.pendingLayoutSource ? self.pendingLayoutSource : "UIKit";
-        self.pendingLayoutSource = nullptr;
-        UIWindow *logWin = self.window ?: FindActiveAppWindow();
-        const CGRect wb = logWin ? logWin.bounds : CGRectZero;
-        const long curOri = (logWin && logWin.windowScene) ? static_cast<long>(logWin.windowScene.interfaceOrientation) : g_duoLastCurOri.load(std::memory_order_acquire);
-        NSString *layoutKey = [NSString stringWithFormat:@"%.0fx%.0f|%.0f,%.0f,%.0f,%.0f|%.0f,%.0f,%.0f,%.0f|%d|%d|%d|%d|%d|%d|%ld",
-            (double)wb.size.width, (double)wb.size.height,
-            (double)self.frame.origin.x, (double)self.frame.origin.y, (double)self.frame.size.width, (double)self.frame.size.height,
-            (double)safe.top, (double)safe.left, (double)safe.bottom, (double)safe.right,
-            duoMode ? 1 : 0, tvMode ? 1 : 0, thumbArcMode ? 1 : 0,
-            self.contextRTMode, self.hidden ? 1 : 0, self.gearOnlyControllerMode ? 1 : 0, curOri];
-        if (!self.duoLayoutLastKey || ![self.duoLayoutLastKey isEqualToString:layoutKey]) {
-            self.duoLayoutLastKey = layoutKey;
-            KronosDuoLayoutWriteHeaderIfNeeded(logWin);
-            char srcExtra[96];
-            std::snprintf(srcExtra, sizeof(srcExtra), "src=%s bounds=%.0fx%.0f",
-                          layoutSrc, static_cast<double>(w), static_cast<double>(h));
-            KronosDuoLayoutLogEventWithExtra("LAYOUT_CONTROLS", -1, -1, srcExtra);
-            [self duoLayoutDumpGeomAndControlsForReason:"LAYOUT_CONTROLS" includeControls:YES forceFsync:NO];
-        }
-    }
+    self.pendingLayoutSource = nullptr;
 }
 
 - (void)updateFPSOverlayAnchor {
@@ -12738,348 +12714,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else {
         self.contextRTButton.alpha = 1.0;
     }
-}
-
-// ============================================================================
-// iPhone Duo Layout & Transition Forensic Dumper (kronos_duo_layout.log)
-// - Strictly read-only observation on discrete layout/transition/LOG events
-// ============================================================================
-- (const char *)duoLayoutContextRTName {
-    switch (self.contextRTMode) {
-        case MARATHON_CTX_RT_SILVER_PK:     return "SILVER_CTX_RT";
-        case MARATHON_CTX_RT_ELISE_SHIELD:  return "ELISE_CTX_RT";
-        case MARATHON_CTX_RT_SOLARIS_SUPER: return "SUPER_CTX_RT";
-        default:                            return "CTX_RT";
-    }
-}
-
-- (void)duoLayoutDumpGeomAndControlsForReason:(const char *)reason
-                              includeControls:(BOOL)includeControls
-                                   forceFsync:(BOOL)forceFsync {
-    UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
-    KronosDuoLayoutWriteHeaderIfNeeded(win);
-
-    UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : (self.superview ?: win);
-    UIView *metalView = FindGameMetalView(self);
-    CAMetalLayer *metalLayer = metalView ? FindCAMetalLayerInView(metalView) : nil;
-
-    const CGRect winBounds = win ? win.bounds : CGRectZero;
-    const UIEdgeInsets winSafe = win ? win.safeAreaInsets : UIEdgeInsetsZero;
-    const CGRect rootFrame = rootView ? rootView.frame : CGRectZero;
-    const CGRect rootBounds = rootView ? rootView.bounds : CGRectZero;
-
-    auto superName = [](UIView *v) -> const char * {
-        return (v && v.superview) ? NSStringFromClass([v.superview class]).UTF8String : "nil";
-    };
-    auto zIndexInSuper = [](UIView *v) -> long {
-        if (!v || !v.superview) return -1L;
-        NSUInteger idx = [v.superview.subviews indexOfObject:v];
-        return (idx == NSNotFound) ? -1L : static_cast<long>(idx);
-    };
-    auto rectInWin = [win](UIView *v) -> CGRect {
-        if (!v) return CGRectZero;
-        if (!win) return v.frame;
-        if (v.superview) return [v.superview convertRect:v.frame toView:win];
-        return [v convertRect:v.bounds toView:win];
-    };
-    auto isIdentityT = [](UIView *v) -> int {
-        return (!v || CGAffineTransformIsIdentity(v.transform)) ? 1 : 0;
-    };
-
-    const CGRect metalFrame = metalView ? metalView.frame : CGRectZero;
-    const CGRect metalWinFrame = rectInWin(metalView);
-    const CGSize drawableSz = metalLayer ? metalLayer.drawableSize : CGSizeZero;
-    const double metalCornerR = metalView ? static_cast<double>(metalView.layer.cornerRadius) : 0.0;
-
-    const CGRect vcFrame = self.frame;
-    const CGRect vcWinFrame = rectInWin(self);
-
-    UIView *chassisView = self.seatedChassisBackdropView;
-    const CGRect chassisFrame = chassisView ? chassisView.frame : CGRectZero;
-    const CGRect chassisWinFrame = rectInWin(chassisView);
-
-    UIView *tvDeck = self.tvBackdropView;
-    const CGRect tvDeckFrame = tvDeck ? tvDeck.frame : CGRectZero;
-    const CGRect tvDeckWinFrame = rectInWin(tvDeck);
-
-    UIView *ctrlDeck = self.controlsContainer;
-    const CGRect ctrlDeckFrame = ctrlDeck ? ctrlDeck.frame : CGRectZero;
-    const CGRect ctrlDeckWinFrame = rectInWin(ctrlDeck);
-
-    CGRect divRect = CGRectZero;
-    const BOOL hasDiv = (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
-
-    KronosDuoLayoutLogFmt(false, "GEOM",
-        "reason=%s win=(%.1f,%.1f,%.1f,%.1f) safe=(%.1f,%.1f,%.1f,%.1f) rootVC.view=(%.1f,%.1f,%.1f,%.1f) rootB=(%.1f,%.1f,%.1f,%.1f) rootSuper=%s rootHid=%d rootA=%.2f rootIdT=%d div=(has=%d %.1f,%.1f,%.1f,%.1f)",
-        reason ? reason : "SNAP",
-        static_cast<double>(winBounds.origin.x), static_cast<double>(winBounds.origin.y),
-        static_cast<double>(winBounds.size.width), static_cast<double>(winBounds.size.height),
-        static_cast<double>(winSafe.top), static_cast<double>(winSafe.left),
-        static_cast<double>(winSafe.bottom), static_cast<double>(winSafe.right),
-        static_cast<double>(rootFrame.origin.x), static_cast<double>(rootFrame.origin.y),
-        static_cast<double>(rootFrame.size.width), static_cast<double>(rootFrame.size.height),
-        static_cast<double>(rootBounds.origin.x), static_cast<double>(rootBounds.origin.y),
-        static_cast<double>(rootBounds.size.width), static_cast<double>(rootBounds.size.height),
-        superName(rootView), (rootView && rootView.hidden) ? 1 : 0,
-        rootView ? static_cast<double>(rootView.alpha) : 0.0, isIdentityT(rootView),
-        hasDiv ? 1 : 0,
-        static_cast<double>(divRect.origin.x), static_cast<double>(divRect.origin.y),
-        static_cast<double>(divRect.size.width), static_cast<double>(divRect.size.height));
-
-    KronosDuoLayoutLogFmt(false, "GEOM",
-        "sdlView/metalView=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f idT=%d drawable=%.0fx%.0f cornerR=%.1f | virtualControllerView=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f idT=%d",
-        static_cast<double>(metalFrame.origin.x), static_cast<double>(metalFrame.origin.y),
-        static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-        static_cast<double>(metalWinFrame.origin.x), static_cast<double>(metalWinFrame.origin.y),
-        static_cast<double>(metalWinFrame.size.width), static_cast<double>(metalWinFrame.size.height),
-        superName(metalView), zIndexInSuper(metalView),
-        (metalView && metalView.hidden) ? 1 : 0,
-        metalView ? static_cast<double>(metalView.alpha) : 0.0,
-        isIdentityT(metalView),
-        static_cast<double>(drawableSz.width), static_cast<double>(drawableSz.height),
-        metalCornerR,
-        static_cast<double>(vcFrame.origin.x), static_cast<double>(vcFrame.origin.y),
-        static_cast<double>(vcFrame.size.width), static_cast<double>(vcFrame.size.height),
-        static_cast<double>(vcWinFrame.origin.x), static_cast<double>(vcWinFrame.origin.y),
-        static_cast<double>(vcWinFrame.size.width), static_cast<double>(vcWinFrame.size.height),
-        superName(self), zIndexInSuper(self),
-        self.hidden ? 1 : 0, static_cast<double>(self.alpha), isIdentityT(self));
-
-    KronosDuoLayoutLogFmt(false, "GEOM",
-        "seatedChassisBackdropView=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f | seatedControllerDeck.tvBackdrop=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) z=%ld hid=%d a=%.2f | seatedControllerDeck.controlsContainer=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f",
-        static_cast<double>(chassisFrame.origin.x), static_cast<double>(chassisFrame.origin.y),
-        static_cast<double>(chassisFrame.size.width), static_cast<double>(chassisFrame.size.height),
-        static_cast<double>(chassisWinFrame.origin.x), static_cast<double>(chassisWinFrame.origin.y),
-        static_cast<double>(chassisWinFrame.size.width), static_cast<double>(chassisWinFrame.size.height),
-        superName(chassisView), zIndexInSuper(chassisView),
-        (!chassisView || chassisView.hidden) ? 1 : 0,
-        chassisView ? static_cast<double>(chassisView.alpha) : 0.0,
-        static_cast<double>(tvDeckFrame.origin.x), static_cast<double>(tvDeckFrame.origin.y),
-        static_cast<double>(tvDeckFrame.size.width), static_cast<double>(tvDeckFrame.size.height),
-        static_cast<double>(tvDeckWinFrame.origin.x), static_cast<double>(tvDeckWinFrame.origin.y),
-        static_cast<double>(tvDeckWinFrame.size.width), static_cast<double>(tvDeckWinFrame.size.height),
-        zIndexInSuper(tvDeck), (!tvDeck || tvDeck.hidden) ? 1 : 0,
-        tvDeck ? static_cast<double>(tvDeck.alpha) : 0.0,
-        static_cast<double>(ctrlDeckFrame.origin.x), static_cast<double>(ctrlDeckFrame.origin.y),
-        static_cast<double>(ctrlDeckFrame.size.width), static_cast<double>(ctrlDeckFrame.size.height),
-        static_cast<double>(ctrlDeckWinFrame.origin.x), static_cast<double>(ctrlDeckWinFrame.origin.y),
-        static_cast<double>(ctrlDeckWinFrame.size.width), static_cast<double>(ctrlDeckWinFrame.size.height),
-        superName(ctrlDeck), zIndexInSuper(ctrlDeck),
-        (!ctrlDeck || ctrlDeck.hidden) ? 1 : 0,
-        ctrlDeck ? static_cast<double>(ctrlDeck.alpha) : 0.0);
-
-    // Automatic [ANOMALY] geometry & superview checks
-    if (win && rootView) {
-        if (std::fabs(rootBounds.size.width - winBounds.size.width) > 1.5 ||
-            std::fabs(rootBounds.size.height - winBounds.size.height) > 1.5) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "BOUNDS_MISMATCH target=rootVC.view rootB=(%.1f,%.1f) winB=(%.1f,%.1f)",
-                static_cast<double>(rootBounds.size.width), static_cast<double>(rootBounds.size.height),
-                static_cast<double>(winBounds.size.width), static_cast<double>(winBounds.size.height));
-        }
-    }
-    if (!self.duoSeatedModeActive && !self.tvGamepadMode && self.superview) {
-        const CGRect supB = self.superview.bounds;
-        if (std::fabs(vcFrame.size.width - supB.size.width) > 1.5 ||
-            std::fabs(vcFrame.size.height - supB.size.height) > 1.5 ||
-            std::fabs(vcFrame.origin.x - supB.origin.x) > 1.5 ||
-            std::fabs(vcFrame.origin.y - supB.origin.y) > 1.5) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "BOUNDS_MISMATCH target=virtualControllerView vcF=(%.1f,%.1f,%.1f,%.1f) supB=(%.1f,%.1f,%.1f,%.1f)",
-                static_cast<double>(vcFrame.origin.x), static_cast<double>(vcFrame.origin.y),
-                static_cast<double>(vcFrame.size.width), static_cast<double>(vcFrame.size.height),
-                static_cast<double>(supB.origin.x), static_cast<double>(supB.origin.y),
-                static_cast<double>(supB.size.width), static_cast<double>(supB.size.height));
-        }
-    }
-    if (ctrlDeck &&
-        (std::fabs(ctrlDeckFrame.size.width - self.bounds.size.width) > 1.5 ||
-         std::fabs(ctrlDeckFrame.size.height - self.bounds.size.height) > 1.5)) {
-        KronosDuoLayoutLogFmt(false, "ANOMALY",
-            "BOUNDS_MISMATCH target=controlsContainer ctrlF=(%.1f,%.1f,%.1f,%.1f) selfB=(%.1f,%.1f,%.1f,%.1f)",
-            static_cast<double>(ctrlDeckFrame.origin.x), static_cast<double>(ctrlDeckFrame.origin.y),
-            static_cast<double>(ctrlDeckFrame.size.width), static_cast<double>(ctrlDeckFrame.size.height),
-            static_cast<double>(self.bounds.origin.x), static_cast<double>(self.bounds.origin.y),
-            static_cast<double>(self.bounds.size.width), static_cast<double>(self.bounds.size.height));
-    }
-
-    if (!self.tvGamepadMode && rootView) {
-        if (metalView && metalView.superview != rootView) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "SUPERVIEW_MISMATCH target=metalView actual=%s expected=%s",
-                superName(metalView), NSStringFromClass([rootView class]).UTF8String);
-        }
-        if (self.superview != rootView) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "SUPERVIEW_MISMATCH target=virtualControllerView actual=%s expected=%s",
-                superName(self), NSStringFromClass([rootView class]).UTF8String);
-        }
-        if (chassisView && !chassisView.hidden && chassisView.superview != rootView) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "SUPERVIEW_MISMATCH target=seatedChassisBackdropView actual=%s expected=%s",
-                superName(chassisView), NSStringFromClass([rootView class]).UTF8String);
-        }
-    }
-
-    if (metalView && !self.tvGamepadMode) {
-        if (self.duoSeatedModeActive) {
-            const double expX = static_cast<double>(g_duoGameViewportX.load(std::memory_order_acquire));
-            const double expY = static_cast<double>(g_duoGameViewportY.load(std::memory_order_acquire));
-            const double expW = static_cast<double>(g_duoGameViewportW.load(std::memory_order_acquire));
-            const double expH = static_cast<double>(g_duoGameViewportH.load(std::memory_order_acquire));
-            if (expW > 1.0 && expH > 1.0 &&
-                (std::fabs(metalFrame.origin.x - expX) > 1.5 ||
-                 std::fabs(metalFrame.origin.y - expY) > 1.5 ||
-                 std::fabs(metalFrame.size.width - expW) > 1.5 ||
-                 std::fabs(metalFrame.size.height - expH) > 1.5)) {
-                KronosDuoLayoutLogFmt(false, "ANOMALY",
-                    "METAL_FRAME_MISMATCH mode=seated actual=(%.1f,%.1f,%.1f,%.1f) expected=(%.1f,%.1f,%.1f,%.1f)",
-                    static_cast<double>(metalFrame.origin.x), static_cast<double>(metalFrame.origin.y),
-                    static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                    expX, expY, expW, expH);
-            }
-        } else if (rootView &&
-                   (std::fabs(metalFrame.size.width - rootBounds.size.width) > 1.5 ||
-                    std::fabs(metalFrame.size.height - rootBounds.size.height) > 1.5)) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "METAL_FRAME_MISMATCH mode=fullscreen actual=(%.1f,%.1f,%.1f,%.1f) expected=(%.1f,%.1f,%.1f,%.1f)",
-                static_cast<double>(metalFrame.origin.x), static_cast<double>(metalFrame.origin.y),
-                static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                static_cast<double>(rootBounds.origin.x), static_cast<double>(rootBounds.origin.y),
-                static_cast<double>(rootBounds.size.width), static_cast<double>(rootBounds.size.height));
-        }
-        if (metalLayer && metalFrame.size.width > 1.0 && metalFrame.size.height > 1.0) {
-            if (drawableSz.width < 1.0 || drawableSz.height < 1.0) {
-                KronosDuoLayoutLogFmt(false, "ANOMALY",
-                    "METAL_FRAME_MISMATCH reason=zero_drawable frame=(%.1f,%.1f) drawable=%.0fx%.0f",
-                    static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                    static_cast<double>(drawableSz.width), static_cast<double>(drawableSz.height));
-            } else {
-                const double frameAspect = static_cast<double>(metalFrame.size.width) / static_cast<double>(metalFrame.size.height);
-                const double drawAspect  = static_cast<double>(drawableSz.width) / static_cast<double>(drawableSz.height);
-                if (std::fabs(frameAspect - drawAspect) > 0.08) {
-                    KronosDuoLayoutLogFmt(false, "ANOMALY",
-                        "METAL_FRAME_MISMATCH reason=aspect_drift frameAspect=%.3f drawAspect=%.3f frame=(%.1f,%.1f) drawable=%.0fx%.0f",
-                        frameAspect, drawAspect,
-                        static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                        static_cast<double>(drawableSz.width), static_cast<double>(drawableSz.height));
-                }
-            }
-        }
-    }
-
-    if (includeControls) {
-        struct DuoCtrlEntry {
-            const char *name;
-            UIView *view;
-            UIView *expectedSuper;
-            CGRect frame;
-            CGRect winFrame;
-            BOOL visible;
-            BOOL checkOverlap;
-        };
-        DuoCtrlEntry entries[16];
-        int entryCount = 0;
-
-        auto addCtrl = [&](const char *name, UIView *v, UIView *expectedSup, BOOL checkOverlap) {
-            if (entryCount >= 16) return;
-            const CGRect f = v ? v.frame : CGRectZero;
-            const CGRect wf = rectInWin(v);
-            const BOOL effHid = (!v || v.hidden || (v.superview && v.superview.hidden) || self.hidden);
-            const double alpha = v ? static_cast<double>(v.alpha) : 0.0;
-            const BOOL vis = (!effHid && alpha > 0.01);
-            KronosDuoLayoutLogFmt(false, "CTRL_MAP",
-                "name=%s frame=(%.1f,%.1f,%.1f,%.1f) winFrame=(%.1f,%.1f,%.1f,%.1f) super=%s hidden=%d alpha=%.2f userInt=%d",
-                name,
-                static_cast<double>(f.origin.x), static_cast<double>(f.origin.y),
-                static_cast<double>(f.size.width), static_cast<double>(f.size.height),
-                static_cast<double>(wf.origin.x), static_cast<double>(wf.origin.y),
-                static_cast<double>(wf.size.width), static_cast<double>(wf.size.height),
-                superName(v), (!v || v.hidden) ? 1 : 0, alpha,
-                (v && v.userInteractionEnabled) ? 1 : 0);
-            if (v && expectedSup && v.superview != expectedSup) {
-                KronosDuoLayoutLogFmt(false, "ANOMALY",
-                    "SUPERVIEW_MISMATCH ctrl=%s actual=%s expected=%s",
-                    name, superName(v), NSStringFromClass([expectedSup class]).UTF8String);
-            }
-            if (vis && winBounds.size.width > 1.0 && winBounds.size.height > 1.0) {
-                const BOOL badSize = (wf.size.width < 1.0 || wf.size.height < 1.0 ||
-                                      std::isnan(wf.origin.x) || std::isnan(wf.origin.y));
-                const BOOL outside = (CGRectGetMinX(wf) < CGRectGetMinX(winBounds) - 1.0 ||
-                                      CGRectGetMinY(wf) < CGRectGetMinY(winBounds) - 1.0 ||
-                                      CGRectGetMaxX(wf) > CGRectGetMaxX(winBounds) + 1.0 ||
-                                      CGRectGetMaxY(wf) > CGRectGetMaxY(winBounds) + 1.0);
-                if (badSize || outside) {
-                    KronosDuoLayoutLogFmt(false, "ANOMALY",
-                        "OFFSCREEN_CTRL ctrl=%s winFrame=(%.1f,%.1f,%.1f,%.1f) winBounds=(%.1f,%.1f,%.1f,%.1f)",
-                        name,
-                        static_cast<double>(wf.origin.x), static_cast<double>(wf.origin.y),
-                        static_cast<double>(wf.size.width), static_cast<double>(wf.size.height),
-                        static_cast<double>(winBounds.origin.x), static_cast<double>(winBounds.origin.y),
-                        static_cast<double>(winBounds.size.width), static_cast<double>(winBounds.size.height));
-                }
-            }
-            entries[entryCount++] = DuoCtrlEntry{name, v, expectedSup, f, wf, vis, checkOverlap};
-        };
-
-        addCtrl("LB",      self.btnLB,           self.controlsContainer, YES);
-        addCtrl("LT",      self.btnLT,           self.controlsContainer, YES);
-        addCtrl("BACK",    self.btnBack,         self.controlsContainer, YES);
-        addCtrl("GEAR",    self.gearButton,      self,                   YES);
-        addCtrl("START",   self.btnStart,        self.controlsContainer, YES);
-        addCtrl("RT",      self.btnRT,           self.controlsContainer, YES);
-        addCtrl("RB",      self.btnRB,           self.controlsContainer, YES);
-        addCtrl("STICK_L", self.leftStickView,   self.controlsContainer, YES);
-        addCtrl("DPAD",    self.dpadView,        self.controlsContainer, YES);
-        addCtrl("BTN_A",   self.btnA,            self.controlsContainer, YES);
-        addCtrl("BTN_B",   self.btnB,            self.controlsContainer, YES);
-        addCtrl("BTN_X",   self.btnX,            self.controlsContainer, YES);
-        addCtrl("BTN_Y",   self.btnY,            self.controlsContainer, YES);
-        addCtrl([self duoLayoutContextRTName], self.contextRTButton, self.controlsContainer, YES);
-
-        // CAM_R is a virtual hit zone hosted directly on self
-        const CGRect camFrame = self.rightCameraZone;
-        const CGRect camWinFrame = win ? [self convertRect:camFrame toView:win] : camFrame;
-        const BOOL camHidden = (self.hidden || self.controlsContainer.hidden || CGRectIsEmpty(camFrame));
-        KronosDuoLayoutLogFmt(false, "CTRL_MAP",
-            "name=CAM_R frame=(%.1f,%.1f,%.1f,%.1f) winFrame=(%.1f,%.1f,%.1f,%.1f) super=%s hidden=%d alpha=%.2f userInt=%d",
-            static_cast<double>(camFrame.origin.x), static_cast<double>(camFrame.origin.y),
-            static_cast<double>(camFrame.size.width), static_cast<double>(camFrame.size.height),
-            static_cast<double>(camWinFrame.origin.x), static_cast<double>(camWinFrame.origin.y),
-            static_cast<double>(camWinFrame.size.width), static_cast<double>(camWinFrame.size.height),
-            NSStringFromClass([self class]).UTF8String, camHidden ? 1 : 0,
-            static_cast<double>(self.controlsContainer.alpha), self.userInteractionEnabled ? 1 : 0);
-
-        // Pairwise >20% intersection area check across visible physical controls
-        for (int i = 0; i < entryCount; ++i) {
-            if (!entries[i].visible || !entries[i].checkOverlap) continue;
-            const CGRect ra = entries[i].winFrame;
-            const double areaA = static_cast<double>(ra.size.width) * static_cast<double>(ra.size.height);
-            if (areaA <= 1.0) continue;
-            for (int j = i + 1; j < entryCount; ++j) {
-                if (!entries[j].visible || !entries[j].checkOverlap) continue;
-                const CGRect rb = entries[j].winFrame;
-                const double areaB = static_cast<double>(rb.size.width) * static_cast<double>(rb.size.height);
-                if (areaB <= 1.0) continue;
-                const CGRect inter = CGRectIntersection(ra, rb);
-                if (CGRectIsNull(inter) || CGRectIsEmpty(inter)) continue;
-                const double interArea = static_cast<double>(inter.size.width) * static_cast<double>(inter.size.height);
-                const double minArea = std::fmin(areaA, areaB);
-                const double ratio = (minArea > 0.0) ? (interArea / minArea) : 0.0;
-                if (ratio > 0.20) {
-                    KronosDuoLayoutLogFmt(false, "ANOMALY",
-                        "OVERLAP_CTRL a=%s b=%s overlapPct=%.1f aWin=(%.1f,%.1f,%.1f,%.1f) bWin=(%.1f,%.1f,%.1f,%.1f)",
-                        entries[i].name, entries[j].name, ratio * 100.0,
-                        static_cast<double>(ra.origin.x), static_cast<double>(ra.origin.y),
-                        static_cast<double>(ra.size.width), static_cast<double>(ra.size.height),
-                        static_cast<double>(rb.origin.x), static_cast<double>(rb.origin.y),
-                        static_cast<double>(rb.size.width), static_cast<double>(rb.size.height));
-                }
-            }
-        }
-    }
-
-    KronosDuoLayoutFlushImmediate(forceFsync);
 }
 
 // Pass-through center touches outside controls/zones so ImGui menus remain tappable,
@@ -14357,7 +13991,6 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
                             g_duoHingeStatus.load(std::memory_order_acquire) == 2 &&
                             mask == UIInterfaceOrientationMaskPortrait &&
                             !UIInterfaceOrientationIsPortrait(ws.interfaceOrientation)) {
-                            KronosDuoLayoutLogEventWithExtra("ORIENTATION_REQUEST", -1, -1, "req=Portrait(early)");
                             UIWindowSceneGeometryPreferencesIOS *prefs =
                                 [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
                             [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
@@ -14368,13 +14001,6 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
                                         static_cast<long>(err.code),
                                         err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
                                     MarathonIOS_LogLine("DUO", errMsg);
-                                    char duoErr[256];
-                                    std::snprintf(duoErr, sizeof(duoErr),
-                                        "req=Portrait(early) code=%ld domain=%s err=%s",
-                                        static_cast<long>(err.code),
-                                        err.domain ? err.domain.UTF8String : "none",
-                                        err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
-                                    KronosDuoLayoutLogEventWithExtra("ORIENTATION_ERR", -1, -1, duoErr);
                                 }
                             }];
                         }
@@ -16723,7 +16349,6 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
             [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
             [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
-            KronosDuoLayoutWriteHeaderIfNeeded(keyWin);
             [g_overlayView applyInputDeviceVisibility];
             if (!g_overlayView.duoSeatedModeActive && g_overlayView.superview == hostView) {
                 [hostView bringSubviewToFront:g_overlayView];
@@ -16741,7 +16366,6 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
         [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
         [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
-        KronosDuoLayoutWriteHeaderIfNeeded(keyWin);
         [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
@@ -17523,85 +17147,21 @@ void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* 
     if (outSeatedActive) *outSeatedActive = g_duoSeatedModeActive.load(std::memory_order_acquire);
 }
 
-void MarathonIOS_DuoLayoutLogEvent(const char* trigger) {
-    const char* ev = (trigger && trigger[0] != '\\0') ? trigger : "UNKNOWN";
-    const bool isDidLayout = (std::strcmp(ev, "DID_LAYOUT_SUBVIEWS") == 0);
-    const bool isTrait     = (std::strcmp(ev, "TRAIT_CHANGE") == 0);
-    const bool isMetalSync = (std::strcmp(ev, "METAL_PAUSE") == 0);
-
+void MarathonIOS_OnViewWillTransitionComplete(float widthPt, float heightPt) {
+    (void)widthPt;
+    (void)heightPt;
     if (![NSThread isMainThread]) {
-        KronosDuoLayoutLogEventWithExtra(ev, -1, -1, nullptr);
-        if (isMetalSync) {
-            KronosDuoLayoutFlushImmediate(true);
-        }
-        return;
-    }
-
-    @autoreleasepool {
-        UIWindow *win = (g_overlayView && g_overlayView.window) ? g_overlayView.window : FindActiveAppWindow();
-        KronosDuoLayoutWriteHeaderIfNeeded(win);
-        if (win) {
-            if (win.windowScene) {
-                g_duoLastCurOri.store(static_cast<long>(win.windowScene.interfaceOrientation), std::memory_order_release);
-            }
-            g_duoLastDevOri.store(static_cast<long>([UIDevice currentDevice].orientation), std::memory_order_release);
-        }
-
-        if (isDidLayout && g_overlayView) {
-            UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : g_overlayView.superview;
-            UIView *metalView = FindGameMetalView(g_overlayView);
-            const CGRect wb = win ? win.bounds : CGRectZero;
-            const CGRect rb = rootView ? rootView.bounds : CGRectZero;
-            const CGRect mf = metalView ? metalView.frame : CGRectZero;
-            const CGRect vf = g_overlayView.frame;
-            NSString *sig = [NSString stringWithFormat:@"%.0fx%.0f|%.0fx%.0f|%.0f,%.0f,%.0f,%.0f|%.0f,%.0f,%.0f,%.0f|%d|%d",
-                             wb.size.width, wb.size.height,
-                             rb.size.width, rb.size.height,
-                             mf.origin.x, mf.origin.y, mf.size.width, mf.size.height,
-                             vf.origin.x, vf.origin.y, vf.size.width, vf.size.height,
-                             g_overlayView.duoSeatedModeActive ? 1 : 0,
-                             g_overlayView.tvGamepadMode ? 1 : 0];
-            if ([g_overlayView.duoLayoutLastDidLayoutKey isEqualToString:sig]) {
-                return;
-            }
-            g_overlayView.duoLayoutLastDidLayoutKey = sig;
-        }
-
-        KronosDuoLayoutLogEventWithExtra(ev, -1, -1, nullptr);
-        if (g_overlayView && (isDidLayout || isTrait || isMetalSync || std::strcmp(ev, "METAL_RESUME") == 0)) {
-            [g_overlayView duoLayoutDumpGeomAndControlsForReason:ev
-                                                 includeControls:(isTrait ? YES : NO)
-                                                      forceFsync:isMetalSync];
-        } else if (isMetalSync) {
-            KronosDuoLayoutFlushImmediate(true);
-        }
-    }
-}
-
-void MarathonIOS_DuoLayoutLogTransitionSize(float widthPt, float heightPt, bool isCompletion) {
-    char extra[64];
-    std::snprintf(extra, sizeof(extra), "phase=%s target=%.0fx%.0f",
-                  isCompletion ? "end" : "begin",
-                  static_cast<double>(widthPt),
-                  static_cast<double>(heightPt));
-    if (![NSThread isMainThread]) {
-        KronosDuoLayoutLogEventWithExtra("WILL_TRANSITION_SIZE", -1, -1, extra);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MarathonIOS_OnViewWillTransitionComplete(widthPt, heightPt);
+        });
         return;
     }
     @autoreleasepool {
-        UIWindow *win = (g_overlayView && g_overlayView.window) ? g_overlayView.window : FindActiveAppWindow();
-        KronosDuoLayoutWriteHeaderIfNeeded(win);
-        KronosDuoLayoutLogEventWithExtra("WILL_TRANSITION_SIZE", -1, -1, extra);
         if (g_overlayView) {
-            if (isCompletion) {
-                g_overlayView.pendingLayoutSource = "WILL_TRANSITION_COMPLETE";
-                [g_overlayView setNeedsLayout];
-                [g_overlayView layoutIfNeeded];
-                [g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"];
-            }
-            [g_overlayView duoLayoutDumpGeomAndControlsForReason:"WILL_TRANSITION_SIZE"
-                                                 includeControls:isCompletion
-                                                      forceFsync:NO];
+            g_overlayView.pendingLayoutSource = "WILL_TRANSITION_COMPLETE";
+            [g_overlayView setNeedsLayout];
+            [g_overlayView layoutIfNeeded];
+            [g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"];
         }
     }
 }
@@ -27213,6 +26773,7 @@ typedef struct MarathonCloudSaveStatusSnapshot {
 // Lifecycle (safe to call from main/boot thread; zero blocking work)
 void MarathonIOS_CloudSaveInit(void);
 void MarathonIOS_CloudSaveOnAppForeground(void);
+void MarathonIOS_CloudSaveSetInstallerMode(bool active);
 
 // Lock-free / non-blocking save write trigger (safe to call from Xbox 360 guest thread!)
 void MarathonIOS_CloudSaveNotifyLocalSaveWritten(void);
@@ -27235,6 +26796,7 @@ void MarathonIOS_CloudSaveDownloadNow(void);
 bool MarathonIOS_CloudSaveHasPendingConflict(void);
 void MarathonIOS_CloudSaveResolveConflict(int32_t choice);
 bool MarathonIOS_CloudSaveConsumeReloadNotice(void);
+void MarathonIOS_CloudSaveClearReloadNotice(void);
 void MarathonIOS_CloudSaveGetStatusSnapshot(MarathonCloudSaveStatusSnapshot* outSnapshot);
 
 #ifdef __cplusplus
@@ -27330,7 +26892,6 @@ namespace {
 struct CloudTokens {
     std::string accessToken;
     std::string refreshToken;
-    std::string email;
     int64_t     expiresAtEpoch = 0;
 };
 
@@ -27363,6 +26924,7 @@ std::atomic<bool> g_onlineAtomic{true};
 std::atomic<bool> g_autoSyncAtomic{true};
 std::atomic<bool> g_signedInAtomic{false};
 std::atomic<bool> g_dirtySaveWriteAtomic{false};
+std::atomic<bool> g_installerModeActive{false};
 
 dispatch_queue_t  g_cloudQueue = nil;
 dispatch_source_t g_debounceTimer = nil;
@@ -27494,7 +27056,8 @@ static void UpdateSnapshotState(MarathonCloudSaveState st, const std::string& er
     g_snapshot.online = g_onlineAtomic.load(std::memory_order_acquire);
     g_snapshot.conflictPending = g_conflictPendingAtomic.load(std::memory_order_acquire);
     g_snapshot.cloudAppliedNeedsReload = g_reloadNoticeAtomic.load(std::memory_order_acquire);
-    CopyStrSafe(g_snapshot.email, sizeof(g_snapshot.email), g_tokens.email);
+    // Privacy: never populate or expose the user's Google account email address in UI snapshots
+    g_snapshot.email[0] = '\\0';
     if (!errCode.empty() || st != MARATHON_CLOUD_STATE_ERROR) {
         CopyStrSafe(g_snapshot.errorCode, sizeof(g_snapshot.errorCode), errCode);
     }
@@ -27507,7 +27070,6 @@ static NSData* SerializeTokens(const CloudTokens& t) {
     NSDictionary *dict = @{
         @"access_token":  [NSString stringWithUTF8String:t.accessToken.c_str()] ?: @"",
         @"refresh_token": [NSString stringWithUTF8String:t.refreshToken.c_str()] ?: @"",
-        @"email":         [NSString stringWithUTF8String:t.email.c_str()] ?: @"",
         @"expires_at":    @(t.expiresAtEpoch)
     };
     return [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
@@ -27520,12 +27082,10 @@ static bool DeserializeTokens(NSData* data, CloudTokens& out) {
     NSDictionary *dict = (NSDictionary *)obj;
     NSString *rt = [dict[@"refresh_token"] isKindOfClass:[NSString class]] ? dict[@"refresh_token"] : @"";
     NSString *at = [dict[@"access_token"] isKindOfClass:[NSString class]] ? dict[@"access_token"] : @"";
-    NSString *em = [dict[@"email"] isKindOfClass:[NSString class]] ? dict[@"email"] : @"";
     NSNumber *ex = [dict[@"expires_at"] isKindOfClass:[NSNumber class]] ? dict[@"expires_at"] : @(0);
     if (rt.length == 0 && at.length == 0) return false;
     out.refreshToken = rt.UTF8String ?: "";
     out.accessToken = at.UTF8String ?: "";
-    out.email = em.UTF8String ?: "";
     out.expiresAtEpoch = ex.longLongValue;
     return true;
 }
@@ -28206,19 +27766,6 @@ static HttpResult PerformDriveRequest(NSString *method, NSString *urlString, NSS
 // ============================================================================
 // Google Drive v3 Operations (Strictly scoped to drive.file app folder)
 // ============================================================================
-static std::string FetchAccountEmailFromDrive() {
-    HttpResult hr = PerformDriveRequest(@"GET",
-                                        @"https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
-                                        nil,
-                                        nil);
-    if (hr.statusCode != 200 || !hr.body) return {};
-    id obj = [NSJSONSerialization JSONObjectWithData:hr.body options:0 error:nil];
-    if (![obj isKindOfClass:[NSDictionary class]]) return {};
-    NSDictionary *user = [obj[@"user"] isKindOfClass:[NSDictionary class]] ? obj[@"user"] : nil;
-    NSString *email = [user[@"emailAddress"] isKindOfClass:[NSString class]] ? user[@"emailAddress"] : nil;
-    return email ? std::string(email.UTF8String ?: "") : std::string();
-}
-
 static std::string FindOrCreateDriveFolder(bool createIfMissing) {
     NSString *q = [NSString stringWithFormat:@"name='%@' and mimeType='application/vnd.google-apps.folder' and trashed=false", kCloudFolderName];
     NSString *url = [NSString stringWithFormat:@"https://www.googleapis.com/drive/v3/files?q=%@&spaces=drive&fields=files(id,name)&pageSize=5",
@@ -28466,10 +28013,14 @@ static bool PerformDownloadLocked(const RemoteMetaInfo& remote) {
         g_snapshot.pendingOfflineUpload = false;
     }
     g_conflictPendingAtomic.store(false, std::memory_order_release);
-    g_reloadNoticeAtomic.store(true, std::memory_order_release);
+    // Keep pre-boot installer restores strictly headless: the game has not started yet,
+    // so the fresh save will be loaded automatically on boot without a reload modal!
+    const bool inInstaller = g_installerModeActive.load(std::memory_order_acquire);
+    g_reloadNoticeAtomic.store(!inInstaller, std::memory_order_release);
     SaveLocalSyncState();
     UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCED);
-    CloudLog("Downloaded & installed cloud save atomically (%llu bytes).", (unsigned long long)installed.totalRawBytes);
+    CloudLog("Downloaded & installed cloud save atomically (%llu bytes, headless=%d).",
+             (unsigned long long)installed.totalRawBytes, inInstaller ? 1 : 0);
     return true;
 }
 
@@ -28595,8 +28146,10 @@ static void ExecuteSyncJobOnCloudQueue(SyncJobKind kind, bool allowConflictDialo
             PerformUploadLocked(local, remote);
         } else {
             // Either both diverged OR remote is newer than local while local save exists!
-            // Never silently overwrite local progress: surface the native Sonic '06 Conflict Dialog!
-            if (allowConflictDialog || remote.sha256Hex != dismissedHash) {
+            // Never silently overwrite local progress: surface the native Sonic '06 Conflict Dialog
+            // (deferred while the pre-boot installer wizard is running).
+            const bool inInstaller = g_installerModeActive.load(std::memory_order_acquire);
+            if (!inInstaller && (allowConflictDialog || remote.sha256Hex != dismissedHash)) {
                 {
                     std::lock_guard<std::mutex> lk(g_stateMutex);
                     g_pendingConflictRemote = remote;
@@ -28766,9 +28319,9 @@ bool MarathonIOS_CloudSaveIsSignedIn(void) {
 }
 
 void MarathonIOS_CloudSaveGetAccountEmail(char* outBuf, size_t bufSize) {
+    // Privacy: never expose personal Google account email to UI, alerts, or logs
     if (!outBuf || bufSize == 0) return;
-    std::lock_guard<std::mutex> lk(g_stateMutex);
-    CopyStrSafe(outBuf, bufSize, g_tokens.email);
+    outBuf[0] = '\\0';
 }
 
 bool MarathonIOS_CloudSaveGetAutoSyncEnabled(void) {
@@ -28901,13 +28454,7 @@ void MarathonIOS_CloudSaveSignIn(void) {
                         }
                         g_signedInAtomic.store(true, std::memory_order_release);
 
-                        // Fetch Google Drive email using the single drive.file scope
-                        std::string email = FetchAccountEmailFromDrive();
-                        {
-                            std::lock_guard<std::mutex> lk(g_stateMutex);
-                            g_tokens.email = email;
-                            newTok = g_tokens;
-                        }
+                        // Privacy: do NOT fetch or store the user's personal Google email address
                         SaveTokensToSecureStore(newTok);
                         UpdateSnapshotState(MARATHON_CLOUD_STATE_IDLE);
                         CloudLog("Google Drive connected successfully.");
@@ -29020,8 +28567,24 @@ void MarathonIOS_CloudSaveResolveConflict(int32_t choice) {
     }
 }
 
+void MarathonIOS_CloudSaveSetInstallerMode(bool active) {
+    g_installerModeActive.store(active, std::memory_order_release);
+    if (active) {
+        g_reloadNoticeAtomic.store(false, std::memory_order_release);
+        g_conflictPendingAtomic.store(false, std::memory_order_release);
+    }
+}
+
 bool MarathonIOS_CloudSaveConsumeReloadNotice(void) {
+    if (g_installerModeActive.load(std::memory_order_acquire)) {
+        g_reloadNoticeAtomic.store(false, std::memory_order_release);
+        return false;
+    }
     return g_reloadNoticeAtomic.exchange(false, std::memory_order_acq_rel);
+}
+
+void MarathonIOS_CloudSaveClearReloadNotice(void) {
+    g_reloadNoticeAtomic.store(false, std::memory_order_release);
 }
 
 void MarathonIOS_CloudSaveGetStatusSnapshot(MarathonCloudSaveStatusSnapshot* outSnapshot) {

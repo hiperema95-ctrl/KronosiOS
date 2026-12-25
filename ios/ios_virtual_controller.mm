@@ -143,183 +143,6 @@ static inline uint64_t TouchMonotonicNowUs() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
 }
 
-// ============================================================================
-// iPhone Duo Layout & Transition Forensic Logger (kronos_duo_layout.log)
-// - Diagnostics ONLY: zero gameplay/render-loop overhead (logs strictly on discrete
-//   Duo/layout/orientation/hinge/visibility/LOG/resign events)
-// - Truncated/recreated cleanly at app launch, hard-capped at 2 MB
-// - Crash-safe immediate flush (fflush + fsync on critical transitions)
-// ============================================================================
-static constexpr size_t kDuoLayoutMaxFileBytes = 2u * 1024u * 1024u;
-static std::mutex g_duoLayoutLogMutex;
-static FILE*      g_duoLayoutLogFile = nullptr;
-static bool       g_duoLayoutLogInitAttempted = false;
-static bool       g_duoLayoutLogCapped = false;
-static bool       g_duoLayoutHeaderWritten = false;
-static size_t     g_duoLayoutBytesWritten = 0;
-static std::atomic<uint64_t> g_duoLayoutStartUs{0};
-
-static inline double KronosDuoLayoutUptimeSec(uint64_t nowUs) {
-    uint64_t startUs = g_duoLayoutStartUs.load(std::memory_order_acquire);
-    if (startUs == 0u) {
-        uint64_t expected = 0u;
-        if (g_duoLayoutStartUs.compare_exchange_strong(expected, nowUs, std::memory_order_acq_rel)) {
-            startUs = nowUs;
-        } else {
-            startUs = expected;
-        }
-    }
-    return (nowUs >= startUs) ? (static_cast<double>(nowUs - startUs) / 1000000.0) : 0.0;
-}
-
-static void KronosDuoLayoutEnsureOpenLocked() {
-    if (g_duoLayoutLogInitAttempted) return;
-    g_duoLayoutLogInitAttempted = true;
-    @autoreleasepool {
-        NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        NSString *docDir = (docs.count > 0) ? docs[0] : NSTemporaryDirectory();
-        NSString *rootDir = [docDir stringByAppendingPathComponent:@"MarathonRecomp"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:rootDir
-                                  withIntermediateDirectories:YES
-                                                   attributes:nil
-                                                        error:nil];
-        NSString *logPath = [rootDir stringByAppendingPathComponent:@"kronos_duo_layout.log"];
-        g_duoLayoutLogFile = std::fopen(logPath.UTF8String, "wb");
-        g_duoLayoutBytesWritten = 0;
-        g_duoLayoutLogCapped = false;
-    }
-}
-
-static void KronosDuoLayoutWriteLineLocked(const char* line, size_t len, bool forceFsync) {
-    if (!line || len == 0) return;
-    KronosDuoLayoutEnsureOpenLocked();
-    if (!g_duoLayoutLogFile || g_duoLayoutLogCapped) return;
-    if (g_duoLayoutBytesWritten + len > kDuoLayoutMaxFileBytes) {
-        g_duoLayoutLogCapped = true;
-        char capLine[128];
-        const int capLen = std::snprintf(capLine, sizeof(capLine),
-            "[+%07.3f][CAP] Duo layout log cap reached (2MB); stopping writes\n",
-            KronosDuoLayoutUptimeSec(TouchMonotonicNowUs()));
-        if (capLen > 0) {
-            std::fwrite(capLine, 1, static_cast<size_t>(capLen), g_duoLayoutLogFile);
-            std::fflush(g_duoLayoutLogFile);
-            if (forceFsync) {
-                ::fsync(fileno(g_duoLayoutLogFile));
-            }
-        }
-        return;
-    }
-    std::fwrite(line, 1, len, g_duoLayoutLogFile);
-    g_duoLayoutBytesWritten += len;
-    std::fflush(g_duoLayoutLogFile);
-    if (forceFsync) {
-        ::fsync(fileno(g_duoLayoutLogFile));
-    }
-}
-
-static void KronosDuoLayoutLogFmt(bool forceFsync, const char* tag, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
-static void KronosDuoLayoutLogFmt(bool forceFsync, const char* tag, const char* fmt, ...) {
-    const double upSec = KronosDuoLayoutUptimeSec(TouchMonotonicNowUs());
-    char buf[768];
-    int prefixLen = std::snprintf(buf, sizeof(buf), "[+%07.3f][%s] ", upSec, tag ? tag : "DUO_EVENT");
-    if (prefixLen < 0) return;
-    size_t pos = static_cast<size_t>(prefixLen);
-    if (pos < sizeof(buf) - 2u) {
-        va_list ap;
-        va_start(ap, fmt);
-        int bodyLen = std::vsnprintf(buf + pos, sizeof(buf) - pos - 1u, fmt, ap);
-        va_end(ap);
-        if (bodyLen > 0) {
-            const size_t avail = sizeof(buf) - pos - 2u;
-            pos += (static_cast<size_t>(bodyLen) < avail) ? static_cast<size_t>(bodyLen) : avail;
-        }
-    }
-    buf[pos++] = '\n';
-    buf[pos] = '\0';
-    std::lock_guard<std::mutex> lock(g_duoLayoutLogMutex);
-    KronosDuoLayoutWriteLineLocked(buf, pos, forceFsync);
-}
-
-static void KronosDuoLayoutFlushImmediate(bool forceFsync) {
-    std::lock_guard<std::mutex> lock(g_duoLayoutLogMutex);
-    if (g_duoLayoutLogFile) {
-        std::fflush(g_duoLayoutLogFile);
-        if (forceFsync) {
-            ::fsync(fileno(g_duoLayoutLogFile));
-        }
-    }
-}
-
-static bool KronosDuoTriggerNeedsFsync(const char* trigger) {
-    if (!trigger) return false;
-    return (std::strcmp(trigger, "SEATED_ENTER_BEGIN") == 0 ||
-            std::strcmp(trigger, "SEATED_EXIT_BEGIN") == 0 ||
-            std::strcmp(trigger, "METAL_PAUSE") == 0 ||
-            std::strcmp(trigger, "USER_LOG_MARKER") == 0 ||
-            std::strcmp(trigger, "APP_RESIGN") == 0);
-}
-
-static void KronosDuoLayoutWriteHeaderIfNeeded(UIWindow *win) {
-    {
-        std::lock_guard<std::mutex> lock(g_duoLayoutLogMutex);
-        if (g_duoLayoutHeaderWritten) return;
-        g_duoLayoutHeaderWritten = true;
-    }
-    @autoreleasepool {
-        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-        NSString *ver = info[@"CFBundleShortVersionString"] ?: @"?";
-        NSString *bld = info[@"CFBundleVersion"] ?: @"?";
-        char hwModel[64] = {};
-        size_t hwLen = sizeof(hwModel) - 1;
-        if (sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0) != 0) {
-            std::snprintf(hwModel, sizeof(hwModel), "iOS");
-        }
-        NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
-        CGRect wb = win ? win.bounds : CGRectZero;
-        if (win && win.windowScene &&
-            win.windowScene.coordinateSpace.bounds.size.width > 0.0 &&
-            win.windowScene.coordinateSpace.bounds.size.height > 0.0) {
-            wb = win.windowScene.coordinateSpace.bounds;
-        }
-        UIScreen *scr = (win && win.windowScene && win.windowScene.screen)
-            ? win.windowScene.screen
-            : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
-        const double scale = (scr && scr.scale > 0.0) ? static_cast<double>(scr.scale) : 2.0;
-        const int isPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 1 : 0;
-        KronosDuoLayoutLogFmt(true, "HEADER",
-            "KronosiOS v%s(%s) dev=%s iOS=%ld.%ld.%ld Foldable=%d Inner=%d Win=%.0fx%.0f Scale=%.2f Pad=%d",
-            ver.UTF8String, bld.UTF8String, hwModel,
-            static_cast<long>(osVer.majorVersion),
-            static_cast<long>(osVer.minorVersion),
-            static_cast<long>(osVer.patchVersion),
-            g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
-            g_duoLastInnerScreen.load(std::memory_order_acquire) ? 1 : 0,
-            static_cast<double>(wb.size.width), static_cast<double>(wb.size.height),
-            scale, isPad);
-    }
-}
-
-static void KronosDuoLayoutLogEventWithExtra(const char* trigger, int prevSeated, int nextSeated, const char* extra) {
-    const int curSeated = g_duoSeatedModeActive.load(std::memory_order_acquire) ? 1 : 0;
-    const int s0 = (prevSeated >= 0) ? prevSeated : curSeated;
-    const int s1 = (nextSeated >= 0) ? nextSeated : curSeated;
-    const bool syncNow = KronosDuoTriggerNeedsFsync(trigger);
-    KronosDuoLayoutLogFmt(syncNow, "DUO_EVENT",
-        "%s Foldable=%d Inner=%d HingeSt=%d HingeDeg=%.1f Seated=%d->%d DevOri=%ld CurOri=%ld Mask=0x%lx inGame=%d%s%s",
-        trigger ? trigger : "UNKNOWN",
-        g_isFoldableDevice.load(std::memory_order_acquire) ? 1 : 0,
-        g_duoLastInnerScreen.load(std::memory_order_acquire) ? 1 : 0,
-        g_duoHingeStatus.load(std::memory_order_acquire),
-        static_cast<double>(g_duoHingeAngleDeg.load(std::memory_order_acquire)),
-        s0, s1,
-        g_duoLastDevOri.load(std::memory_order_acquire),
-        g_duoLastCurOri.load(std::memory_order_acquire),
-        g_duoLastAllowedMask.load(std::memory_order_acquire),
-        g_hapticsInGameplay.load(std::memory_order_acquire) ? 1 : 0,
-        (extra && extra[0] != '\0') ? " " : "",
-        (extra && extra[0] != '\0') ? extra : "");
-}
-
 // Standard XAMINPUT_GAMEPAD_* bitmask constants (matching MarathonRecomp/hid)
 static constexpr uint32_t kBtnDPadUp    = 0x0001;
 static constexpr uint32_t kBtnDPadDown  = 0x0002;
@@ -4709,9 +4532,6 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 @property (nonatomic, assign) NSInteger duoLastInnerDisplayState; // -1 = unset, 0 = Folded (Landscape ONLY), 1 = Inner (Portrait + Landscape)
 @property (nonatomic, assign) BOOL duoOrientationRefreshPending;
 @property (nonatomic, strong) KronosSeatedChassisBackdropView *seatedChassisBackdropView;
-// Duo layout forensic logger deduplication state (diagnostics ONLY — zero gameplay impact)
-@property (nonatomic, copy) NSString *duoLayoutLastKey;
-@property (nonatomic, copy) NSString *duoLayoutLastDidLayoutKey;
 @property (nonatomic, assign) BOOL layoutReentryGuard;
 @property (nonatomic, assign) const char *pendingLayoutSource;
 
@@ -4728,7 +4548,6 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)evaluateDuoSeatedModeWithDebounce:(BOOL)debounce;
 - (void)applyDuoSeatedModeActive:(BOOL)active;
 - (void)syncMetalDrawableSizeIfAspectDriftedForReason:(const char *)reason;
-- (void)duoLayoutDumpGeomAndControlsForReason:(const char *)reason includeControls:(BOOL)includeControls forceFsync:(BOOL)forceFsync;
 @end
 
 static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView);
@@ -5792,10 +5611,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.logSharePresentationWindow != nil) {
         return;
     }
-    // Duo Layout Forensic Logger: mark exact user LOG tap + dump fresh [GEOM]/[CTRL_MAP]/[ANOMALY] & fsync!
-    KronosDuoLayoutWriteHeaderIfNeeded(self.window ?: FindActiveAppWindow());
-    KronosDuoLayoutLogEventWithExtra("USER_LOG_MARKER", -1, -1, nullptr);
-    [self duoLayoutDumpGeomAndControlsForReason:"USER_LOG_MARKER" includeControls:YES forceFsync:YES];
     if (self.diagLogRecording) {
         [self finishDiagLogAndPresentShareSheet];
         return;
@@ -5842,7 +5657,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char pathBuf[1024] = {};
         const bool ok = MarathonIOS_DiagSessionStopAndExport(pathBuf, sizeof(pathBuf));
-        KronosDuoLayoutFlushImmediate(true);
         NSString *filePath = (ok && pathBuf[0] != '\0') ? [NSString stringWithUTF8String:pathBuf] : nil;
         unsigned long long fileSizeBytes = 0ULL;
         if (filePath.length > 0) {
@@ -7104,8 +6918,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                                 if (s_lastReqMask != reqMask || (now - s_lastReqSec) >= 0.15) {
                                     s_lastReqMask = reqMask;
                                     s_lastReqSec = now;
-                                    KronosDuoLayoutLogEventWithExtra("ORIENTATION_REQUEST", -1, -1,
-                                        wantPortrait ? "req=Portrait" : "req=Landscape");
                                     UIWindowSceneGeometryPreferencesIOS *prefs =
                                         [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:reqMask];
                                     [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
@@ -7118,14 +6930,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                                                 err.domain ? err.domain.UTF8String : "none",
                                                 err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
                                             MarathonIOS_LogLine("DUO", errMsg);
-                                            char duoErr[256];
-                                            std::snprintf(duoErr, sizeof(duoErr),
-                                                "req=%s code=%ld domain=%s err=%s",
-                                                wantPortrait ? "Portrait" : "Landscape",
-                                                static_cast<long>(err.code),
-                                                err.domain ? err.domain.UTF8String : "none",
-                                                err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
-                                            KronosDuoLayoutLogEventWithExtra("ORIENTATION_ERR", -1, -1, duoErr);
                                         }
                                     }];
                                 }
@@ -7324,13 +7128,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         MarathonIOS_VideoParkForDisplaySwap(false);
     }
 
-    char extra[160];
-    std::snprintf(extra, sizeof(extra), "src=%s frame=(%.1f,%.1f,%.1f,%.1f) drw=%ux%u",
+    char resyncMsg[192];
+    std::snprintf(resyncMsg, sizeof(resyncMsg), "Drawable resync src=%s frame=(%.1f,%.1f,%.1f,%.1f) drw=%ux%u",
         reason ? reason : "sync",
         static_cast<double>(metalView.frame.origin.x), static_cast<double>(metalView.frame.origin.y),
         static_cast<double>(metalView.frame.size.width), static_cast<double>(metalView.frame.size.height),
         expectedDrwW, expectedDrwH);
-    KronosDuoLayoutLogEventWithExtra("DRAWABLE_RESYNC", -1, -1, extra);
+    MarathonIOS_LogLine("DUO", resyncMsg);
 }
 
 - (void)onSceneGeometryChanged:(NSNotification *)note {
@@ -7349,13 +7153,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         // CRITICAL: Detect Duo foldable geometry, update Folded vs Inner Portrait eligibility,
         // and evaluate Seated split mode BEFORE any fullscreen stretch!
         const BOOL isFoldable = [self detectFoldableHardwareFromWindow:win];
-        {
-            char szExtra[96];
-            std::snprintf(szExtra, sizeof(szExtra), "scene=(%.0fx%.0f)",
-                          static_cast<double>(sceneBounds.size.width),
-                          static_cast<double>(sceneBounds.size.height));
-            KronosDuoLayoutLogEventWithExtra("SCENE_GEOMETRY", -1, -1, szExtra);
-        }
         if (isFoldable) {
             if (self.duoHingeInteraction == nil && win != nil) {
                 [self installDuoHingeObserverIfAvailableOnWindow:win];
@@ -7431,7 +7228,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                 [self setNeedsLayout];
                 [self layoutIfNeeded];
                 MarathonIOS_VideoParkForDisplaySwap(false);
-                [self duoLayoutDumpGeomAndControlsForReason:"SCENE_GEOMETRY" includeControls:YES forceFsync:NO];
             }
         } else if (!self.tvGamepadMode && !self.duoSeatedModeActive) {
             [self syncMetalDrawableSizeIfAspectDriftedForReason:"SCENE_GEOMETRY"];
@@ -7461,7 +7257,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (!hinge) {
             g_duoHingeStatus.store(0, std::memory_order_release);
             g_duoHingeAngleDeg.store(0.0f, std::memory_order_release);
-            KronosDuoLayoutLogEventWithExtra("HINGE_UPDATE", -1, -1, "hinge=nil");
             __weak typeof(self) weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
                 MarathonTouchOverlayView *strongSelf = weakSelf;
@@ -7497,7 +7292,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
         g_duoHingeStatus.store(static_cast<int>(status), std::memory_order_release);
         g_duoHingeAngleDeg.store(static_cast<float>(angleDeg), std::memory_order_release);
-        KronosDuoLayoutLogEventWithExtra("HINGE_UPDATE", -1, -1, nullptr);
 
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -7805,7 +7599,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
 
             // CRITICAL: Clear every active virtual stick/button before re-laying out on transition!
-            KronosDuoLayoutLogEventWithExtra("SEATED_ENTER_BEGIN", wasActive ? 1 : 0, 1, nullptr);
             if (!wasActive) {
                 [self resetAllInputs];
                 self.duoRootVC = phoneVC;
@@ -7938,9 +7731,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
             parkGuard.unpark();
 
-            KronosDuoLayoutLogEventWithExtra("SEATED_ENTER_END", wasActive ? 1 : 0, 1, nullptr);
-            [self duoLayoutDumpGeomAndControlsForReason:"SEATED_ENTER_END" includeControls:YES forceFsync:NO];
-
             if (!wasActive) {
                 char duoMsg[224];
                 std::snprintf(duoMsg, sizeof(duoMsg),
@@ -7965,7 +7755,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         }
 
         // CRITICAL: Clear every active virtual input before restoring widescreen layout!
-        KronosDuoLayoutLogEventWithExtra("SEATED_EXIT_BEGIN", 1, 0, nullptr);
         [self resetAllInputs];
 
         g_duoSeatedModeActive.store(false, std::memory_order_release);
@@ -8070,9 +7859,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
         parkGuard.unpark();
 
-        KronosDuoLayoutLogEventWithExtra("SEATED_EXIT_END", 1, 0, nullptr);
-        [self duoLayoutDumpGeomAndControlsForReason:"SEATED_EXIT_END" includeControls:YES forceFsync:NO];
-
         MarathonIOS_LogLine("DUO", "iPhone Duo Seated Mode DISABLED — full-screen widescreen restored cleanly");
         if (!self.tvGamepadMode) {
             [self showToast:MarathonIOSLocalizedString(@"duo_toast_off") duration:2.2];
@@ -8163,8 +7949,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 - (void)onAppWillResignActive:(NSNotification *)note {
     (void)note;
     [self resetAllInputs];
-    KronosDuoLayoutLogEventWithExtra("APP_RESIGN", -1, -1, nullptr);
-    KronosDuoLayoutFlushImmediate(true);
 }
 
 - (void)onAppDidEnterBackground:(NSNotification *)note {
@@ -8729,31 +8513,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     [self updateFPSOverlayAnchor];
-
-    // Duo Layout Forensic Logger: log [DUO_EVENT] LAYOUT_CONTROLS src=%s + [GEOM] + [CTRL_MAP] + [ANOMALY]
-    // strictly when geometry, safe area, mode, or orientation changes (zero spam / zero gameplay overhead!).
-    {
-        const char *layoutSrc = self.pendingLayoutSource ? self.pendingLayoutSource : "UIKit";
-        self.pendingLayoutSource = nullptr;
-        UIWindow *logWin = self.window ?: FindActiveAppWindow();
-        const CGRect wb = logWin ? logWin.bounds : CGRectZero;
-        const long curOri = (logWin && logWin.windowScene) ? static_cast<long>(logWin.windowScene.interfaceOrientation) : g_duoLastCurOri.load(std::memory_order_acquire);
-        NSString *layoutKey = [NSString stringWithFormat:@"%.0fx%.0f|%.0f,%.0f,%.0f,%.0f|%.0f,%.0f,%.0f,%.0f|%d|%d|%d|%d|%d|%d|%ld",
-            (double)wb.size.width, (double)wb.size.height,
-            (double)self.frame.origin.x, (double)self.frame.origin.y, (double)self.frame.size.width, (double)self.frame.size.height,
-            (double)safe.top, (double)safe.left, (double)safe.bottom, (double)safe.right,
-            duoMode ? 1 : 0, tvMode ? 1 : 0, thumbArcMode ? 1 : 0,
-            self.contextRTMode, self.hidden ? 1 : 0, self.gearOnlyControllerMode ? 1 : 0, curOri];
-        if (!self.duoLayoutLastKey || ![self.duoLayoutLastKey isEqualToString:layoutKey]) {
-            self.duoLayoutLastKey = layoutKey;
-            KronosDuoLayoutWriteHeaderIfNeeded(logWin);
-            char srcExtra[96];
-            std::snprintf(srcExtra, sizeof(srcExtra), "src=%s bounds=%.0fx%.0f",
-                          layoutSrc, static_cast<double>(w), static_cast<double>(h));
-            KronosDuoLayoutLogEventWithExtra("LAYOUT_CONTROLS", -1, -1, srcExtra);
-            [self duoLayoutDumpGeomAndControlsForReason:"LAYOUT_CONTROLS" includeControls:YES forceFsync:NO];
-        }
-    }
+    self.pendingLayoutSource = nullptr;
 }
 
 - (void)updateFPSOverlayAnchor {
@@ -8945,348 +8705,6 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     } else {
         self.contextRTButton.alpha = 1.0;
     }
-}
-
-// ============================================================================
-// iPhone Duo Layout & Transition Forensic Dumper (kronos_duo_layout.log)
-// - Strictly read-only observation on discrete layout/transition/LOG events
-// ============================================================================
-- (const char *)duoLayoutContextRTName {
-    switch (self.contextRTMode) {
-        case MARATHON_CTX_RT_SILVER_PK:     return "SILVER_CTX_RT";
-        case MARATHON_CTX_RT_ELISE_SHIELD:  return "ELISE_CTX_RT";
-        case MARATHON_CTX_RT_SOLARIS_SUPER: return "SUPER_CTX_RT";
-        default:                            return "CTX_RT";
-    }
-}
-
-- (void)duoLayoutDumpGeomAndControlsForReason:(const char *)reason
-                              includeControls:(BOOL)includeControls
-                                   forceFsync:(BOOL)forceFsync {
-    UIWindow *win = self.window ?: (UIWindow *)self.duoHingeHostView ?: FindActiveAppWindow();
-    KronosDuoLayoutWriteHeaderIfNeeded(win);
-
-    UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : (self.superview ?: win);
-    UIView *metalView = FindGameMetalView(self);
-    CAMetalLayer *metalLayer = metalView ? FindCAMetalLayerInView(metalView) : nil;
-
-    const CGRect winBounds = win ? win.bounds : CGRectZero;
-    const UIEdgeInsets winSafe = win ? win.safeAreaInsets : UIEdgeInsetsZero;
-    const CGRect rootFrame = rootView ? rootView.frame : CGRectZero;
-    const CGRect rootBounds = rootView ? rootView.bounds : CGRectZero;
-
-    auto superName = [](UIView *v) -> const char * {
-        return (v && v.superview) ? NSStringFromClass([v.superview class]).UTF8String : "nil";
-    };
-    auto zIndexInSuper = [](UIView *v) -> long {
-        if (!v || !v.superview) return -1L;
-        NSUInteger idx = [v.superview.subviews indexOfObject:v];
-        return (idx == NSNotFound) ? -1L : static_cast<long>(idx);
-    };
-    auto rectInWin = [win](UIView *v) -> CGRect {
-        if (!v) return CGRectZero;
-        if (!win) return v.frame;
-        if (v.superview) return [v.superview convertRect:v.frame toView:win];
-        return [v convertRect:v.bounds toView:win];
-    };
-    auto isIdentityT = [](UIView *v) -> int {
-        return (!v || CGAffineTransformIsIdentity(v.transform)) ? 1 : 0;
-    };
-
-    const CGRect metalFrame = metalView ? metalView.frame : CGRectZero;
-    const CGRect metalWinFrame = rectInWin(metalView);
-    const CGSize drawableSz = metalLayer ? metalLayer.drawableSize : CGSizeZero;
-    const double metalCornerR = metalView ? static_cast<double>(metalView.layer.cornerRadius) : 0.0;
-
-    const CGRect vcFrame = self.frame;
-    const CGRect vcWinFrame = rectInWin(self);
-
-    UIView *chassisView = self.seatedChassisBackdropView;
-    const CGRect chassisFrame = chassisView ? chassisView.frame : CGRectZero;
-    const CGRect chassisWinFrame = rectInWin(chassisView);
-
-    UIView *tvDeck = self.tvBackdropView;
-    const CGRect tvDeckFrame = tvDeck ? tvDeck.frame : CGRectZero;
-    const CGRect tvDeckWinFrame = rectInWin(tvDeck);
-
-    UIView *ctrlDeck = self.controlsContainer;
-    const CGRect ctrlDeckFrame = ctrlDeck ? ctrlDeck.frame : CGRectZero;
-    const CGRect ctrlDeckWinFrame = rectInWin(ctrlDeck);
-
-    CGRect divRect = CGRectZero;
-    const BOOL hasDiv = (rootView != nil) && QueryDuoFoldDivisionRectInView(rootView, &divRect);
-
-    KronosDuoLayoutLogFmt(false, "GEOM",
-        "reason=%s win=(%.1f,%.1f,%.1f,%.1f) safe=(%.1f,%.1f,%.1f,%.1f) rootVC.view=(%.1f,%.1f,%.1f,%.1f) rootB=(%.1f,%.1f,%.1f,%.1f) rootSuper=%s rootHid=%d rootA=%.2f rootIdT=%d div=(has=%d %.1f,%.1f,%.1f,%.1f)",
-        reason ? reason : "SNAP",
-        static_cast<double>(winBounds.origin.x), static_cast<double>(winBounds.origin.y),
-        static_cast<double>(winBounds.size.width), static_cast<double>(winBounds.size.height),
-        static_cast<double>(winSafe.top), static_cast<double>(winSafe.left),
-        static_cast<double>(winSafe.bottom), static_cast<double>(winSafe.right),
-        static_cast<double>(rootFrame.origin.x), static_cast<double>(rootFrame.origin.y),
-        static_cast<double>(rootFrame.size.width), static_cast<double>(rootFrame.size.height),
-        static_cast<double>(rootBounds.origin.x), static_cast<double>(rootBounds.origin.y),
-        static_cast<double>(rootBounds.size.width), static_cast<double>(rootBounds.size.height),
-        superName(rootView), (rootView && rootView.hidden) ? 1 : 0,
-        rootView ? static_cast<double>(rootView.alpha) : 0.0, isIdentityT(rootView),
-        hasDiv ? 1 : 0,
-        static_cast<double>(divRect.origin.x), static_cast<double>(divRect.origin.y),
-        static_cast<double>(divRect.size.width), static_cast<double>(divRect.size.height));
-
-    KronosDuoLayoutLogFmt(false, "GEOM",
-        "sdlView/metalView=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f idT=%d drawable=%.0fx%.0f cornerR=%.1f | virtualControllerView=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f idT=%d",
-        static_cast<double>(metalFrame.origin.x), static_cast<double>(metalFrame.origin.y),
-        static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-        static_cast<double>(metalWinFrame.origin.x), static_cast<double>(metalWinFrame.origin.y),
-        static_cast<double>(metalWinFrame.size.width), static_cast<double>(metalWinFrame.size.height),
-        superName(metalView), zIndexInSuper(metalView),
-        (metalView && metalView.hidden) ? 1 : 0,
-        metalView ? static_cast<double>(metalView.alpha) : 0.0,
-        isIdentityT(metalView),
-        static_cast<double>(drawableSz.width), static_cast<double>(drawableSz.height),
-        metalCornerR,
-        static_cast<double>(vcFrame.origin.x), static_cast<double>(vcFrame.origin.y),
-        static_cast<double>(vcFrame.size.width), static_cast<double>(vcFrame.size.height),
-        static_cast<double>(vcWinFrame.origin.x), static_cast<double>(vcWinFrame.origin.y),
-        static_cast<double>(vcWinFrame.size.width), static_cast<double>(vcWinFrame.size.height),
-        superName(self), zIndexInSuper(self),
-        self.hidden ? 1 : 0, static_cast<double>(self.alpha), isIdentityT(self));
-
-    KronosDuoLayoutLogFmt(false, "GEOM",
-        "seatedChassisBackdropView=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f | seatedControllerDeck.tvBackdrop=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) z=%ld hid=%d a=%.2f | seatedControllerDeck.controlsContainer=(%.1f,%.1f,%.1f,%.1f) winF=(%.1f,%.1f,%.1f,%.1f) super=%s z=%ld hid=%d a=%.2f",
-        static_cast<double>(chassisFrame.origin.x), static_cast<double>(chassisFrame.origin.y),
-        static_cast<double>(chassisFrame.size.width), static_cast<double>(chassisFrame.size.height),
-        static_cast<double>(chassisWinFrame.origin.x), static_cast<double>(chassisWinFrame.origin.y),
-        static_cast<double>(chassisWinFrame.size.width), static_cast<double>(chassisWinFrame.size.height),
-        superName(chassisView), zIndexInSuper(chassisView),
-        (!chassisView || chassisView.hidden) ? 1 : 0,
-        chassisView ? static_cast<double>(chassisView.alpha) : 0.0,
-        static_cast<double>(tvDeckFrame.origin.x), static_cast<double>(tvDeckFrame.origin.y),
-        static_cast<double>(tvDeckFrame.size.width), static_cast<double>(tvDeckFrame.size.height),
-        static_cast<double>(tvDeckWinFrame.origin.x), static_cast<double>(tvDeckWinFrame.origin.y),
-        static_cast<double>(tvDeckWinFrame.size.width), static_cast<double>(tvDeckWinFrame.size.height),
-        zIndexInSuper(tvDeck), (!tvDeck || tvDeck.hidden) ? 1 : 0,
-        tvDeck ? static_cast<double>(tvDeck.alpha) : 0.0,
-        static_cast<double>(ctrlDeckFrame.origin.x), static_cast<double>(ctrlDeckFrame.origin.y),
-        static_cast<double>(ctrlDeckFrame.size.width), static_cast<double>(ctrlDeckFrame.size.height),
-        static_cast<double>(ctrlDeckWinFrame.origin.x), static_cast<double>(ctrlDeckWinFrame.origin.y),
-        static_cast<double>(ctrlDeckWinFrame.size.width), static_cast<double>(ctrlDeckWinFrame.size.height),
-        superName(ctrlDeck), zIndexInSuper(ctrlDeck),
-        (!ctrlDeck || ctrlDeck.hidden) ? 1 : 0,
-        ctrlDeck ? static_cast<double>(ctrlDeck.alpha) : 0.0);
-
-    // Automatic [ANOMALY] geometry & superview checks
-    if (win && rootView) {
-        if (std::fabs(rootBounds.size.width - winBounds.size.width) > 1.5 ||
-            std::fabs(rootBounds.size.height - winBounds.size.height) > 1.5) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "BOUNDS_MISMATCH target=rootVC.view rootB=(%.1f,%.1f) winB=(%.1f,%.1f)",
-                static_cast<double>(rootBounds.size.width), static_cast<double>(rootBounds.size.height),
-                static_cast<double>(winBounds.size.width), static_cast<double>(winBounds.size.height));
-        }
-    }
-    if (!self.duoSeatedModeActive && !self.tvGamepadMode && self.superview) {
-        const CGRect supB = self.superview.bounds;
-        if (std::fabs(vcFrame.size.width - supB.size.width) > 1.5 ||
-            std::fabs(vcFrame.size.height - supB.size.height) > 1.5 ||
-            std::fabs(vcFrame.origin.x - supB.origin.x) > 1.5 ||
-            std::fabs(vcFrame.origin.y - supB.origin.y) > 1.5) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "BOUNDS_MISMATCH target=virtualControllerView vcF=(%.1f,%.1f,%.1f,%.1f) supB=(%.1f,%.1f,%.1f,%.1f)",
-                static_cast<double>(vcFrame.origin.x), static_cast<double>(vcFrame.origin.y),
-                static_cast<double>(vcFrame.size.width), static_cast<double>(vcFrame.size.height),
-                static_cast<double>(supB.origin.x), static_cast<double>(supB.origin.y),
-                static_cast<double>(supB.size.width), static_cast<double>(supB.size.height));
-        }
-    }
-    if (ctrlDeck &&
-        (std::fabs(ctrlDeckFrame.size.width - self.bounds.size.width) > 1.5 ||
-         std::fabs(ctrlDeckFrame.size.height - self.bounds.size.height) > 1.5)) {
-        KronosDuoLayoutLogFmt(false, "ANOMALY",
-            "BOUNDS_MISMATCH target=controlsContainer ctrlF=(%.1f,%.1f,%.1f,%.1f) selfB=(%.1f,%.1f,%.1f,%.1f)",
-            static_cast<double>(ctrlDeckFrame.origin.x), static_cast<double>(ctrlDeckFrame.origin.y),
-            static_cast<double>(ctrlDeckFrame.size.width), static_cast<double>(ctrlDeckFrame.size.height),
-            static_cast<double>(self.bounds.origin.x), static_cast<double>(self.bounds.origin.y),
-            static_cast<double>(self.bounds.size.width), static_cast<double>(self.bounds.size.height));
-    }
-
-    if (!self.tvGamepadMode && rootView) {
-        if (metalView && metalView.superview != rootView) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "SUPERVIEW_MISMATCH target=metalView actual=%s expected=%s",
-                superName(metalView), NSStringFromClass([rootView class]).UTF8String);
-        }
-        if (self.superview != rootView) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "SUPERVIEW_MISMATCH target=virtualControllerView actual=%s expected=%s",
-                superName(self), NSStringFromClass([rootView class]).UTF8String);
-        }
-        if (chassisView && !chassisView.hidden && chassisView.superview != rootView) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "SUPERVIEW_MISMATCH target=seatedChassisBackdropView actual=%s expected=%s",
-                superName(chassisView), NSStringFromClass([rootView class]).UTF8String);
-        }
-    }
-
-    if (metalView && !self.tvGamepadMode) {
-        if (self.duoSeatedModeActive) {
-            const double expX = static_cast<double>(g_duoGameViewportX.load(std::memory_order_acquire));
-            const double expY = static_cast<double>(g_duoGameViewportY.load(std::memory_order_acquire));
-            const double expW = static_cast<double>(g_duoGameViewportW.load(std::memory_order_acquire));
-            const double expH = static_cast<double>(g_duoGameViewportH.load(std::memory_order_acquire));
-            if (expW > 1.0 && expH > 1.0 &&
-                (std::fabs(metalFrame.origin.x - expX) > 1.5 ||
-                 std::fabs(metalFrame.origin.y - expY) > 1.5 ||
-                 std::fabs(metalFrame.size.width - expW) > 1.5 ||
-                 std::fabs(metalFrame.size.height - expH) > 1.5)) {
-                KronosDuoLayoutLogFmt(false, "ANOMALY",
-                    "METAL_FRAME_MISMATCH mode=seated actual=(%.1f,%.1f,%.1f,%.1f) expected=(%.1f,%.1f,%.1f,%.1f)",
-                    static_cast<double>(metalFrame.origin.x), static_cast<double>(metalFrame.origin.y),
-                    static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                    expX, expY, expW, expH);
-            }
-        } else if (rootView &&
-                   (std::fabs(metalFrame.size.width - rootBounds.size.width) > 1.5 ||
-                    std::fabs(metalFrame.size.height - rootBounds.size.height) > 1.5)) {
-            KronosDuoLayoutLogFmt(false, "ANOMALY",
-                "METAL_FRAME_MISMATCH mode=fullscreen actual=(%.1f,%.1f,%.1f,%.1f) expected=(%.1f,%.1f,%.1f,%.1f)",
-                static_cast<double>(metalFrame.origin.x), static_cast<double>(metalFrame.origin.y),
-                static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                static_cast<double>(rootBounds.origin.x), static_cast<double>(rootBounds.origin.y),
-                static_cast<double>(rootBounds.size.width), static_cast<double>(rootBounds.size.height));
-        }
-        if (metalLayer && metalFrame.size.width > 1.0 && metalFrame.size.height > 1.0) {
-            if (drawableSz.width < 1.0 || drawableSz.height < 1.0) {
-                KronosDuoLayoutLogFmt(false, "ANOMALY",
-                    "METAL_FRAME_MISMATCH reason=zero_drawable frame=(%.1f,%.1f) drawable=%.0fx%.0f",
-                    static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                    static_cast<double>(drawableSz.width), static_cast<double>(drawableSz.height));
-            } else {
-                const double frameAspect = static_cast<double>(metalFrame.size.width) / static_cast<double>(metalFrame.size.height);
-                const double drawAspect  = static_cast<double>(drawableSz.width) / static_cast<double>(drawableSz.height);
-                if (std::fabs(frameAspect - drawAspect) > 0.08) {
-                    KronosDuoLayoutLogFmt(false, "ANOMALY",
-                        "METAL_FRAME_MISMATCH reason=aspect_drift frameAspect=%.3f drawAspect=%.3f frame=(%.1f,%.1f) drawable=%.0fx%.0f",
-                        frameAspect, drawAspect,
-                        static_cast<double>(metalFrame.size.width), static_cast<double>(metalFrame.size.height),
-                        static_cast<double>(drawableSz.width), static_cast<double>(drawableSz.height));
-                }
-            }
-        }
-    }
-
-    if (includeControls) {
-        struct DuoCtrlEntry {
-            const char *name;
-            UIView *view;
-            UIView *expectedSuper;
-            CGRect frame;
-            CGRect winFrame;
-            BOOL visible;
-            BOOL checkOverlap;
-        };
-        DuoCtrlEntry entries[16];
-        int entryCount = 0;
-
-        auto addCtrl = [&](const char *name, UIView *v, UIView *expectedSup, BOOL checkOverlap) {
-            if (entryCount >= 16) return;
-            const CGRect f = v ? v.frame : CGRectZero;
-            const CGRect wf = rectInWin(v);
-            const BOOL effHid = (!v || v.hidden || (v.superview && v.superview.hidden) || self.hidden);
-            const double alpha = v ? static_cast<double>(v.alpha) : 0.0;
-            const BOOL vis = (!effHid && alpha > 0.01);
-            KronosDuoLayoutLogFmt(false, "CTRL_MAP",
-                "name=%s frame=(%.1f,%.1f,%.1f,%.1f) winFrame=(%.1f,%.1f,%.1f,%.1f) super=%s hidden=%d alpha=%.2f userInt=%d",
-                name,
-                static_cast<double>(f.origin.x), static_cast<double>(f.origin.y),
-                static_cast<double>(f.size.width), static_cast<double>(f.size.height),
-                static_cast<double>(wf.origin.x), static_cast<double>(wf.origin.y),
-                static_cast<double>(wf.size.width), static_cast<double>(wf.size.height),
-                superName(v), (!v || v.hidden) ? 1 : 0, alpha,
-                (v && v.userInteractionEnabled) ? 1 : 0);
-            if (v && expectedSup && v.superview != expectedSup) {
-                KronosDuoLayoutLogFmt(false, "ANOMALY",
-                    "SUPERVIEW_MISMATCH ctrl=%s actual=%s expected=%s",
-                    name, superName(v), NSStringFromClass([expectedSup class]).UTF8String);
-            }
-            if (vis && winBounds.size.width > 1.0 && winBounds.size.height > 1.0) {
-                const BOOL badSize = (wf.size.width < 1.0 || wf.size.height < 1.0 ||
-                                      std::isnan(wf.origin.x) || std::isnan(wf.origin.y));
-                const BOOL outside = (CGRectGetMinX(wf) < CGRectGetMinX(winBounds) - 1.0 ||
-                                      CGRectGetMinY(wf) < CGRectGetMinY(winBounds) - 1.0 ||
-                                      CGRectGetMaxX(wf) > CGRectGetMaxX(winBounds) + 1.0 ||
-                                      CGRectGetMaxY(wf) > CGRectGetMaxY(winBounds) + 1.0);
-                if (badSize || outside) {
-                    KronosDuoLayoutLogFmt(false, "ANOMALY",
-                        "OFFSCREEN_CTRL ctrl=%s winFrame=(%.1f,%.1f,%.1f,%.1f) winBounds=(%.1f,%.1f,%.1f,%.1f)",
-                        name,
-                        static_cast<double>(wf.origin.x), static_cast<double>(wf.origin.y),
-                        static_cast<double>(wf.size.width), static_cast<double>(wf.size.height),
-                        static_cast<double>(winBounds.origin.x), static_cast<double>(winBounds.origin.y),
-                        static_cast<double>(winBounds.size.width), static_cast<double>(winBounds.size.height));
-                }
-            }
-            entries[entryCount++] = DuoCtrlEntry{name, v, expectedSup, f, wf, vis, checkOverlap};
-        };
-
-        addCtrl("LB",      self.btnLB,           self.controlsContainer, YES);
-        addCtrl("LT",      self.btnLT,           self.controlsContainer, YES);
-        addCtrl("BACK",    self.btnBack,         self.controlsContainer, YES);
-        addCtrl("GEAR",    self.gearButton,      self,                   YES);
-        addCtrl("START",   self.btnStart,        self.controlsContainer, YES);
-        addCtrl("RT",      self.btnRT,           self.controlsContainer, YES);
-        addCtrl("RB",      self.btnRB,           self.controlsContainer, YES);
-        addCtrl("STICK_L", self.leftStickView,   self.controlsContainer, YES);
-        addCtrl("DPAD",    self.dpadView,        self.controlsContainer, YES);
-        addCtrl("BTN_A",   self.btnA,            self.controlsContainer, YES);
-        addCtrl("BTN_B",   self.btnB,            self.controlsContainer, YES);
-        addCtrl("BTN_X",   self.btnX,            self.controlsContainer, YES);
-        addCtrl("BTN_Y",   self.btnY,            self.controlsContainer, YES);
-        addCtrl([self duoLayoutContextRTName], self.contextRTButton, self.controlsContainer, YES);
-
-        // CAM_R is a virtual hit zone hosted directly on self
-        const CGRect camFrame = self.rightCameraZone;
-        const CGRect camWinFrame = win ? [self convertRect:camFrame toView:win] : camFrame;
-        const BOOL camHidden = (self.hidden || self.controlsContainer.hidden || CGRectIsEmpty(camFrame));
-        KronosDuoLayoutLogFmt(false, "CTRL_MAP",
-            "name=CAM_R frame=(%.1f,%.1f,%.1f,%.1f) winFrame=(%.1f,%.1f,%.1f,%.1f) super=%s hidden=%d alpha=%.2f userInt=%d",
-            static_cast<double>(camFrame.origin.x), static_cast<double>(camFrame.origin.y),
-            static_cast<double>(camFrame.size.width), static_cast<double>(camFrame.size.height),
-            static_cast<double>(camWinFrame.origin.x), static_cast<double>(camWinFrame.origin.y),
-            static_cast<double>(camWinFrame.size.width), static_cast<double>(camWinFrame.size.height),
-            NSStringFromClass([self class]).UTF8String, camHidden ? 1 : 0,
-            static_cast<double>(self.controlsContainer.alpha), self.userInteractionEnabled ? 1 : 0);
-
-        // Pairwise >20% intersection area check across visible physical controls
-        for (int i = 0; i < entryCount; ++i) {
-            if (!entries[i].visible || !entries[i].checkOverlap) continue;
-            const CGRect ra = entries[i].winFrame;
-            const double areaA = static_cast<double>(ra.size.width) * static_cast<double>(ra.size.height);
-            if (areaA <= 1.0) continue;
-            for (int j = i + 1; j < entryCount; ++j) {
-                if (!entries[j].visible || !entries[j].checkOverlap) continue;
-                const CGRect rb = entries[j].winFrame;
-                const double areaB = static_cast<double>(rb.size.width) * static_cast<double>(rb.size.height);
-                if (areaB <= 1.0) continue;
-                const CGRect inter = CGRectIntersection(ra, rb);
-                if (CGRectIsNull(inter) || CGRectIsEmpty(inter)) continue;
-                const double interArea = static_cast<double>(inter.size.width) * static_cast<double>(inter.size.height);
-                const double minArea = std::fmin(areaA, areaB);
-                const double ratio = (minArea > 0.0) ? (interArea / minArea) : 0.0;
-                if (ratio > 0.20) {
-                    KronosDuoLayoutLogFmt(false, "ANOMALY",
-                        "OVERLAP_CTRL a=%s b=%s overlapPct=%.1f aWin=(%.1f,%.1f,%.1f,%.1f) bWin=(%.1f,%.1f,%.1f,%.1f)",
-                        entries[i].name, entries[j].name, ratio * 100.0,
-                        static_cast<double>(ra.origin.x), static_cast<double>(ra.origin.y),
-                        static_cast<double>(ra.size.width), static_cast<double>(ra.size.height),
-                        static_cast<double>(rb.origin.x), static_cast<double>(rb.origin.y),
-                        static_cast<double>(rb.size.width), static_cast<double>(rb.size.height));
-                }
-            }
-        }
-    }
-
-    KronosDuoLayoutFlushImmediate(forceFsync);
 }
 
 // Pass-through center touches outside controls/zones so ImGui menus remain tappable,
@@ -10564,7 +9982,6 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
                             g_duoHingeStatus.load(std::memory_order_acquire) == 2 &&
                             mask == UIInterfaceOrientationMaskPortrait &&
                             !UIInterfaceOrientationIsPortrait(ws.interfaceOrientation)) {
-                            KronosDuoLayoutLogEventWithExtra("ORIENTATION_REQUEST", -1, -1, "req=Portrait(early)");
                             UIWindowSceneGeometryPreferencesIOS *prefs =
                                 [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
                             [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
@@ -10575,13 +9992,6 @@ static void KronosInstallEarlyDuoHingeObserverOnWindow(UIWindow *window) {
                                         static_cast<long>(err.code),
                                         err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
                                     MarathonIOS_LogLine("DUO", errMsg);
-                                    char duoErr[256];
-                                    std::snprintf(duoErr, sizeof(duoErr),
-                                        "req=Portrait(early) code=%ld domain=%s err=%s",
-                                        static_cast<long>(err.code),
-                                        err.domain ? err.domain.UTF8String : "none",
-                                        err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
-                                    KronosDuoLayoutLogEventWithExtra("ORIENTATION_ERR", -1, -1, duoErr);
                                 }
                             }];
                         }
@@ -12930,7 +12340,6 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
             [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
             [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
-            KronosDuoLayoutWriteHeaderIfNeeded(keyWin);
             [g_overlayView applyInputDeviceVisibility];
             if (!g_overlayView.duoSeatedModeActive && g_overlayView.superview == hostView) {
                 [hostView bringSubviewToFront:g_overlayView];
@@ -12948,7 +12357,6 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
         [g_overlayView installDuoHingeObserverIfAvailableOnWindow:keyWin];
         [g_overlayView evaluateDuoSeatedModeWithDebounce:NO];
         [g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin];
-        KronosDuoLayoutWriteHeaderIfNeeded(keyWin);
         [g_overlayView applyInputDeviceVisibility];
         [g_overlayView setNeedsLayout];
         [g_overlayView layoutIfNeeded];
@@ -13730,85 +13138,21 @@ void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* 
     if (outSeatedActive) *outSeatedActive = g_duoSeatedModeActive.load(std::memory_order_acquire);
 }
 
-void MarathonIOS_DuoLayoutLogEvent(const char* trigger) {
-    const char* ev = (trigger && trigger[0] != '\0') ? trigger : "UNKNOWN";
-    const bool isDidLayout = (std::strcmp(ev, "DID_LAYOUT_SUBVIEWS") == 0);
-    const bool isTrait     = (std::strcmp(ev, "TRAIT_CHANGE") == 0);
-    const bool isMetalSync = (std::strcmp(ev, "METAL_PAUSE") == 0);
-
+void MarathonIOS_OnViewWillTransitionComplete(float widthPt, float heightPt) {
+    (void)widthPt;
+    (void)heightPt;
     if (![NSThread isMainThread]) {
-        KronosDuoLayoutLogEventWithExtra(ev, -1, -1, nullptr);
-        if (isMetalSync) {
-            KronosDuoLayoutFlushImmediate(true);
-        }
-        return;
-    }
-
-    @autoreleasepool {
-        UIWindow *win = (g_overlayView && g_overlayView.window) ? g_overlayView.window : FindActiveAppWindow();
-        KronosDuoLayoutWriteHeaderIfNeeded(win);
-        if (win) {
-            if (win.windowScene) {
-                g_duoLastCurOri.store(static_cast<long>(win.windowScene.interfaceOrientation), std::memory_order_release);
-            }
-            g_duoLastDevOri.store(static_cast<long>([UIDevice currentDevice].orientation), std::memory_order_release);
-        }
-
-        if (isDidLayout && g_overlayView) {
-            UIView *rootView = (win && win.rootViewController) ? win.rootViewController.view : g_overlayView.superview;
-            UIView *metalView = FindGameMetalView(g_overlayView);
-            const CGRect wb = win ? win.bounds : CGRectZero;
-            const CGRect rb = rootView ? rootView.bounds : CGRectZero;
-            const CGRect mf = metalView ? metalView.frame : CGRectZero;
-            const CGRect vf = g_overlayView.frame;
-            NSString *sig = [NSString stringWithFormat:@"%.0fx%.0f|%.0fx%.0f|%.0f,%.0f,%.0f,%.0f|%.0f,%.0f,%.0f,%.0f|%d|%d",
-                             wb.size.width, wb.size.height,
-                             rb.size.width, rb.size.height,
-                             mf.origin.x, mf.origin.y, mf.size.width, mf.size.height,
-                             vf.origin.x, vf.origin.y, vf.size.width, vf.size.height,
-                             g_overlayView.duoSeatedModeActive ? 1 : 0,
-                             g_overlayView.tvGamepadMode ? 1 : 0];
-            if ([g_overlayView.duoLayoutLastDidLayoutKey isEqualToString:sig]) {
-                return;
-            }
-            g_overlayView.duoLayoutLastDidLayoutKey = sig;
-        }
-
-        KronosDuoLayoutLogEventWithExtra(ev, -1, -1, nullptr);
-        if (g_overlayView && (isDidLayout || isTrait || isMetalSync || std::strcmp(ev, "METAL_RESUME") == 0)) {
-            [g_overlayView duoLayoutDumpGeomAndControlsForReason:ev
-                                                 includeControls:(isTrait ? YES : NO)
-                                                      forceFsync:isMetalSync];
-        } else if (isMetalSync) {
-            KronosDuoLayoutFlushImmediate(true);
-        }
-    }
-}
-
-void MarathonIOS_DuoLayoutLogTransitionSize(float widthPt, float heightPt, bool isCompletion) {
-    char extra[64];
-    std::snprintf(extra, sizeof(extra), "phase=%s target=%.0fx%.0f",
-                  isCompletion ? "end" : "begin",
-                  static_cast<double>(widthPt),
-                  static_cast<double>(heightPt));
-    if (![NSThread isMainThread]) {
-        KronosDuoLayoutLogEventWithExtra("WILL_TRANSITION_SIZE", -1, -1, extra);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MarathonIOS_OnViewWillTransitionComplete(widthPt, heightPt);
+        });
         return;
     }
     @autoreleasepool {
-        UIWindow *win = (g_overlayView && g_overlayView.window) ? g_overlayView.window : FindActiveAppWindow();
-        KronosDuoLayoutWriteHeaderIfNeeded(win);
-        KronosDuoLayoutLogEventWithExtra("WILL_TRANSITION_SIZE", -1, -1, extra);
         if (g_overlayView) {
-            if (isCompletion) {
-                g_overlayView.pendingLayoutSource = "WILL_TRANSITION_COMPLETE";
-                [g_overlayView setNeedsLayout];
-                [g_overlayView layoutIfNeeded];
-                [g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"];
-            }
-            [g_overlayView duoLayoutDumpGeomAndControlsForReason:"WILL_TRANSITION_SIZE"
-                                                 includeControls:isCompletion
-                                                      forceFsync:NO];
+            g_overlayView.pendingLayoutSource = "WILL_TRANSITION_COMPLETE";
+            [g_overlayView setNeedsLayout];
+            [g_overlayView layoutIfNeeded];
+            [g_overlayView syncMetalDrawableSizeIfAspectDriftedForReason:"WILL_TRANSITION_COMPLETE"];
         }
     }
 }

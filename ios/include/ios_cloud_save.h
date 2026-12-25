@@ -50,6 +50,7 @@ typedef struct MarathonCloudSaveStatusSnapshot {
 // Lifecycle (safe to call from main/boot thread; zero blocking work)
 void MarathonIOS_CloudSaveInit(void);
 void MarathonIOS_CloudSaveOnAppForeground(void);
+void MarathonIOS_CloudSaveSetInstallerMode(bool active);
 
 // Lock-free / non-blocking save write trigger (safe to call from Xbox 360 guest thread!)
 void MarathonIOS_CloudSaveNotifyLocalSaveWritten(void);
@@ -72,6 +73,7 @@ void MarathonIOS_CloudSaveDownloadNow(void);
 bool MarathonIOS_CloudSaveHasPendingConflict(void);
 void MarathonIOS_CloudSaveResolveConflict(int32_t choice);
 bool MarathonIOS_CloudSaveConsumeReloadNotice(void);
+void MarathonIOS_CloudSaveClearReloadNotice(void);
 void MarathonIOS_CloudSaveGetStatusSnapshot(MarathonCloudSaveStatusSnapshot* outSnapshot);
 
 #ifdef __cplusplus

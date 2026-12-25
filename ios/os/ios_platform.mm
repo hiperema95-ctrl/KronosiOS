@@ -1,7 +1,8 @@
 // Clean-room iOS OS Platform Implementation for MarathonRecomp v1.0.0
 // Replaces os/macos/* calls that rely on macOS-only APIs or non-writable bundle paths.
 // Includes:
-// - Persistent Documents/MarathonRecomp/ios_debug.log diagnostics & ARM64 Mach freeze watchdog
+// - 5-channel zero-overhead production logging suite in Documents/MarathonRecomp/Logs/ (2 MiB cap/file + ios_debug_last_crash.log)
+// - ARM64 Mach freeze watchdog & async-signal-safe fatal crash preservation
 // - Zero-stall UIKit lifecycle pause/resume (prevents Metal 00000006 background GPU faults on screen lock / app switch)
 // - Native ProMotion 120Hz CADisplayLink driver + event-driven Thermal Guardian (prevents thermal cliff & battery drain)
 // - First-launch iOS hardware auto-detection (Tier 3 ProMotion 120Hz flagship for iPhone 15 Pro / 16 Pro)
@@ -136,12 +137,36 @@
 
 namespace {
 
-static std::mutex g_logFileMutex;
-static FILE* g_logFile = nullptr;
-static int g_logFd = -1;
-static std::atomic<bool> g_logDirty{false};
-static std::mutex g_perfLogMutex;
-static FILE* g_perfLogFile = nullptr;
+// ============================================================================
+// 5-Channel Zero-Overhead Production Logging Suite (Documents/MarathonRecomp/Logs/)
+//   1. ios_debug.log            - Core boot, lifecycle, Metal/GPU, audio, TV Mode, watchdog, errors
+//   2. ios_perf.log             - 1 Hz performance, MetalFX, FrameGen, thermal & GPU/CPU telemetry
+//   3. ios_input.log            - Touch/controller, DualSense/haptics, P2 LAN & iPhone Duo events
+//   4. ios_cloud_mods.log       - Google Drive Cloud Saves & ChaosLoaderiOS / Mod Loader events
+//   5. ios_debug_last_crash.log - Automatic crash preservation (never overwritten by clean sessions)
+// Hard 2 MiB cap per file, zero extra threads, zero per-frame disk flushes.
+// ============================================================================
+static constexpr size_t kMaxSessionLogBytes = 2u * 1024u * 1024u;
+
+struct SessionLogChannel {
+    std::mutex mutex;
+    FILE* fp = nullptr;
+    int fd = -1;
+    size_t bytesWritten = 0;
+    std::atomic<bool> capped{false};
+    std::atomic<bool> dirty{false};
+};
+
+static SessionLogChannel g_debugLog;
+static SessionLogChannel g_perfLog;
+static SessionLogChannel g_inputLog;
+static SessionLogChannel g_cloudModsLog;
+
+// Pre-populated fixed C-string paths for 100% async-signal-safe crash preservation
+static char g_logDebugPath[1024] = {};
+static char g_logLastCrashPath[1024] = {};
+static char g_logCrashMarkerPath[1024] = {};
+
 static std::atomic<uint64_t> g_bootMonotonicMs{0};
 static std::atomic<bool> g_diagInitialized{false};
 static std::atomic<bool> g_lowPowerMode{false};
@@ -251,6 +276,7 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "BOOT") == 0 ||
            std::strcmp(tag, "LIFECYCLE") == 0 ||
            std::strcmp(tag, "WATCHDOG") == 0 ||
+           std::strcmp(tag, "CRASH") == 0 ||
            std::strcmp(tag, "METAL_ERR") == 0 ||
            std::strcmp(tag, "METAL_WARN") == 0 ||
            std::strcmp(tag, "METAL_INFO") == 0 ||
@@ -263,6 +289,25 @@ static bool IsUrgentLogTag(const char* tag) {
            std::strcmp(tag, "CTRL") == 0 ||
            std::strcmp(tag, "DIAG") == 0 ||
            std::strcmp(tag, "TVMODE") == 0;
+}
+
+static bool IsInputLogTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "CTRL") == 0 ||
+           std::strcmp(tag, "TOUCH") == 0 ||
+           std::strcmp(tag, "HAPTICS") == 0 ||
+           std::strcmp(tag, "P2") == 0 ||
+           std::strcmp(tag, "DUO") == 0;
+}
+
+static bool IsCloudModLogTag(const char* tag) {
+    if (!tag) return false;
+    return std::strcmp(tag, "CloudSave") == 0 ||
+           std::strcmp(tag, "MOD") == 0 ||
+           std::strcmp(tag, "MODS") == 0 ||
+           std::strcmp(tag, "MODCAM") == 0 ||
+           std::strcmp(tag, "MODCULL") == 0 ||
+           std::strcmp(tag, "U8") == 0;
 }
 
 // ============================================================================
@@ -889,24 +934,54 @@ static void CheckIOSAudioHealthOnForeground(const char* reason) {
     });
 }
 
-static void WriteRawLogLocked(const char* tag, const char* msg) {
+static void WriteBufferToChannelLocked(SessionLogChannel& ch, const char* data, size_t len, bool flushNow) {
+    if (!ch.fp || !data || len == 0) return;
+    if (ch.capped.load(std::memory_order_relaxed)) return;
+    if (ch.bytesWritten + len > kMaxSessionLogBytes) {
+        ch.capped.store(true, std::memory_order_release);
+        static const char kCapNotice[] = "[LOG] 2 MiB session cap reached — further writes suppressed.\n";
+        std::fwrite(kCapNotice, 1, sizeof(kCapNotice) - 1, ch.fp);
+        std::fflush(ch.fp);
+        ch.dirty.store(false, std::memory_order_relaxed);
+        return;
+    }
+    std::fwrite(data, 1, len, ch.fp);
+    ch.bytesWritten += len;
+    if (flushNow) {
+        std::fflush(ch.fp);
+        ch.dirty.store(false, std::memory_order_relaxed);
+    } else {
+        ch.dirty.store(true, std::memory_order_relaxed);
+    }
+}
+
+static void WriteLineToChannel(SessionLogChannel& ch, const char* data, size_t len, bool flushNow) {
+    if (!data || len == 0 || ch.capped.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(ch.mutex);
+    WriteBufferToChannelLocked(ch, data, len, flushNow);
+}
+
+static void FlushChannelIfDirty(SessionLogChannel& ch) {
+    if (!ch.dirty.exchange(false, std::memory_order_acq_rel)) return;
+    std::lock_guard<std::mutex> lock(ch.mutex);
+    if (ch.fp) std::fflush(ch.fp);
+}
+
+static void WriteRawDebugLogLocked(const char* tag, const char* msg) {
     uint64_t now = MonotonicNowMs();
     uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
     double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
     DiagRecordLogLine(elapsedSec, tag, msg);
-    if (!g_logFile) return;
-    std::fprintf(g_logFile, "[+%8.3fs][T:%06llx][%s] %s\n",
-                 elapsedSec,
-                 static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
-                 tag ? tag : "INFO",
-                 msg ? msg : "");
-    // Avoid synchronous NAND fflush() on gameplay INFO spam at 120 FPS; watchdog flushes every 2s.
-    if (IsUrgentLogTag(tag)) {
-        std::fflush(g_logFile);
-        g_logDirty.store(false, std::memory_order_relaxed);
-    } else {
-        g_logDirty.store(true, std::memory_order_relaxed);
-    }
+    if (!g_debugLog.fp) return;
+    char lineBuf[1024];
+    int n = std::snprintf(lineBuf, sizeof(lineBuf), "[+%8.3fs][T:%06llx][%s] %s\n",
+                          elapsedSec,
+                          static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
+                          tag ? tag : "INFO",
+                          msg ? msg : "");
+    if (n <= 0) return;
+    size_t len = (static_cast<size_t>(n) < sizeof(lineBuf)) ? static_cast<size_t>(n) : (sizeof(lineBuf) - 1);
+    WriteBufferToChannelLocked(g_debugLog, lineBuf, len, IsUrgentLogTag(tag));
 }
 
 static int ComputeEffectiveTargetFps(int userFps, int thermal) {
@@ -962,6 +1037,65 @@ static void SafeWriteFd(int fd, const char* str) {
     }
 }
 
+// 100% async-signal-safe crash preservation: marks .crash_pending and copies Logs/ios_debug.log -> Logs/ios_debug_last_crash.log (capped at 2 MiB)
+static void PreserveDebugLogAsLastCrashAsyncSafe() {
+    if (g_logCrashMarkerPath[0] != '\0') {
+        int mfd = open(g_logCrashMarkerPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mfd >= 0) {
+            const char mark = '1';
+            (void)write(mfd, &mark, 1);
+            fsync(mfd);
+            close(mfd);
+        }
+    }
+    if (g_logDebugPath[0] == '\0' || g_logLastCrashPath[0] == '\0') return;
+    int srcFd = open(g_logDebugPath, O_RDONLY);
+    if (srcFd < 0) return;
+    int dstFd = open(g_logLastCrashPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (dstFd < 0) {
+        close(srcFd);
+        return;
+    }
+    char copyBuf[4096];
+    size_t totalCopied = 0;
+    while (totalCopied < kMaxSessionLogBytes) {
+        size_t chunk = kMaxSessionLogBytes - totalCopied;
+        if (chunk > sizeof(copyBuf)) chunk = sizeof(copyBuf);
+        ssize_t r = read(srcFd, copyBuf, chunk);
+        if (r <= 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(dstFd, copyBuf + off, static_cast<size_t>(r - off));
+            if (w <= 0) break;
+            off += w;
+        }
+        totalCopied += static_cast<size_t>(r);
+    }
+    fsync(dstFd);
+    close(dstFd);
+    close(srcFd);
+}
+
+static bool FileTailContainsCrashMarker(const std::filesystem::path& p) {
+    int fd = open(p.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz <= 0) {
+        close(fd);
+        return false;
+    }
+    const off_t tailSize = (sz > 8192) ? 8192 : sz;
+    lseek(fd, sz - tailSize, SEEK_SET);
+    char buf[8193];
+    ssize_t n = read(fd, buf, static_cast<size_t>(tailSize));
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return (std::strstr(buf, "[CRASH]") != nullptr ||
+            std::strstr(buf, "[TERMINATE]") != nullptr ||
+            std::strstr(buf, "[NS_EXC]") != nullptr);
+}
+
 static std::atomic<uintptr_t> g_guestMemBase{0};
 
 extern "C" void MarathonIOS_SetGuestMemoryBase(const void* basePtr) {
@@ -970,7 +1104,7 @@ extern "C" void MarathonIOS_SetGuestMemoryBase(const void* basePtr) {
 
 static void SignalCrashHandler(int sig, siginfo_t* info, void* uctx) {
     (void)uctx;
-    int fd = g_logFd;
+    int fd = g_debugLog.fd;
     if (fd >= 0) {
         const uintptr_t faultAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
         const uintptr_t memBase = g_guestMemBase.load(std::memory_order_relaxed);
@@ -1000,6 +1134,7 @@ static void SignalCrashHandler(int sig, siginfo_t* info, void* uctx) {
         SafeWriteFd(fd, "================ END SIGNAL ================\n");
         fsync(fd);
     }
+    PreserveDebugLogAsLastCrashAsyncSafe();
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -1022,12 +1157,12 @@ static void FormatSymbol(uintptr_t addr, char* outBuf, size_t outSize) {
 }
 
 static void DumpAllThreadsToLog(uint64_t stallMs) {
-    std::lock_guard<std::mutex> lock(g_logFileMutex);
-    if (!g_logFile) return;
+    std::lock_guard<std::mutex> lock(g_debugLog.mutex);
+    if (!g_debugLog.fp) return;
 
     uint64_t now = MonotonicNowMs();
     uint64_t renderAge = now - g_lastRenderHbMs.load(std::memory_order_relaxed);
-    std::fprintf(g_logFile,
+    std::fprintf(g_debugLog.fp,
                  "\n================ FREEZE WATCHDOG: STALL %llums (frames=%llu) ================\n"
                  "MainPhase=%s (age=%llums) | RenderPhase=%s (age=%llums)\n",
                  static_cast<unsigned long long>(stallMs),
@@ -1042,7 +1177,7 @@ static void DumpAllThreadsToLog(uint64_t stallMs) {
     mach_port_t selfThread = mach_thread_self();
     kern_return_t kr = task_threads(mach_task_self(), &threads, &threadCount);
     if (kr == KERN_SUCCESS && threads != nullptr) {
-        std::fprintf(g_logFile, "Active Mach threads: %u\n", static_cast<unsigned int>(threadCount));
+        std::fprintf(g_debugLog.fp, "Active Mach threads: %u\n", static_cast<unsigned int>(threadCount));
         for (mach_msg_type_number_t i = 0; i < threadCount; ++i) {
             if (threads[i] == selfThread) {
                 mach_port_deallocate(mach_task_self(), threads[i]);
@@ -1068,19 +1203,19 @@ static void DumpAllThreadsToLog(uint64_t stallMs) {
                 char lrSym[192]{};
                 FormatSymbol(pc, pcSym, sizeof(pcSym));
                 FormatSymbol(lr, lrSym, sizeof(lrSym));
-                std::fprintf(g_logFile,
+                std::fprintf(g_debugLog.fp,
                              "  [T#%02u port=0x%x state=%d cpu=%d] PC=%s | LR=%s\n",
                              static_cast<unsigned int>(i),
                              static_cast<unsigned int>(threads[i]),
                              runState, cpuUsage, pcSym, lrSym);
             } else {
-                std::fprintf(g_logFile, "  [T#%02u port=0x%x state=%d cpu=%d] (thread_get_state unavailable)\n",
+                std::fprintf(g_debugLog.fp, "  [T#%02u port=0x%x state=%d cpu=%d] (thread_get_state unavailable)\n",
                              static_cast<unsigned int>(i),
                              static_cast<unsigned int>(threads[i]),
                              runState, cpuUsage);
             }
 #else
-            std::fprintf(g_logFile, "  [T#%02u port=0x%x state=%d cpu=%d]\n",
+            std::fprintf(g_debugLog.fp, "  [T#%02u port=0x%x state=%d cpu=%d]\n",
                          static_cast<unsigned int>(i),
                          static_cast<unsigned int>(threads[i]),
                          runState, cpuUsage);
@@ -1091,13 +1226,13 @@ static void DumpAllThreadsToLog(uint64_t stallMs) {
                       reinterpret_cast<vm_address_t>(threads),
                       static_cast<vm_size_t>(threadCount) * sizeof(thread_act_t));
     } else {
-        std::fprintf(g_logFile, "task_threads failed: kr=%d\n", static_cast<int>(kr));
+        std::fprintf(g_debugLog.fp, "task_threads failed: kr=%d\n", static_cast<int>(kr));
     }
     mach_port_deallocate(mach_task_self(), selfThread);
 
-    std::fprintf(g_logFile, "================ END FREEZE WATCHDOG ================\n");
-    std::fflush(g_logFile);
-    if (g_logFd >= 0) fsync(g_logFd);
+    std::fprintf(g_debugLog.fp, "================ END FREEZE WATCHDOG ================\n");
+    std::fflush(g_debugLog.fp);
+    if (g_debugLog.fd >= 0) fsync(g_debugLog.fd);
 }
 
 static void RegisterIOSLifecycleObservers() {
@@ -1240,9 +1375,11 @@ static void StartFreezeWatchdogThread() {
         while (true) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             ++tick;
-            if ((tick & 1u) == 0u && g_logDirty.exchange(false, std::memory_order_relaxed)) {
-                std::lock_guard<std::mutex> lock(g_logFileMutex);
-                if (g_logFile) std::fflush(g_logFile);
+            if ((tick & 1u) == 0u) {
+                FlushChannelIfDirty(g_debugLog);
+                FlushChannelIfDirty(g_perfLog);
+                FlushChannelIfDirty(g_inputLog);
+                FlushChannelIfDirty(g_cloudModsLog);
             }
             if (!g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
                 MarathonIOS_PerfLogTick1Hz();
@@ -1281,24 +1418,45 @@ static void EnsureDiagnosticsInitialized() {
     g_lastRenderHbMs.store(g_bootMonotonicMs.load(), std::memory_order_relaxed);
 
     std::filesystem::path root = os::process::GetExecutableRoot();
-    std::filesystem::path logPath = root / "ios_debug.log";
-    std::filesystem::path prevPath = root / "ios_debug_prev.log";
-
+    std::filesystem::path logsDir = root / "Logs";
     std::error_code ec;
-    if (std::filesystem::exists(logPath, ec)) {
-        std::filesystem::rename(logPath, prevPath, ec);
+    std::filesystem::create_directories(logsDir, ec);
+
+    std::filesystem::path debugLogPath     = logsDir / "ios_debug.log";
+    std::filesystem::path perfLogPath      = logsDir / "ios_perf.log";
+    std::filesystem::path inputLogPath     = logsDir / "ios_input.log";
+    std::filesystem::path cloudModsLogPath = logsDir / "ios_cloud_mods.log";
+    std::filesystem::path lastCrashPath    = logsDir / "ios_debug_last_crash.log";
+    std::filesystem::path crashMarkerPath  = logsDir / ".crash_pending";
+
+    std::snprintf(g_logDebugPath, sizeof(g_logDebugPath), "%s", debugLogPath.c_str());
+    std::snprintf(g_logLastCrashPath, sizeof(g_logLastCrashPath), "%s", lastCrashPath.c_str());
+    std::snprintf(g_logCrashMarkerPath, sizeof(g_logCrashMarkerPath), "%s", crashMarkerPath.c_str());
+
+    // Preserve previous crashed session BEFORE truncating Logs/ios_debug.log; never overwrite on clean launches!
+    const bool hadMarker = std::filesystem::exists(crashMarkerPath, ec);
+    if (std::filesystem::exists(debugLogPath, ec) && (hadMarker || FileTailContainsCrashMarker(debugLogPath))) {
+        std::filesystem::copy_file(debugLogPath, lastCrashPath,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    if (hadMarker) {
+        ::unlink(crashMarkerPath.c_str());
     }
 
-    std::filesystem::path perfPath = root / "ios_perf.log";
-    std::filesystem::path perfPrevPath = root / "ios_perf_prev.log";
-    if (std::filesystem::exists(perfPath, ec)) {
-        std::filesystem::rename(perfPath, perfPrevPath, ec);
-    }
-
-    // Clean up any stale temporary duo_session_diag.log left behind by earlier test builds
-    std::filesystem::path staleDuoDiagPath = root / "duo_session_diag.log";
-    if (std::filesystem::exists(staleDuoDiagPath, ec)) {
-        ::unlink(staleDuoDiagPath.c_str());
+    // Remove stale legacy root logs & temporary Duo layout logs from earlier test builds
+    const std::filesystem::path legacyPaths[] = {
+        root / "ios_debug.log",
+        root / "ios_debug_prev.log",
+        root / "ios_perf.log",
+        root / "ios_perf_prev.log",
+        root / "kronos_duo_layout.log",
+        root / "duo_session_diag.log",
+        logsDir / "kronos_duo_layout.log"
+    };
+    for (const auto& legacyPath : legacyPaths) {
+        if (std::filesystem::exists(legacyPath, ec)) {
+            ::unlink(legacyPath.c_str());
+        }
     }
 
     char hwModel[64] = "unknown";
@@ -1313,59 +1471,88 @@ static void EnsureDiagnosticsInitialized() {
     NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
     NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
 
-    {
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        g_logFile = std::fopen(logPath.c_str(), "wb");
-        if (g_logFile) {
-            g_logFd = fileno(g_logFile);
-            std::fprintf(g_logFile,
-                         "=== MarathonRecomp iOS Debug Log ===\n"
-                         "App: v%s (build %s) | BundleID: %s\n"
-                         "Device: %s | iOS %ld.%ld.%ld | RAM: %llu MiB\n"
-                         "LogPath: %s\n"
-                         "====================================\n",
-                         appVerStr.UTF8String,
-                         buildNumStr.UTF8String,
-                         bundleIdStr.UTF8String,
-                         hwModel,
-                         static_cast<long>(osVer.majorVersion),
-                         static_cast<long>(osVer.minorVersion),
-                         static_cast<long>(osVer.patchVersion),
-                         ramMiB,
-                         logPath.c_str());
-            std::fflush(g_logFile);
+    auto openChannelWithHeader = [](SessionLogChannel& ch, const std::filesystem::path& path, const char* headerBuf) {
+        std::lock_guard<std::mutex> lock(ch.mutex);
+        ch.fp = std::fopen(path.c_str(), "wb");
+        ch.fd = ch.fp ? fileno(ch.fp) : -1;
+        ch.bytesWritten = 0;
+        ch.capped.store(false, std::memory_order_release);
+        ch.dirty.store(false, std::memory_order_release);
+        if (ch.fp && headerBuf) {
+            size_t len = std::strlen(headerBuf);
+            std::fwrite(headerBuf, 1, len, ch.fp);
+            ch.bytesWritten = len;
+            std::fflush(ch.fp);
         }
+    };
+
+    {
+        char hdr[512];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Debug Log (Cap: 2 MiB) ===\n"
+                      "App: v%s (build %s) | BundleID: %s\n"
+                      "Device: %s | iOS %ld.%ld.%ld | RAM: %llu MiB\n"
+                      "LogPath: %s\n"
+                      "========================================\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, bundleIdStr.UTF8String,
+                      hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion),
+                      ramMiB,
+                      debugLogPath.c_str());
+        openChannelWithHeader(g_debugLog, debugLogPath, hdr);
     }
 
     {
-        std::lock_guard<std::mutex> plock(g_perfLogMutex);
-        g_perfLogFile = std::fopen(perfPath.c_str(), "wb");
-        if (g_perfLogFile) {
-            UIScreen *scr = [UIScreen mainScreen];
-            const int scrMaxHz = scr ? static_cast<int>([scr maximumFramesPerSecond]) : 60;
-            const double scrScale = scr ? static_cast<double>(scr.nativeScale) : 2.0;
-            const CGRect scrBounds = scr ? scr.bounds : CGRectZero;
-            std::fprintf(g_perfLogFile,
-                         "=== MarathonRecomp iOS Performance & FrameGen Telemetry Log ===\n"
-                         "App=v%s (build %s) | Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB | BundleID=%s\n"
-                         "Screen=%.0fx%.0fpt nativeScale=%.2fx (%.0fx%.0fpx) maxFPS=%dHz | Plist120Hz=%d | LowPowerMode=%d\n"
-                         "PerfLogPath=%s\n"
-                         "Columns: [t] baseFPS outFPS(plume/pacer) | cfgFPS tgtBase mode up fg | vsyncHz thermal lpm | res(swap/vp/int/scene/drw scale outScale resScale) | cpuMs(pace/acq/waitF/enc) gpuMs(plume/pacer) | pacer(sub/ok/ovw/early/nilL/nilD/szM/nilCb/errCb nextDrwMs=avg/max)\n"
-                         "===============================================================\n",
-                         appVerStr.UTF8String,
-                         buildNumStr.UTF8String,
-                         hwModel,
-                         static_cast<long>(osVer.majorVersion),
-                         static_cast<long>(osVer.minorVersion),
-                         static_cast<long>(osVer.patchVersion),
-                         ramMiB,
-                         bundleIdStr.UTF8String,
-                         scrBounds.size.width, scrBounds.size.height, scrScale,
-                         scrBounds.size.width * scrScale, scrBounds.size.height * scrScale,
-                         scrMaxHz, cadPlist ? 1 : 0, lowPower ? 1 : 0,
-                         perfPath.c_str());
-            std::fflush(g_perfLogFile);
-        }
+        UIScreen *scr = [UIScreen mainScreen];
+        const int scrMaxHz = scr ? static_cast<int>([scr maximumFramesPerSecond]) : 60;
+        const double scrScale = scr ? static_cast<double>(scr.nativeScale) : 2.0;
+        const CGRect scrBounds = scr ? scr.bounds : CGRectZero;
+        char hdr[768];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Performance & FrameGen Telemetry Log (Cap: 2 MiB) ===\n"
+                      "App=v%s (build %s) | Device=%s | iOS=%ld.%ld.%ld | RAM=%lluMiB | BundleID=%s\n"
+                      "Screen=%.0fx%.0fpt nativeScale=%.2fx (%.0fx%.0fpx) maxFPS=%dHz | Plist120Hz=%d | LowPowerMode=%d\n"
+                      "PerfLogPath=%s\n"
+                      "Columns: [t] baseFPS outFPS(plume/pacer) | cfgFPS tgtBase mode up fg | vsyncHz thermal lpm | res(swap/vp/int/scene/drw scale outScale resScale) | cpuMs(pace/acq/waitF/enc) gpuMs(plume/pacer) | pacer(sub/ok/ovw/early/nilL/nilD/szM/nilCb/errCb nextDrwMs=avg/max)\n"
+                      "===================================================================\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion),
+                      ramMiB, bundleIdStr.UTF8String,
+                      scrBounds.size.width, scrBounds.size.height, scrScale,
+                      scrBounds.size.width * scrScale, scrBounds.size.height * scrScale,
+                      scrMaxHz, cadPlist ? 1 : 0, lowPower ? 1 : 0,
+                      perfLogPath.c_str());
+        openChannelWithHeader(g_perfLog, perfLogPath, hdr);
+    }
+
+    {
+        char hdr[384];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Input, Haptics, P2 & Duo Log (Cap: 2 MiB) ===\n"
+                      "App: v%s (build %s) | Device: %s | iOS %ld.%ld.%ld\n"
+                      "===========================================================\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion));
+        openChannelWithHeader(g_inputLog, inputLogPath, hdr);
+    }
+
+    {
+        char hdr[384];
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== KronosiOS Cloud Saves & Mods Log (Cap: 2 MiB) ===\n"
+                      "App: v%s (build %s) | Device: %s | iOS %ld.%ld.%ld\n"
+                      "=====================================================\n",
+                      appVerStr.UTF8String, buildNumStr.UTF8String, hwModel,
+                      static_cast<long>(osVer.majorVersion),
+                      static_cast<long>(osVer.minorVersion),
+                      static_cast<long>(osVer.patchVersion));
+        openChannelWithHeader(g_cloudModsLog, cloudModsLogPath, hdr);
     }
 
     struct sigaction sa{};
@@ -1380,30 +1567,36 @@ static void EnsureDiagnosticsInitialized() {
     sigaction(SIGFPE,  &sa, nullptr);
 
     std::set_terminate([]() {
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        WriteRawLogLocked("TERMINATE", "std::terminate invoked (unhandled C++ exception)");
-        if (g_logFd >= 0) {
-            void* frames[48];
-            int count = backtrace(frames, 48);
-            backtrace_symbols_fd(frames, count, g_logFd);
-            fsync(g_logFd);
+        {
+            std::lock_guard<std::mutex> lock(g_debugLog.mutex);
+            WriteRawDebugLogLocked("TERMINATE", "std::terminate invoked (unhandled C++ exception)");
+            if (g_debugLog.fd >= 0) {
+                void* frames[48];
+                int count = backtrace(frames, 48);
+                backtrace_symbols_fd(frames, count, g_debugLog.fd);
+                fsync(g_debugLog.fd);
+            }
         }
+        PreserveDebugLogAsLastCrashAsyncSafe();
         std::abort();
     });
 
     NSSetUncaughtExceptionHandler([](NSException *ex) {
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        std::string info = std::string(ex.name ? ex.name.UTF8String : "NSException") + ": " +
-                           (ex.reason ? ex.reason.UTF8String : "(no reason)");
-        WriteRawLogLocked("CRASH", info.c_str());
-        WriteRawLogLocked("NS_EXC", info.c_str());
-        for (NSString *sym in ex.callStackSymbols) {
-            WriteRawLogLocked("CRASH", sym.UTF8String);
+        {
+            std::lock_guard<std::mutex> lock(g_debugLog.mutex);
+            std::string info = std::string(ex.name ? ex.name.UTF8String : "NSException") + ": " +
+                               (ex.reason ? ex.reason.UTF8String : "(no reason)");
+            WriteRawDebugLogLocked("CRASH", info.c_str());
+            WriteRawDebugLogLocked("NS_EXC", info.c_str());
+            for (NSString *sym in ex.callStackSymbols) {
+                WriteRawDebugLogLocked("CRASH", sym.UTF8String);
+            }
+            if (g_debugLog.fd >= 0) {
+                SafeWriteFd(g_debugLog.fd, "[CRASH] Uncaught NSException flushed to ios_debug.log\n");
+                fsync(g_debugLog.fd);
+            }
         }
-        if (g_logFd >= 0) {
-            SafeWriteFd(g_logFd, "[CRASH] Uncaught NSException flushed to ios_debug.log\n");
-            fsync(g_logFd);
-        }
+        PreserveDebugLogAsLastCrashAsyncSafe();
     });
 
     RegisterIOSLifecycleObservers();
@@ -1416,21 +1609,49 @@ extern "C" {
 
 void MarathonIOS_LogLine(const char* tag, const char* msg) {
     EnsureDiagnosticsInitialized();
-    std::lock_guard<std::mutex> lock(g_logFileMutex);
-    WriteRawLogLocked(tag, msg);
+    const char* safeTag = tag ? tag : "INFO";
+    const char* safeMsg = msg ? msg : "";
+    const uint64_t now = MonotonicNowMs();
+    const uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
+    const double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
+    DiagRecordLogLine(elapsedSec, safeTag, safeMsg);
+
+    char lineBuf[1024];
+    int n = std::snprintf(lineBuf, sizeof(lineBuf), "[+%8.3fs][T:%06llx][%s] %s\n",
+                          elapsedSec,
+                          static_cast<unsigned long long>(CurrentTidHash() & 0xFFFFFFULL),
+                          safeTag, safeMsg);
+    if (n <= 0) return;
+    const size_t len = (static_cast<size_t>(n) < sizeof(lineBuf)) ? static_cast<size_t>(n) : (sizeof(lineBuf) - 1);
+    const bool urgent = IsUrgentLogTag(safeTag);
+
+    if (IsInputLogTag(safeTag)) {
+        WriteLineToChannel(g_inputLog, lineBuf, len, urgent);
+        // Mirror uncaught exceptions/errors into ios_debug.log so crash dumps always stay complete
+        if (std::strstr(safeMsg, "NSException") != nullptr || std::strstr(safeMsg, "error:") != nullptr) {
+            WriteLineToChannel(g_debugLog, lineBuf, len, true);
+        }
+    } else if (IsCloudModLogTag(safeTag)) {
+        WriteLineToChannel(g_cloudModsLog, lineBuf, len, urgent);
+    } else {
+        WriteLineToChannel(g_debugLog, lineBuf, len, urgent);
+    }
 }
 
 void MarathonIOS_PerfLogWriteRaw(const char* line) {
     EnsureDiagnosticsInitialized();
     if (!line) return;
-    uint64_t now = MonotonicNowMs();
-    uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
-    double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
+    const uint64_t now = MonotonicNowMs();
+    const uint64_t boot = g_bootMonotonicMs.load(std::memory_order_relaxed);
+    const double elapsedSec = (now >= boot) ? (static_cast<double>(now - boot) / 1000.0) : 0.0;
     DiagRecordPerfLine(elapsedSec, line);
-    std::lock_guard<std::mutex> plock(g_perfLogMutex);
-    if (!g_perfLogFile) return;
-    std::fprintf(g_perfLogFile, "[+%7.2fs] %s\n", elapsedSec, line);
-    std::fflush(g_perfLogFile);
+    if (g_perfLog.capped.load(std::memory_order_acquire)) return;
+    char lineBuf[768];
+    int n = std::snprintf(lineBuf, sizeof(lineBuf), "[+%7.2fs] %s\n", elapsedSec, line);
+    if (n <= 0) return;
+    const size_t len = (static_cast<size_t>(n) < sizeof(lineBuf)) ? static_cast<size_t>(n) : (sizeof(lineBuf) - 1);
+    const bool isEvent = (std::strncmp(line, "EVENT", 5) == 0);
+    WriteLineToChannel(g_perfLog, lineBuf, len, isEvent);
 }
 
 void MarathonIOS_Heartbeat(const char* phase) {
@@ -1499,7 +1720,6 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
     const bool prev = g_displaySwapParked.exchange(park, std::memory_order_acq_rel);
     if (park) {
         if (!prev) {
-            MarathonIOS_DuoLayoutLogEvent("METAL_PAUSE");
             MarathonIOS_LosslessOnSuspendChanged(true);
         }
         // Synchronously drain any in-flight Metal command submission on g_renderThread (bounded wait, zero UIKit deadlock)
@@ -1524,7 +1744,6 @@ void MarathonIOS_VideoParkForDisplaySwap(bool park) {
             g_suspendCv.notify_all();
             RefreshThermalAndProMotion(false);
             if (prev) {
-                MarathonIOS_DuoLayoutLogEvent("METAL_RESUME");
                 MarathonIOS_LogLine("TVMODE", "Metal render pipeline resumed with forced swapchain resync");
             }
         }
@@ -2602,7 +2821,7 @@ void Init() {
 
 void Log(const std::string_view str, ELogType type, const char* func) {
     // Phase 2 Mod Hot-Path Log Suppressor: prevent repeated "Loading file:" asset probes from stalling
-    // the Guest Thread on os_log_with_type + g_logFileMutex during modded gameplay (vanilla untouched).
+    // the Guest Thread on os_log_with_type + SessionLogChannel during modded gameplay (vanilla untouched).
     if (MarathonIOS_IsModRuntimeActive() &&
         type != ELogType::Error && type != ELogType::Warning &&
         ((str.size() >= 14 && std::memcmp(str.data(), "Loading file: ", 14) == 0) ||
@@ -2618,14 +2837,12 @@ void Log(const std::string_view str, ELogType type, const char* func) {
                          type == ELogType::Error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_INFO,
                          "[%{public}s] %{public}s", func, msg.c_str());
         std::string full = std::string("[") + func + "] " + msg;
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        WriteRawLogLocked(level, full.c_str());
+        MarathonIOS_LogLine(level, full.c_str());
     } else {
         os_log_with_type(g_marathonLog,
                          type == ELogType::Error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_INFO,
                          "%{public}s", msg.c_str());
-        std::lock_guard<std::mutex> lock(g_logFileMutex);
-        WriteRawLogLocked(level, msg.c_str());
+        MarathonIOS_LogLine(level, msg.c_str());
     }
 }
 
