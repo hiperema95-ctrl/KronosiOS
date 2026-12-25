@@ -782,7 +782,7 @@ if mw_c.exists():
         g_iosMsgTouchAccepted = false;
         g_iosMsgTouchDeclined = false;
         g_iosMsgOpenTime = ImGui::GetTime();
-        const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame() != nullptr;
+        const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->m_pDoc.get() != nullptr;
         g_iosMsgWaitForRelease = iosGameReady;
         g_iosMsgPrevSouthDown = true;
         g_iosMsgPrevWestDown = true;
@@ -824,7 +824,8 @@ if mw_c.exists():
 
         # Post-installer Frame-1 SIGSEGV fix (FaultAddr=0x180 in MessageWindow::Draw()):
         # 1. Guard MessageWindow::Draw() against NULL ImGui context/Fonts/BackgroundDrawList
-        # 2. Require App::s_pApp != nullptr && App::s_pApp->GetGame() != nullptr wherever MessageWindow::Draw() checks App::s_isInit
+        # 2. Require App::s_pApp != nullptr && App::s_pApp->m_pDoc.get() != nullptr wherever MessageWindow::Draw() checks App::s_isInit
+        #    (guards the exact 0x180 m_pDoc dereference after InstallerWizard while staying active on BOTH Main Menu and in-game Pause Menu!)
         # 3. Export MarathonIOS_ResetMessageWindowState() for clean InstallerWizard -> KiSystemStartup() handoff
         mw_draw_match = re.search(r'void\s+MessageWindow::Draw\s*\(\s*\)\s*\{', msrc)
         assert mw_draw_match is not None, "Failed to locate MessageWindow::Draw() in message_window.cpp"
@@ -844,7 +845,7 @@ if mw_c.exists():
         draw_body = msrc[draw_open_brace + 1:draw_close_brace]
         draw_body = re.sub(
             r'\bApp::s_isInit\b',
-            '(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame() != nullptr)',
+            '(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->m_pDoc.get() != nullptr)',
             draw_body
         )
         draw_entry_guard = (
@@ -2348,6 +2349,24 @@ if opt_c.exists():
         assert old_dummy_desc in osrc, "Failed to locate DUMMY description fallback in ui/options_menu.cpp"
         osrc = osrc.replace(old_dummy_desc, new_dummy_desc, 1)
 
+        # Remove the useless [X] Reset prompt from Cloud Saves options (keep Reset only for configurable settings)
+        old_can_reset = '''            g_optionCurrent = config;
+            g_optionCanReset = isAccessible && config->GetName().find("Language") == std::string::npos && (void*)config != (void*)&Config::WindowSize;'''
+        new_can_reset = '''            g_optionCurrent = config;
+#if defined(MARATHON_IOS_PORT)
+            const bool isIOSCloudSaveOption =
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveAccount) ||
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveAutoSync) ||
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveSyncNow) ||
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveUpload) ||
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload);
+            g_optionCanReset = !isIOSCloudSaveOption && isAccessible && config->GetName().find("Language") == std::string::npos && (void*)config != (void*)&Config::WindowSize;
+#else
+            g_optionCanReset = isAccessible && config->GetName().find("Language") == std::string::npos && (void*)config != (void*)&Config::WindowSize;
+#endif'''
+        assert old_can_reset in osrc, "Failed to locate g_optionCanReset assignment in ui/options_menu.cpp"
+        osrc = osrc.replace(old_can_reset, new_can_reset, 1)
+
         old_opt_count = "    g_optionCount = rowCount;"
         new_opt_count = (
             "    g_optionCount = rowCount;\n"
@@ -2560,12 +2579,20 @@ if opt_c.exists():
         }
         else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveUpload))
         {
-            valueText = Localise("CloudSave_Action_Upload");
+            MarathonCloudSaveStatusSnapshot snap{};
+            MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+            valueText = (snap.state == MARATHON_CLOUD_STATE_UPLOADING)
+                ? Localise("CloudSave_Status_Uploading")
+                : Localise("CloudSave_Action_Upload");
             isValueCentred = true;
         }
         else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload))
         {
-            valueText = Localise("CloudSave_Action_Download");
+            MarathonCloudSaveStatusSnapshot snap{};
+            MarathonIOS_CloudSaveGetStatusSnapshot(&snap);
+            valueText = (snap.state == MARATHON_CLOUD_STATE_DOWNLOADING)
+                ? Localise("CloudSave_Status_Downloading")
+                : Localise("CloudSave_Action_Download");
             isValueCentred = true;
         }
         else
@@ -18503,7 +18530,7 @@ static void DrawIOSCloudSaveDialogs()
 
     const bool iosGameReady = App::s_isInit &&
                               App::s_pApp != nullptr &&
-                              App::s_pApp->GetGame() != nullptr;
+                              App::s_pApp->m_pDoc.get() != nullptr;
     if (!iosGameReady)
     {
         if (s_activeModal != ActiveCloudModal::None)

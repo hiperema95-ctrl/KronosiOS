@@ -27047,11 +27047,15 @@ static void CopyStrSafe(char* dst, size_t dstSize, const std::string& src) {
     dst[n] = '\\0';
 }
 
+static bool HasValidSessionTokensLocked() {
+    return !g_tokens.refreshToken.empty() || !g_tokens.accessToken.empty();
+}
+
 static void UpdateSnapshotState(MarathonCloudSaveState st, const std::string& errCode = {}) {
     std::lock_guard<std::mutex> lk(g_stateMutex);
     g_snapshot.state = static_cast<int32_t>(st);
     g_snapshot.clientConfigured = !GetConfiguredClientId().empty();
-    g_snapshot.signedIn = g_signedInAtomic.load(std::memory_order_acquire);
+    g_snapshot.signedIn = g_signedInAtomic.load(std::memory_order_acquire) && HasValidSessionTokensLocked();
     g_snapshot.autoSync = g_autoSyncAtomic.load(std::memory_order_acquire);
     g_snapshot.online = g_onlineAtomic.load(std::memory_order_acquire);
     g_snapshot.conflictPending = g_conflictPendingAtomic.load(std::memory_order_acquire);
@@ -27662,7 +27666,14 @@ static HttpResult PerformSyncHttp(NSURLRequest *req) {
         dispatch_semaphore_signal(sem);
     }];
     [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)));
+    const long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)));
+    if (waitResult != 0) {
+        [task cancel];
+        res.statusCode = 0;
+        res.body = nil;
+        res.networkError = true;
+        return res;
+    }
     res.statusCode = code;
     res.body = respData;
     res.networkError = (netErr == YES);
@@ -27905,6 +27916,7 @@ static bool UploadOrUpdateDriveFile(const std::string& folderId,
 
 static bool PerformUploadLocked(const LocalSaveBundle& local, RemoteMetaInfo& remote) {
     if (!local.exists || local.zipBytes.empty()) {
+        CloudLog("Upload skipped: no local save files found.");
         UpdateSnapshotState(MARATHON_CLOUD_STATE_IDLE);
         return true;
     }
@@ -28053,119 +28065,126 @@ static void ExecuteSyncJobOnCloudQueue(SyncJobKind kind, bool allowConflictDialo
 
     bool expected = false;
     if (!g_syncInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        CloudLog("Sync job skipped: another CloudSave operation is already in flight.");
         return;
     }
 
+    struct SyncInFlightResetGuard {
+        ~SyncInFlightResetGuard() {
+            g_syncInFlight.store(false, std::memory_order_release);
+        }
+    } inFlightGuard;
+
     @autoreleasepool {
-        UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCING);
-        const bool needZipNow = (kind == SyncJobKind::ForceUpload || kind == SyncJobKind::ResolveKeepLocal);
-        LocalSaveBundle local = ScanAndPackLocalSaves(needZipNow);
+        @try {
+            UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCING);
+            const bool needZipNow = (kind == SyncJobKind::ForceUpload || kind == SyncJobKind::ResolveKeepLocal);
+            LocalSaveBundle local = ScanAndPackLocalSaves(needZipNow);
 
-        {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            g_snapshot.localMtimeEpoch = local.mtimeEpoch;
-            g_snapshot.localSizeBytes = local.totalRawBytes;
-        }
-
-        RemoteMetaInfo remote{};
-        if (!FetchRemoteMetaInfo(remote, /*createFolder=*/(kind == SyncJobKind::ForceUpload || kind == SyncJobKind::ResolveKeepLocal))) {
-            if (!g_signedInAtomic.load(std::memory_order_acquire)) {
-                g_syncInFlight.store(false, std::memory_order_release);
-                return;
-            }
-            if (g_dirtySaveWriteAtomic.load(std::memory_order_acquire)) {
-                {
-                    std::lock_guard<std::mutex> lk(g_stateMutex);
-                    g_snapshot.pendingOfflineUpload = true;
-                }
-                SaveLocalSyncState();
-                UpdateSnapshotState(MARATHON_CLOUD_STATE_OFFLINE_QUEUED);
-            } else {
-                UpdateSnapshotState(MARATHON_CLOUD_STATE_ERROR, "network_error");
-            }
-            g_syncInFlight.store(false, std::memory_order_release);
-            return;
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            g_snapshot.remoteMtimeEpoch = remote.mtimeEpoch;
-            g_snapshot.remoteSizeBytes = remote.sizeBytes;
-            CopyStrSafe(g_snapshot.remoteDevice, sizeof(g_snapshot.remoteDevice),
-                        remote.deviceName.empty() ? "Google Drive" : remote.deviceName);
-        }
-
-        if (kind == SyncJobKind::ForceUpload || kind == SyncJobKind::ResolveKeepLocal) {
-            if (local.exists && local.zipBytes.empty()) {
-                local = ScanAndPackLocalSaves(true);
-            }
-            PerformUploadLocked(local, remote);
-            g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
-            g_syncInFlight.store(false, std::memory_order_release);
-            return;
-        }
-
-        if (kind == SyncJobKind::ForceDownload || kind == SyncJobKind::ResolveUseCloud) {
-            PerformDownloadLocked(remote);
-            g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
-            g_syncInFlight.store(false, std::memory_order_release);
-            return;
-        }
-
-        // Smart 2-way comparison
-        std::string lastHash;
-        std::string dismissedHash;
-        {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            lastHash = g_lastSyncedHash;
-            dismissedHash = g_dismissedConflictRemoteHash;
-        }
-
-        if (!local.exists && !remote.exists) {
-            UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCED);
-        } else if (local.exists && !remote.exists) {
-            local = ScanAndPackLocalSaves(true);
-            PerformUploadLocked(local, remote);
-        } else if (!local.exists && remote.exists) {
-            PerformDownloadLocked(remote);
-        } else if (!remote.sha256Hex.empty() && local.sha256Hex == remote.sha256Hex) {
-            // Identical saves — already up to date
-            const int64_t nowEpoch = static_cast<int64_t>(std::time(nullptr));
             {
                 std::lock_guard<std::mutex> lk(g_stateMutex);
-                g_lastSyncedHash = local.sha256Hex;
-                g_snapshot.lastSyncEpoch = nowEpoch;
-                g_snapshot.pendingOfflineUpload = false;
+                g_snapshot.localMtimeEpoch = local.mtimeEpoch;
+                g_snapshot.localSizeBytes = local.totalRawBytes;
             }
-            g_conflictPendingAtomic.store(false, std::memory_order_release);
-            SaveLocalSyncState();
-            UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCED);
-        } else if (!lastHash.empty() && remote.sha256Hex == lastHash && local.sha256Hex != lastHash) {
-            // Fast-forward: only local changed since last sync -> background upload!
-            local = ScanAndPackLocalSaves(true);
-            PerformUploadLocked(local, remote);
-        } else {
-            // Either both diverged OR remote is newer than local while local save exists!
-            // Never silently overwrite local progress: surface the native Sonic '06 Conflict Dialog
-            // (deferred while the pre-boot installer wizard is running).
-            const bool inInstaller = g_installerModeActive.load(std::memory_order_acquire);
-            if (!inInstaller && (allowConflictDialog || remote.sha256Hex != dismissedHash)) {
+
+            RemoteMetaInfo remote{};
+            if (!FetchRemoteMetaInfo(remote, /*createFolder=*/(kind == SyncJobKind::ForceUpload || kind == SyncJobKind::ResolveKeepLocal))) {
+                if (!g_signedInAtomic.load(std::memory_order_acquire)) {
+                    return;
+                }
+                CloudLog("Remote metadata fetch failed during CloudSave job.");
+                if (g_dirtySaveWriteAtomic.load(std::memory_order_acquire)) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_stateMutex);
+                        g_snapshot.pendingOfflineUpload = true;
+                    }
+                    SaveLocalSyncState();
+                    UpdateSnapshotState(MARATHON_CLOUD_STATE_OFFLINE_QUEUED);
+                } else {
+                    UpdateSnapshotState(MARATHON_CLOUD_STATE_ERROR, "network_error");
+                }
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                g_snapshot.remoteMtimeEpoch = remote.mtimeEpoch;
+                g_snapshot.remoteSizeBytes = remote.sizeBytes;
+                CopyStrSafe(g_snapshot.remoteDevice, sizeof(g_snapshot.remoteDevice),
+                            remote.deviceName.empty() ? "Google Drive" : remote.deviceName);
+            }
+
+            if (kind == SyncJobKind::ForceUpload || kind == SyncJobKind::ResolveKeepLocal) {
+                if (local.exists && local.zipBytes.empty()) {
+                    local = ScanAndPackLocalSaves(true);
+                }
+                PerformUploadLocked(local, remote);
+                g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
+                return;
+            }
+
+            if (kind == SyncJobKind::ForceDownload || kind == SyncJobKind::ResolveUseCloud) {
+                PerformDownloadLocked(remote);
+                g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
+                return;
+            }
+
+            // Smart 2-way comparison
+            std::string lastHash;
+            std::string dismissedHash;
+            {
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                lastHash = g_lastSyncedHash;
+                dismissedHash = g_dismissedConflictRemoteHash;
+            }
+
+            if (!local.exists && !remote.exists) {
+                UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCED);
+            } else if (local.exists && !remote.exists) {
+                local = ScanAndPackLocalSaves(true);
+                PerformUploadLocked(local, remote);
+            } else if (!local.exists && remote.exists) {
+                PerformDownloadLocked(remote);
+            } else if (!remote.sha256Hex.empty() && local.sha256Hex == remote.sha256Hex) {
+                // Identical saves — already up to date
+                const int64_t nowEpoch = static_cast<int64_t>(std::time(nullptr));
                 {
                     std::lock_guard<std::mutex> lk(g_stateMutex);
-                    g_pendingConflictRemote = remote;
+                    g_lastSyncedHash = local.sha256Hex;
+                    g_snapshot.lastSyncEpoch = nowEpoch;
+                    g_snapshot.pendingOfflineUpload = false;
                 }
-                g_conflictPendingAtomic.store(true, std::memory_order_release);
-                UpdateSnapshotState(MARATHON_CLOUD_STATE_CONFLICT);
-                CloudLog("Cloud save conflict detected (local=%lluB vs cloud=%lluB); awaiting player choice.",
-                         (unsigned long long)local.totalRawBytes, (unsigned long long)remote.sizeBytes);
+                g_conflictPendingAtomic.store(false, std::memory_order_release);
+                SaveLocalSyncState();
+                UpdateSnapshotState(MARATHON_CLOUD_STATE_SYNCED);
+            } else if (!lastHash.empty() && remote.sha256Hex == lastHash && local.sha256Hex != lastHash) {
+                // Fast-forward: only local changed since last sync -> background upload!
+                local = ScanAndPackLocalSaves(true);
+                PerformUploadLocked(local, remote);
             } else {
-                UpdateSnapshotState(MARATHON_CLOUD_STATE_IDLE);
+                // Either both diverged OR remote is newer than local while local save exists!
+                // Never silently overwrite local progress: surface the native Sonic '06 Conflict Dialog
+                // (deferred while the pre-boot installer wizard is running).
+                const bool inInstaller = g_installerModeActive.load(std::memory_order_acquire);
+                if (!inInstaller && (allowConflictDialog || remote.sha256Hex != dismissedHash)) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_stateMutex);
+                        g_pendingConflictRemote = remote;
+                    }
+                    g_conflictPendingAtomic.store(true, std::memory_order_release);
+                    UpdateSnapshotState(MARATHON_CLOUD_STATE_CONFLICT);
+                    CloudLog("Cloud save conflict detected (local=%lluB vs cloud=%lluB); awaiting player choice.",
+                             (unsigned long long)local.totalRawBytes, (unsigned long long)remote.sizeBytes);
+                } else {
+                    UpdateSnapshotState(MARATHON_CLOUD_STATE_IDLE);
+                }
             }
+            g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
+        } @catch (NSException *ex) {
+            CloudLog("Unexpected exception during CloudSave sync: %s", ex.name.UTF8String ?: "unknown");
+            UpdateSnapshotState(MARATHON_CLOUD_STATE_ERROR, "unexpected_exception");
         }
-        g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
     }
-
-    g_syncInFlight.store(false, std::memory_order_release);
 }
 
 static void ScheduleDebouncedSaveUpload() {
@@ -28315,7 +28334,9 @@ bool MarathonIOS_CloudSaveIsClientConfigured(void) {
 }
 
 bool MarathonIOS_CloudSaveIsSignedIn(void) {
-    return g_signedInAtomic.load(std::memory_order_acquire);
+    if (!g_signedInAtomic.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    return HasValidSessionTokensLocked();
 }
 
 void MarathonIOS_CloudSaveGetAccountEmail(char* outBuf, size_t bufSize) {
@@ -28492,9 +28513,17 @@ void MarathonIOS_CloudSaveSignOut(void) {
     }
     g_signedInAtomic.store(false, std::memory_order_release);
     g_conflictPendingAtomic.store(false, std::memory_order_release);
+    g_dirtySaveWriteAtomic.store(false, std::memory_order_release);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_activeAuthSession) {
+            [g_activeAuthSession cancel];
+            g_activeAuthSession = nil;
+        }
+    });
     ClearTokensFromSecureStore();
     SaveLocalSyncState();
     UpdateSnapshotState(GetConfiguredClientId().empty() ? MARATHON_CLOUD_STATE_NOT_CONFIGURED : MARATHON_CLOUD_STATE_SIGNED_OUT);
+    CloudLog("Signed out.");
 
     if (!tokenToRevoke.empty() && g_cloudQueue) {
         dispatch_async(g_cloudQueue, ^{
@@ -28512,6 +28541,7 @@ void MarathonIOS_CloudSaveSignOut(void) {
 }
 
 void MarathonIOS_CloudSaveSyncNow(void) {
+    CloudLog("Manual sync triggered.");
     if (!g_initialized.load(std::memory_order_acquire)) MarathonIOS_CloudSaveInit();
     if (!g_cloudQueue) return;
     dispatch_async(g_cloudQueue, ^{
@@ -28524,6 +28554,7 @@ void MarathonIOS_CloudSaveSyncNow(void) {
 }
 
 void MarathonIOS_CloudSaveUploadNow(void) {
+    CloudLog("Manual upload triggered.");
     if (!g_initialized.load(std::memory_order_acquire)) MarathonIOS_CloudSaveInit();
     if (!g_cloudQueue) return;
     dispatch_async(g_cloudQueue, ^{
@@ -28532,6 +28563,7 @@ void MarathonIOS_CloudSaveUploadNow(void) {
 }
 
 void MarathonIOS_CloudSaveDownloadNow(void) {
+    CloudLog("Manual download triggered.");
     if (!g_initialized.load(std::memory_order_acquire)) MarathonIOS_CloudSaveInit();
     if (!g_cloudQueue) return;
     dispatch_async(g_cloudQueue, ^{

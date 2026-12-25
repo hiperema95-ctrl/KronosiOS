@@ -4540,7 +4540,7 @@ test('Surgical UI fix: zero DUMMY descriptions in Cloud saves (all 6 languages +
 
   // 3. MessageWindow wait-for-release + 0.22s open cooldown + rising-edge detection (gamepad + touch) + OptionsMenu accept reset + safe No/Cancel defaults
   assert.match(patcher, /kIOSMsgOpenCooldownSec = 0\.22/);
-  assert.match(patcher, /const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame\(\) != nullptr;\s*g_iosMsgWaitForRelease = iosGameReady;/);
+  assert.match(patcher, /const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->m_pDoc\.get\(\) != nullptr;\s*g_iosMsgWaitForRelease = iosGameReady;/);
   assert.match(patcher, /if \(!anyActionDown && elapsedSinceOpen >= kIOSMsgOpenCooldownSec\)\s*g_iosMsgWaitForRelease = false;/);
   assert.match(patcher, /const bool southEdge = southDown && !g_iosMsgPrevSouthDown;/);
   assert.match(patcher, /if \(App::s_isInit &&\s*\(g_iosMsgWaitForRelease \|\| \(ImGui::GetTime\(\) - g_iosMsgOpenTime\) < kIOSMsgOpenCooldownSec\)\)/);
@@ -6009,12 +6009,12 @@ test('KronosiOS v1.0.0 Release Prep: Post-Installer MessageWindow::Draw() SIGSEG
   assert.match(applySh, /MarathonIOS_CloudSaveSetInstallerMode\(runInstallerWizard\);/);
   assert.match(applySh, /MarathonIOS_CloudSaveSetInstallerMode\(false\);[\s\S]{0,120}MarathonIOS_CloudSaveClearReloadNotice\(\);[\s\S]{0,120}MarathonIOS_ResetMessageWindowState\(\);[\s\S]{0,320}KiSystemStartup\(\);/);
 
-  //    c) DrawIOSCloudSaveDialogs() requires App::s_pApp && App::s_pApp->GetGame()
-  assert.match(applySh, /const bool iosGameReady = App::s_isInit &&\s*App::s_pApp != nullptr &&\s*App::s_pApp->GetGame\(\) != nullptr;\s*if \(!iosGameReady\)/);
+  //    c) DrawIOSCloudSaveDialogs() requires App::s_pApp && App::s_pApp->m_pDoc.get() != nullptr (active on BOTH Main Menu and Pause Menu while still blocking 0x180 SIGSEGV!)
+  assert.match(applySh, /const bool iosGameReady = App::s_isInit &&\s*App::s_pApp != nullptr &&\s*App::s_pApp->m_pDoc\.get\(\) != nullptr;\s*if \(!iosGameReady\)/);
 
   //    d) MessageWindow::Draw() + MessageWindow::Open() defensive null-pointer guards + reset helper
   assert.match(applySh, /ImGui::GetCurrentContext\(\) == nullptr \|\|[\s\S]{0,120}ImGui::GetIO\(\)\.Fonts == nullptr \|\|[\s\S]{0,120}ImGui::GetBackgroundDrawList\(\) == nullptr/);
-  assert.match(applySh, /\(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->GetGame\(\) != nullptr\)/);
+  assert.match(applySh, /\(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->m_pDoc\.get\(\) != nullptr\)/);
   assert.match(applySh, /extern \\"C\\" void MarathonIOS_ResetMessageWindowState\(void\)/);
 
   // 2. Part 2 — 5-Channel Zero-Overhead Production Logging Suite in Documents/MarathonRecomp/Logs/
@@ -6097,6 +6097,49 @@ test('Privacy UI Polish: Hide User Email in Google Drive Cloud Saves UI & Logs (
       /\b(DuoDS|EDuoDSMode|pillDuoDS|kQuickPillDuoDS|kPrefDuoDSModeEnabled|duo_ds_|DS Mode|DS-Mode|DS-Modus|DSモード|Modalità DS|Modo DS|Mode DS|Dual-Screen|dual-screen|NDS)\b/,
       `Forbidden DS/NDS string in ${file.path}`
     );
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Surgical Cloud Saves Fix: Restore Main Menu Disconnect/Upload/Download modals (m_pDoc guard), token-based IsSignedIn, RAII/@try busy reset, and remove useless Reset button', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const cloudMm = files.find((f) => f.path === 'ios/ios_cloud_save.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. IsSignedIn & UpdateSnapshotState validate real OAuth tokens (refreshToken/accessToken), NEVER email
+  assert.match(cloudMm, /static bool HasValidSessionTokensLocked\(\) \{\s*return !g_tokens\.refreshToken\.empty\(\) \|\| !g_tokens\.accessToken\.empty\(\);\s*\}/);
+  assert.match(cloudMm, /g_snapshot\.signedIn = g_signedInAtomic\.load\(std::memory_order_acquire\) && HasValidSessionTokensLocked\(\);/);
+  assert.match(cloudMm, /bool MarathonIOS_CloudSaveIsSignedIn\(void\) \{[\s\S]{0,160}return HasValidSessionTokensLocked\(\);\s*\}/);
+
+  // 2. Upload, Download, and SignOut log explicitly, cancel hung HTTP tasks on timeout, and reset g_syncInFlight via RAII + @try/@catch
+  assert.match(cloudMm, /void MarathonIOS_CloudSaveUploadNow\(void\) \{\s*CloudLog\("Manual upload triggered\."\);/);
+  assert.match(cloudMm, /void MarathonIOS_CloudSaveDownloadNow\(void\) \{\s*CloudLog\("Manual download triggered\."\);/);
+  assert.match(cloudMm, /void MarathonIOS_CloudSaveSignOut\(void\)[\s\S]{0,1800}CloudLog\("Signed out\."\);/);
+  assert.match(cloudMm, /struct SyncInFlightResetGuard \{\s*~SyncInFlightResetGuard\(\) \{\s*g_syncInFlight\.store\(false, std::memory_order_release\);\s*\}\s*\} inFlightGuard;/);
+  assert.match(cloudMm, /@try \{[\s\S]*?\} @catch \(NSException \*ex\)/);
+  assert.match(cloudMm, /if \(waitResult != 0\) \{\s*\[task cancel\];/);
+
+  // 3. Main Menu + Pause Menu modals use m_pDoc.get() != nullptr (never GameMode-only GetGame()) so Disconnect/Upload/Download work on Main Menu
+  assert.match(patcher, /const bool iosGameReady = App::s_isInit &&\s*App::s_pApp != nullptr &&\s*App::s_pApp->m_pDoc\.get\(\) != nullptr;/);
+  assert.match(patcher, /const bool iosGameReady = App::s_isInit && App::s_pApp != nullptr && App::s_pApp->m_pDoc\.get\(\) != nullptr;\s*g_iosMsgWaitForRelease = iosGameReady;/);
+  assert.match(patcher, /\(App::s_isInit && App::s_pApp != nullptr && App::s_pApp->m_pDoc\.get\(\) != nullptr\)/);
+
+  // 4. Live Uploading/Downloading feedback on Upload/Download rows + zero email + localized Connected/Connesso only
+  assert.match(patcher, /snap\.state == MARATHON_CLOUD_STATE_UPLOADING[\s\S]{0,80}Localise\("CloudSave_Status_Uploading"\)/);
+  assert.match(patcher, /snap\.state == MARATHON_CLOUD_STATE_DOWNLOADING[\s\S]{0,80}Localise\("CloudSave_Status_Downloading"\)/);
+  assert.doesNotMatch(patcher, /snap\.email/);
+
+  // 5. Useless [X] Reset button disabled for all Cloud Saves options (SaveData)
+  assert.match(
+    patcher,
+    /const bool isIOSCloudSaveOption =[\s\S]{0,600}&Config::CloudSaveAccount[\s\S]{0,800}&Config::CloudSaveDownload[\s\S]{0,120}g_optionCanReset = !isIOSCloudSaveOption &&/
+  );
+
+  // 6. Strict 25-file byte-for-byte parity
+  for (const file of files) {
     const onDisk = fs.readFileSync(file.path, 'utf8');
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
