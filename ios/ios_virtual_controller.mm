@@ -35,6 +35,10 @@
 extern "C" bool SDL_SetHint(const char *name, const char *value) __attribute__((weak));
 
 static std::atomic<uint32_t> g_buttons{0};
+static std::atomic<uint32_t> g_pendingLatchMask{0};
+static std::atomic<uint64_t> g_pendingLatchTimeUs{0};
+static std::atomic<uint32_t> g_prevPublishedFullMask{0};
+static constexpr uint64_t kButtonLatchMaxAgeUs = 40000ULL; // 40ms safety cap so nothing can ever stick if guest pauses
 static std::atomic<uint8_t> g_lt{0};
 static std::atomic<uint8_t> g_rt{0};
 static std::atomic<uint8_t> g_manualRT{0};
@@ -111,6 +115,17 @@ static dispatch_queue_t GetIOSPrefsIOQueue() {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         s_queue = dispatch_queue_create("com.kronosios.prefs.io", attr);
+    });
+    return s_queue;
+}
+
+static dispatch_queue_t GetIOSHapticsEngineQueue() {
+    static dispatch_queue_t s_queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        s_queue = dispatch_queue_create("com.kronosios.haptics.engine", attr);
     });
     return s_queue;
 }
@@ -450,7 +465,8 @@ static void KronosInputTraceRecordUIButtonTransition(uint32_t newBtnMask, uint8_
             lastReleaseHoldMs = holdMs;
             const bool wasSeen = ch.seenByGuestPoll.load(std::memory_order_acquire);
             const bool wasPressed = ch.pressedSinceLastGuestPoll.exchange(false, std::memory_order_acq_rel);
-            if (wasPressed && !wasSeen) {
+            const bool protectedByLatch = (g_pendingLatchMask.load(std::memory_order_acquire) & mask) != 0u;
+            if (wasPressed && !wasSeen && !protectedByLatch) {
                 const uint32_t downSeq = ch.downPollSeq.load(std::memory_order_acquire);
                 const uint32_t pollsSince = (pollSeqNow >= downSeq) ? (pollSeqNow - downSeq) : 0u;
                 g_traceSwallowedTapsCount.fetch_add(1u, std::memory_order_relaxed);
@@ -513,6 +529,11 @@ static void KronosInputTraceOnGuestPoll(const MarathonTouchGamepadState& st, boo
             }
         }
     }
+}
+
+void MarathonIOS_RecordMainThreadBlock(const char* phase, double blockMs) {
+    if (blockMs < 30.0) return;
+    KronosInputTracePushFmt("MAIN_BLOCK", "phase=%s ms=%.1f", phase ? phase : "unknown", blockMs);
 }
 
 // Standard XAMINPUT_GAMEPAD_* bitmask constants (matching MarathonRecomp/hid)
@@ -5041,28 +5062,38 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self.tvHeavyTapHaptic prepare];
     [self.tvRigidTapHaptic prepare];
 
-    // CoreHaptics engine reserved asynchronously ONLY for Xbox 360 rumble forwarding
+    // CoreHaptics engine initialized and started strictly off the Main Thread (dedicated serial queue)
     if (![CHHapticEngine capabilitiesForHardware].supportsHaptics) return;
-    NSError *err = nil;
-    self.rumbleEngine = [[CHHapticEngine alloc] initAndReturnError:&err];
-    if (err || !self.rumbleEngine) return;
-
-    // CRITICAL: playsHapticsOnly = YES prevents any conflict with AVAudioSession / CoreAudio game audio!
-    self.rumbleEngine.playsHapticsOnly = YES;
-
     __weak typeof(self) weakSelf = self;
-    self.rumbleEngine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
-        (void)reason;
-        weakSelf.rumbleReady = NO;
-    };
-    self.rumbleEngine.resetHandler = ^{
-        [weakSelf.rumbleEngine startWithCompletionHandler:^(NSError *startErr) {
-            weakSelf.rumbleReady = (startErr == nil);
+    dispatch_async(GetIOSHapticsEngineQueue(), ^{
+        NSError *err = nil;
+        CHHapticEngine *engine = [[CHHapticEngine alloc] initAndReturnError:&err];
+        if (err || !engine) return;
+        // CRITICAL: playsHapticsOnly = YES prevents any conflict with AVAudioSession / CoreAudio game audio!
+        engine.playsHapticsOnly = YES;
+        engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+            (void)reason;
+            MarathonTouchOverlayView *s = weakSelf;
+            if (s) s.rumbleReady = NO;
+        };
+        engine.resetHandler = ^{
+            dispatch_async(GetIOSHapticsEngineQueue(), ^{
+                MarathonTouchOverlayView *s = weakSelf;
+                if (!s || !s.rumbleEngine) return;
+                [s.rumbleEngine startWithCompletionHandler:^(NSError *startErr) {
+                    MarathonTouchOverlayView *s2 = weakSelf;
+                    if (s2) s2.rumbleReady = (startErr == nil);
+                }];
+            });
+        };
+        MarathonTouchOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.rumbleEngine = engine;
+        [engine startWithCompletionHandler:^(NSError *startErr) {
+            MarathonTouchOverlayView *s2 = weakSelf;
+            if (s2) s2.rumbleReady = (startErr == nil);
         }];
-    };
-    [self.rumbleEngine startWithCompletionHandler:^(NSError *startErr) {
-        weakSelf.rumbleReady = (startErr == nil);
-    }];
+    });
 }
 
 - (void)triggerFastTapHaptic:(BOOL)isPrimaryFaceButton {
@@ -5104,17 +5135,20 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)playRumbleHaptic:(float)intensity sharpness:(float)sharpness {
     if (!self.hapticsEnabled || !self.rumbleEngine || !self.rumbleReady) return;
-    float finalIntensity = self.tvGamepadMode ? std::fmin(1.0f, intensity * 1.25f) : intensity;
-    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:finalIntensity];
-    CHHapticEventParameter *pSharp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
-    CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient parameters:@[pInt, pSharp] relativeTime:0];
-    NSError *err = nil;
-    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
-    if (err || !pat) return;
-    id<CHHapticPatternPlayer> player = [self.rumbleEngine createPlayerWithPattern:pat error:&err];
-    if (!err && player) {
-        [player startAtTime:CHHapticTimeImmediate error:nil];
-    }
+    CHHapticEngine *engine = self.rumbleEngine;
+    const float finalIntensity = self.tvGamepadMode ? std::fmin(1.0f, intensity * 1.25f) : intensity;
+    dispatch_async(GetIOSHapticsEngineQueue(), ^{
+        CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:finalIntensity];
+        CHHapticEventParameter *pSharp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
+        CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient parameters:@[pInt, pSharp] relativeTime:0];
+        NSError *err = nil;
+        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+        if (err || !pat) return;
+        id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
+        if (!err && player) {
+            [player startAtTime:CHHapticTimeImmediate error:nil];
+        }
+    });
 }
 
 - (Sonic06PadButton *)makeButton:(NSString *)title tag:(NSInteger)tag fontSize:(CGFloat)fontSize pill:(BOOL)pill abxy:(BOOL)isABXY xboxDot:(UIColor *)dotColor {
@@ -6769,15 +6803,16 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             accWin.userInteractionEnabled = NO;
             accWin.windowLevel = UIWindowLevelNormal - 1;
             accWin.rootViewController = accVC;
-            // Visible in primary scene so UIKit 27 honors UISceneAccessory, NEVER call makeKeyAndVisible!
-            accWin.hidden = NO;
+            // Keep accWin hidden whenever TVMode == 0 (unhide ONLY during TV Mode or external-scene handoff), NEVER call makeKeyAndVisible!
+            accWin.hidden = (self.tvGamepadMode || self.pendingEnableTVMode) ? NO : YES;
             self.externalDisplayAccessoryWindow = accWin;
             g_externalDisplayAccessoryWindow = accWin;
             MarathonIOS_LogLine("TVMODE", "Hosted KronosExternalDisplayAccessoryVC in dedicated primary-scene UIWindow");
         } else {
             self.externalDisplayAccessoryWindow.userInteractionEnabled = NO;
-            self.externalDisplayAccessoryWindow.hidden = NO;
+            self.externalDisplayAccessoryWindow.hidden = (self.tvGamepadMode || self.pendingEnableTVMode) ? NO : YES;
         }
+        [accVC loadViewIfNeeded];
         [accVC ensureSceneAccessoryRegistered];
     }
 #else
@@ -6810,6 +6845,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.pendingEnableTVMode = YES;
             self.pendingEnableTVModeGeneration += 1;
             const uint64_t pendingGen = self.pendingEnableTVModeGeneration;
+            if (self.externalDisplayAccessoryWindow) {
+                self.externalDisplayAccessoryWindow.hidden = NO;
+            }
             KronosSetExternalDisplayAccessoryEnabled(YES);
             MarathonIOS_LogLine("TVMODE", "UISceneAccessory enabled for TV Mode handoff — awaiting external UIWindowScene connection");
 
@@ -6827,6 +6865,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
                         return;
                     }
                     KronosSetExternalDisplayAccessoryEnabled(NO);
+                    if (s.externalDisplayAccessoryWindow) {
+                        s.externalDisplayAccessoryWindow.hidden = YES;
+                    }
                     LogExternalDisplayDiagnostics("external scene connect timed out", lateScene, lateScreen);
                     [s showToast:MarathonIOSLocalizedString(@"tv_toast_mirroring_only") duration:3.4];
                 }
@@ -6841,6 +6882,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     self.pendingEnableTVMode = NO;
     self.pendingEnableTVModeGeneration += 1;
+    if (self.externalDisplayAccessoryWindow) {
+        self.externalDisplayAccessoryWindow.hidden = NO;
+    }
     KronosSetExternalDisplayAccessoryEnabled(YES);
 
     UIView *metalView = FindGameMetalView(self);
@@ -6904,6 +6948,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (!attached) {
         MarathonIOS_SetTVModeActive(false);
         KronosSetExternalDisplayAccessoryEnabled(NO);
+        if (self.externalDisplayAccessoryWindow) {
+            self.externalDisplayAccessoryWindow.hidden = YES;
+        }
         // Roll back cleanly to iPhone if external window creation failed
         if (self.tvMetalWasRootVCView && phoneVC) {
             [self removeFromSuperview];
@@ -6955,6 +7002,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.pendingEnableTVModeGeneration += 1;
     if (!self.tvGamepadMode && !self.tvExternalWindow) {
         KronosSetExternalDisplayAccessoryEnabled(NO);
+        if (self.externalDisplayAccessoryWindow) {
+            self.externalDisplayAccessoryWindow.hidden = YES;
+        }
         return;
     }
 
@@ -6972,6 +7022,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     // 2. Tear down dedicated external TV window & disable iOS 27 UISceneAccessory so AirPlay resumes normal mirroring!
     [self teardownTVExternalWindowOnly];
     KronosSetExternalDisplayAccessoryEnabled(NO);
+    if (self.externalDisplayAccessoryWindow) {
+        self.externalDisplayAccessoryWindow.hidden = YES;
+    }
 
     // 3. Restore metalView & touch overlay onto iPhone window cleanly
     if (metalView) {
@@ -9115,6 +9168,15 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 
     const uint8_t effectiveRT = (rt != 0 || self.rtToggleActive) ? 255 : 0;
+    const uint32_t fullMask = (btnMask & 0xFFFFu) |
+                              (lt != 0 ? (1u << 16) : 0u) |
+                              (effectiveRT != 0 ? (1u << 17) : 0u);
+    const uint32_t prevFull = g_prevPublishedFullMask.exchange(fullMask, std::memory_order_acq_rel);
+    const uint32_t risingFull = fullMask & ~prevFull;
+    if (risingFull != 0u) {
+        g_pendingLatchTimeUs.store(TouchMonotonicNowUs(), std::memory_order_release);
+        g_pendingLatchMask.fetch_or(risingFull, std::memory_order_acq_rel);
+    }
     g_buttons.store(btnMask, std::memory_order_release);
     g_lt.store(lt, std::memory_order_release);
     g_manualRT.store(rt, std::memory_order_release);
@@ -9613,6 +9675,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self.dpadView setVisualMask:0];
         [self recomputeAtomicButtonState];
         g_buttons.store(0, std::memory_order_release);
+        g_pendingLatchMask.store(0u, std::memory_order_release);
+        g_prevPublishedFullMask.store(0u, std::memory_order_release);
         g_lt.store(0, std::memory_order_release);
         g_manualRT.store(0, std::memory_order_release);
         g_rt.store(expectedLatchedRT, std::memory_order_release);
@@ -10095,6 +10159,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.leftStickAtOuterRim = NO;
     self.rtToggleActive = NO;
     g_buttons.store(0, std::memory_order_release);
+    g_pendingLatchMask.store(0u, std::memory_order_release);
+    g_prevPublishedFullMask.store(0u, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
     g_manualRT.store(0, std::memory_order_release);
     g_rtToggleLatched.store(false, std::memory_order_release);
@@ -10789,11 +10855,12 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
         __strong typeof(self) strongSelf = weakSelf;
         if (strongSelf) strongSelf->_enginesStopped = YES;
     };
-    NSError *err = nil;
-    [eng startAndReturnError:&err];
-    if (err) {
-        _enginesStopped = YES;
-    }
+    [eng startWithCompletionHandler:^(NSError *startErr) {
+        if (startErr) {
+            __strong typeof(self) strongSelf = weakSelf;
+            if (strongSelf) strongSelf->_enginesStopped = YES;
+        }
+    }];
     return eng;
 }
 
@@ -10838,11 +10905,18 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
 - (void)ensureEnginesStarted {
     if (!_enginesStopped) return;
     _enginesStopped = NO;
-    if (_leftEngine) [_leftEngine startAndReturnError:nil];
-    if (_rightEngine) [_rightEngine startAndReturnError:nil];
-    if (_leftTriggerEngine) [_leftTriggerEngine startAndReturnError:nil];
-    if (_rightTriggerEngine) [_rightTriggerEngine startAndReturnError:nil];
-    if (_defaultEngine) [_defaultEngine startAndReturnError:nil];
+    CHHapticEngine *lEng = _leftEngine;
+    CHHapticEngine *rEng = _rightEngine;
+    CHHapticEngine *ltEng = _leftTriggerEngine;
+    CHHapticEngine *rtEng = _rightTriggerEngine;
+    CHHapticEngine *defEng = _defaultEngine;
+    dispatch_async(GetIOSHapticsEngineQueue(), ^{
+        if (lEng) [lEng startAndReturnError:nil];
+        if (rEng) [rEng startAndReturnError:nil];
+        if (ltEng) [ltEng startAndReturnError:nil];
+        if (rtEng) [rtEng startAndReturnError:nil];
+        if (defEng) [defEng startAndReturnError:nil];
+    });
 }
 
 - (void)applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ds {
@@ -10976,39 +11050,43 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
     const BOOL hasTrans = (transIntensity >= 0.04f);
     if (!hasCont && !hasTrans) return;
 
-    NSMutableArray<CHHapticEvent *> *events = [NSMutableArray arrayWithCapacity:(hasCont && hasTrans) ? 2 : 1];
-    if (hasCont) {
-        CHHapticEventParameter *cInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, fmaxf(0.0f, intensity))];
-        CHHapticEventParameter *cShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, sharpness))];
-        [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                                        parameters:@[cInt, cShp]
-                                                      relativeTime:0.0
-                                                          duration:duration]];
-    }
-    if (hasTrans) {
-        CHHapticEventParameter *tInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, fmaxf(0.0f, transIntensity))];
-        CHHapticEventParameter *tShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, transSharpness))];
-        [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
-                                                        parameters:@[tInt, tShp]
-                                                      relativeTime:0.0]];
-    }
-    NSError *err = nil;
-    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&err];
-    if (!pat || err) return;
-    id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
-    if (!player || err) return;
-
-    NSError *playErr = nil;
-    if (![player startAtTime:CHHapticTimeImmediate error:&playErr] && playErr) {
-        // Recover automatically if engine went idle or audio session cycled
-        NSError *restartErr = nil;
-        [engine startAndReturnError:&restartErr];
-        if (!restartErr) {
-            [player startAtTime:CHHapticTimeImmediate error:nil];
-        } else {
-            _enginesStopped = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(GetIOSHapticsEngineQueue(), ^{
+        NSMutableArray<CHHapticEvent *> *events = [NSMutableArray arrayWithCapacity:(hasCont && hasTrans) ? 2 : 1];
+        if (hasCont) {
+            CHHapticEventParameter *cInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, fmaxf(0.0f, intensity))];
+            CHHapticEventParameter *cShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, sharpness))];
+            [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                            parameters:@[cInt, cShp]
+                                                          relativeTime:0.0
+                                                              duration:duration]];
         }
-    }
+        if (hasTrans) {
+            CHHapticEventParameter *tInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:fminf(1.0f, fmaxf(0.0f, transIntensity))];
+            CHHapticEventParameter *tShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:fminf(1.0f, fmaxf(0.0f, transSharpness))];
+            [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
+                                                            parameters:@[tInt, tShp]
+                                                          relativeTime:0.0]];
+        }
+        NSError *err = nil;
+        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&err];
+        if (!pat || err) return;
+        id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pat error:&err];
+        if (!player || err) return;
+
+        NSError *playErr = nil;
+        if (![player startAtTime:CHHapticTimeImmediate error:&playErr] && playErr) {
+            // Recover automatically off the Main Thread if engine went idle or audio session cycled
+            NSError *restartErr = nil;
+            [engine startAndReturnError:&restartErr];
+            if (!restartErr) {
+                [player startAtTime:CHHapticTimeImmediate error:nil];
+            } else {
+                __strong typeof(self) strongSelf = weakSelf;
+                if (strongSelf) strongSelf->_enginesStopped = YES;
+            }
+        }
+    });
 }
 
 - (void)playHDTactileLeftLow:(float)leftLow
@@ -13350,10 +13428,40 @@ void MarathonIOS_UpdateContextGaugeState(bool validGauge, bool isEmpty, bool fel
 
 void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) {
     if (!outState) return;
-    outState->buttons      = g_buttons.load(std::memory_order_acquire);
-    outState->leftTrigger  = g_lt.load(std::memory_order_acquire);
-    outState->rightTrigger = (g_rt.load(std::memory_order_acquire) != 0 ||
-                              g_rtToggleLatched.load(std::memory_order_acquire)) ? 255 : 0;
+    uint32_t liveBtns = g_buttons.load(std::memory_order_acquire);
+    uint8_t  liveLT   = g_lt.load(std::memory_order_acquire);
+    uint8_t  liveRT   = (g_rt.load(std::memory_order_acquire) != 0 ||
+                         g_rtToggleLatched.load(std::memory_order_acquire)) ? 255 : 0;
+    const uint32_t latchedFull = g_pendingLatchMask.exchange(0u, std::memory_order_acq_rel);
+    if (latchedFull != 0u) {
+        const uint64_t nowUs = TouchMonotonicNowUs();
+        const uint64_t latchUs = g_pendingLatchTimeUs.load(std::memory_order_acquire);
+        if (latchUs > 0u && nowUs >= latchUs && (nowUs - latchUs) <= kButtonLatchMaxAgeUs) {
+            liveBtns |= (latchedFull & 0xFFFFu);
+            if (latchedFull & (1u << 16)) liveLT = 255;
+            if (latchedFull & (1u << 17)) liveRT = 255;
+        } else {
+            uint32_t expBits = latchedFull;
+            while (expBits != 0u) {
+                const int bit = __builtin_ctz(expBits);
+                expBits &= (expBits - 1u);
+                if (bit < kInputTraceButtonChans) {
+                    KronosInputButtonChannel& ch = g_inputTraceBtnChans[bit];
+                    if (!ch.seenByGuestPoll.load(std::memory_order_acquire)) {
+                        g_traceSwallowedTapsCount.fetch_add(1u, std::memory_order_relaxed);
+                        KronosInputTracePushFmt("SWALLOWED_TAP", "ctrl=%s holdMs=%.1f pollsSinceDown=0",
+                                                KronosInputBitName(bit),
+                                                (latchUs > 0u && nowUs >= latchUs)
+                                                    ? (static_cast<double>(nowUs - latchUs) / 1000.0)
+                                                    : 0.0);
+                    }
+                }
+            }
+        }
+    }
+    outState->buttons      = liveBtns;
+    outState->leftTrigger  = liveLT;
+    outState->rightTrigger = liveRT;
     outState->thumbLX      = g_lx.load(std::memory_order_acquire);
     outState->thumbLY      = g_ly.load(std::memory_order_acquire);
     outState->thumbRX      = g_rx.load(std::memory_order_acquire);
@@ -13364,6 +13472,8 @@ void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) 
 
 void MarathonIOS_ResetVirtualControllerInputs(void) {
     g_buttons.store(0, std::memory_order_release);
+    g_pendingLatchMask.store(0u, std::memory_order_release);
+    g_prevPublishedFullMask.store(0u, std::memory_order_release);
     g_lt.store(0, std::memory_order_release);
     g_manualRT.store(0, std::memory_order_release);
     g_rtToggleLatched.store(false, std::memory_order_release);

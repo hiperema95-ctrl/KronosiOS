@@ -6689,7 +6689,14 @@ if imp_p.exists():
             if (manualReset)
             {
                 while (!signaled.load())
-                    signaled.wait(false);
+                {
+#if defined(MARATHON_IOS_PORT)
+                    if (MarathonIOS_IsMainThread())
+                        MarathonIOS_PumpMainRunLoopSlice(0.0010);
+                    else
+#endif
+                        signaled.wait(false);
+                }
             }
             else
             {
@@ -6700,7 +6707,14 @@ if imp_p.exists():
                         break;
 
                     if (!expected)
-                        signaled.wait(false);
+                    {
+#if defined(MARATHON_IOS_PORT)
+                        if (MarathonIOS_IsMainThread())
+                            MarathonIOS_PumpMainRunLoopSlice(0.0010);
+                        else
+#endif
+                            signaled.wait(false);
+                    }
                 }
             }
         }
@@ -6722,7 +6736,12 @@ if imp_p.exists():
                 }
                 if (std::chrono::steady_clock::now() >= deadline)
                     return STATUS_TIMEOUT;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#if defined(MARATHON_IOS_PORT)
+                if (MarathonIOS_IsMainThread())
+                    MarathonIOS_PumpMainRunLoopSlice(0.0010);
+                else
+#endif
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }'''
         assert old_ev_wait in isrc, "Failed to locate Event::Wait in kernel/imports.cpp"
@@ -6787,7 +6806,12 @@ if imp_p.exists():
                 }
                 else
                 {
-                    count.wait(0);
+#if defined(MARATHON_IOS_PORT)
+                    if (MarathonIOS_IsMainThread())
+                        MarathonIOS_PumpMainRunLoopSlice(0.0010);
+                    else
+#endif
+                        count.wait(0);
                 }
             }
 
@@ -6807,7 +6831,12 @@ if imp_p.exists():
                 }
                 if (std::chrono::steady_clock::now() >= deadline)
                     return STATUS_TIMEOUT;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#if defined(MARATHON_IOS_PORT)
+                if (MarathonIOS_IsMainThread())
+                    MarathonIOS_PumpMainRunLoopSlice(0.0010);
+                else
+#endif
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }'''
         assert old_sem_wait in isrc, "Failed to locate Semaphore::Wait in kernel/imports.cpp"
@@ -6850,7 +6879,14 @@ if imp_p.exists():
         }
 
         if (previousOwner != 0)
-            owningThread.wait(previousOwner);
+        {
+#if defined(MARATHON_IOS_PORT)
+            if (MarathonIOS_IsMainThread())
+                MarathonIOS_PumpMainRunLoopSlice(0.0005);
+            else
+#endif
+                owningThread.wait(previousOwner);
+        }
     }'''
         matched_enter_cs = next((v for v in old_enter_cs_variants if v in isrc), None)
         assert matched_enter_cs is not None, "Failed to locate RtlEnterCriticalSection in kernel/imports.cpp"
@@ -8304,6 +8340,14 @@ public:
 };
 } // namespace std
 #endif
+#if defined(MARATHON_IOS_PORT)
+extern "C" {
+bool MarathonIOS_IsMainThread(void);
+void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds);
+void MarathonIOS_WakeMainRunLoop(void);
+void MarathonIOS_RecordMainThreadBlock(const char* phase, double blockMs);
+}
+#endif
 #endif
 '''
         sa.write_text(sa_src + polyfill, encoding="utf-8")
@@ -9614,6 +9658,10 @@ if metal_cpp.exists():
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\\n'
             'extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);\\n'
+            'extern "C" bool MarathonIOS_IsMainThread(void);\\n'
+            'extern "C" void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds);\\n'
+            'extern "C" void MarathonIOS_WakeMainRunLoop(void);\\n'
+            'extern "C" void MarathonIOS_RecordMainThreadBlock(const char* phase, double blockMs);\\n'
             "#endif\\n"
             "namespace plume {\\n"
             "#if !PLUME_MACOS\\n"
@@ -12070,6 +12118,7 @@ if metal_cpp.exists():
                 logIOSMetalCmdBufferError("exec", cmdBuffer);
                 MarathonIOS_PerfRecordPlumeGpuMs(getIOSCommandBufferGpuMs(cmdBuffer));
                 dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
+                MarathonIOS_WakeMainRunLoop();
             });
 #else
             interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
@@ -12090,9 +12139,23 @@ if metal_cpp.exists():
         const MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
 #if !PLUME_MACOS
         const auto tWf0 = std::chrono::steady_clock::now();
-        while (dispatch_semaphore_wait(metalFence->semaphore, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
-            if (!MarathonIOS_IsAppSuspended()) {
-                MarathonIOS_LogLine("METAL_WARN", "waitForCommandFence stalled >5s waiting for GPU completion");
+        if (MarathonIOS_IsMainThread()) {
+            auto lastWarn = tWf0;
+            while (dispatch_semaphore_wait(metalFence->semaphore, DISPATCH_TIME_NOW) != 0) {
+                MarathonIOS_PumpMainRunLoopSlice(0.0015);
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastWarn >= std::chrono::seconds(5)) {
+                    lastWarn = now;
+                    if (!MarathonIOS_IsAppSuspended()) {
+                        MarathonIOS_LogLine("METAL_WARN", "waitForCommandFence stalled >5s waiting for GPU completion");
+                    }
+                }
+            }
+        } else {
+            while (dispatch_semaphore_wait(metalFence->semaphore, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
+                if (!MarathonIOS_IsAppSuspended()) {
+                    MarathonIOS_LogLine("METAL_WARN", "waitForCommandFence stalled >5s waiting for GPU completion");
+                }
             }
         }
         const double wfMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tWf0).count();
@@ -12959,11 +13022,15 @@ static void DrawFPS()
 
 #if defined(MARATHON_IOS_PORT)
     MarathonIOS_Heartbeat("Video::Present:WaitRender");
-#endif
+    while (!g_executedCommandList.load(std::memory_order_acquire))
+    {
+        MarathonIOS_PumpMainRunLoopSlice(0.0015);
+    }
+    g_executedCommandList.store(false, std::memory_order_release);
+    MarathonIOS_Heartbeat("Video::Present:SwapPresent");
+#else
     g_executedCommandList.wait(false);
     g_executedCommandList = false;
-#if defined(MARATHON_IOS_PORT)
-    MarathonIOS_Heartbeat("Video::Present:SwapPresent");
 #endif'''
         assert old_vid_present in vsrc, "Failed to locate Video::Present in gpu/video.cpp"
         vsrc = vsrc.replace(old_vid_present, new_vid_present, 1)
@@ -13024,11 +13091,19 @@ static void DrawFPS()
             {
                 if (now < s_iosPaceNext)
                 {
-                    // Wake 500us early so OS sleep jitter never overshoots VBlank while minimizing spin-wait heat
+                    // Pump UIKit CFRunLoop in <=1.5ms micro-slices up to 500us before VBlank so 120Hz touches NEVER stall!
                     const auto wake = s_iosPaceNext - 500us;
-                    if (now < wake)
+                    while ((now = std::chrono::steady_clock::now()) < wake)
                     {
-                        std::this_thread::sleep_until(wake);
+                        const double remSec = std::chrono::duration<double>(wake - now).count();
+                        if (remSec > 0.00025)
+                        {
+                            MarathonIOS_PumpMainRunLoopSlice(std::min(remSec, 0.0015));
+                        }
+                        else
+                        {
+                            std::this_thread::yield();
+                        }
                     }
                     while ((now = std::chrono::steady_clock::now()) < s_iosPaceNext)
                     {
@@ -13056,6 +13131,10 @@ static void DrawFPS()
     {
         const auto tAfterAcq = std::chrono::steady_clock::now();
         iosAcquireMs = std::chrono::duration<double, std::milli>(tAfterAcq - tAcq0).count();
+        if (iosAcquireMs >= 30.0)
+        {
+            MarathonIOS_RecordMainThreadBlock("Video::Present:CheckSwapChain", iosAcquireMs);
+        }
         static std::chrono::steady_clock::time_point s_iosPrevPresent{};
         double frameMs = 0.0;
         if (s_iosPrevPresent.time_since_epoch().count() != 0)
@@ -16078,17 +16157,25 @@ if sdl_vc.exists():
                 r"-\\s*\\(\\s*BOOL\\s*\\)\\s*prefersHomeIndicatorAutoHidden\\s*\\{",
                 "- (BOOL)prefersHomeIndicatorAutoHidden\\n{\\n    return YES;\\n}"
             )
+            vcsrc, replaced_edges = _replace_objc_method_body(
+                vcsrc,
+                r"-\\s*\\(\\s*UIRectEdge\\s*\\)\\s*preferredScreenEdgesDeferringSystemGestures\\s*\\{",
+                "- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures\\n{\\n    return UIRectEdgeAll;\\n}"
+            )
             extra_vc_methods = "\\n#if !defined(SDL_PLATFORM_TVOS) && !defined(SDL_PLATFORM_VISIONOS)\\n"
             if not replaced_sb:
                 extra_vc_methods += "- (BOOL)prefersStatusBarHidden\\n{\\n    return YES;\\n}\\n\\n"
             if not replaced_hi:
                 extra_vc_methods += "- (BOOL)prefersHomeIndicatorAutoHidden\\n{\\n    return YES;\\n}\\n\\n"
+            if not replaced_edges:
+                extra_vc_methods += "- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures\\n{\\n    return UIRectEdgeAll;\\n}\\n\\n"
             if "edgesForExtendedLayout" not in vcsrc:
                 extra_vc_methods += "- (UIRectEdge)edgesForExtendedLayout\\n{\\n    return UIRectEdgeAll;\\n}\\n\\n- (BOOL)extendedLayoutIncludesOpaqueBars\\n{\\n    return YES;\\n}\\n\\n"
             if "viewWillTransitionToSize:" not in vcsrc:
                 extra_vc_methods += '''- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
 {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
         UIWindow *win = self.view.window;
@@ -16118,7 +16205,7 @@ if sdl_vc.exists():
             if end_pos != -1:
                 vcsrc = vcsrc[:end_pos] + "\\n" + extra_vc_methods + vcsrc[end_pos:]
             sdl_vc.write_text(vcsrc, encoding="utf-8")
-            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait + prefersStatusBarHidden/prefersHomeIndicatorAutoHidden/edgesForExtendedLayout/viewWillTransitionToSize).")
+            print("Patched SDL_uikitviewcontroller.m (foldable-only Portrait + prefersStatusBarHidden/prefersHomeIndicatorAutoHidden/preferredScreenEdgesDeferringSystemGestures/edgesForExtendedLayout/viewWillTransitionToSize).")
 
 sdl_modes = sdl_uikit.parent / "SDL_uikitmodes.m"
 if sdl_modes.exists():

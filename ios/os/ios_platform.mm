@@ -149,6 +149,8 @@ static std::atomic<bool> g_lowPowerMode{false};
 static std::atomic<bool> g_watchdogArmed{false};
 static std::atomic<uint64_t> g_lastMainHbMs{0};
 static std::atomic<const char*> g_lastMainPhase{"boot"};
+static std::atomic<uint64_t> g_lastMainRunLoopPumpUs{0};
+static std::atomic<CFRunLoopRef> g_cachedMainRunLoop{nullptr};
 static std::atomic<uint64_t> g_lastRenderHbMs{0};
 static std::atomic<const char*> g_lastRenderPhase{"idle"};
 static std::atomic<uint64_t> g_hbFrameCount{0};
@@ -1436,6 +1438,21 @@ void MarathonIOS_Heartbeat(const char* phase) {
     if (!g_diagInitialized.load(std::memory_order_acquire)) {
         EnsureDiagnosticsInitialized();
     }
+    const char* prevPhase = g_lastMainPhase.load(std::memory_order_relaxed);
+    if (pthread_main_np() != 0 && !g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
+        const uint64_t nowUs = MonotonicNowUs();
+        const uint64_t prevPumpUs = g_lastMainRunLoopPumpUs.load(std::memory_order_acquire);
+        if (prevPumpUs == 0u) {
+            g_lastMainRunLoopPumpUs.store(nowUs, std::memory_order_release);
+        } else if (nowUs > prevPumpUs) {
+            const uint64_t gapUs = nowUs - prevPumpUs;
+            if (gapUs >= 30000ULL) {
+                MarathonIOS_RecordMainThreadBlock(prevPhase ? prevPhase : "MainThread",
+                                                  static_cast<double>(gapUs) / 1000.0);
+                g_lastMainRunLoopPumpUs.store(nowUs, std::memory_order_release);
+            }
+        }
+    }
     if (phase) {
         g_lastMainPhase.store(phase, std::memory_order_relaxed);
     }
@@ -1490,6 +1507,7 @@ void MarathonIOS_RenderThreadLeave(void) {
         std::lock_guard<std::mutex> lock(g_renderIdleMutex);
     }
     g_renderIdleCv.notify_all();
+    MarathonIOS_WakeMainRunLoop();
 }
 
 void MarathonIOS_VideoParkForDisplaySwap(bool park) {
@@ -1968,12 +1986,69 @@ void MarathonIOS_WaitUntilActive(void) {
         uint64_t now = MonotonicNowMs();
         g_lastMainHbMs.store(now, std::memory_order_release);
         g_lastRenderHbMs.store(now, std::memory_order_release);
+        g_lastMainRunLoopPumpUs.store(MonotonicNowUs(), std::memory_order_release);
     } else {
         std::unique_lock<std::mutex> lock(g_suspendMutex);
         g_suspendCv.wait(lock, []() {
             return !IsRenderingPaused();
         });
     }
+}
+
+bool MarathonIOS_IsMainThread(void) {
+    return pthread_main_np() != 0;
+}
+
+void MarathonIOS_WakeMainRunLoop(void) {
+    CFRunLoopRef rl = g_cachedMainRunLoop.load(std::memory_order_acquire);
+    if (!rl) {
+        rl = CFRunLoopGetMain();
+        if (rl) {
+            g_cachedMainRunLoop.store(rl, std::memory_order_release);
+        }
+    }
+    if (rl) {
+        CFRunLoopWakeUp(rl);
+    }
+}
+
+void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds) {
+    if (pthread_main_np() == 0) return;
+    static thread_local bool s_inRunLoopPumpSlice = false;
+    if (s_inRunLoopPumpSlice) return;
+    s_inRunLoopPumpSlice = true;
+
+    if (maxSeconds < 0.0001) maxSeconds = 0.0001;
+    if (maxSeconds > 0.0020) maxSeconds = 0.0020;
+
+    if (!g_cachedMainRunLoop.load(std::memory_order_relaxed)) {
+        g_cachedMainRunLoop.store(CFRunLoopGetMain(), std::memory_order_release);
+    }
+
+    const uint64_t tBeforeUs = MonotonicNowUs();
+    const uint64_t prevPumpUs = g_lastMainRunLoopPumpUs.load(std::memory_order_acquire);
+    if (prevPumpUs != 0u && tBeforeUs > prevPumpUs && !IsRenderingPaused()) {
+        const uint64_t gapUs = tBeforeUs - prevPumpUs;
+        if (gapUs >= 30000ULL) {
+            const char* phase = g_lastMainPhase.load(std::memory_order_relaxed);
+            MarathonIOS_RecordMainThreadBlock(phase ? phase : "MainThread",
+                                              static_cast<double>(gapUs) / 1000.0);
+        }
+    }
+
+    @autoreleasepool {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, maxSeconds, true);
+    }
+
+    const uint64_t tAfterUs = MonotonicNowUs();
+    g_lastMainRunLoopPumpUs.store(tAfterUs, std::memory_order_release);
+    if (tAfterUs > tBeforeUs && !IsRenderingPaused()) {
+        const double sliceMs = static_cast<double>(tAfterUs - tBeforeUs) / 1000.0;
+        if (sliceMs >= 30.0) {
+            MarathonIOS_RecordMainThreadBlock("CFRunLoopSlice", sliceMs);
+        }
+    }
+    s_inRunLoopPumpSlice = false;
 }
 
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {

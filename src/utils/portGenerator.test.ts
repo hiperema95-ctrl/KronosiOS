@@ -261,7 +261,7 @@ test('ARM64 freeze fixes, ios_debug.log watchdog, and Sonic 06 themed virtual co
   assert.match(patcher, /MARATHON_IOS_ARM64_CAS_FIX/);
   assert.match(patcher, /if \(signaled\.compare_exchange_strong\(expected, false\)\)/);
   assert.match(patcher, /if \(owningThread\.compare_exchange_strong\(previousOwner, thisThread\) \|\| previousOwner == thisThread\)/);
-  assert.match(patcher, /if \(previousOwner != 0\)\s+owningThread\.wait\(previousOwner\);/);
+  assert.match(patcher, /if \(previousOwner != 0\)[\s\S]{0,220}owningThread\.wait\(previousOwner\);/);
 
   // Metal iOS stability, clean barrier synchronization (no unsafe mid-pass waitForFence), and hardware MTLResidencySet on iOS 18+
   assert.doesNotMatch(patcher, /MARATHON_IOS_TBDR_BARRIER_KEEP_PASS/);
@@ -5154,13 +5154,13 @@ test('AirPlay / external display detection and TV Mode button restoration on iPh
   assert.match(vcMm, /KronosSetExternalDisplayAccessoryEnabled\(NO\);/);
   assert.match(vcMm, /\[g_overlayView ensureExternalDisplayAccessoryAttachedOnWindow:keyWin\];/);
 
-  // Build 179 Fix 1: KronosExternalDisplayAccessoryVC MUST be hosted in its own dedicated permanent
-  // primary-scene UIWindow (UIWindowSceneSessionRoleApplication, userInteractionEnabled=NO, hidden=NO,
+  // Build 179 Fix 1 + Build 207 accWin hide: KronosExternalDisplayAccessoryVC MUST be hosted in its own dedicated permanent
+  // primary-scene UIWindow (UIWindowSceneSessionRoleApplication, userInteractionEnabled=NO, hidden=YES when TVMode==0,
   // NEVER a child of SDL_uikitviewcontroller / sdlView!) and excluded from primary app presenter/active window lookups
   assert.match(vcMm, /self\.view\.hidden = NO;\s*self\.view\.userInteractionEnabled = NO;\s*self\.view\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);/);
   assert.match(vcMm, /@property \(nonatomic, strong\) UIWindow \*externalDisplayAccessoryWindow;/);
   assert.match(vcMm, /UIWindow \*accWin = \[\[UIWindow alloc\] initWithWindowScene:primaryAppScene\];/);
-  assert.match(vcMm, /accWin\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);[\s\S]{0,180}accWin\.userInteractionEnabled = NO;[\s\S]{0,120}accWin\.windowLevel = UIWindowLevelNormal - 1;[\s\S]{0,80}accWin\.rootViewController = accVC;[\s\S]{0,160}accWin\.hidden = NO;/);
+  assert.match(vcMm, /accWin\.frame = CGRectMake\(0\.0, 0\.0, 1\.0, 1\.0\);[\s\S]{0,180}accWin\.userInteractionEnabled = NO;[\s\S]{0,120}accWin\.windowLevel = UIWindowLevelNormal - 1;[\s\S]{0,80}accWin\.rootViewController = accVC;[\s\S]{0,220}accWin\.hidden = \(self\.tvGamepadMode \|\| self\.pendingEnableTVMode\) \? NO : YES;/);
   assert.doesNotMatch(vcMm, /\[rootVC addChildViewController:accVC\]/);
   assert.match(vcMm, /UIWindow \*win = \[\[UIWindow alloc\] initWithWindowScene:ws\];[\s\S]{0,420}self\.window = win;[\s\S]{0,120}win\.hidden = NO;/);
   assert.match(vcMm, /g_registeredExternalWindow = win;/);
@@ -5870,4 +5870,95 @@ test('Diagnostic Instrumentation: zero-overhead lock-free async Input Forensic T
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('Definitive Input Fix: Thread-0 CFRunLoop micro-pumping, lock-free touches & off-main haptics, 1-poll button latch, edge deferral, accWin hide, and MAIN_BLOCK watchdog', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+  const vcH = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Thread-0 CFRunLoop micro-sliced pumping helpers declared, implemented, and wired into all blocking waits
+  for (const sym of [
+    'MarathonIOS_IsMainThread',
+    'MarathonIOS_PumpMainRunLoopSlice',
+    'MarathonIOS_WakeMainRunLoop',
+    'MarathonIOS_RecordMainThreadBlock',
+  ]) {
+    assert.ok(vcH.includes(sym), `ios_virtual_controller.h must declare ${sym}`);
+    assert.ok(platformMm.includes(sym) || vcMm.includes(sym), `iOS sources must implement ${sym}`);
+    assert.ok(applySh.includes(sym), `apply_ios_port.sh must wire ${sym}`);
+  }
+
+  // ios_platform.mm pumps CFRunLoopRunInMode(kCFRunLoopDefaultMode, ...) with re-entrancy guard + CFRunLoopWakeUp
+  assert.match(platformMm, /CFRunLoopRunInMode\(kCFRunLoopDefaultMode,\s*maxSeconds,\s*true\)/);
+  assert.match(platformMm, /CFRunLoopWakeUp\(rl\)/);
+  assert.match(platformMm, /MarathonIOS_RenderThreadLeave[\s\S]{0,500}MarathonIOS_WakeMainRunLoop\(\);/);
+  assert.match(platformMm, /MarathonIOS_RecordMainThreadBlock\(phase \? phase : "MainThread",/);
+  assert.match(platformMm, /MarathonIOS_RecordMainThreadBlock\("CFRunLoopSlice",\s*sliceMs\);/);
+
+  // gpu/video.cpp: WaitRender + 60Hz CPU Base Pacer pump CFRunLoop instead of blocking Thread 0
+  assert.match(
+    applySh,
+    /while\s*\(!g_executedCommandList\.load\(std::memory_order_acquire\)\)\s*\{\s*MarathonIOS_PumpMainRunLoopSlice\(0\.0015\);\s*\}/
+  );
+  assert.match(applySh, /Video::Present:WaitRender/);
+  assert.match(applySh, /Video::Present:CheckSwapChain/);
+  assert.match(applySh, /MarathonIOS_PumpMainRunLoopSlice\(std::min\(remSec,\s*0\.0015\)\)/);
+
+  // plume_metal.cpp: waitForCommandFence pumps CFRunLoop on Thread 0 + addCompletedHandler wakes main runloop
+  assert.match(applySh, /if\s*\(MarathonIOS_IsMainThread\(\)\)[\s\S]{0,600}dispatch_semaphore_wait\(metalFence->semaphore,\s*DISPATCH_TIME_NOW\)[\s\S]{0,400}MarathonIOS_PumpMainRunLoopSlice\(0\.0015\)/);
+  assert.match(applySh, /waitForCommandFence stalled >5s waiting for GPU completion/);
+  assert.match(applySh, /addCompletedHandler\(\[signalFence\][\s\S]{0,500}MarathonIOS_WakeMainRunLoop\(\);/);
+
+  // kernel/xboxkrnl.cpp: Event::Wait, Semaphore::Wait, RtlEnterCriticalSection pump CFRunLoop on Thread 0
+  assert.match(applySh, /if\s*\(MarathonIOS_IsMainThread\(\)\)\s*MarathonIOS_PumpMainRunLoopSlice\(0\.0010\);/);
+  assert.match(applySh, /if\s*\(MarathonIOS_IsMainThread\(\)\)\s*MarathonIOS_PumpMainRunLoopSlice\(0\.0005\);/);
+
+  // 2. Touch handlers remain 100% lock-free against Render/PSO stalls; CoreHaptics runs off Thread 0
+  const recomputeStart = vcMm.indexOf('- (void)recomputeAtomicButtonState {');
+  const recomputeEnd = vcMm.indexOf('- (BOOL)isPointNearLeftStickRing:', recomputeStart);
+  assert.ok(recomputeStart > 0 && recomputeEnd > recomputeStart);
+  const recomputeBlock = vcMm.slice(recomputeStart, recomputeEnd);
+  assert.doesNotMatch(recomputeBlock, /std::lock_guard|std::unique_lock|\.lock\(|@synchronized|dispatch_sync/);
+
+  const touchesStart = vcMm.indexOf('- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {');
+  const touchesEnd = vcMm.indexOf('- (void)resetAllInputs {', touchesStart);
+  assert.ok(touchesStart > 0 && touchesEnd > touchesStart);
+  const touchesBlock = vcMm.slice(touchesStart, touchesEnd);
+  assert.doesNotMatch(touchesBlock, /std::lock_guard|std::unique_lock|\.lock\(|@synchronized|dispatch_sync/);
+
+  assert.match(vcMm, /static dispatch_queue_t GetIOSHapticsEngineQueue\(\)/);
+  assert.match(vcMm, /com\.kronosios\.haptics\.engine/);
+  assert.match(vcMm, /- \(void\)setupHaptics\s*\{[\s\S]{0,950}dispatch_async\(GetIOSHapticsEngineQueue\(\),/);
+  assert.match(vcMm, /- \(void\)playRumbleHaptic:\(float\)intensity sharpness:\(float\)sharpness\s*\{[\s\S]{0,450}dispatch_async\(GetIOSHapticsEngineQueue\(\),/);
+
+  // 3. 1-Guest-Poll Button Latch (g_pendingLatchMask + 40ms safety cap)
+  assert.match(vcMm, /static std::atomic<uint32_t> g_pendingLatchMask\{0\};/);
+  assert.match(vcMm, /static constexpr uint64_t kButtonLatchMaxAgeUs = 40000ULL;/);
+  assert.match(vcMm, /g_pendingLatchMask\.fetch_or\(risingFull,\s*std::memory_order_acq_rel\);/);
+  assert.match(vcMm, /const uint32_t latchedFull = g_pendingLatchMask\.exchange\(0u,\s*std::memory_order_acq_rel\);/);
+  assert.match(vcMm, /\(nowUs - latchUs\) <= kButtonLatchMaxAgeUs/);
+
+  // 4. Edge gesture deferral (UIRectEdgeAll) + accWin hidden whenever TVMode == 0
+  assert.match(applySh, /- \(UIRectEdge\)preferredScreenEdgesDeferringSystemGestures\\n\{\\n    return UIRectEdgeAll;\\n\}/);
+  assert.match(applySh, /setNeedsUpdateOfScreenEdgesDeferringSystemGestures/);
+  assert.match(vcMm, /\[vc setNeedsUpdateOfScreenEdgesDeferringSystemGestures\];/);
+  assert.match(vcMm, /accWin\.hidden = \(self\.tvGamepadMode \|\| self\.pendingEnableTVMode\) \? NO : YES;/);
+  assert.match(vcMm, /\[accVC loadViewIfNeeded\];\s*\[accVC ensureSceneAccessoryRegistered\];/);
+  assert.match(vcMm, /self\.externalDisplayAccessoryWindow\.hidden = NO;/);
+  assert.match(vcMm, /self\.externalDisplayAccessoryWindow\.hidden = YES;/);
+
+  // 5. MAIN_BLOCK watchdog line emitted to kronos_input_trace.log for Thread-0 blocks >= 30ms
+  assert.match(vcMm, /void MarathonIOS_RecordMainThreadBlock\(const char\* phase, double blockMs\)/);
+  assert.match(vcMm, /KronosInputTracePushFmt\("MAIN_BLOCK", "phase=%s ms=%\.1f",/);
+
+  // 6. All 25 generated files maintain 100% byte-for-byte parity with disk
+  for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
