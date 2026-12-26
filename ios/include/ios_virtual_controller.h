@@ -149,6 +149,8 @@ typedef struct MarathonIOSPlayerHapticsSnapshot {
     uint32_t ringCount;        // GameImp::PlayerData::RingCount
     uint8_t isTalkingOrLocked; // 1 during State_CommonTalk, GameState_Message, or OutOfControl
     uint8_t isInGameplay;      // 1 during active unpaused GameState_Stage
+    uint8_t isSilverCharacter; // 1 for Silver / Super Silver (safe Player::Object identity)
+    uint8_t reservedPad0;
 } MarathonIOSPlayerHapticsSnapshot;
 
 void MarathonIOS_SetControllerVibrationEnabled(bool enabled);

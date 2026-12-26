@@ -6943,7 +6943,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                 if (name.find("rouge") != std::string_view::npos) return MARATHON_HUD_CHAR_ROUGE;
                 if (name.find("blaze") != std::string_view::npos) return MARATHON_HUD_CHAR_BLAZE;
                 if (name.find("shadow") != std::string_view::npos) return MARATHON_HUD_CHAR_SHADOW;
-                if (name.find("silver") != std::string_view::npos) return MARATHON_HUD_CHAR_SILVER;
+                if (name.find("silver") != std::string_view::npos || name.find("venice") != std::string_view::npos) return MARATHON_HUD_CHAR_SILVER;
                 if (name.find("sonic") != std::string_view::npos || name.find("princess") != std::string_view::npos) return MARATHON_HUD_CHAR_SONIC;
                 return MARATHON_HUD_CHAR_NONE;
             };
@@ -7070,6 +7070,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                     snap.ringCount = pGame->m_PlayerData[playerIdx].RingCount.get();
                     snap.isTalkingOrLocked = false;
                     snap.isInGameplay = true;
+                    snap.isSilverCharacter = 0;
 
                     const float rawGauge = pGame->m_PlayerData[playerIdx].GaugeValue.get();
                     if (std::isfinite(rawGauge) && rawGauge >= 0.0f)
@@ -7123,19 +7124,38 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                 }
                             }
 
+                            // Authoritative player identity from Player::Object m_LuaFile / m_PackageFile / m_Name
+                            // (bounds-checked, zero raw guest pointer arithmetic)
+                            const std::string_view luaPath = (!pPlayer->m_LuaFile.empty() && pPlayer->m_LuaFile.size() < 256u)
+                                ? std::string_view(pPlayer->m_LuaFile.c_str(), pPlayer->m_LuaFile.size())
+                                : std::string_view{};
+                            const std::string_view pkgPath = (!pPlayer->m_PackageFile.empty() && pPlayer->m_PackageFile.size() < 256u)
+                                ? std::string_view(pPlayer->m_PackageFile.c_str(), pPlayer->m_PackageFile.size())
+                                : std::string_view{};
+                            const std::string_view actorName = (!pPlayer->m_Name.empty() && pPlayer->m_Name.size() < 128u)
+                                ? std::string_view(pPlayer->m_Name.c_str(), pPlayer->m_Name.size())
+                                : std::string_view{};
+
+                            const bool isOtherNonSilver =
+                                containsAsciiCI(luaPath, "blaze") || containsAsciiCI(luaPath, "amy") ||
+                                containsAsciiCI(luaPath, "sonic") || containsAsciiCI(luaPath, "shadow") ||
+                                containsAsciiCI(luaPath, "tails") || containsAsciiCI(luaPath, "knuckles") ||
+                                containsAsciiCI(luaPath, "rouge") || containsAsciiCI(luaPath, "omega") ||
+                                containsAsciiCI(luaPath, "princess") || containsAsciiCI(luaPath, "snow_board");
+                            const bool isAnySilver = !isOtherNonSilver && (
+                                containsAsciiCI(luaPath, "venice") ||
+                                containsAsciiCI(luaPath, "silver") ||
+                                containsAsciiCI(pkgPath, "venice") ||
+                                containsAsciiCI(pkgPath, "silver") ||
+                                containsAsciiCI(actorName, "venice") ||
+                                containsAsciiCI(actorName, "silver")
+                            );
+                            if (isAnySilver)
+                                snap.isSilverCharacter = 1;
+
                             // Contextual RT toggle mode detection for Player 1 using authoritative Player::Object::m_LuaFile / m_PackageFile / m_Name
                             if (playerIdx == 0u && !p1InCommonTalk)
                             {
-                                const std::string_view luaPath = (!pPlayer->m_LuaFile.empty() && pPlayer->m_LuaFile.size() < 256u)
-                                    ? std::string_view(pPlayer->m_LuaFile.c_str(), pPlayer->m_LuaFile.size())
-                                    : std::string_view{};
-                                const std::string_view pkgPath = (!pPlayer->m_PackageFile.empty() && pPlayer->m_PackageFile.size() < 256u)
-                                    ? std::string_view(pPlayer->m_PackageFile.c_str(), pPlayer->m_PackageFile.size())
-                                    : std::string_view{};
-                                const std::string_view actorName = (!pPlayer->m_Name.empty() && pPlayer->m_Name.size() < 128u)
-                                    ? std::string_view(pPlayer->m_Name.c_str(), pPlayer->m_Name.size())
-                                    : std::string_view{};
-
                                 const bool isSolarisSuper =
                                     containsAsciiCI(luaPath, "super") ||
                                     containsAsciiCI(pkgPath, "super");
@@ -7143,19 +7163,7 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
                                     containsAsciiCI(luaPath, "princess") ||
                                     containsAsciiCI(pkgPath, "princess") ||
                                     containsAsciiCI(actorName, "princess");
-                                const bool isOtherNonSilver =
-                                    containsAsciiCI(luaPath, "blaze") || containsAsciiCI(luaPath, "amy") ||
-                                    containsAsciiCI(luaPath, "sonic") || containsAsciiCI(luaPath, "shadow") ||
-                                    containsAsciiCI(luaPath, "tails") || containsAsciiCI(luaPath, "knuckles") ||
-                                    containsAsciiCI(luaPath, "rouge") || containsAsciiCI(luaPath, "omega") ||
-                                    containsAsciiCI(luaPath, "snow_board");
-                                const bool isNormalSilver = !isSolarisSuper && !isPrincessElise && !isOtherNonSilver && (
-                                    containsAsciiCI(luaPath, "venice") ||
-                                    containsAsciiCI(luaPath, "silver") ||
-                                    containsAsciiCI(pkgPath, "venice") ||
-                                    containsAsciiCI(pkgPath, "silver") ||
-                                    (luaPath.empty() && pkgPath.empty() && containsAsciiCI(actorName, "silver"))
-                                );
+                                const bool isNormalSilver = !isSolarisSuper && !isPrincessElise && !isOtherNonSilver && isAnySilver;
 
                                 if (isSolarisSuper)
                                     p1ContextRTMode = MARATHON_CTX_RT_SOLARIS_SUPER;

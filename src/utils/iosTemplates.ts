@@ -3956,6 +3956,8 @@ typedef struct MarathonIOSPlayerHapticsSnapshot {
     uint32_t ringCount;        // GameImp::PlayerData::RingCount
     uint8_t isTalkingOrLocked; // 1 during State_CommonTalk, GameState_Message, or OutOfControl
     uint8_t isInGameplay;      // 1 during active unpaused GameState_Stage
+    uint8_t isSilverCharacter; // 1 for Silver / Super Silver (safe Player::Object identity)
+    uint8_t reservedPad0;
 } MarathonIOSPlayerHapticsSnapshot;
 
 void MarathonIOS_SetControllerVibrationEnabled(bool enabled);
@@ -14374,6 +14376,49 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
     }
 }
 
+static BOOL IsDualSenseGamepadObject(GCExtendedGamepad *gp) {
+    if (!gp) return NO;
+    Class dsClass = NSClassFromString(@"GCDualSenseGamepad");
+    if (dsClass != Nil && [gp isKindOfClass:dsClass]) {
+        return YES;
+    }
+    return [gp isKindOfClass:[GCDualSenseGamepad class]];
+}
+
+static void SafeSetDualSenseTriggerOff(GCDualSenseAdaptiveTrigger *trigger) {
+    if (!trigger) return;
+    @try {
+        if ([trigger respondsToSelector:@selector(setModeOff)]) {
+            [trigger setModeOff];
+        }
+    } @catch (NSException * __unused ex) {
+    }
+}
+
+static const char *SafeApplySilverTelekinesisRightTrigger(GCDualSenseAdaptiveTrigger *trigger, float strength) {
+    if (!trigger) return "off";
+    const float clamped = fminf(1.0f, fmaxf(0.22f, strength));
+    @try {
+        SEL slopeSel = @selector(setModeSlopeFeedbackWithStartPosition:endPosition:startStrength:endStrength:);
+        if ([trigger respondsToSelector:slopeSel]) {
+            const float startStrength = fminf(0.85f, fmaxf(0.15f, clamped * 0.55f));
+            const float endStrength = fminf(1.00f, fmaxf(0.25f, clamped));
+            [trigger setModeSlopeFeedbackWithStartPosition:0.10f
+                                               endPosition:0.92f
+                                             startStrength:startStrength
+                                               endStrength:endStrength];
+            return "slope";
+        }
+        SEL fbSel = @selector(setModeFeedbackWithStartPosition:resistiveStrength:);
+        if ([trigger respondsToSelector:fbSel]) {
+            [trigger setModeFeedbackWithStartPosition:0.12f resistiveStrength:clamped];
+            return "feedback";
+        }
+    } @catch (NSException * __unused ex) {
+    }
+    return "off";
+}
+
 @interface MarathonDualSenseHapticsContext : NSObject {
     CHHapticEngine *_leftEngine;
     CHHapticEngine *_rightEngine;
@@ -14382,26 +14427,22 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
     CHHapticEngine *_defaultEngine;
     BOOL _isDualSense;
     BOOL _enginesStopped;
-    BOOL _triggersVibrating;
     BOOL _inMenuSoftTriggers;
     BOOL _dynamicTriggerActive;
-    float _lastDynLStart;
-    float _lastDynLEnd;
-    float _lastDynRStart;
-    float _lastDynREnd;
+    BOOL _leftTriggerForcedOff;
+    float _lastDynStrength;
+    uint64_t _lastTriggerDispatchMs;
     int _activeTheme;
     float _prevLow;
     float _prevHigh;
-    uint64_t _triggerRestoreToken;
 }
 - (instancetype)initWithController:(GCController *)ctrl;
 - (void)applyThemeLightAndBaselineTriggers:(int)theme hudChar:(int)hudChar controller:(GCController *)ctrl;
 - (void)setMenuSoftTriggers:(BOOL)soft controller:(GCController *)ctrl;
-- (void)applyProgressiveTriggersLeftStart:(float)lStart
-                                  leftEnd:(float)lEnd
-                               rightStart:(float)rStart
-                                 rightEnd:(float)rEnd
-                               controller:(GCController *)ctrl;
+- (void)applySilverTelekinesisStrength:(float)strength
+                              objCount:(int)objCount
+                                  mass:(float)mass
+                            controller:(GCController *)ctrl;
 - (void)playHDTactileLeftLow:(float)leftLow
                     rightLow:(float)rightLow
                     leftHigh:(float)leftHigh
@@ -14448,14 +14489,16 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
 - (instancetype)initWithController:(GCController *)ctrl {
     self = [super init];
     if (!self) return nil;
-    _isDualSense = [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]];
+    _isDualSense = IsDualSenseGamepadObject(ctrl.extendedGamepad);
     _enginesStopped = NO;
-    _triggersVibrating = NO;
     _inMenuSoftTriggers = g_hapticsPausedOrMenu.load(std::memory_order_acquire) ? YES : NO;
+    _dynamicTriggerActive = NO;
+    _leftTriggerForcedOff = NO;
+    _lastDynStrength = 0.0f;
+    _lastTriggerDispatchMs = 0;
     _activeTheme = g_currentTheme.load(std::memory_order_acquire);
     _prevLow = 0.0f;
     _prevHigh = 0.0f;
-    _triggerRestoreToken = 0;
 
     if (ctrl.haptics) {
         // Universal probing across ALL connected controllers (DualSense, DualShock 4,
@@ -14502,85 +14545,78 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
 
 - (void)applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ds {
     if (!ds) return;
-    _triggersVibrating = NO;
-    // Modern DualSense design (like Sonic X Shadow Generations):
-    // Keep triggers completely effortless & natural during menus, town exploration, walking, and idle.
-    // Adaptive resistance activates dynamically ONLY during real psychokinesis, charging, boost, or vehicles!
-    if (_dynamicTriggerActive && g_controllerVibrationEnabled.load(std::memory_order_acquire) && !_inMenuSoftTriggers) {
-        [self applyDynamicSlopeOnDualSense:ds];
+    // Left trigger is strictly off at all times.
+    SafeSetDualSenseTriggerOff(ds.leftTrigger);
+    _leftTriggerForcedOff = YES;
+    // Right trigger activates EXCLUSIVELY for Silver's telekinesis carrying weight.
+    if (_dynamicTriggerActive && !_inMenuSoftTriggers && _lastDynStrength > 0.02f) {
+        SafeApplySilverTelekinesisRightTrigger(ds.rightTrigger, _lastDynStrength);
         return;
     }
-    [ds.leftTrigger setModeOff];
-    [ds.rightTrigger setModeOff];
+    SafeSetDualSenseTriggerOff(ds.rightTrigger);
 }
 
-- (void)applyDynamicSlopeOnDualSense:(GCDualSenseGamepad *)ds {
-    if (!ds) return;
-    if (!g_controllerVibrationEnabled.load(std::memory_order_acquire) || _inMenuSoftTriggers) {
-        [ds.leftTrigger setModeOff];
-        [ds.rightTrigger setModeOff];
-        return;
-    }
-    if (_lastDynLStart > 0.02f || _lastDynLEnd > 0.02f) {
-        [ds.leftTrigger setModeSlopeFeedbackWithStartPosition:0.12f
-                                                  endPosition:0.92f
-                                                startStrength:fminf(1.0f, fmaxf(0.0f, _lastDynLStart))
-                                                  endStrength:fminf(1.0f, fmaxf(0.0f, _lastDynLEnd))];
-    } else {
-        [ds.leftTrigger setModeOff];
-    }
-    if (_lastDynRStart > 0.02f || _lastDynREnd > 0.02f) {
-        [ds.rightTrigger setModeSlopeFeedbackWithStartPosition:0.08f
-                                                   endPosition:0.94f
-                                                 startStrength:fminf(1.0f, fmaxf(0.0f, _lastDynRStart))
-                                                   endStrength:fminf(1.0f, fmaxf(0.0f, _lastDynREnd))];
-    } else {
-        [ds.rightTrigger setModeOff];
-    }
-}
-
-- (void)applyProgressiveTriggersLeftStart:(float)lStart
-                                  leftEnd:(float)lEnd
-                               rightStart:(float)rStart
-                                 rightEnd:(float)rEnd
-                               controller:(GCController *)ctrl {
-    if (!ctrl || ![ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) return;
+- (void)applySilverTelekinesisStrength:(float)strength
+                              objCount:(int)objCount
+                                  mass:(float)mass
+                            controller:(GCController *)ctrl {
+    if (!ctrl || !IsDualSenseGamepadObject(ctrl.extendedGamepad)) return;
     GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
-    const BOOL active = (lStart > 0.02f || lEnd > 0.02f || rStart > 0.02f || rEnd > 0.02f) &&
-                        g_controllerVibrationEnabled.load(std::memory_order_acquire) && !_inMenuSoftTriggers;
+    const uint64_t nowMs = TouchMonotonicNowMs();
+
+    // Ensure leftTrigger stays cleanly off (sent once per session/reset, never spammed)
+    if (!_leftTriggerForcedOff) {
+        SafeSetDualSenseTriggerOff(ds.leftTrigger);
+        _leftTriggerForcedOff = YES;
+    }
+
+    const BOOL active = (strength > 0.02f) && !_inMenuSoftTriggers;
     if (!active) {
-        if (_dynamicTriggerActive || _triggersVibrating) {
+        if (_dynamicTriggerActive) {
             _dynamicTriggerActive = NO;
-            _lastDynLStart = _lastDynLEnd = _lastDynRStart = _lastDynREnd = 0.0f;
-            [self applyBaselineTriggersOnDualSense:ds];
+            _lastDynStrength = 0.0f;
+            _lastTriggerDispatchMs = nowMs;
+            SafeSetDualSenseTriggerOff(ds.leftTrigger);
+            SafeSetDualSenseTriggerOff(ds.rightTrigger);
+            char logBuf[160];
+            std::snprintf(logBuf, sizeof(logBuf),
+                          "[DualSense] R2 SilverTK active=0 objs=0 mass=0.00 strength=0.00 mode=off");
+            MarathonIOS_LogLine("HAPTICS", logBuf);
         }
         return;
     }
-    const BOOL changed = !_dynamicTriggerActive ||
-        fabsf(lStart - _lastDynLStart) >= 0.035f ||
-        fabsf(lEnd   - _lastDynLEnd)   >= 0.035f ||
-        fabsf(rStart - _lastDynRStart) >= 0.035f ||
-        fabsf(rEnd   - _lastDynREnd)   >= 0.035f;
-    if (!changed) return;
+
+    const float clampedStrength = fminf(1.0f, fmaxf(0.22f, strength));
+    const BOOL firstEngage = !_dynamicTriggerActive;
+    const BOOL deltaEnough = fabsf(clampedStrength - _lastDynStrength) >= 0.05f;
+    const BOOL intervalOk = (nowMs >= _lastTriggerDispatchMs) && ((nowMs - _lastTriggerDispatchMs) >= 50ULL);
+    if (!firstEngage && (!deltaEnough || !intervalOk)) {
+        return;
+    }
+
     _dynamicTriggerActive = YES;
-    _triggersVibrating = NO;
-    _triggerRestoreToken++;
-    _lastDynLStart = lStart;
-    _lastDynLEnd   = lEnd;
-    _lastDynRStart = rStart;
-    _lastDynREnd   = rEnd;
-    [self applyDynamicSlopeOnDualSense:ds];
+    _lastDynStrength = clampedStrength;
+    _lastTriggerDispatchMs = nowMs;
+    const char *modeStr = SafeApplySilverTelekinesisRightTrigger(ds.rightTrigger, clampedStrength);
+    char logBuf[160];
+    std::snprintf(logBuf, sizeof(logBuf),
+                  "[DualSense] R2 SilverTK active=1 objs=%d mass=%.2f strength=%.2f mode=%s",
+                  objCount, mass, clampedStrength, modeStr);
+    MarathonIOS_LogLine("HAPTICS", logBuf);
 }
 
 - (void)setMenuSoftTriggers:(BOOL)soft controller:(GCController *)ctrl {
+    const BOOL wasActive = _dynamicTriggerActive;
     _inMenuSoftTriggers = soft;
     if (soft) {
         _dynamicTriggerActive = NO;
-        _lastDynLStart = _lastDynLEnd = _lastDynRStart = _lastDynREnd = 0.0f;
+        _lastDynStrength = 0.0f;
     }
-    if (ctrl && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
-        _triggerRestoreToken++;
+    if (ctrl && IsDualSenseGamepadObject(ctrl.extendedGamepad)) {
         [self applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ctrl.extendedGamepad];
+        if (soft && wasActive) {
+            MarathonIOS_LogLine("HAPTICS", "[DualSense] R2 SilverTK active=0 objs=0 mass=0.00 strength=0.00 mode=off");
+        }
     }
 }
 
@@ -14592,20 +14628,23 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
         ResolveControllerLEDColor(hudChar, theme, &r, &g, &b);
         ctrl.light.color = [[GCColor alloc] initWithRed:r green:g blue:b];
     }
-    if ([ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+    if (IsDualSenseGamepadObject(ctrl.extendedGamepad)) {
         [self applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)ctrl.extendedGamepad];
     }
 }
 
 - (void)releaseAdaptiveTriggers:(GCController *)ctrl {
-    _triggersVibrating = NO;
+    const BOOL wasActive = _dynamicTriggerActive;
     _dynamicTriggerActive = NO;
-    _lastDynLStart = _lastDynLEnd = _lastDynRStart = _lastDynREnd = 0.0f;
-    _triggerRestoreToken++;
-    if (ctrl && [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+    _lastDynStrength = 0.0f;
+    if (ctrl && IsDualSenseGamepadObject(ctrl.extendedGamepad)) {
         GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
-        [ds.leftTrigger setModeOff];
-        [ds.rightTrigger setModeOff];
+        SafeSetDualSenseTriggerOff(ds.leftTrigger);
+        SafeSetDualSenseTriggerOff(ds.rightTrigger);
+        _leftTriggerForcedOff = YES;
+        if (wasActive) {
+            MarathonIOS_LogLine("HAPTICS", "[DualSense] R2 SilverTK active=0 objs=0 mass=0.00 strength=0.00 mode=off");
+        }
     }
 }
 
@@ -14760,50 +14799,17 @@ static void ResolveControllerLEDColor(int hudChar, int fallbackTheme, float *out
         }
     }
 
-    // DualSense Adaptive Trigger dynamic pulse coupled to strong attacks/explosions (never overrides active progressive kinetic R2!)
-    if (_isDualSense && !_dynamicTriggerActive &&
-        g_controllerVibrationEnabled.load(std::memory_order_acquire) &&
-        [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
-        GCDualSenseGamepad *ds = (GCDualSenseGamepad *)ctrl.extendedGamepad;
-        const float peak = fmaxf(triggerKick, fmaxf(fmaxf(leftAmp, rightAmp), fmaxf(transL, transR)));
-        if (peak >= 0.44f && triggerKick >= 0.34f && !_inMenuSoftTriggers) {
-            _triggersVibrating = YES;
-            const float vibAmp = fminf(0.84f, peak * 0.80f);
-            const float vibFreq = fminf(1.0f, 0.24f + sharpness * 0.70f);
-            const float ltResist = fminf(0.62f, 0.16f + fmaxf(leftLow, triggerKick) * 0.44f);
-            [ds.rightTrigger setModeVibrationWithStartPosition:0.22f amplitude:vibAmp frequency:vibFreq];
-            [ds.leftTrigger setModeFeedbackWithStartPosition:0.36f resistiveStrength:ltResist];
-
-            const uint64_t tok = ++_triggerRestoreToken;
-            __weak typeof(self) weakSelf = self;
-            __weak GCController *weakCtrl = ctrl;
-            const NSTimeInterval restoreDelay = fmax(0.11, duration + 0.065);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(restoreDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                __strong typeof(self) strongSelf = weakSelf;
-                GCController *strongCtrl = weakCtrl;
-                if (!strongSelf || !strongCtrl || strongSelf->_triggerRestoreToken != tok) return;
-                if ([strongCtrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
-                    [strongSelf applyBaselineTriggersOnDualSense:(GCDualSenseGamepad *)strongCtrl.extendedGamepad];
-                }
-            });
-        }
-    }
+    // DualSense adaptive triggers are strictly reserved for Silver's telekinesis carrying weight
+    // (never overwritten here by rumble/explosion pulses or other characters).
 }
 
 - (void)playRumbleLow:(float)low high:(float)high controller:(GCController *)ctrl {
     if (!ctrl || !g_controllerVibrationEnabled.load(std::memory_order_acquire)) return;
     [self ensureEnginesStarted];
 
-    GCDualSenseGamepad *ds = [ctrl.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]
-        ? (GCDualSenseGamepad *)ctrl.extendedGamepad
-        : nil;
-
     if (low < 0.04f && high < 0.04f) {
         _prevLow = 0.0f;
         _prevHigh = 0.0f;
-        if (ds && _triggersVibrating) {
-            [self applyBaselineTriggersOnDualSense:ds];
-        }
         return;
     }
 
@@ -14937,28 +14943,27 @@ static void DispatchHDTactile(uint32_t playerIndex,
     });
 }
 
-static void DispatchProgressiveAdaptiveTriggers(uint32_t playerIndex,
-                                                bool broadcastAllIn1P,
-                                                float lStart,
-                                                float lEnd,
-                                                float rStart,
-                                                float rEnd) {
+static void DispatchSilverTelekinesisTrigger(uint32_t playerIndex,
+                                             bool broadcastAllIn1P,
+                                             float strength,
+                                             int objCount,
+                                             float mass) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSArray<GCController *> *pads = GetExtendedGamepads();
         const bool hasP2Phys = (SelectGCControllerForPlayer(1) != nil);
         if (broadcastAllIn1P && !hasP2Phys) {
             for (GCController *c in pads) {
-                if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+                if (IsDualSenseGamepadObject(c.extendedGamepad)) {
                     MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
-                    [ctx applyProgressiveTriggersLeftStart:lStart leftEnd:lEnd rightStart:rStart rightEnd:rEnd controller:c];
+                    [ctx applySilverTelekinesisStrength:strength objCount:objCount mass:mass controller:c];
                 }
             }
         } else {
             GCController *target = SelectGCControllerForPlayer(playerIndex);
             if (!target && playerIndex == 0) target = pads.firstObject;
-            if (target && [target.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+            if (target && IsDualSenseGamepadObject(target.extendedGamepad)) {
                 MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(target);
-                [ctx applyProgressiveTriggersLeftStart:lStart leftEnd:lEnd rightStart:rStart rightEnd:rEnd controller:target];
+                [ctx applySilverTelekinesisStrength:strength objCount:objCount mass:mass controller:target];
             }
         }
     });
@@ -15053,10 +15058,13 @@ namespace MarathonStateID {
 }
 
 struct PlayerActionHapticsState {
-    // Live input steering & trigger telemetry (updated by ProcessGameplayActionHaptics; NEVER vibrates blindly!)
+    // Live input steering & trigger telemetry (separate physical vs virtual so idle Touch polls NEVER clobber DualSense R2!)
     std::atomic<int16_t> lastThumbLX{0};
     std::atomic<uint8_t> lastLeftTrigger{0};
     std::atomic<uint8_t> lastRightTrigger{0};
+    std::atomic<uint8_t> lastPhysRightTrigger{0};
+    std::atomic<uint8_t> lastVirtRightTrigger{0};
+    std::atomic<uint64_t> lastPhysPollMs{0};
 
     // Real engine state tracking (updated at 60 Hz on GuestThread via MarathonIOS_UpdatePlayerHapticsSnapshot)
     int32_t prevStateId = -1;
@@ -15075,29 +15083,50 @@ struct PlayerActionHapticsState {
     // Sonic Spin Dash gradual charge tracking
     float spinDashPeakCharge = 0.0f;
 
-    // Silver Psychokinesis kinetic weight & caught-load simulator
+    // Silver Psychokinesis kinetic weight & caught-object tracker (EXCLUSIVELY drives DualSense R2)
     bool psiHoldActive = false;
-    float psiGrabLoad = 0.0f;     // 0.0..1.0 progressive weight as Silver catches more objects/enemies
+    bool psiConfirmedDrain = false;
+    int psiObjCount = 0;          // Estimated held object count (1..5+)
+    float psiEstimatedMass = 0.0f;// Estimated carried mass/weight units
+    float psiGrabLoad = 0.0f;     // 0.0..1.0 normalized telekinesis carried weight
     float psiPeakTension = 0.0f;  // Peak kinetic tension reached before throw/release
+    float psiDrainRateEma = 0.0f; // Smoothed gauge drain/sec while carrying
     uint64_t psiLastCatchTickMs = 0;
+    uint64_t psiLastDrainMs = 0;
 
     // Shadow Chaos Spear / Charge gradual ramp tracking
     float shadowChargePeak = 0.0f;
 
-    // Track whether progressive triggers were last non-zero so we release cleanly to off
+    // Deduplicated DualSense R2 trigger tracking
     bool triggersEngaged = false;
+    float lastSentTriggerStrength = 0.0f;
 };
 
 static PlayerActionHapticsState g_playerActionHaptics[2]{};
 
-static void ProcessGameplayActionHaptics(uint32_t playerIndex, const MarathonTouchGamepadState& st) {
+static void ProcessGameplayActionHapticsFromSource(uint32_t playerIndex,
+                                                   const MarathonTouchGamepadState& st,
+                                                   bool isPhysical) {
     if (playerIndex > 1) return;
     PlayerActionHapticsState& ps = g_playerActionHaptics[playerIndex];
-    // Strictly capture steering pan & trigger squeeze positions for the engine-state simulator.
-    // NEVER fire blind button-press haptics on A/B/X/Y/RB/RT (prevents false rumble on Jump, Circle/Triangle, and NPC talk!).
-    ps.lastThumbLX.store(st.thumbLX, std::memory_order_relaxed);
-    ps.lastLeftTrigger.store(st.leftTrigger, std::memory_order_relaxed);
-    ps.lastRightTrigger.store(st.rightTrigger, std::memory_order_relaxed);
+    const uint64_t nowMs = TouchMonotonicNowMs();
+    if (isPhysical) {
+        ps.lastPhysRightTrigger.store(st.rightTrigger, std::memory_order_relaxed);
+        ps.lastPhysPollMs.store(nowMs, std::memory_order_relaxed);
+        ps.lastThumbLX.store(st.thumbLX, std::memory_order_relaxed);
+        ps.lastLeftTrigger.store(st.leftTrigger, std::memory_order_relaxed);
+        ps.lastRightTrigger.store(st.rightTrigger, std::memory_order_relaxed);
+    } else {
+        ps.lastVirtRightTrigger.store(st.rightTrigger, std::memory_order_relaxed);
+        const uint64_t physMs = ps.lastPhysPollMs.load(std::memory_order_relaxed);
+        const bool physRecentlyActive = (physMs != 0 && nowMs >= physMs && (nowMs - physMs) <= 250ULL);
+        const bool hasTouchInput = (st.rightTrigger != 0 || st.leftTrigger != 0 || st.thumbLX != 0);
+        if (!physRecentlyActive || hasTouchInput) {
+            ps.lastThumbLX.store(st.thumbLX, std::memory_order_relaxed);
+            ps.lastLeftTrigger.store(st.leftTrigger, std::memory_order_relaxed);
+            ps.lastRightTrigger.store(st.rightTrigger, std::memory_order_relaxed);
+        }
+    }
 }
 
 static void ResetPlayerHapticsTracker(uint32_t playerIndex) {
@@ -15111,12 +15140,18 @@ static void ResetPlayerHapticsTracker(uint32_t playerIndex) {
     ps.stateEnterMs = 0;
     ps.spinDashPeakCharge = 0.0f;
     ps.psiHoldActive = false;
+    ps.psiConfirmedDrain = false;
+    ps.psiObjCount = 0;
+    ps.psiEstimatedMass = 0.0f;
     ps.psiGrabLoad = 0.0f;
     ps.psiPeakTension = 0.0f;
+    ps.psiDrainRateEma = 0.0f;
+    ps.psiLastDrainMs = 0;
     ps.shadowChargePeak = 0.0f;
     if (ps.triggersEngaged) {
         ps.triggersEngaged = false;
-        DispatchProgressiveAdaptiveTriggers(playerIndex, (playerIndex == 0), 0.0f, 0.0f, 0.0f, 0.0f);
+        ps.lastSentTriggerStrength = 0.0f;
+        DispatchSilverTelekinesisTrigger(playerIndex, (playerIndex == 0), 0.0f, 0, 0.0f);
     }
 }
 
@@ -15128,8 +15163,34 @@ static bool IsSilverCatchState(int32_t s) {
             s == MarathonStateID::VeniceUseReflect);
 }
 
-static bool IsVehicleState(int32_t s) {
-    return (s >= MarathonStateID::VehicleRunningBike && s <= MarathonStateID::VehicleRunningGlider);
+static bool IsSilverReleaseOrInterruptState(int32_t s) {
+    return (s == MarathonStateID::VeniceUseSmash2 ||
+            s == MarathonStateID::VeniceUseSmash2Jump ||
+            s == MarathonStateID::CommonThrow ||
+            s == MarathonStateID::VeniceUseUpheave ||
+            s == MarathonStateID::VenicePsychoShock ||
+            s == MarathonStateID::SuperSilverSmash ||
+            s == MarathonStateID::CommonDamage ||
+            s == MarathonStateID::CommonDamageLight ||
+            s == MarathonStateID::CommonStun ||
+            s == MarathonStateID::CommonTalk);
+}
+
+static float ComputeSilverTelekinesisStrength(int objCount, float estimatedMass, float gaugeDepletion) {
+    if (objCount <= 0 && estimatedMass <= 0.01f) return 0.0f;
+    // Progressive step-by-step resistance curve:
+    // 1 obj -> 0.28, 2 objs -> 0.46, 3 objs -> 0.64, 4 objs -> 0.80, 5+ objs -> 0.95..1.00
+    static constexpr float kObjStepCurve[6] = { 0.0f, 0.28f, 0.46f, 0.64f, 0.80f, 0.95f };
+    const int clampedObjs = std::max(1, std::min(5, objCount));
+    float stepStrength = kObjStepCurve[clampedObjs];
+    if (objCount > 5) {
+        stepStrength = std::fmin(1.00f, 0.95f + 0.025f * static_cast<float>(objCount - 5));
+    }
+    const float massNorm = std::fmax(0.0f, std::fmin(1.0f, (estimatedMass - 1.0f) / 4.5f));
+    const float massStrength = 0.28f + 0.72f * massNorm;
+    float strength = std::fmax(stepStrength, massStrength);
+    strength += std::fmin(0.08f, std::fmax(0.0f, gaugeDepletion) * 0.08f);
+    return std::fmax(0.22f, std::fmin(1.00f, strength));
 }
 
 static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPlayerHapticsSnapshot& snap) {
@@ -15143,14 +15204,13 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
         g_hapticsPlayerTalking.store(talkingOrLocked, std::memory_order_release);
     }
 
-    const bool canVibrate = vibEnabled &&
-                            (snap.isInGameplay != 0) &&
-                            !talkingOrLocked &&
-                            !g_hapticsPausedOrMenu.load(std::memory_order_acquire) &&
-                            !MarathonIOS_IsAppSuspended() &&
-                            !g_genericMapperOpen.load(std::memory_order_acquire);
+    const bool inActiveGameplay = (snap.isInGameplay != 0) &&
+                                  !talkingOrLocked &&
+                                  !g_hapticsPausedOrMenu.load(std::memory_order_acquire) &&
+                                  !MarathonIOS_IsAppSuspended() &&
+                                  !g_genericMapperOpen.load(std::memory_order_acquire);
 
-    if (!canVibrate || snap.stateId < 0) {
+    if (!inActiveGameplay || snap.stateId < 0) {
         ResetPlayerHapticsTracker(playerIndex);
         ps.lastSnapshotMs = nowMs;
         return;
@@ -15189,12 +15249,19 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
     const float pan = std::fmax(-1.0f, std::fmin(1.0f, static_cast<float>(ps.lastThumbLX.load(std::memory_order_relaxed)) / 32767.0f));
     const float biasL = 1.0f - 0.18f * std::fmax(0.0f, pan);
     const float biasR = 1.0f - 0.18f * std::fmax(0.0f, -pan);
-    const uint8_t curRT = ps.lastRightTrigger.load(std::memory_order_relaxed);
-    const uint8_t curLT = ps.lastLeftTrigger.load(std::memory_order_relaxed);
+
+    // Combine physical DualSense R2 & virtual RT cleanly without letting idle touch polls wipe physical R2
+    const uint64_t physPollMs = ps.lastPhysPollMs.load(std::memory_order_relaxed);
+    const uint8_t physRT = (physPollMs != 0 && nowMs >= physPollMs && (nowMs - physPollMs) <= 250ULL)
+        ? ps.lastPhysRightTrigger.load(std::memory_order_relaxed)
+        : 0;
+    const uint8_t virtRT = ps.lastVirtRightTrigger.load(std::memory_order_relaxed);
+    const uint8_t curRT = std::max(physRT, virtRT);
 
     auto emit = [&](float lL, float rL, float lH, float rH,
                     float tL, float tR, float sharp, double dur, float trig,
                     uint64_t minGapMs) {
+        if (!vibEnabled) return;
         uint64_t last = g_lastActionHapticMs[playerIndex].load(std::memory_order_relaxed);
         if (nowMs - last < minGapMs) return;
         g_lastActionHapticMs[playerIndex].store(nowMs, std::memory_order_relaxed);
@@ -15205,93 +15272,144 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
                           sharp, dur, trig);
     };
 
-    float desiredLStart = 0.0f, desiredLEnd = 0.0f;
-    float desiredRStart = 0.0f, desiredREnd = 0.0f;
+    float desiredSilverTKStrength = 0.0f;
+    int desiredSilverTKObjs = 0;
+    float desiredSilverTKMass = 0.0f;
 
     // ------------------------------------------------------------------------
-    // 1. SILVER PSYCHOKINESIS KINETIC POWER SIMULATOR (Progressive R2 Weight + Crystalline Hum)
-    //    - Heavier R2 trigger resistance as Silver grabs more enemies/objects AND as his Action Gauge depletes!
-    //    - Instant weightless trigger release + directional kinetic throw wave on launch!
+    // 1. SILVER PSYCHOKINESIS WEIGHT ENGINE (EXCLUSIVELY DRIVES DUALSENSE R2!)
+    //    - Progressive R2 resistance strictly proportional to Silver's carried objects/weight
+    //    - Left trigger stays cleanly off at all times
+    //    - Zero resistance for Sonic, Shadow, other abilities, empty air, pause, or cutscenes
     // ------------------------------------------------------------------------
     const float gauge = std::fmax(0.0f, std::fmin(1.0f, snap.gaugeFraction));
     const float gaugeDrop = ps.prevGauge - gauge;
     const float drainPerSec = (dtSec > 0.001f && gaugeDrop > 0.0f) ? (gaugeDrop / dtSec) : 0.0f;
-    const bool isSilver = (activeChar == MARATHON_HUD_CHAR_SILVER);
+    const bool gaugeRecharging = (gauge > ps.prevGauge + 0.002f);
+    const bool isSilver = (snap.isSilverCharacter != 0) || (activeChar == MARATHON_HUD_CHAR_SILVER);
 
     if (isSilver) {
         const bool inCatchState = IsSilverCatchState(s);
-        const bool rtHeld = (curRT >= 55);
-        const bool gaugeActivelyDraining = (drainPerSec >= 0.025f);
-        const bool shouldHoldPsi = inCatchState || (rtHeld && (ps.psiHoldActive || gaugeActivelyDraining) && gauge > 0.01f);
+        const bool inReleaseState = IsSilverReleaseOrInterruptState(s);
+        const bool inPureFloat = (s == MarathonStateID::VeniceFloat);
+        const bool rtHeld = (curRT >= 40);
+        const bool gaugeActivelyDraining = (drainPerSec >= 0.014f);
 
-        if (shouldHoldPsi) {
+        if (gaugeActivelyDraining) {
+            ps.psiDrainRateEma = ps.psiDrainRateEma * 0.78f + drainPerSec * 0.22f;
+        } else {
+            ps.psiDrainRateEma *= 0.86f;
+        }
+
+        const bool canStartOrContinueCarry =
+            !inReleaseState &&
+            (inCatchState ||
+             (rtHeld && gauge > 0.005f && (ps.psiHoldActive || (!inPureFloat && drainPerSec >= 0.025f))));
+
+        bool dropWhiffedOrCleared = false;
+        if (canStartOrContinueCarry && ps.psiHoldActive && !inCatchState) {
+            if (gaugeActivelyDraining) {
+                ps.psiLastDrainMs = nowMs;
+                ps.psiConfirmedDrain = true;
+            }
+            const uint64_t noDrainMs = (nowMs >= ps.psiLastDrainMs) ? (nowMs - ps.psiLastDrainMs) : 0ULL;
+            if (gaugeRecharging ||
+                (!ps.psiConfirmedDrain && noDrainMs > 420ULL) ||
+                (ps.psiConfirmedDrain && noDrainMs > 750ULL)) {
+                dropWhiffedOrCleared = true;
+            }
+        }
+
+        if (canStartOrContinueCarry && !dropWhiffedOrCleared) {
             if (!ps.psiHoldActive) {
                 ps.psiHoldActive = true;
-                ps.psiGrabLoad = (s == MarathonStateID::VeniceUseCatchAll) ? 0.52f
-                               : (inCatchState ? 0.24f : 0.08f);
-                ps.psiPeakTension = ps.psiGrabLoad;
+                ps.psiConfirmedDrain = gaugeActivelyDraining;
+                ps.psiLastDrainMs = nowMs;
                 ps.psiLastCatchTickMs = nowMs;
-                // Delicate crystalline psychokinetic field ignition tick
+                if (s == MarathonStateID::VeniceUseCatchAll) {
+                    ps.psiObjCount = 3;
+                    ps.psiEstimatedMass = 3.0f;
+                } else if (s == MarathonStateID::VeniceCatchRide) {
+                    ps.psiObjCount = 2;
+                    ps.psiEstimatedMass = 2.4f;
+                } else {
+                    ps.psiObjCount = 1;
+                    ps.psiEstimatedMass = 1.0f;
+                }
+                ps.psiGrabLoad = std::fmin(1.0f, static_cast<float>(ps.psiObjCount) / 5.0f);
+                ps.psiPeakTension = ps.psiGrabLoad;
                 emit(0.08f, 0.08f, 0.24f, 0.28f, 0.20f, 0.26f, 0.90f, 0.048, 0.0f, 35);
             } else {
-                // Detect catching additional enemies/objects via CatchAll transition, catch anim step, or faster gauge drain!
+                if (gaugeActivelyDraining) {
+                    ps.psiLastDrainMs = nowMs;
+                    ps.psiConfirmedDrain = true;
+                }
                 const bool enteredCatchAll = (stateEntered && s == MarathonStateID::VeniceUseCatchAll);
                 const bool enteredCatchOne = (stateEntered && (s == MarathonStateID::VeniceUseCatchOne || s == MarathonStateID::VeniceUseCatchOneJmp));
-                const bool sharpCatchDrop  = (gaugeDrop >= 0.016f && (nowMs - ps.psiLastCatchTickMs) >= 140ULL);
-                const bool animCatchStep   = (inCatchState && animChanged && (nowMs - ps.psiLastCatchTickMs) >= 160ULL);
+                const bool sharpCatchDrop  = (gaugeDrop >= 0.014f && (nowMs - ps.psiLastCatchTickMs) >= 140ULL);
+                const bool animCatchStep   = (inCatchState && animChanged && (nowMs - ps.psiLastCatchTickMs) >= 150ULL);
 
                 if (enteredCatchAll) {
-                    ps.psiGrabLoad = std::fmin(1.0f, std::fmax(ps.psiGrabLoad + 0.22f, 0.56f));
+                    ps.psiObjCount = std::min(8, std::max(ps.psiObjCount + 2, 3));
+                    ps.psiEstimatedMass = std::fmin(6.0f, std::fmax(ps.psiEstimatedMass + 1.8f, 3.0f));
                     ps.psiLastCatchTickMs = nowMs;
                     emit(0.14f, 0.16f, 0.34f, 0.40f, 0.30f, 0.38f, 0.92f, 0.055, 0.0f, 40);
                 } else if (enteredCatchOne || sharpCatchDrop || animCatchStep) {
-                    ps.psiGrabLoad = std::fmin(1.0f, ps.psiGrabLoad + 0.16f);
+                    ps.psiObjCount = std::min(8, ps.psiObjCount + 1);
+                    ps.psiEstimatedMass = std::fmin(6.0f, ps.psiEstimatedMass + 1.0f);
                     ps.psiLastCatchTickMs = nowMs;
-                    // Crisp kinetic grab lock-on tick as each enemy/crate enters Silver's field
                     emit(0.10f, 0.12f, 0.28f, 0.34f, 0.24f, 0.32f, 0.92f, 0.045, 0.0f, 45);
-                } else if (drainPerSec > 0.095f) {
-                    // Sustained multi-object drain gradually builds telekinetic weight
-                    const float extraLoad = std::fmin(0.45f, (drainPerSec - 0.095f) * 1.4f);
-                    ps.psiGrabLoad = std::fmin(1.0f, ps.psiGrabLoad + extraLoad * dtSec);
+                } else if (s == MarathonStateID::VeniceUseCatchAll && (nowMs - ps.psiLastCatchTickMs) >= 240ULL) {
+                    // Holding CatchAll pulls additional surrounding objects/cars into the field
+                    ps.psiObjCount = std::min(8, ps.psiObjCount + 1);
+                    ps.psiEstimatedMass = std::fmin(6.0f, ps.psiEstimatedMass + 0.85f);
+                    ps.psiLastCatchTickMs = nowMs;
+                } else if (ps.psiDrainRateEma > 0.065f) {
+                    // Faster sustained gauge drain indicates heavier carried mass (e.g., cars / multi-crate cluster)
+                    const float extraMass = std::fmin(1.6f, (ps.psiDrainRateEma - 0.065f) * 8.0f) * dtSec;
+                    ps.psiEstimatedMass = std::fmin(6.0f, ps.psiEstimatedMass + extraMass);
+                    const int massImpliedObjs = std::min(8, static_cast<int>(std::floor(ps.psiEstimatedMass + 0.25f)));
+                    if (massImpliedObjs > ps.psiObjCount) {
+                        ps.psiObjCount = massImpliedObjs;
+                    }
                 }
             }
 
-            // Combine grabbed mass + Action Gauge depletion into smooth kinetic tension (0.14 -> 1.00)
+            ps.psiGrabLoad = std::fmax(0.0f, std::fmin(1.0f, ps.psiEstimatedMass / 5.0f));
             const float depletion = 1.0f - gauge;
-            const float tension = std::fmax(0.14f, std::fmin(1.0f, 0.14f + 0.44f * ps.psiGrabLoad + 0.46f * depletion));
-            if (tension > ps.psiPeakTension) ps.psiPeakTension = tension;
-
-            // Progressive DualSense R2 kinetic weight curve (start -> end slope gets progressively harder to hold!)
-            desiredRStart = 0.12f + 0.44f * tension; // 0.18 -> 0.56
-            desiredREnd   = 0.26f + 0.72f * tension; // 0.36 -> 0.98
-            if (tension > 0.45f) {
-                const float counterBal = (tension - 0.45f) * 0.48f;
-                desiredLStart = 0.08f + counterBal * 0.45f;
-                desiredLEnd   = 0.16f + counterBal * 0.75f;
+            desiredSilverTKObjs = ps.psiObjCount;
+            desiredSilverTKMass = ps.psiEstimatedMass;
+            desiredSilverTKStrength = ComputeSilverTelekinesisStrength(ps.psiObjCount, ps.psiEstimatedMass, depletion);
+            if (desiredSilverTKStrength > ps.psiPeakTension) {
+                ps.psiPeakTension = desiredSilverTKStrength;
             }
 
-            // Silky, harmonic stereo telekinetic hum scaled gradually with tension (zero harsh buzzing!)
+            // Silky, harmonic stereo telekinetic hum scaled gradually with carried weight
             if (nowMs - ps.lastContinuousMs >= 88ULL) {
                 ps.lastContinuousMs = nowMs;
                 ps.cycleParity ^= 1U;
-                const float baseHum = 0.07f + 0.28f * tension;
+                const float baseHum = 0.07f + 0.28f * desiredSilverTKStrength;
                 const float shimmerL = baseHum * (ps.cycleParity ? 1.08f : 0.78f);
                 const float shimmerR = baseHum * (ps.cycleParity ? 0.80f : 1.10f);
-                const float lowWeight = (tension > 0.32f) ? ((tension - 0.32f) * 0.32f) : 0.0f;
+                const float lowWeight = (desiredSilverTKStrength > 0.32f) ? ((desiredSilverTKStrength - 0.32f) * 0.32f) : 0.0f;
                 emit(lowWeight, lowWeight * 0.92f, shimmerL, shimmerR, 0.0f, 0.0f,
-                     0.82f + 0.12f * tension, 0.078, 0.0f, 70);
+                     0.82f + 0.12f * desiredSilverTKStrength, 0.078, 0.0f, 70);
             }
         } else if (ps.psiHoldActive) {
-            // Psychokinesis just released / thrown! Snap R2 back to effortless & fire kinetic throw wave!
+            // Psychokinesis released / thrown / cleared -> immediately reset R2 to setModeOff
             const float releasePower = ps.psiPeakTension;
             ps.psiHoldActive = false;
+            ps.psiConfirmedDrain = false;
+            ps.psiObjCount = 0;
+            ps.psiEstimatedMass = 0.0f;
             ps.psiGrabLoad = 0.0f;
             ps.psiPeakTension = 0.0f;
+            ps.psiDrainRateEma = 0.0f;
             const bool isThrowExit = (s == MarathonStateID::VeniceUseSmash2 ||
                                       s == MarathonStateID::VeniceUseSmash2Jump ||
                                       s == MarathonStateID::CommonThrow ||
                                       releasePower >= 0.28f);
-            if (isThrowExit) {
+            if (isThrowExit && !dropWhiffedOrCleared) {
                 const float p = std::fmax(0.24f, std::fmin(1.0f, releasePower));
                 emit(0.24f + 0.36f * p, 0.22f + 0.34f * p,
                      0.34f + 0.40f * p, 0.40f + 0.44f * p,
@@ -15301,8 +15419,12 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
         }
     } else if (ps.psiHoldActive) {
         ps.psiHoldActive = false;
+        ps.psiConfirmedDrain = false;
+        ps.psiObjCount = 0;
+        ps.psiEstimatedMass = 0.0f;
         ps.psiGrabLoad = 0.0f;
         ps.psiPeakTension = 0.0f;
+        ps.psiDrainRateEma = 0.0f;
     }
 
     // ------------------------------------------------------------------------
@@ -15331,9 +15453,6 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
                  0.08f + 0.16f * curve, 0.10f + 0.18f * curve,
                  0.52f + 0.38f * charge, 0.056, 0.0f, 38);
         }
-        // Subtle progressive tension on R2 during Spin Dash charge
-        desiredRStart = 0.10f + 0.24f * curve;
-        desiredREnd   = 0.20f + 0.44f * curve;
     } else if (prevS == MarathonStateID::SonicSpinDash) {
         // Release launch punch ONLY when Sonic actually dashes forward out of Spin Dash!
         const float launchPower = ps.spinDashPeakCharge;
@@ -15369,8 +15488,6 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
             emit(lowA, lowA * 0.90f, hiA * (ps.cycleParity ? 1.0f : 0.78f), hiA * (ps.cycleParity ? 0.80f : 1.0f),
                  0.0f, 0.0f, 0.62f + 0.28f * charge, 0.068, 0.0f, 60);
         }
-        desiredRStart = 0.14f + 0.32f * curve;
-        desiredREnd   = 0.28f + 0.54f * curve;
     } else if (prevS == MarathonStateID::ShadowChaosSpear || prevS == MarathonStateID::ShadowChaosCharge) {
         const float p = std::fmax(0.25f, ps.shadowChargePeak);
         ps.shadowChargePeak = 0.0f;
@@ -15436,10 +15553,6 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
                 const float tex = 0.06f + 0.12f * spdFrac;
                 emit(tex * 0.70f, tex * 0.65f, tex * (ps.cycleParity ? 1.0f : 0.75f), tex * (ps.cycleParity ? 0.78f : 1.0f),
                      0.0f, 0.0f, 0.80f + 0.12f * spdFrac, 0.068, 0.0f, 70);
-            }
-            if (spdFrac > 0.20f && desiredREnd < 0.02f) {
-                desiredRStart = 0.08f + 0.14f * spdFrac;
-                desiredREnd   = 0.16f + 0.24f * spdFrac;
             }
             break;
         }
@@ -15589,20 +15702,12 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
             }
             break;
 
-        // --- Vehicles (Progressive R2 accelerator & L2 brake resistance + subtle engine hum) ---
+        // --- Vehicles (Subtle engine hum only; DualSense adaptive triggers remain strictly reserved for Silver TK) ---
         case MarathonStateID::VehicleRunningBike:
         case MarathonStateID::VehicleRunningJeep:
         case MarathonStateID::VehicleRunningHover:
         case MarathonStateID::VehicleRunningGlider: {
             const float vSpd = std::fmax(0.0f, std::fmin(1.0f, std::fabs(snap.forwardSpeed) / 2800.0f));
-            if (curRT >= 35) {
-                desiredRStart = 0.12f + 0.18f * vSpd;
-                desiredREnd   = 0.24f + 0.32f * vSpd;
-            }
-            if (curLT >= 35) {
-                desiredLStart = 0.16f + 0.22f * vSpd;
-                desiredLEnd   = 0.32f + 0.38f * vSpd;
-            }
             if (vSpd > 0.22f && (nowMs - ps.lastContinuousMs >= 95ULL)) {
                 ps.lastContinuousMs = nowMs;
                 const float eng = 0.06f + 0.12f * vSpd;
@@ -15644,20 +15749,25 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
         emit(0.0f, 0.0f, 0.08f, 0.10f, 0.09f, 0.11f, 0.96f, 0.020, 0.0f, 25);
     }
 
-    // 6. Commit progressive DualSense adaptive triggers (throttled cleanly to ~16 Hz max, or immediate on release)
-    const bool wantsTriggers = (desiredLStart > 0.02f || desiredLEnd > 0.02f ||
-                                desiredRStart > 0.02f || desiredREnd > 0.02f);
+    // 6. Commit DualSense R2 adaptive trigger strictly for Silver telekinesis weight
+    //    (deduplicated: immediate on/off transitions; >= 0.05 strength delta & >= 50 ms throttle while active)
+    const bool wantsTriggers = (desiredSilverTKStrength > 0.02f);
     if (wantsTriggers) {
-        if (!ps.triggersEngaged || (nowMs - ps.lastTriggerUpdateMs) >= 60ULL) {
+        const bool firstEngage = !ps.triggersEngaged;
+        const bool deltaEnough = std::fabs(desiredSilverTKStrength - ps.lastSentTriggerStrength) >= 0.05f;
+        const bool intervalOk = (nowMs >= ps.lastTriggerUpdateMs) && ((nowMs - ps.lastTriggerUpdateMs) >= 50ULL);
+        if (firstEngage || (deltaEnough && intervalOk)) {
             ps.triggersEngaged = true;
+            ps.lastSentTriggerStrength = desiredSilverTKStrength;
             ps.lastTriggerUpdateMs = nowMs;
-            DispatchProgressiveAdaptiveTriggers(playerIndex, (playerIndex == 0),
-                                                desiredLStart, desiredLEnd, desiredRStart, desiredREnd);
+            DispatchSilverTelekinesisTrigger(playerIndex, (playerIndex == 0),
+                                             desiredSilverTKStrength, desiredSilverTKObjs, desiredSilverTKMass);
         }
     } else if (ps.triggersEngaged) {
         ps.triggersEngaged = false;
+        ps.lastSentTriggerStrength = 0.0f;
         ps.lastTriggerUpdateMs = nowMs;
-        DispatchProgressiveAdaptiveTriggers(playerIndex, (playerIndex == 0), 0.0f, 0.0f, 0.0f, 0.0f);
+        DispatchSilverTelekinesisTrigger(playerIndex, (playerIndex == 0), 0.0f, 0, 0.0f);
     }
 
     ps.prevStateId = s;
@@ -16476,14 +16586,14 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
             if (tvOverride == 0 && dev == MARATHON_INPUT_TOUCH) return false;
             if (tvOverride == 0 && dev == MARATHON_INPUT_KEYBOARD_MOUSE) {
                 const bool ok = ReadGCKeyboardMouseState(outState);
-                if (ok) ProcessGameplayActionHaptics(0, *outState);
+                if (ok) ProcessGameplayActionHapticsFromSource(0, *outState, true);
                 return ok;
             }
             GCController *ctrl = SelectGCControllerForPlayer(0);
             if (!ctrl) return false;
             const bool useGenericMap = (dev == MARATHON_INPUT_GENERIC);
             const bool ok = ReadGCControllerState(ctrl, useGenericMap, outState);
-            if (ok) ProcessGameplayActionHaptics(0, *outState);
+            if (ok) ProcessGameplayActionHapticsFromSource(0, *outState, true);
             return ok;
         }
         if (playerIndex == 1) {
@@ -16491,7 +16601,7 @@ bool MarathonIOS_GetPhysicalPlayerState(uint32_t playerIndex, MarathonTouchGamep
             if (!ctrl) return false;
             // Player 2 NEVER uses P1's custom generic map: P2 Generic always uses classic Xbox mapping!
             const bool ok = ReadGCControllerState(ctrl, false, outState);
-            if (ok) ProcessGameplayActionHaptics(1, *outState);
+            if (ok) ProcessGameplayActionHapticsFromSource(1, *outState, true);
             return ok;
         }
         return false;
@@ -16589,10 +16699,10 @@ void MarathonIOS_SetControllerVibrationEnabled(bool enabled) {
                 MarathonDualSenseHapticsContext *ctx = objc_getAssociatedObject(c, kDualSenseHapticsCtxAssocKey);
                 if (ctx) {
                     [ctx stopAllHapticsAndTriggers:c];
-                } else if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+                } else if (IsDualSenseGamepadObject(c.extendedGamepad)) {
                     GCDualSenseGamepad *ds = (GCDualSenseGamepad *)c.extendedGamepad;
-                    [ds.leftTrigger setModeOff];
-                    [ds.rightTrigger setModeOff];
+                    SafeSetDualSenseTriggerOff(ds.leftTrigger);
+                    SafeSetDualSenseTriggerOff(ds.rightTrigger);
                 }
             }
         });
@@ -16779,7 +16889,7 @@ void MarathonIOS_SetGameplayHapticsContext(bool inGameplay, bool inCutscene, boo
                 [g_overlayView resetAllInputs];
             }
             for (GCController *c in GetExtendedGamepads()) {
-                if ([c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+                if (IsDualSenseGamepadObject(c.extendedGamepad)) {
                     MarathonDualSenseHapticsContext *ctx = GetOrCreateHapticsContext(c);
                     [ctx setMenuSoftTriggers:pausedOrMenu ? YES : NO controller:c];
                 }
@@ -17028,7 +17138,7 @@ void MarathonIOS_GetVirtualControllerState(MarathonTouchGamepadState* outState) 
     outState->thumbLY      = g_ly.load(std::memory_order_acquire);
     outState->thumbRX      = g_rx.load(std::memory_order_acquire);
     outState->thumbRY      = g_ry.load(std::memory_order_acquire);
-    ProcessGameplayActionHaptics(0, *outState);
+    ProcessGameplayActionHapticsFromSource(0, *outState, false);
 }
 
 void MarathonIOS_ResetVirtualControllerInputs(void) {

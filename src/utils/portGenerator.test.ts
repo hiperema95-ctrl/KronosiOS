@@ -1521,7 +1521,7 @@ test('Input Style rename, 3D PC keycap icons (zero red squares), DualSense hapti
   assert.match(vcMm, /GCHapticsLocalityRightHandle/);
   assert.match(vcMm, /GCDualSenseGamepad/);
   assert.match(vcMm, /setModeFeedbackWithStartPosition:/);
-  assert.match(vcMm, /setModeVibrationWithStartPosition:/);
+  assert.match(vcMm, /setModeSlopeFeedbackWithStartPosition:/);
   assert.match(vcMm, /ctrl\.light\.color/);
   assert.match(vcMm, /SyncDualSenseThemeOnAllControllers/);
 
@@ -1606,14 +1606,14 @@ test('Universal HD Tactile & Vibration Engine: unlocked Xbox 360 rumble, playsHa
   // 4. Layer 3: Gameplay/Cutscene/Menu context hook in app.cpp + Sonic/Shadow/Silver action & attack tactile simulator
   assert.match(patcher, /#include <ui\/options_menu\.h>/);
   assert.match(patcher, /MarathonIOS_SetGameplayHapticsContext\(iosInGameplay, iosInCutscene, iosPausedOrMenu\);/);
-  assert.match(vcMm, /static void ProcessGameplayActionHaptics\(uint32_t playerIndex, const MarathonTouchGamepadState& st\)/);
+  assert.match(vcMm, /static void ProcessGameplayActionHapticsFromSource\(uint32_t playerIndex,\s+const MarathonTouchGamepadState& st,\s+bool isPhysical\)/);
   assert.match(vcMm, /static void DispatchHDTactile\(/);
   assert.match(vcMm, /void MarathonIOS_SetGameplayHapticsContext\(bool inGameplay, bool inCutscene, bool pausedOrMenu\)/);
   assert.match(vcMm, /void MarathonIOS_OnAudioHapticsPulse\(/);
   assert.match(vcMm, /setMenuSoftTriggers:/);
-  assert.match(vcMm, /if \(ok\) ProcessGameplayActionHaptics\(0, \*outState\);/);
-  assert.match(vcMm, /if \(ok\) ProcessGameplayActionHaptics\(1, \*outState\);/);
-  assert.match(vcMm, /ProcessGameplayActionHaptics\(0, \*outState\);/);
+  assert.match(vcMm, /if \(ok\) ProcessGameplayActionHapticsFromSource\(0, \*outState, true\);/);
+  assert.match(vcMm, /if \(ok\) ProcessGameplayActionHapticsFromSource\(1, \*outState, true\);/);
+  assert.match(vcMm, /ProcessGameplayActionHapticsFromSource\(0, \*outState, false\);/);
 
   // 5. Zero ObjC++ block trailing-return syntax, zero proprietary trademarks, 100% byte-for-byte parity across all 23 files
   assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/);
@@ -1676,7 +1676,7 @@ test('Calibrated DualSense/DS4 LED colors, authoritative HUDMainDisplay life-cou
   assert.match(platformMm, /transientCooldownSamples/);
   assert.match(platformMm, /std::pow\(normMag, 1\.30f\)/);
   assert.match(vcMm, /MarathonIOS_SetAudioHapticsMode\(vibOn && inGameplay && !pausedOrMenu, vibOn && inCutscene && !pausedOrMenu\);/);
-  assert.match(vcMm, /if \(peak >= 0\.44f && triggerKick >= 0\.34f && !_inMenuSoftTriggers\)/);
+  assert.match(vcMm, /SafeApplySilverTelekinesisRightTrigger/);
 
   // 5. Strict Xcode 16 safety, zero trademarks, and 100% byte-for-byte parity across all 23 generated files
   assert.doesNotMatch(vcMm, /\.isAutoShutdownEnabled\s*=/);
@@ -1989,8 +1989,8 @@ test('Input Options Vibration On/Off toggle, engine-state driven haptics (zero b
 
   // 4. Engine-state driven haptics: gradual Sonic Spin Dash, progressive Silver R2 slope feedback (grab load + gauge depletion), neutral idle triggers, zero NPC talk / unused button rumble
   assert.match(vcMm, /static void ProcessEngineStateHaptics\(uint32_t playerIndex, const MarathonIOSPlayerHapticsSnapshot& snap\)/);
-  assert.match(vcMm, /\[ds\.leftTrigger setModeSlopeFeedbackWithStartPosition:0\.12f/);
-  assert.match(vcMm, /\[ds\.rightTrigger setModeSlopeFeedbackWithStartPosition:0\.08f/);
+  assert.match(vcMm, /SafeSetDualSenseTriggerOff\(ds\.leftTrigger\);/);
+  assert.match(vcMm, /\[trigger setModeSlopeFeedbackWithStartPosition:0\.10f/);
   assert.match(vcMm, /SonicSpinDash\s*=\s*70;/);
   assert.match(vcMm, /VeniceUseCatchOne\s*=\s*58;/);
   assert.match(vcMm, /VeniceUseCatchAll\s*=\s*60;/);
@@ -6140,6 +6140,55 @@ test('Surgical Cloud Saves Fix: Restore Main Menu Disconnect/Upload/Download mod
 
   // 6. Strict 25-file byte-for-byte parity
   for (const file of files) {
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+test('Surgical DualSense R2 Fix: Exclusive Silver Telekinesis progressive weight, zero vpad R2 clobbering, runtime ObjC guards, throttling, and kronos_input.log telemetry', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Safe Silver/Super Silver identity flag in MarathonIOSPlayerHapticsSnapshot + app.cpp (bounds-checked, zero raw guest pointer deref)
+  assert.match(vcHeader, /uint8_t isSilverCharacter;/);
+  assert.match(patcher, /snap\.isSilverCharacter = 1;/);
+  assert.match(patcher, /name\.find\("silver"\) != std::string_view::npos \|\| name\.find\("venice"\) != std::string_view::npos/);
+
+  // 2. Runtime-safe DualSense detection + @try/@catch + respondsToSelector: + slope feedback (0.10..0.92) + feedback fallback (0.12)
+  assert.match(vcMm, /NSClassFromString\(@"GCDualSenseGamepad"\)/);
+  assert.match(vcMm, /static void SafeSetDualSenseTriggerOff\(GCDualSenseAdaptiveTrigger \*trigger\)/);
+  assert.match(vcMm, /SEL slopeSel = @selector\(setModeSlopeFeedbackWithStartPosition:endPosition:startStrength:endStrength:\);/);
+  assert.match(vcMm, /\[trigger setModeSlopeFeedbackWithStartPosition:0\.10f\s+endPosition:0\.92f\s+startStrength:startStrength\s+endStrength:endStrength\];/);
+  assert.match(vcMm, /\[trigger setModeFeedbackWithStartPosition:0\.12f resistiveStrength:clamped\];/);
+  assert.match(vcMm, /@catch \(NSException \* __unused ex\)/);
+
+  // 3. Strict exclusivity: NO trigger vibration on explosions/rumble, NO Sonic/Shadow/Vehicle adaptive triggers, leftTrigger ALWAYS setModeOff
+  assert.doesNotMatch(vcMm, /setModeVibrationWithStartPosition:/);
+  assert.doesNotMatch(vcMm, /leftTrigger setModeSlopeFeedbackWithStartPosition:/);
+  assert.doesNotMatch(vcMm, /leftTrigger setModeFeedbackWithStartPosition:/);
+  assert.match(vcMm, /SafeSetDualSenseTriggerOff\(ds\.leftTrigger\);/);
+
+  // 4. Separate physical vs virtual RT tracking prevents idle Touch polls from clobbering physical DualSense R2
+  assert.match(vcMm, /std::atomic<uint8_t> lastPhysRightTrigger\{0\};/);
+  assert.match(vcMm, /std::atomic<uint8_t> lastVirtRightTrigger\{0\};/);
+  assert.match(vcMm, /ProcessGameplayActionHapticsFromSource\(0, \*outState, true\);/);
+  assert.match(vcMm, /ProcessGameplayActionHapticsFromSource\(0, \*outState, false\);/);
+
+  // 5. Progressive Silver TK step/mass weight curve + deduplicated >= 0.05 / >= 50ms updates + non-spammy kronos_input.log transitions
+  assert.match(vcMm, /static constexpr float kObjStepCurve\[6\] = \{ 0\.0f, 0\.28f, 0\.46f, 0\.64f, 0\.80f, 0\.95f \};/);
+  assert.match(vcMm, /static bool IsSilverReleaseOrInterruptState\(int32_t s\)/);
+  assert.match(vcMm, /fabsf\(clampedStrength - _lastDynStrength\) >= 0\.05f/);
+  assert.match(vcMm, /\(nowMs - _lastTriggerDispatchMs\) >= 50ULL/);
+  assert.match(vcMm, /\[DualSense\] R2 SilverTK active=1 objs=%d mass=%\.2f strength=%\.2f mode=%s/);
+  assert.match(vcMm, /\[DualSense\] R2 SilverTK active=0 objs=0 mass=0\.00 strength=0\.00 mode=off/);
+
+  // 6. Strict 25-file byte-for-byte parity & zero forbidden trademarks
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
     const onDisk = fs.readFileSync(file.path, 'utf8');
     assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
   }
