@@ -4002,6 +4002,10 @@ void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* 
 // Register 4GB guest memory arena base pointer for SA_SIGINFO signal crash diagnostics
 void MarathonIOS_SetGuestMemoryBase(const void* basePtr);
 
+// Track SDL GameWindow focus across AirPlay/HDMI TV Mode external display transitions
+void MarathonIOS_SetSDLWindowFocused(bool focused);
+bool MarathonIOS_IsSDLWindowFocused(void);
+
 #ifdef __cplusplus
 }
 #endif
@@ -4045,6 +4049,7 @@ export function generateVirtualControllerMm(_p: MarathonIosTemplateParams): stri
 #include <unistd.h>
 
 extern "C" bool SDL_SetHint(const char *name, const char *value) __attribute__((weak));
+extern "C" bool MarathonIOS_IsModRuntimeActive(void) __attribute__((weak));
 
 static std::atomic<uint32_t> g_buttons{0};
 static std::atomic<uint32_t> g_pendingLatchMask{0};
@@ -4080,6 +4085,7 @@ static std::atomic<float> g_mouseAccumX{0.0f};
 static std::atomic<float> g_mouseAccumY{0.0f};
 static std::atomic<bool> g_lastVirtualVisibleRequested{true};
 static std::atomic<int> g_tvControllerOverride{0}; // 0=normal, 1=TV virtual P1, 2=TV physical P1/P2
+static std::atomic<bool> g_sdlWindowFocused{true};
 static std::atomic<bool> g_genericMapperOpen{false};
 static std::atomic<bool> g_genericCustomMapActive{false};
 static constexpr int kGenericMapSlotCount = 12;
@@ -4198,6 +4204,10 @@ static BOOL MarathonIOS_ShouldHideVirtualPadForExternalInput(BOOL tvMode);
 static void MarathonIOS_RefreshConnectedInputHardware(void);
 static void MarathonIOS_LoadSavedGenericButtonMap(void);
 static UIWindow *FindActiveAppWindow(void);
+static bool IsValidPrimaryApplicationWindow(UIWindow *w);
+static bool EnsurePrimaryApplicationWindowIsKey(UIWindow *preferredWin);
+static void EnableBackgroundControllerMonitoring(void);
+static void LogTVModeInputState(bool tvActive);
 
 static constexpr int kMaxTrackedTouches = 10;
 
@@ -7329,6 +7339,7 @@ static __weak UIWindow *g_registeredExternalWindow = nil;
         }
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        EnsurePrimaryApplicationWindowIsKey(nil);
         [[NSNotificationCenter defaultCenter] postNotificationName:kMarathonExternalDisplayChangedNotification object:scene];
     });
 }
@@ -9396,6 +9407,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)setTVPhysicalControllerMode:(BOOL)usePhysical animated:(BOOL)animated showToast:(BOOL)showToast {
     if (!self.tvGamepadMode) return;
+    EnableBackgroundControllerMonitoring();
     MarathonIOS_RefreshConnectedInputHardware();
     const int physCount = g_physicalControllerCount.load(std::memory_order_acquire);
     if (usePhysical && physCount <= 0) {
@@ -9409,6 +9421,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     self.tvOledBlackoutActive = NO;
     g_tvControllerOverride.store(usePhysical ? 2 : 1, std::memory_order_release);
     MarathonIOS_RefreshConnectedInputHardware();
+    EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
 
     if (usePhysical) {
         self.tvConnectedControllerCount = g_physicalControllerCount.load(std::memory_order_acquire);
@@ -10284,9 +10297,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
              tvWin.bounds.size.width, tvWin.bounds.size.height);
     MarathonIOS_LogLine("TVMODE", attachMsg);
 
-    if (self.tvPhoneWindow) {
-        [self.tvPhoneWindow makeKeyAndVisible];
-    }
+    EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
     return YES;
 }
 
@@ -10536,7 +10547,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         return;
     }
 
-    UIWindow *phoneWin = self.window ?: metalView.window;
+    UIWindow *candidatePhoneWin = self.window ?: metalView.window;
+    UIWindow *phoneWin = IsValidPrimaryApplicationWindow(candidatePhoneWin) ? candidatePhoneWin : FindActiveAppWindow();
     UIViewController *phoneVC = phoneWin ? phoneWin.rootViewController : nil;
     if (!phoneWin || !phoneVC) {
         [self showToast:MarathonIOSLocalizedString(@"tv_toast_not_ready") duration:2.5];
@@ -10634,6 +10646,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self scheduleTVSwapChainFollowUpNudgesForGeneration:gen];
     }
 
+    EnableBackgroundControllerMonitoring();
+    EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
+    LogTVModeInputState(true);
     MarathonIOS_LogLine("TVMODE", autoUsePhysical
         ? "AirPlay/HDMI TV Mode ENABLED — video on TV, physical controller priority + 4s OLED sleep"
         : "AirPlay/HDMI TV Mode ENABLED — video on TV, dedicated controller on iPhone");
@@ -10756,9 +10771,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     [self layoutIfNeeded];
     [self scheduleIdleFadeTimer];
 
-    if (phoneWin) {
-        [phoneWin makeKeyAndVisible];
-    }
+    EnsurePrimaryApplicationWindowIsKey(phoneWin);
 
     // 4. ONLY resume Metal if app is currently active in foreground (NEVER commit Metal while backgrounded!)
     MarathonIOS_RequestSwapChainResync();
@@ -10766,6 +10779,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         MarathonIOS_VideoParkForDisplaySwap(false);
     }
 
+    LogTVModeInputState(false);
     MarathonIOS_LogLine("TVMODE", "AirPlay/HDMI TV Mode DISABLED — video restored cleanly to iPhone");
     if (notify) {
         [self showToast:MarathonIOSLocalizedString(@"tv_toast_off") duration:2.6];
@@ -13860,6 +13874,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)observePhysicalControllers {
+    EnableBackgroundControllerMonitoring();
     MarathonIOS_LoadSavedGenericButtonMap();
     MarathonIOS_RefreshConnectedInputHardware();
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -15780,6 +15795,7 @@ static void ProcessEngineStateHaptics(uint32_t playerIndex, const MarathonIOSPla
 
 
 static void MarathonIOS_RefreshConnectedInputHardware(void) {
+    EnableBackgroundControllerMonitoring();
     NSArray<GCController *> *pads = GetExtendedGamepads();
     const int count = static_cast<int>(pads.count);
     const int prevCount = g_physicalControllerCount.exchange(count, std::memory_order_acq_rel);
@@ -16311,22 +16327,65 @@ static void ConfigureInstantTouchDelivery(UIWindow *keyWin, UIView *hostView) {
     }
 }
 
+static void EnableBackgroundControllerMonitoring(void) {
+    if (@available(iOS 14.5, *)) {
+        if (!GCController.shouldMonitorBackgroundEvents) {
+            GCController.shouldMonitorBackgroundEvents = YES;
+        }
+    }
+}
+
+static bool IsValidPrimaryApplicationWindow(UIWindow *w) {
+    if (!w) return false;
+    if (w == g_externalDisplayAccessoryWindow || w == g_registeredExternalWindow) return false;
+    if (!w.userInteractionEnabled) return false;
+    if (g_overlayView && w == g_overlayView.logSharePresentationWindow) return false;
+    if (w.windowLevel >= UIWindowLevelAlert) return false;
+    if ([w.rootViewController isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) return false;
+    if (w.windowScene && ![w.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return false;
+    return true;
+}
+
 static UIWindow *FindActiveAppWindow() {
+    UIWindow *activeFallback = nil;
     UIWindow *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)s;
         if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+        const BOOL isFgActive = (ws.activationState == UISceneActivationStateForegroundActive);
         for (UIWindow *w in ws.windows) {
-            if (!w || w == g_externalDisplayAccessoryWindow || !w.userInteractionEnabled) continue;
             if (g_overlayView && w == g_overlayView.logSharePresentationWindow) continue;
-            if (w.windowLevel >= UIWindowLevelAlert) continue;
-            if ([w.rootViewController isKindOfClass:[KronosExternalDisplayAccessoryVC class]]) continue;
-            if (w.isKeyWindow) return w;
+            if (!IsValidPrimaryApplicationWindow(w)) continue;
+            if (w.isKeyWindow && isFgActive) return w;
+            if (!activeFallback && isFgActive && !w.hidden) activeFallback = w;
+            if (w.isKeyWindow && !fallback) fallback = w;
             if (!fallback && !w.hidden) fallback = w;
         }
     }
-    return fallback;
+    return activeFallback ?: fallback;
+}
+
+static bool EnsurePrimaryApplicationWindowIsKey(UIWindow *preferredWin) {
+    UIWindow *target = IsValidPrimaryApplicationWindow(preferredWin) ? preferredWin : FindActiveAppWindow();
+    if (target && !target.isKeyWindow) {
+        [target makeKeyAndVisible];
+    }
+    return (target != nil && target.isKeyWindow);
+}
+
+static void LogTVModeInputState(bool tvActive) {
+    const int mods = (MarathonIOS_IsModRuntimeActive != nullptr && MarathonIOS_IsModRuntimeActive()) ? 1 : 0;
+    const int inputDev = g_selectedInputDevice.load(std::memory_order_acquire);
+    const int physPads = g_physicalControllerCount.load(std::memory_order_acquire);
+    const int sdlFocused = g_sdlWindowFocused.load(std::memory_order_acquire) ? 1 : 0;
+    UIWindow *primaryWin = FindActiveAppWindow();
+    const int keyWinPrimary = (primaryWin != nil && primaryWin.isKeyWindow) ? 1 : 0;
+    char tvInputMsg[192];
+    std::snprintf(tvInputMsg, sizeof(tvInputMsg),
+                  "[TVModeInput] tv=%d mods=%d inputDev=%d physPads=%d sdlFocused=%d keyWinPrimary=%d",
+                  tvActive ? 1 : 0, mods, inputDev, physPads, sdlFocused, keyWinPrimary);
+    MarathonIOS_LogLine("CTRL", tvInputMsg);
 }
 
 // PASS 2 (Task 2): Dedicated sibling root container view holding sdlView (z=0) and MarathonTouchOverlayView (z=1)
@@ -16550,6 +16609,14 @@ void MarathonIOS_SetMouseSensitivity(float sensitivity) {
 
 int MarathonIOS_GetTVControllerOverride(void) {
     return g_tvControllerOverride.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_SetSDLWindowFocused(bool focused) {
+    g_sdlWindowFocused.store(focused, std::memory_order_release);
+}
+
+bool MarathonIOS_IsSDLWindowFocused(void) {
+    return g_sdlWindowFocused.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_HasPhysicalPlayer(uint32_t playerIndex) {

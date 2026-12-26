@@ -1020,6 +1020,16 @@ if hid_c.exists():
                 {
                     if (mergeSDLGamepads(0))
                         hasPhys = true;
+                    // In TV Physical Controller mode (tvOverride == 2), if InputDevice was Touch(0) at boot,
+                    // SDL3 may have bound the physical controller to User(1)+ (P2). Merge active gamepad slots into P1.
+                    if (tvOverride == 2)
+                    {
+                        for (uint32_t u = 1; u < 4; ++u)
+                        {
+                            if (mergeSDLGamepads(u))
+                                hasPhys = true;
+                        }
+                    }
                 }
                 MarathonTouchGamepadState vpad{};
                 MarathonIOS_GetVirtualControllerState(&vpad);
@@ -11661,6 +11671,7 @@ if gw_cpp.exists():
             '    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");\n'
             '    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");\n'
             '    SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "1");\n'
+            '    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");\n'
             "#endif\n"
             "    if (!SDL_InitSubSystem(SDL_INIT_VIDEO) && sdlVideoDriver)",
             1
@@ -11674,7 +11685,7 @@ if gw_cpp.exists():
         # 4c. Sync actual iOS window size & focus right after SDL_ShowWindow
         gsrc = gsrc.replace(
             "    SDL_ShowWindow(s_pWindow);",
-            "    SDL_ShowWindow(s_pWindow);\n#if defined(MARATHON_IOS_PORT)\n    SDL_GetWindowSize(s_pWindow, &s_width, &s_height);\n    s_isFocused = true;\n#endif",
+            "    SDL_ShowWindow(s_pWindow);\n#if defined(MARATHON_IOS_PORT)\n    SDL_GetWindowSize(s_pWindow, &s_width, &s_height);\n    s_isFocused = true;\n    MarathonIOS_SetSDLWindowFocused(true);\n#endif",
             1
         )
         # 4d. Always create fullscreen high-DPI Metal window on iOS (keep flags in scope for subsequent lines)
@@ -11704,24 +11715,41 @@ if gw_cpp.exists():
             GameWindow::s_isFocused = true;
             break;'''
         new_focus_lost = '''        case SDL_EVENT_WINDOW_FOCUS_LOST:
+#if defined(MARATHON_IOS_PORT)
+            // Keep SDL GameWindow focused while foreground active in AirPlay/HDMI TV Mode (reparenting Metal view to external window).
+            if (MarathonIOS_IsTVModeActive() && !MarathonIOS_IsAppSuspended())
+            {
+                GameWindow::s_isFocused = true;
+                MarathonIOS_SetSDLWindowFocused(true);
+                break;
+            }
             GameWindow::s_isFocused = false;
+            MarathonIOS_SetSDLWindowFocused(false);
+#else
+            GameWindow::s_isFocused = false;
+#endif
             SDL_ShowCursor();
             break;
 
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             GameWindow::s_isFocused = true;
+#if defined(MARATHON_IOS_PORT)
+            MarathonIOS_SetSDLWindowFocused(true);
+#endif
             break;
 
 #if defined(MARATHON_IOS_PORT)
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
             GameWindow::s_isFocused = false;
+            MarathonIOS_SetSDLWindowFocused(false);
             MarathonIOS_SetAppSuspended(true);
             break;
 
         case SDL_EVENT_WILL_ENTER_FOREGROUND:
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             GameWindow::s_isFocused = true;
+            MarathonIOS_SetSDLWindowFocused(true);
             MarathonIOS_SetAppSuspended(false);
             break;
 #endif'''
@@ -14948,6 +14976,16 @@ if sdl_uikit.exists():
             ssrc = ssrc.replace(old_scene, new_scene, 1)
             sdl_uikit.write_text(ssrc, encoding="utf-8")
             print("Patched SDL_uikitvideo.m to filter non-application window scenes across all UIKit_GetActiveWindowScene loops.")
+        else:
+            import re as _re_uikit
+            patched_uikit, count_uikit = _re_uikit.subn(
+                r'(for\s*\(\s*UIScene\s*\*\s*(\w+)\s+in\s+connectedScenes\s*\)\s*\{\s*if\s*\(\s*\[\s*\2\s+isKindOfClass:\s*\[UIWindowScene\s+class\]\s*\]\s*\)\s*\{)',
+                r'\1\n                /* MARATHON_IOS_AIRPLAY_SCENE_FIX */ if (![((UIWindowScene *)\2).session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;',
+                ssrc
+            )
+            if count_uikit > 0:
+                sdl_uikit.write_text(patched_uikit, encoding="utf-8")
+                print(f"Patched SDL_uikitvideo.m via regex fallback ({count_uikit} connectedScenes loops guarded to Application role).")
 
 sdl_appdel = sdl_uikit.parent / "SDL_uikitappdelegate.m"
 if sdl_appdel.exists():

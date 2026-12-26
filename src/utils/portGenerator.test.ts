@@ -6194,6 +6194,51 @@ test('Surgical DualSense R2 Fix: Exclusive Silver Telekinesis progressive weight
   }
 });
 
+test('Forensic A/B Fix: AirPlay TV Mode controller input active with mods, reversed connectedScenes, and Touch(0) boot config', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
+
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Background controller monitoring enabled for BOTH Apple GameController and SDL3
+  assert.match(vcMm, /GCController\.shouldMonitorBackgroundEvents = YES;/);
+  assert.match(vcMm, /static void EnableBackgroundControllerMonitoring\(void\)/);
+  assert.match(patcher, /SDL_SetHint\(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"\);/);
+
+  // 2. SDL GameWindow focus preserved while foreground active in AirPlay/HDMI TV Mode
+  assert.match(vcHeader, /void MarathonIOS_SetSDLWindowFocused\(bool focused\);/);
+  assert.match(vcHeader, /bool MarathonIOS_IsSDLWindowFocused\(void\);/);
+  assert.match(vcMm, /void MarathonIOS_SetSDLWindowFocused\(bool focused\)/);
+  assert.match(patcher, /if \(MarathonIOS_IsTVModeActive\(\) && !MarathonIOS_IsAppSuspended\(\)\)/);
+  assert.match(patcher, /MarathonIOS_SetSDLWindowFocused\(true\);/);
+
+  // 3. Reversed connectedScenes enumeration guard + primary Application key window re-assertion
+  assert.match(vcMm, /static bool IsValidPrimaryApplicationWindow\(UIWindow \*w\)/);
+  assert.match(vcMm, /static bool EnsurePrimaryApplicationWindowIsKey\(UIWindow \*preferredWin\)/);
+  assert.match(vcMm, /UIWindow \*phoneWin = IsValidPrimaryApplicationWindow\(candidatePhoneWin\) \? candidatePhoneWin : FindActiveAppWindow\(\);/);
+  assert.match(vcMm, /EnsurePrimaryApplicationWindowIsKey\(nil\);/);
+  assert.match(vcMm, /EnsurePrimaryApplicationWindowIsKey\(self\.tvPhoneWindow\);/);
+  assert.match(patcher, /Patched SDL_uikitvideo\.m via regex fallback/);
+
+  // 4. Multi-user SDL3 gamepad merge fallback in TV Physical mode when InputDevice was Touch(0) at boot
+  assert.match(patcher, /if \(tvOverride == 2\)\s*\{\s*for \(uint32_t u = 1; u < 4; \+\+u\)\s*\{\s*if \(mergeSDLGamepads\(u\)\)/);
+
+  // 5. Compact [TVModeInput] verification log routed to Logs/ios_input.log via CTRL tag on TV Mode enable & disable
+  assert.match(vcMm, /\[TVModeInput\] tv=%d mods=%d inputDev=%d physPads=%d sdlFocused=%d keyWinPrimary=%d/);
+  assert.match(vcMm, /LogTVModeInputState\(true\);/);
+  assert.match(vcMm, /LogTVModeInputState\(false\);/);
+
+  // 6. Strict 25-file byte-for-byte parity & zero forbidden trademarks
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
 
 

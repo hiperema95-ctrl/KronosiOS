@@ -195,6 +195,10 @@ void MarathonIOS_GetDuoHingeTelemetry(bool* outFoldable, int* outStatus, float* 
 // Register 4GB guest memory arena base pointer for SA_SIGINFO signal crash diagnostics
 void MarathonIOS_SetGuestMemoryBase(const void* basePtr);
 
+// Track SDL GameWindow focus across AirPlay/HDMI TV Mode external display transitions
+void MarathonIOS_SetSDLWindowFocused(bool focused);
+bool MarathonIOS_IsSDLWindowFocused(void);
+
 #ifdef __cplusplus
 }
 #endif
