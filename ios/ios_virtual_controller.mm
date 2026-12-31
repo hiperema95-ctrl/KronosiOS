@@ -5329,7 +5329,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 - (void)scheduleTVOledBlackoutTimer {
     [self cancelTVOledBlackoutTimer];
-    if (!self.tvGamepadMode || !self.tvPhysicalControllerMode || self.quickBarOpen || self.p2PairingModalOpen) {
+    if (!self.tvGamepadMode || !self.tvPhysicalControllerMode || self.quickBarOpen || self.p2PairingModalOpen ||
+        g_wirelessCastModalOpen.load(std::memory_order_acquire)) {
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -5341,7 +5342,8 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         if (!strongSelf) return;
         strongSelf.tvOledBlackoutTimer = nil;
         if (!strongSelf.tvGamepadMode || !strongSelf.tvPhysicalControllerMode ||
-            strongSelf.quickBarOpen || strongSelf.p2PairingModalOpen) {
+            strongSelf.quickBarOpen || strongSelf.p2PairingModalOpen ||
+            g_wirelessCastModalOpen.load(std::memory_order_acquire)) {
             return;
         }
         strongSelf.tvOledBlackoutActive = YES;
@@ -8799,6 +8801,9 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 // Pass-through center touches outside controls/zones so ImGui menus remain tappable,
 // while ALWAYS waking auto-faded controls on any touch anywhere on screen!
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (g_wirelessCastModalOpen.load(std::memory_order_acquire)) {
+        return nil;
+    }
     if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
         return nil;
     }
@@ -9852,6 +9857,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             self.tvConnectedControllerCount = currentPhysCount;
         }
     }
+    const BOOL castModalOpen = g_wirelessCastModalOpen.load(std::memory_order_acquire);
     const BOOL duoMode = self.duoSeatedModeActive && !self.tvGamepadMode;
     // In Duo Seated Mode, keep the dedicated lower TV-Mode style controller deck VISIBLE even when KBM=1!
     // Only hide the virtual deck in Seated mode when an actual physical gamepad controller (PhysPads > 0) is connected.
@@ -9859,15 +9865,24 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     const BOOL overlayHidden = MarathonIOS_ShouldHideTouchOverlay(self.tvGamepadMode);
     const BOOL gearOnly = duoMode ? duoPhys : (!overlayHidden && MarathonIOS_ShouldHideVirtualPadForExternalInput(self.tvGamepadMode));
     const BOOL effectiveHidden = duoMode ? NO : overlayHidden;
-    if (effectiveHidden && !self.hidden) {
-        [self toggleQuickBarOpen:NO animated:NO];
-        [self resetAllInputs];
+    const BOOL finalHidden = castModalOpen ? YES : effectiveHidden;
+    if (finalHidden) {
+        [self cancelTVOledBlackoutTimer];
+        if (!self.hidden || castModalOpen) {
+            [self toggleQuickBarOpen:NO animated:NO];
+            [self resetAllInputs];
+        }
     } else if ((gearOnly && !self.gearOnlyControllerMode) || (duoPhys && !self.duoPhysicalControllerActive)) {
         [self resetAllInputs];
     }
-    self.hidden = effectiveHidden;
+    self.hidden = finalHidden;
+    self.userInteractionEnabled = !finalHidden;
     self.gearOnlyControllerMode = gearOnly;
     self.duoPhysicalControllerActive = duoPhys;
+    if (castModalOpen) {
+        [self updateFPSOverlayAnchor];
+        return;
+    }
     if (duoMode) {
         self.gearOnlyControllerMode = duoPhys;
         if (duoPhys) {
@@ -11894,10 +11909,10 @@ static void MarathonIOS_RefreshConnectedInputHardware(void) {
 }
 
 static BOOL MarathonIOS_ShouldHideTouchOverlay(BOOL tvMode) {
+    if (g_wirelessCastModalOpen.load(std::memory_order_acquire)) return YES;
     if (tvMode) return NO;
-    // Hide the ENTIRE overlay (including Gear button) only when the app explicitly hides it (e.g., setup/installer wizard).
-    // When a physical controller or KB+M is active during gameplay, the virtual joystick hides via
-    // MarathonIOS_ShouldHideVirtualPadForExternalInput() while the Clockwork Gear stays accessible with auto-fade + tap-to-wake!
+    // Hide entire overlay only when explicitly hidden (setup wizard) or Cast modal is open;
+    // external controller/KB+M hides only the virtual pad while keeping Clockwork Gear accessible.
     return !g_lastVirtualVisibleRequested.load(std::memory_order_acquire);
 }
 
@@ -12460,30 +12475,31 @@ static NSString *KronosCastLocalizedString(NSString *key) {
     return en[key] ?: key;
 }
 
-static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
-    NSString *nameStr = (deviceName && deviceName[0] != '\0') ? [NSString stringWithUTF8String:deviceName] : @"TV";
-    if (g_overlayView) {
-        if (state == KRONOS_CAST_STATE_STREAMING) {
-            [g_overlayView setWirelessCastTVModeActive:YES deviceName:nameStr];
-        } else if (state == KRONOS_CAST_STATE_IDLE || state == KRONOS_CAST_STATE_ERROR) {
-            [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
-        }
-    }
+@interface Sonic06CastScrollView : UIScrollView
+@end
+
+@implementation Sonic06CastScrollView
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view {
+    (void)view;
+    return YES;
 }
+@end
 
 @interface Sonic06WirelessCastModalView : UIView {
+    UIButton *_backdropButton;
     UIView *_outerFrame;
     UIView *_innerCard;
     CAGradientLayer *_cardGradient;
     UIView *_goldAccentBar;
     UILabel *_titleLabel;
     UILabel *_betaLabel;
+    UIButton *_topCloseButton;
     UILabel *_subtitleLabel;
     UIView *_statusBar;
     UIActivityIndicatorView *_spinner;
     UIView *_liveDot;
     UILabel *_statusLabel;
-    UIScrollView *_listScroll;
+    Sonic06CastScrollView *_listScroll;
     UILabel *_emptyLabel;
     UIButton *_primaryActionButton;
     UIButton *_closeButton;
@@ -12500,8 +12516,23 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     BOOL _prevA;
     BOOL _prevB;
 }
+- (void)refreshStateAndDeviceList;
 - (void)closeModal;
 @end
+
+static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
+    NSString *nameStr = (deviceName && deviceName[0] != '\0') ? [NSString stringWithUTF8String:deviceName] : @"TV";
+    if (g_overlayView) {
+        if (state == KRONOS_CAST_STATE_STREAMING) {
+            [g_overlayView setWirelessCastTVModeActive:YES deviceName:nameStr];
+        } else if (state == KRONOS_CAST_STATE_IDLE || state == KRONOS_CAST_STATE_ERROR) {
+            [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
+        }
+    }
+    if (g_wirelessCastModalView && [g_wirelessCastModalView isKindOfClass:[Sonic06WirelessCastModalView class]]) {
+        [(Sonic06WirelessCastModalView *)g_wirelessCastModalView refreshStateAndDeviceList];
+    }
+}
 
 @implementation Sonic06WirelessCastModalView
 
@@ -12517,15 +12548,27 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     [_haptic prepare];
 
     // Dimmed midnight backdrop matching Sonic '06 MessageWindow / Cloud Save Conflict modal
-    self.backgroundColor = [UIColor colorWithRed:0.01f green:0.03f blue:0.08f alpha:0.84f];
+    self.backgroundColor = [UIColor colorWithRed:0.01f green:0.03f blue:0.08f alpha:0.86f];
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.userInteractionEnabled = YES;
+    self.multipleTouchEnabled = NO;
+    self.exclusiveTouch = NO;
+
+    // Dedicated full-screen backdrop UIButton behind the Sonic '06 dialog box for clean tap-outside dismiss
+    _backdropButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _backdropButton.backgroundColor = [UIColor clearColor];
+    _backdropButton.userInteractionEnabled = YES;
+    _backdropButton.accessibilityLabel = KronosCastLocalizedString(@"close");
+    [_backdropButton addTarget:self action:@selector(onTapBackdrop) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_backdropButton];
 
     // Outer metallic silver-blue Sonic '06 window frame
     _outerFrame = [[UIView alloc] initWithFrame:CGRectZero];
     _outerFrame.backgroundColor = [UIColor colorWithRed:0.04f green:0.09f blue:0.20f alpha:0.98f];
+    _outerFrame.userInteractionEnabled = YES;
     _outerFrame.layer.cornerRadius = 12.0f;
     _outerFrame.layer.borderWidth = 2.0f;
-    _outerFrame.layer.borderColor = [UIColor colorWithRed:0.42f green:0.72f blue:1.0f alpha:0.85f].CGColor;
+    _outerFrame.layer.borderColor = [UIColor colorWithRed:0.42f green:0.72f blue:1.0f alpha:0.88f].CGColor;
     _outerFrame.layer.shadowColor = [UIColor colorWithRed:0.0f green:0.35f blue:0.95f alpha:0.55f].CGColor;
     _outerFrame.layer.shadowRadius = 18.0f;
     _outerFrame.layer.shadowOpacity = 0.75f;
@@ -12534,9 +12577,10 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
 
     // Inner framed Sonic '06 midnight-navy panel with fine cyan inner bevel
     _innerCard = [[UIView alloc] initWithFrame:CGRectZero];
+    _innerCard.userInteractionEnabled = YES;
     _innerCard.layer.cornerRadius = 9.0f;
     _innerCard.layer.borderWidth = 1.0f;
-    _innerCard.layer.borderColor = [UIColor colorWithRed:0.20f green:0.55f blue:0.95f alpha:0.45f].CGColor;
+    _innerCard.layer.borderColor = [UIColor colorWithRed:0.20f green:0.55f blue:0.95f alpha:0.48f].CGColor;
     _innerCard.clipsToBounds = YES;
     [_outerFrame addSubview:_innerCard];
 
@@ -12552,41 +12596,63 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     // Iconic Sonic '06 gold-amber header accent strip
     _goldAccentBar = [[UIView alloc] initWithFrame:CGRectZero];
     _goldAccentBar.backgroundColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:1.0f];
+    _goldAccentBar.userInteractionEnabled = NO;
     [_innerCard addSubview:_goldAccentBar];
 
     _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _titleLabel.text = KronosCastLocalizedString(@"title");
     _titleLabel.textColor = [UIColor whiteColor];
     _titleLabel.font = [UIFont systemFontOfSize:16.5f weight:UIFontWeightHeavy];
+    _titleLabel.userInteractionEnabled = NO;
     [_innerCard addSubview:_titleLabel];
 
     _betaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _betaLabel.text = @"BETA";
     _betaLabel.textColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.24f alpha:1.0f];
-    _betaLabel.font = [UIFont monospacedSystemFontOfSize:10.5f weight:UIFontWeightBold];
+    _betaLabel.font = [UIFont monospacedSystemFontOfSize:10.0f weight:UIFontWeightBold];
     _betaLabel.textAlignment = NSTextAlignmentCenter;
     _betaLabel.layer.borderWidth = 1.0f;
     _betaLabel.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.75f].CGColor;
     _betaLabel.layer.cornerRadius = 4.0f;
+    _betaLabel.userInteractionEnabled = NO;
     [_innerCard addSubview:_betaLabel];
+
+    // Top-right always-enabled ✕ dismiss button
+    _topCloseButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [_topCloseButton setTitle:@"✕" forState:UIControlStateNormal];
+    [_topCloseButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [_topCloseButton setTitleColor:[UIColor colorWithRed:0.98f green:0.80f blue:0.24f alpha:1.0f] forState:UIControlStateHighlighted];
+    _topCloseButton.titleLabel.font = [UIFont systemFontOfSize:17.0f weight:UIFontWeightBold];
+    _topCloseButton.backgroundColor = [UIColor colorWithRed:0.10f green:0.22f blue:0.46f alpha:0.92f];
+    _topCloseButton.layer.cornerRadius = 8.0f;
+    _topCloseButton.layer.borderWidth = 1.2f;
+    _topCloseButton.layer.borderColor = [UIColor colorWithRed:0.45f green:0.75f blue:1.0f alpha:0.65f].CGColor;
+    _topCloseButton.userInteractionEnabled = YES;
+    _topCloseButton.enabled = YES;
+    [_topCloseButton addTarget:self action:@selector(onTapCloseButton) forControlEvents:UIControlEventTouchUpInside];
+    [_topCloseButton addTarget:self action:@selector(onActionBtnTouchDown:) forControlEvents:(UIControlEventTouchDown | UIControlEventTouchDragEnter)];
+    [_topCloseButton addTarget:self action:@selector(onActionBtnTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
+    [_innerCard addSubview:_topCloseButton];
 
     _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _subtitleLabel.text = KronosCastLocalizedString(@"subtitle");
     _subtitleLabel.textColor = [UIColor colorWithRed:0.75f green:0.85f blue:0.98f alpha:0.88f];
     _subtitleLabel.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightMedium];
     _subtitleLabel.numberOfLines = 1;
+    _subtitleLabel.userInteractionEnabled = NO;
     [_innerCard addSubview:_subtitleLabel];
 
     _statusBar = [[UIView alloc] initWithFrame:CGRectZero];
-    _statusBar.backgroundColor = [UIColor colorWithRed:0.08f green:0.18f blue:0.38f alpha:0.70f];
+    _statusBar.backgroundColor = [UIColor colorWithRed:0.08f green:0.18f blue:0.38f alpha:0.72f];
     _statusBar.layer.cornerRadius = 6.0f;
     _statusBar.layer.borderWidth = 1.0f;
-    _statusBar.layer.borderColor = [UIColor colorWithRed:0.30f green:0.60f blue:1.0f alpha:0.35f].CGColor;
+    _statusBar.layer.borderColor = [UIColor colorWithRed:0.30f green:0.60f blue:1.0f alpha:0.38f].CGColor;
+    _statusBar.userInteractionEnabled = NO;
     [_innerCard addSubview:_statusBar];
 
     _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     _spinner.color = [UIColor colorWithRed:0.45f green:0.82f blue:1.0f alpha:1.0f];
-    _spinner.transform = CGAffineTransformMakeScale(0.80f, 0.80f);
+    _spinner.transform = CGAffineTransformMakeScale(0.82f, 0.82f);
     [_statusBar addSubview:_spinner];
 
     _liveDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 9.0f, 9.0f)];
@@ -12600,34 +12666,48 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     _statusLabel.font = [UIFont systemFontOfSize:12.5f weight:UIFontWeightSemibold];
     [_statusBar addSubview:_statusLabel];
 
-    _listScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _listScroll = [[Sonic06CastScrollView alloc] initWithFrame:CGRectZero];
     _listScroll.showsVerticalScrollIndicator = YES;
+    _listScroll.delaysContentTouches = NO;
+    _listScroll.canCancelContentTouches = YES;
+    _listScroll.alwaysBounceVertical = NO;
+    _listScroll.userInteractionEnabled = YES;
     [_innerCard addSubview:_listScroll];
 
     _emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _emptyLabel.text = KronosCastLocalizedString(@"empty");
-    _emptyLabel.textColor = [UIColor colorWithRed:0.66f green:0.78f blue:0.94f alpha:0.78f];
+    _emptyLabel.textColor = [UIColor colorWithRed:0.66f green:0.78f blue:0.94f alpha:0.80f];
     _emptyLabel.font = [UIFont systemFontOfSize:12.5f weight:UIFontWeightMedium];
     _emptyLabel.textAlignment = NSTextAlignmentCenter;
     _emptyLabel.numberOfLines = 3;
+    _emptyLabel.userInteractionEnabled = NO;
     [_listScroll addSubview:_emptyLabel];
 
     _primaryActionButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    _primaryActionButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
-    _primaryActionButton.layer.cornerRadius = 7.0f;
-    _primaryActionButton.layer.borderWidth = 1.25f;
+    _primaryActionButton.titleLabel.font = [UIFont systemFontOfSize:14.0f weight:UIFontWeightBold];
+    _primaryActionButton.layer.cornerRadius = 8.0f;
+    _primaryActionButton.layer.borderWidth = 1.35f;
+    _primaryActionButton.userInteractionEnabled = YES;
+    _primaryActionButton.enabled = YES;
     [_primaryActionButton addTarget:self action:@selector(onTapPrimaryAction) forControlEvents:UIControlEventTouchUpInside];
+    [_primaryActionButton addTarget:self action:@selector(onActionBtnTouchDown:) forControlEvents:(UIControlEventTouchDown | UIControlEventTouchDragEnter)];
+    [_primaryActionButton addTarget:self action:@selector(onActionBtnTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
     [_innerCard addSubview:_primaryActionButton];
 
     _closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    [_closeButton setTitle:KronosCastLocalizedString(@"close") forState:UIControlStateNormal];
+    NSString *closeTitle = [NSString stringWithFormat:@"✕  %@", KronosCastLocalizedString(@"close")];
+    [_closeButton setTitle:closeTitle forState:UIControlStateNormal];
     [_closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    _closeButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
-    _closeButton.backgroundColor = [UIColor colorWithRed:0.12f green:0.32f blue:0.68f alpha:0.95f];
-    _closeButton.layer.cornerRadius = 7.0f;
-    _closeButton.layer.borderWidth = 1.25f;
-    _closeButton.layer.borderColor = [UIColor colorWithRed:0.45f green:0.75f blue:1.0f alpha:0.70f].CGColor;
-    [_closeButton addTarget:self action:@selector(closeModal) forControlEvents:UIControlEventTouchUpInside];
+    _closeButton.titleLabel.font = [UIFont systemFontOfSize:14.0f weight:UIFontWeightBold];
+    _closeButton.backgroundColor = [UIColor colorWithRed:0.12f green:0.32f blue:0.68f alpha:0.96f];
+    _closeButton.layer.cornerRadius = 8.0f;
+    _closeButton.layer.borderWidth = 1.35f;
+    _closeButton.layer.borderColor = [UIColor colorWithRed:0.45f green:0.75f blue:1.0f alpha:0.78f].CGColor;
+    _closeButton.userInteractionEnabled = YES;
+    _closeButton.enabled = YES;
+    [_closeButton addTarget:self action:@selector(onTapCloseButton) forControlEvents:UIControlEventTouchUpInside];
+    [_closeButton addTarget:self action:@selector(onActionBtnTouchDown:) forControlEvents:(UIControlEventTouchDown | UIControlEventTouchDragEnter)];
+    [_closeButton addTarget:self action:@selector(onActionBtnTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
     [_innerCard addSubview:_closeButton];
 
     // Start mDNS discovery ONLY when this modal is open
@@ -12644,11 +12724,13 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    _backdropButton.frame = self.bounds;
+
     UIEdgeInsets safe = self.safeAreaInsets;
-    CGFloat availW = self.bounds.size.width - safe.left - safe.right - 28.0f;
-    CGFloat availH = self.bounds.size.height - safe.top - safe.bottom - 22.0f;
-    CGFloat cardW = fmin(520.0f, fmax(300.0f, availW));
-    CGFloat cardH = fmin(340.0f, fmax(245.0f, availH));
+    CGFloat availW = self.bounds.size.width - safe.left - safe.right - 24.0f;
+    CGFloat availH = self.bounds.size.height - safe.top - safe.bottom - 16.0f;
+    CGFloat cardW = fmin(540.0f, fmax(308.0f, availW));
+    CGFloat cardH = fmin(352.0f, fmax(264.0f, availH));
 
     _outerFrame.frame = CGRectMake(
         safe.left + (self.bounds.size.width - safe.left - safe.right - cardW) * 0.5f,
@@ -12662,19 +12744,20 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     const CGFloat pad = 14.0f;
 
     _goldAccentBar.frame = CGRectMake(0.0f, 0.0f, w, 3.0f);
-    _titleLabel.frame = CGRectMake(pad, 11.0f, w - pad * 2.0f - 54.0f, 22.0f);
-    _betaLabel.frame = CGRectMake(w - pad - 48.0f, 13.0f, 48.0f, 18.0f);
-    _subtitleLabel.frame = CGRectMake(pad, 34.0f, w - pad * 2.0f, 17.0f);
+    _topCloseButton.frame = CGRectMake(w - pad - 38.0f, 9.0f, 38.0f, 34.0f);
+    _betaLabel.frame = CGRectMake(CGRectGetMinX(_topCloseButton.frame) - 54.0f, 15.0f, 46.0f, 18.0f);
+    _titleLabel.frame = CGRectMake(pad, 11.0f, CGRectGetMinX(_betaLabel.frame) - pad - 8.0f, 22.0f);
+    _subtitleLabel.frame = CGRectMake(pad, 34.0f, CGRectGetMinX(_topCloseButton.frame) - pad - 8.0f, 17.0f);
 
     _statusBar.frame = CGRectMake(pad, 56.0f, w - pad * 2.0f, 30.0f);
     _spinner.center = CGPointMake(16.0f, 15.0f);
     _liveDot.center = CGPointMake(16.0f, 15.0f);
     _statusLabel.frame = CGRectMake(32.0f, 0.0f, _statusBar.bounds.size.width - 40.0f, 30.0f);
 
-    const CGFloat footerH = 38.0f;
+    const CGFloat footerH = 44.0f;
     const CGFloat footerY = h - footerH - 12.0f;
     const CGFloat listTop = 94.0f;
-    const CGFloat listH = fmax(70.0f, footerY - listTop - 10.0f);
+    const CGFloat listH = fmax(76.0f, footerY - listTop - 10.0f);
     _listScroll.frame = CGRectMake(pad, listTop, w - pad * 2.0f, listH);
     _emptyLabel.frame = CGRectMake(12.0f, (listH - 54.0f) * 0.5f, _listScroll.bounds.size.width - 24.0f, 54.0f);
 
@@ -12688,20 +12771,52 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
 
 - (void)layoutDeviceRows {
     const CGFloat rowW = _listScroll.bounds.size.width;
-    const CGFloat rowH = 42.0f;
-    const CGFloat gap = 7.0f;
+    const CGFloat rowH = 54.0f;
+    const CGFloat gap = 8.0f;
     for (NSUInteger i = 0; i < _deviceRows.count; ++i) {
         UIButton *row = _deviceRows[i];
         row.frame = CGRectMake(0.0f, i * (rowH + gap), rowW, rowH);
         UILabel *nameLbl = [row viewWithTag:101];
         UILabel *badgeLbl = [row viewWithTag:102];
-        if (badgeLbl) badgeLbl.frame = CGRectMake(rowW - 64.0f, 10.0f, 54.0f, 22.0f);
-        if (nameLbl) nameLbl.frame = CGRectMake(12.0f, 0.0f, rowW - 84.0f, rowH);
+        UILabel *detailLbl = [row viewWithTag:103];
+        if (badgeLbl) badgeLbl.frame = CGRectMake(rowW - 70.0f, (rowH - 24.0f) * 0.5f, 58.0f, 24.0f);
+        if (nameLbl) nameLbl.frame = CGRectMake(14.0f, 7.0f, rowW - 94.0f, 21.0f);
+        if (detailLbl) detailLbl.frame = CGRectMake(14.0f, 29.0f, rowW - 94.0f, 17.0f);
     }
     CGFloat contentH = (_deviceRows.count > 0)
         ? (_deviceRows.count * (rowH + gap) - gap)
         : _listScroll.bounds.size.height;
     _listScroll.contentSize = CGSizeMake(rowW, fmax(contentH, _listScroll.bounds.size.height));
+}
+
+- (void)onActionBtnTouchDown:(UIButton *)sender {
+    sender.alpha = 0.72f;
+    sender.transform = CGAffineTransformMakeScale(0.975f, 0.975f);
+}
+
+- (void)onActionBtnTouchUp:(UIButton *)sender {
+    sender.alpha = 1.0f;
+    sender.transform = CGAffineTransformIdentity;
+}
+
+- (void)onRowTouchDown:(UIButton *)sender {
+    sender.alpha = 0.82f;
+    sender.transform = CGAffineTransformMakeScale(0.985f, 0.985f);
+    sender.layer.borderColor = [UIColor colorWithRed:0.98f green:0.84f blue:0.28f alpha:1.0f].CGColor;
+}
+
+- (void)onRowTouchUp:(UIButton *)sender {
+    sender.alpha = 1.0f;
+    sender.transform = CGAffineTransformIdentity;
+}
+
+- (BOOL)isAnyDeviceRowTracking {
+    for (UIButton *row in _deviceRows) {
+        if (row.isTracking || row.isHighlighted) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 - (void)refreshStateAndDeviceList {
@@ -12760,6 +12875,10 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
         _statusLabel.textColor = [UIColor colorWithRed:0.85f green:0.93f blue:1.0f alpha:1.0f];
     }
 
+    // Close controls are ALWAYS enabled so the user can never be trapped
+    _closeButton.enabled = YES;
+    _topCloseButton.enabled = YES;
+
     // Primary button switches cleanly between Disconnect (when active) and Refresh (when idle)
     if (isActive) {
         [_primaryActionButton setTitle:KronosCastLocalizedString(@"disconnect") forState:UIControlStateNormal];
@@ -12773,10 +12892,15 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
         _primaryActionButton.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.65f].CGColor;
     }
 
+    // Never tear down and rebuild device row buttons while a finger is actively pressing one
+    if ([self isAnyDeviceRowTracking]) {
+        return;
+    }
+
     // Rebuild device rows only when discovered list or highlight/active state actually changes
     NSMutableString *sig = [NSMutableString stringWithFormat:@"%d|%d|%s|", snap.state, _selectedIndex, snap.activeDeviceId];
     for (int i = 0; i < _deviceCount; ++i) {
-        [sig appendFormat:@"%s:%s:%d;", _devices[i].id, _devices[i].name, _devices[i].resolved ? 1 : 0];
+        [sig appendFormat:@"%s:%s:%s:%u:%d;", _devices[i].id, _devices[i].name, _devices[i].ip, (unsigned)_devices[i].port, _devices[i].resolved ? 1 : 0];
     }
     if (_lastRenderedDeviceSig && [_lastRenderedDeviceSig isEqualToString:sig]) {
         return;
@@ -12797,44 +12921,59 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
 
         UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
         row.tag = i;
-        row.layer.cornerRadius = 7.0f;
-        row.layer.borderWidth = isCurrent ? 1.6f : (isFocused ? 1.25f : 1.0f);
+        row.userInteractionEnabled = YES;
+        row.enabled = YES;
+        row.layer.cornerRadius = 8.0f;
+        row.layer.borderWidth = isCurrent ? 1.8f : (isFocused ? 1.4f : 1.1f);
         if (isCurrent) {
-            row.backgroundColor = [UIColor colorWithRed:0.08f green:0.34f blue:0.28f alpha:0.85f];
-            row.layer.borderColor = [UIColor colorWithRed:0.25f green:0.95f blue:0.62f alpha:0.90f].CGColor;
+            row.backgroundColor = [UIColor colorWithRed:0.08f green:0.34f blue:0.28f alpha:0.90f];
+            row.layer.borderColor = [UIColor colorWithRed:0.25f green:0.95f blue:0.62f alpha:0.92f].CGColor;
         } else if (isFocused) {
-            row.backgroundColor = [UIColor colorWithRed:0.12f green:0.28f blue:0.56f alpha:0.92f];
-            row.layer.borderColor = [UIColor colorWithRed:0.96f green:0.75f blue:0.20f alpha:0.90f].CGColor;
+            row.backgroundColor = [UIColor colorWithRed:0.12f green:0.28f blue:0.56f alpha:0.94f];
+            row.layer.borderColor = [UIColor colorWithRed:0.96f green:0.75f blue:0.20f alpha:0.92f].CGColor;
         } else {
-            row.backgroundColor = [UIColor colorWithRed:0.07f green:0.15f blue:0.31f alpha:0.78f];
-            row.layer.borderColor = [UIColor colorWithRed:0.30f green:0.55f blue:0.90f alpha:0.35f].CGColor;
+            row.backgroundColor = [UIColor colorWithRed:0.07f green:0.15f blue:0.31f alpha:0.84f];
+            row.layer.borderColor = [UIColor colorWithRed:0.30f green:0.55f blue:0.90f alpha:0.42f].CGColor;
         }
         [row addTarget:self action:@selector(onTapDeviceRow:) forControlEvents:UIControlEventTouchUpInside];
+        [row addTarget:self action:@selector(onRowTouchDown:) forControlEvents:(UIControlEventTouchDown | UIControlEventTouchDragEnter)];
+        [row addTarget:self action:@selector(onRowTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
 
         UILabel *nameLbl = [[UILabel alloc] initWithFrame:CGRectZero];
         nameLbl.tag = 101;
-        NSString *nameText = [NSString stringWithUTF8String:d.name];
-        if (!d.resolved) {
-            nameText = [NSString stringWithFormat:@"%@ (%@)", nameText, KronosCastLocalizedString(@"resolving")];
-        }
-        nameLbl.text = nameText;
-        nameLbl.textColor = d.resolved ? [UIColor whiteColor] : [UIColor colorWithWhite:0.75f alpha:0.85f];
-        nameLbl.font = [UIFont systemFontOfSize:14.0f weight:UIFontWeightSemibold];
+        nameLbl.text = [NSString stringWithUTF8String:d.name];
+        nameLbl.textColor = d.resolved ? [UIColor whiteColor] : [UIColor colorWithWhite:0.78f alpha:0.88f];
+        nameLbl.font = [UIFont systemFontOfSize:14.5f weight:UIFontWeightBold];
         nameLbl.userInteractionEnabled = NO;
         [row addSubview:nameLbl];
+
+        UILabel *detailLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        detailLbl.tag = 103;
+        if (d.resolved && d.ip[0] != '\0') {
+            detailLbl.text = [NSString stringWithFormat:@"%s:%u", d.ip, (unsigned)(d.port ? d.port : 8009u)];
+            detailLbl.textColor = isCurrent
+                ? [UIColor colorWithRed:0.55f green:1.0f blue:0.78f alpha:0.95f]
+                : [UIColor colorWithRed:0.68f green:0.84f blue:1.0f alpha:0.86f];
+        } else {
+            detailLbl.text = KronosCastLocalizedString(@"resolving");
+            detailLbl.textColor = [UIColor colorWithRed:0.95f green:0.82f blue:0.42f alpha:0.88f];
+        }
+        detailLbl.font = [UIFont monospacedSystemFontOfSize:11.5f weight:UIFontWeightMedium];
+        detailLbl.userInteractionEnabled = NO;
+        [row addSubview:detailLbl];
 
         UILabel *badgeLbl = [[UILabel alloc] initWithFrame:CGRectZero];
         badgeLbl.tag = 102;
         badgeLbl.text = [NSString stringWithUTF8String:d.badge[0] ? d.badge : "Cast"];
         badgeLbl.textAlignment = NSTextAlignmentCenter;
-        badgeLbl.font = [UIFont systemFontOfSize:11.0f weight:UIFontWeightBold];
+        badgeLbl.font = [UIFont systemFontOfSize:11.5f weight:UIFontWeightBold];
         badgeLbl.textColor = isCurrent
             ? [UIColor colorWithRed:0.35f green:1.0f blue:0.70f alpha:1.0f]
             : [UIColor colorWithRed:0.65f green:0.88f blue:1.0f alpha:0.95f];
-        badgeLbl.backgroundColor = [UIColor colorWithRed:0.04f green:0.10f blue:0.22f alpha:0.85f];
+        badgeLbl.backgroundColor = [UIColor colorWithRed:0.04f green:0.10f blue:0.22f alpha:0.88f];
         badgeLbl.layer.cornerRadius = 5.0f;
         badgeLbl.layer.borderWidth = 1.0f;
-        badgeLbl.layer.borderColor = [UIColor colorWithRed:0.35f green:0.68f blue:1.0f alpha:0.45f].CGColor;
+        badgeLbl.layer.borderColor = [UIColor colorWithRed:0.35f green:0.68f blue:1.0f alpha:0.48f].CGColor;
         badgeLbl.clipsToBounds = YES;
         badgeLbl.userInteractionEnabled = NO;
         [row addSubview:badgeLbl];
@@ -12843,6 +12982,28 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
         [_deviceRows addObject:row];
     }
     [self layoutDeviceRows];
+}
+
+- (void)connectToDeviceAtIndex:(int)idx {
+    if (idx < 0 || idx >= _deviceCount) return;
+    _selectedIndex = idx;
+    const KronosCastDeviceInfo d = _devices[idx];
+    const char *ipStr = (d.ip[0] != '\0') ? d.ip : "unresolved";
+    const unsigned portNum = (unsigned)(d.port ? d.port : 8009u);
+    char logMsg[256];
+    std::snprintf(logMsg, sizeof(logMsg), "User tapped device: %s (%s:%u)", d.name, ipStr, portNum);
+    KronosCastLogUI(logMsg);
+
+    [_haptic impactOccurred];
+    if (KronosCastConnectToDevice(d.id)) {
+        // Immediate visual transition to Connecting... before async session queue updates state
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"connecting");
+        _statusLabel.textColor = [UIColor colorWithRed:0.98f green:0.84f blue:0.35f alpha:1.0f];
+    }
+    [self refreshStateAndDeviceList];
 }
 
 - (void)onPollTick {
@@ -12875,9 +13036,7 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
         if (snap.state == KRONOS_CAST_STATE_STREAMING) {
             [self onTapPrimaryAction];
         } else if (_deviceCount > 0 && _selectedIndex >= 0 && _selectedIndex < _deviceCount) {
-            [_haptic impactOccurred];
-            KronosCastConnectToDevice(_devices[_selectedIndex].id);
-            [self refreshStateAndDeviceList];
+            [self connectToDeviceAtIndex:_selectedIndex];
         }
     } else if (btnB && !_prevB) {
         [self closeModal];
@@ -12890,12 +13049,9 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
 }
 
 - (void)onTapDeviceRow:(UIButton *)sender {
+    [self onRowTouchUp:sender];
     const int idx = static_cast<int>(sender.tag);
-    if (idx < 0 || idx >= _deviceCount) return;
-    _selectedIndex = idx;
-    [_haptic impactOccurred];
-    KronosCastConnectToDevice(_devices[idx].id);
-    [self refreshStateAndDeviceList];
+    [self connectToDeviceAtIndex:idx];
 }
 
 - (void)onTapPrimaryAction {
@@ -12906,20 +13062,45 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
         snap.state == KRONOS_CAST_STATE_CONNECTING ||
         snap.state == KRONOS_CAST_STATE_LAUNCHING ||
         snap.state == KRONOS_CAST_STATE_NEGOTIATING) {
+        KronosCastLogUI("User tapped Disconnect");
         KronosCastDisconnect();
         if (g_overlayView) {
             [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
         }
     } else {
+        KronosCastLogUI("User tapped Refresh");
         KronosCastStopDiscovery();
         KronosCastStartDiscovery();
     }
     [self refreshStateAndDeviceList];
 }
 
+- (void)onTapBackdrop {
+    KronosCastLogUI("User tapped dimmed backdrop to close modal");
+    [self closeModal];
+}
+
+- (void)onTapCloseButton {
+    [_haptic impactOccurred];
+    [self closeModal];
+}
+
 - (void)closeModal {
     [_pollTimer invalidate];
     _pollTimer = nil;
+
+    // If a connection attempt is still in flight, cancel it cleanly on Close so the user is never trapped
+    KronosCastStatusSnapshot snap{};
+    KronosCastGetStatusSnapshot(&snap);
+    if (snap.state == KRONOS_CAST_STATE_CONNECTING ||
+        snap.state == KRONOS_CAST_STATE_LAUNCHING ||
+        snap.state == KRONOS_CAST_STATE_NEGOTIATING) {
+        KronosCastLogUI("User closed modal — cancelling in-flight connection attempt");
+        KronosCastDisconnect();
+    } else {
+        KronosCastLogUI("User closed modal");
+    }
+
     // STRICT: Stop mDNS scanning immediately on modal dismiss
     KronosCastStopDiscovery();
     g_wirelessCastModalOpen.store(false, std::memory_order_release);
@@ -12928,7 +13109,11 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     }
     [self removeFromSuperview];
     if (g_overlayView) {
+        g_overlayView.userInteractionEnabled = YES;
         [g_overlayView applyInputDeviceVisibility];
+        if (g_overlayView.wirelessCastTVMode && g_overlayView.tvPhysicalControllerMode) {
+            [g_overlayView wakeTVOledScreenAnimated:YES];
+        }
     }
 }
 
@@ -13105,6 +13290,12 @@ static void LogTVModeInputState(bool tvActive) {
     if (self.touchOverlayView && self.touchOverlayView.superview == self) {
         [self bringSubviewToFront:self.touchOverlayView];
     }
+    if (g_genericMapperView && g_genericMapperView.superview == self) {
+        [self bringSubviewToFront:g_genericMapperView];
+    }
+    if (g_wirelessCastModalView && g_wirelessCastModalView.superview == self) {
+        [self bringSubviewToFront:g_wirelessCastModalView];
+    }
 }
 @end
 
@@ -13195,8 +13386,12 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
             if (!g_overlayView.duoSeatedModeActive && g_overlayView.superview == hostView) {
                 [hostView bringSubviewToFront:g_overlayView];
             }
-            if (g_genericMapperView) [hostView bringSubviewToFront:g_genericMapperView];
-            if (g_wirelessCastModalView) [hostView bringSubviewToFront:g_wirelessCastModalView];
+            if (g_genericMapperView && g_genericMapperView.superview) {
+                [g_genericMapperView.superview bringSubviewToFront:g_genericMapperView];
+            }
+            if (g_wirelessCastModalView && g_wirelessCastModalView.superview) {
+                [g_wirelessCastModalView.superview bringSubviewToFront:g_wirelessCastModalView];
+            }
             return;
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
@@ -13722,25 +13917,50 @@ void MarathonIOS_OpenWirelessCastModal(void) {
     g_wirelessCastModalOpen.store(true, std::memory_order_release);
     KronosCastSetStateCallback(KronosCastGlobalStateChanged);
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Strictly hide & disable the virtual controller / joystick overlay immediately so ZERO touch controls
+        // remain visible over or behind the Wireless TV Cast modal or steal direct finger taps!
         if (g_overlayView) {
+            [g_overlayView cancelTVOledBlackoutTimer];
+            [g_overlayView toggleQuickBarOpen:NO animated:NO];
             [g_overlayView resetAllInputs];
-        }
-        if (g_wirelessCastModalView) {
-            [g_wirelessCastModalView.superview bringSubviewToFront:g_wirelessCastModalView];
-            return;
+            g_overlayView.hidden = YES;
+            g_overlayView.userInteractionEnabled = NO;
+            [g_overlayView applyInputDeviceVisibility];
         }
         UIWindow *keyWin = FindActiveAppWindow();
         if (!keyWin) {
             g_wirelessCastModalOpen.store(false, std::memory_order_release);
+            if (g_overlayView) {
+                g_overlayView.userInteractionEnabled = YES;
+                [g_overlayView applyInputDeviceVisibility];
+            }
             return;
         }
-        UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
-        Sonic06WirelessCastModalView *modal = [[Sonic06WirelessCastModalView alloc] initWithFrame:hostView.bounds];
+        EnsurePrimaryApplicationWindowIsKey(keyWin);
+        if (g_wirelessCastModalView) {
+            if (g_wirelessCastModalView.superview != keyWin) {
+                [g_wirelessCastModalView removeFromSuperview];
+                g_wirelessCastModalView.frame = keyWin.bounds;
+                [keyWin addSubview:g_wirelessCastModalView];
+            }
+            g_wirelessCastModalView.userInteractionEnabled = YES;
+            g_wirelessCastModalView.layer.zPosition = 10000.0f;
+            [keyWin bringSubviewToFront:g_wirelessCastModalView];
+            return;
+        }
+        // Host directly on the topmost interactive primary UIWindow (above BOTH the Metal view AND
+        // MarathonIOSRootContainerView / MarathonTouchOverlayView) so layoutSubviews can never re-stack
+        // the virtual joystick on top of the Wireless TV Cast picker!
+        Sonic06WirelessCastModalView *modal = [[Sonic06WirelessCastModalView alloc] initWithFrame:keyWin.bounds];
+        modal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        modal.userInteractionEnabled = YES;
+        modal.layer.zPosition = 10000.0f;
         g_wirelessCastModalView = modal;
-        [hostView addSubview:modal];
-        [hostView bringSubviewToFront:modal];
+        [keyWin addSubview:modal];
+        [keyWin bringSubviewToFront:modal];
         [modal setNeedsLayout];
         [modal layoutIfNeeded];
+        KronosCastLogUI("Opened Wireless TV Cast modal on primary UIWindow (virtual joystick hidden & disabled)");
     });
 }
 

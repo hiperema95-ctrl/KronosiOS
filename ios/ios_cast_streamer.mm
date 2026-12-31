@@ -1819,6 +1819,11 @@ void KronosCastSetStateCallback(KronosCastStateCallback cb) {
     g_stateCallback.store(cb, std::memory_order_release);
 }
 
+void KronosCastLogUI(const char* message) {
+    if (!message || message[0] == '\0') return;
+    CastLog("[CastUI] %s", message);
+}
+
 void KronosCastCaptureMetalFrame(void* commandBufferMtl,
                                  void* sceneColorTexMtl,
                                  void* uiOverlayTexMtl,

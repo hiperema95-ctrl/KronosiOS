@@ -6377,3 +6377,62 @@ test('KronosiOS v1.1.0 Step 1: Unified Wireless TV Cast (Sonic 06 modal + free C
   }
 });
 
+test('KronosiOS v1.1.0 Step 1 Hotfix: topmost UIWindow Cast modal, hidden/disabled virtual joystick, >=52pt tappable rows, Close/Cancel/Backdrop & [CastUI] log', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const castHeader = files.find((f) => f.path === 'ios/include/ios_cast_streamer.h')!.content;
+  const castMm = files.find((f) => f.path === 'ios/ios_cast_streamer.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+
+  // 1. Version stays pinned at 1.1.0
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
+
+  // 2. Native UIKit Sonic '06 modal hosted directly on topmost interactive primary UIWindow above virtual controller
+  assert.match(vcMm, /EnsurePrimaryApplicationWindowIsKey\(keyWin\);/);
+  assert.match(vcMm, /Sonic06WirelessCastModalView \*modal = \[\[Sonic06WirelessCastModalView alloc\] initWithFrame:keyWin\.bounds\];/);
+  assert.match(vcMm, /modal\.userInteractionEnabled = YES;/);
+  assert.match(vcMm, /modal\.layer\.zPosition = 10000\.0f;/);
+  assert.match(vcMm, /\[keyWin addSubview:modal\];/);
+  assert.match(vcMm, /\[keyWin bringSubviewToFront:modal\];/);
+  // MarathonIOSRootContainerView layoutSubviews also keeps modals above touchOverlayView if co-hosted
+  assert.match(vcMm, /if \(g_wirelessCastModalView && g_wirelessCastModalView\.superview == self\)\s*\{\s*\[self bringSubviewToFront:g_wirelessCastModalView\];\s*\}/);
+
+  // 3. Strictly hide & disable virtual joystick / touch overlay while Wireless TV Cast modal is open
+  assert.match(vcMm, /g_overlayView\.hidden = YES;\s*g_overlayView\.userInteractionEnabled = NO;/);
+  assert.match(vcMm, /if \(g_wirelessCastModalOpen\.load\(std::memory_order_acquire\)\) return YES;/);
+  assert.match(vcMm, /- \(UIView \*\)hitTest:\(CGPoint\)point withEvent:\(UIEvent \*\)event \{\s*if \(g_wirelessCastModalOpen\.load\(std::memory_order_acquire\)\) \{\s*return nil;\s*\}/);
+  assert.match(vcMm, /const BOOL finalHidden = castModalOpen \? YES : effectiveHidden;/);
+  assert.match(vcMm, /self\.userInteractionEnabled = !finalHidden;/);
+
+  // 4. Guaranteed tappable UIButtons: >= 52pt (54pt) press-highlighted device rows inside non-delaying scroll view, Close/Cancel, Backdrop dismiss & Disconnect
+  assert.match(vcMm, /@interface Sonic06CastScrollView : UIScrollView/);
+  assert.match(vcMm, /_listScroll\.delaysContentTouches = NO;/);
+  assert.match(vcMm, /const CGFloat rowH = 54\.0f;/);
+  assert.match(vcMm, /row\.userInteractionEnabled = YES;/);
+  assert.match(vcMm, /\[row addTarget:self action:@selector\(onTapDeviceRow:\) forControlEvents:UIControlEventTouchUpInside\];/);
+  assert.match(vcMm, /\[row addTarget:self action:@selector\(onRowTouchDown:\) forControlEvents:\(UIControlEventTouchDown \| UIControlEventTouchDragEnter\)\];/);
+  assert.match(vcMm, /\[_backdropButton addTarget:self action:@selector\(onTapBackdrop\) forControlEvents:UIControlEventTouchUpInside\];/);
+  assert.match(vcMm, /\[_topCloseButton setTitle:@"✕" forState:UIControlStateNormal\];/);
+  assert.match(vcMm, /\[_closeButton addTarget:self action:@selector\(onTapCloseButton\) forControlEvents:UIControlEventTouchUpInside\];/);
+  assert.match(vcMm, /\[_primaryActionButton addTarget:self action:@selector\(onTapPrimaryAction\) forControlEvents:UIControlEventTouchUpInside\];/);
+  // Close while connecting cancels cleanly and restores virtual controller / TV Mode OLED state
+  assert.match(vcMm, /User closed modal — cancelling in-flight connection attempt/);
+  assert.match(vcMm, /g_overlayView\.userInteractionEnabled = YES;\s*\[g_overlayView applyInputDeviceVisibility\];/);
+
+  // 5. [CastUI] device tap logging into Documents/MarathonRecomp/Logs/ios_cast.log
+  assert.match(castHeader, /void KronosCastLogUI\(const char\* message\);/);
+  assert.match(castMm, /void KronosCastLogUI\(const char\* message\) \{\s*if \(!message \|\| message\[0\] == '\\0'\) return;\s*CastLog\("\[CastUI\] %s", message\);\s*\}/);
+  assert.match(vcMm, /std::snprintf\(logMsg, sizeof\(logMsg\), "User tapped device: %s \(%s:%u\)", d\.name, ipStr, portNum\);/);
+  assert.match(vcMm, /KronosCastLogUI\(logMsg\);/);
+
+  // 6. Zero ObjC++ trailing-return-type blocks & 100% byte-for-byte parity on all 27 files
+  assert.doesNotMatch(vcMm, /\^\([^)]*\)\s*->\s*(bool|BOOL|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+

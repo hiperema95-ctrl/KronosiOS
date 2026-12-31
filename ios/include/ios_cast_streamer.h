@@ -60,6 +60,7 @@ void KronosCastDisconnect(void);
 bool KronosCastIsStreaming(void);
 void KronosCastGetStatusSnapshot(KronosCastStatusSnapshot* outSnap);
 void KronosCastSetStateCallback(KronosCastStateCallback cb);
+void KronosCastLogUI(const char* message);
 
 // Zero-copy Metal present capture hook (100% no-op when !KronosCastIsStreaming())
 void KronosCastCaptureMetalFrame(void* commandBufferMtl,
