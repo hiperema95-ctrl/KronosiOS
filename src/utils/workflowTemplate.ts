@@ -19806,7 +19806,7 @@ echo "==> Patch iOS Clean-Room applicata con successo!"
 `;
 }
 
-export function generateReadmeMd(_p: WorkflowTemplateParams): string {
+export function generateReadmeMd(p: WorkflowTemplateParams): string {
   return `<div align="center">
 
 <img src="ios/AppIcon.jpg" alt="KronosiOS App Icon" width="128" height="128" />
@@ -19843,7 +19843,7 @@ export function generateReadmeMd(_p: WorkflowTemplateParams): string {
 
 **KronosiOS** brings [sonicnext-dev/MarathonRecomp](https://github.com/sonicnext-dev/MarathonRecomp.git) (**v1.0.0**, pinned to verified upstream commit \`048de7b788f575286277352c7c51b337dc24a68c\`) natively to iPhone and iPad using a clean-room modular overlay architecture inspired by [hiperema95-ctrl/edgyios](https://github.com/hiperema95-ctrl/edgyios).
 
-Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstream \`MarathonRecomp\` fresh on every build, applies the clean-room iOS overlay patches, cross-compiles all native \`arm64\` static libraries and Metal shaders on Apple Silicon runners, and outputs a ready-to-sideload \`.ipa\` (\`KronosiOS-v1.0.0-iOS-arm64.ipa\`) — **no Mac required**.
+Instead of maintaining a stale fork, the GitHub Actions CI pipeline clones upstream \`MarathonRecomp\` fresh on every build, applies the clean-room iOS overlay patches, cross-compiles all native \`arm64\` static libraries and Metal shaders on Apple Silicon runners, and outputs a ready-to-sideload \`.ipa\` (\`${p.appName}-v${p.appVersion}-iOS-arm64.ipa\`) — **no Mac required**.
 
 ---
 
@@ -19963,8 +19963,8 @@ KronosiOS is built strictly on open-source software and native Apple iOS system 
      \`https://drive.usercontent.google.com/download?id=YOUR_FILE_ID&export=download&confirm=t\`
      *(The workflow also automatically normalizes standard \`https://drive.google.com/file/d/YOUR_FILE_ID/view?usp=sharing\` links.)*
    - *(Alternatively, configure the 3 separate secrets: \`DEFAULT_XEX_URL\`, \`SHADER_ARC_URL\`, and \`SHADER_LT_ARC_URL\`.)*
-4. Open **Actions → Build KronosiOS v1.0.0 iOS IPA → Run workflow**.
-5. Download the build artifact **\`KronosiOS-v1.0.0-iOS-arm64.ipa\`** and install it on your iPhone or iPad using **Feather**, **LiveContainer**, **SideStore**, or **AltStore**.
+4. Open **Actions → Build ${p.appName} v${p.appVersion} iOS IPA → Run workflow**.
+5. Download the build artifact **\`${p.appName}-v${p.appVersion}-iOS-arm64.ipa\`** and install it on your iPhone or iPad using **Feather**, **LiveContainer**, **SideStore**, or **AltStore**.
 
 ---
 

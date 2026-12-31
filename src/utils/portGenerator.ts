@@ -95,7 +95,7 @@ export const DEFAULT_BUILD_CONFIG: PortBuildConfig = {
   upstreamRef: '048de7b788f575286277352c7c51b337dc24a68c',
   appName: 'KronosiOS',
   bundleId: 'com.hiperema.kronos06.ios',
-  appVersion: '1.0.0',
+  appVersion: '1.0.1',
   deploymentTarget: '17.0',
   rendererBackend: 'metal3-native',
   secretMode: 'single-archive',

@@ -810,9 +810,9 @@ test('legacy iOS/iPadOS compatibility: software BC1-BC7 fallback on Apple A13-A1
   assert.match(patcher, /Config::FrameGeneration\.InaccessibleValues\.insert\(EFrameGeneration::On\)/);
 });
 
-test('KronosiOS v1.0.0 app naming, build versioning, and AppIcon asset parity are configured consistently', () => {
+test('KronosiOS v1.0.1 app naming, build versioning, and AppIcon asset parity are configured consistently', () => {
   assert.equal(DEFAULT_BUILD_CONFIG.appName, 'KronosiOS');
-  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '1.0.0');
+  assert.equal(DEFAULT_BUILD_CONFIG.appVersion, '1.0.1');
   const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
   const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
   const workflow = files.find((f) => f.path === '.github/workflows/build-ios-ipa.yml')!.content;
@@ -821,25 +821,25 @@ test('KronosiOS v1.0.0 app naming, build versioning, and AppIcon asset parity ar
 
   assert.match(plist, /<key>CFBundleDisplayName<\/key>\s*<string>KronosiOS<\/string>/);
   assert.match(plist, /<key>CFBundleName<\/key>\s*<string>KronosiOS<\/string>/);
-  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.0\.0<\/string>/);
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.0\.1<\/string>/);
   assert.equal(plist, fs.readFileSync('ios/Info.plist', 'utf8'));
 
-  assert.match(workflow, /name: Build KronosiOS v1\.0\.0 iOS IPA/);
-  assert.match(workflow, /run-name: KronosiOS v1\.0\.0 \(build #\$\{\{ github\.run_number \}\}\)/);
+  assert.match(workflow, /name: Build KronosiOS v1\.0\.1 iOS IPA/);
+  assert.match(workflow, /run-name: KronosiOS v1\.0\.1 \(build #\$\{\{ github\.run_number \}\}\)/);
   assert.match(workflow, /APP_DISPLAY_NAME: "KronosiOS"/);
-  assert.match(workflow, /APP_VERSION: "1\.0\.0"/);
+  assert.match(workflow, /APP_VERSION: "1\.0\.1"/);
   assert.match(workflow, /APP_DIR="\$\{OUT_DIR\}\/Payload\/\$\{APP_DISPLAY_NAME\}\.app"/);
   assert.match(workflow, /plutil -replace CFBundleDisplayName -string "\$\{APP_DISPLAY_NAME\}"/);
   assert.match(workflow, /plutil -replace CFBundleName -string "\$\{APP_DISPLAY_NAME\}"/);
-  assert.match(workflow, /KronosiOS-v1\.0\.0-iOS-arm64\.ipa/);
+  assert.match(workflow, /KronosiOS-v1\.0\.1-iOS-arm64\.ipa/);
   assert.equal(workflow, fs.readFileSync('.github/workflows/build-ios-ipa.yml', 'utf8'));
 
-  assert.match(readme, /KronosiOS-v1\.0\.0-iOS-arm64\.ipa/);
+  assert.match(readme, /KronosiOS-v1\.0\.1-iOS-arm64\.ipa/);
   assert.equal(readme, fs.readFileSync('README.md', 'utf8'));
 
   assert.match(platformMm, /App: v%s \(build %s\) \| BundleID: %s/);
   assert.match(platformMm, /App=v%s \(build %s\) \| Device=%s/);
-  assert.match(platformMm, /\?: @"1\.0\.0"/);
+  assert.match(platformMm, /\?: @"1\.0\.1"/);
   assert.equal(platformMm, fs.readFileSync('ios/os/ios_platform.mm', 'utf8'));
 
   const iosIcon = fs.readFileSync('ios/AppIcon.jpg');
@@ -2066,7 +2066,7 @@ test('10-second compact diagnostic LOG button + native iOS Share Sheet, 15-langu
   assert.match(readme, /hiperema95-ctrl\/edgyios/);
   assert.match(readme, /Native Apple iOS Frameworks Used/);
   assert.match(readme, /zero third-party cloud APIs, analytics SDKs/i);
-  assert.match(readme, /KronosiOS-v1\.0\.0-iOS-arm64\.ipa/);
+  assert.match(readme, /KronosiOS-v1\.0\.1-iOS-arm64\.ipa/);
 
   // 4. Comprehensive LEGAL.md: SEGA trademark notice, Zero Copyrighted Assets, Clean-Room basis, GPL-3.0 & third-party licenses, Zero-Telemetry privacy, DMCA notice
   assert.match(legal, /Unofficial Non-Commercial Fan Project & Trademark Disclaimer/);
