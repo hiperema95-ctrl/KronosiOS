@@ -6435,4 +6435,46 @@ test('KronosiOS v1.1.0 Step 1 Hotfix: topmost UIWindow Cast modal, hidden/disabl
   }
 });
 
+test('KronosiOS v1.1.0 Step 1 Video Fix: OpenScreen AES-128-CTR nonce bytes 8..11, CTR_BE, kPlayoutDelay extension, immediate frame-0 RTCP SR & CaptureProbe/CryptoCheck', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const castMm = files.find((f) => f.path === 'ios/ios_cast_streamer.mm')!.content;
+
+  // 1. Version stays pinned at 1.1.0
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
+
+  // 2. OpenScreen AES-128-CTR nonce places BE32(frameId) at bytes 8..11 (NOT 4..7) XOR aesIvMask + kCCModeOptionCTR_BE
+  assert.match(castMm, /uint8_t iv\[16\] = \{\};\s*WriteBE32\(iv \+ 8, frameId\);\s*for \(size_t i = 0; i < 16u; \+\+i\) \{\s*iv\[i\] \^= g_aesIvMask\[i\];\s*\}/);
+  assert.doesNotMatch(castMm, /iv\[4\]\s*\^=/);
+  assert.match(castMm, /CCCryptorCreateWithMode\([\s\S]*?kCCModeCTR,[\s\S]*?kCCAlgorithmAES,[\s\S]*?ccNoPadding,[\s\S]*?kCCModeOptionCTR_BE/);
+
+  // 3. Cast RTP keyframe packet 0 attaches 4-byte kPlayoutDelay extension (0x04, 0x02, BE16(delayMs)) with extCount=1
+  assert.match(castMm, /static constexpr uint16_t kCastTargetDelayMs\s*=\s*180u;/);
+  assert.match(castMm, /const bool attachPlayoutExt = \(isKeyframe && packetId == 0u\);/);
+  assert.match(castMm, /pkt\[12\] = static_cast<uint8_t>\(\(isKeyframe \? 0x80u : 0x00u\) \| 0x40u \| \(extCount & 0x3Fu\)\);/);
+  assert.match(castMm, /pkt\[19\] = 0x04u;\s*pkt\[20\] = 0x02u;/);
+
+  // 4. Immediate RTCP SR on frame 0 + periodic 500ms SR with live 90kHz RTP timestamp
+  assert.match(castMm, /static void SendRtcpSenderReportLocked\(uint32_t rtpTimestamp\)/);
+  assert.match(castMm, /if \(frameId == 0u\) \{\s*SendRtcpSenderReportLocked\(rtpTimestamp\);/);
+  assert.match(castMm, /CryptoCheck mode=CTR_BE nonceFrameOffset=8\.\.11 srSent=%u/);
+
+  // 5. VideoToolbox 1-second IDR recovery (MaxKeyFrameInterval=60), CoreMedia sync default, Metal addCompletedHandler completion guard & CaptureProbe
+  assert.match(castMm, /int32_t maxKeyInterval = 60;/);
+  assert.match(castMm, /double maxKeyDur = 1\.0;/);
+  assert.match(castMm, /bool isKeyframe = true;/);
+  assert.match(castMm, /const BOOL gpuCompleted = \(completedBuf\.status == MTLCommandBufferStatusCompleted\);/);
+  assert.match(castMm, /CaptureProbe frame=%u nonZero=%d\/16 avgLuma=%u firstBytes=%02X%02X%02X%02X%02X/);
+
+  // 6. Zero ObjC++ trailing-return-type blocks, zero forbidden trademarks & 100% byte-for-byte parity on all 27 files
+  assert.doesNotMatch(castMm, /\^\([^)]*\)\s*->\s*(bool|BOOL|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
