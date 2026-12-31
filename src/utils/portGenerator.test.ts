@@ -6451,7 +6451,7 @@ test('KronosiOS v1.1.0 Step 1 Video Fix: OpenScreen AES-128-CTR nonce bytes 8..1
   assert.match(castMm, /CCCryptorCreateWithMode\([\s\S]*?kCCModeCTR,[\s\S]*?kCCAlgorithmAES,[\s\S]*?ccNoPadding,[\s\S]*?kCCModeOptionCTR_BE/);
 
   // 3. Cast RTP keyframe packet 0 attaches 4-byte kPlayoutDelay extension (0x04, 0x02, BE16(delayMs)) with extCount=1
-  assert.match(castMm, /static constexpr uint16_t kCastTargetDelayMs\s*=\s*180u;/);
+  assert.match(castMm, /static constexpr uint16_t kCastTargetDelayMs\s*=\s*240u;/);
   assert.match(castMm, /const bool attachPlayoutExt = \(isKeyframe && packetId == 0u\);/);
   assert.match(castMm, /pkt\[12\] = static_cast<uint8_t>\(\(isKeyframe \? 0x80u : 0x00u\) \| 0x40u \| \(extCount & 0x3Fu\)\);/);
   assert.match(castMm, /pkt\[19\] = 0x04u;\s*pkt\[20\] = 0x02u;/);
@@ -6475,6 +6475,57 @@ test('KronosiOS v1.1.0 Step 1 Video Fix: OpenScreen AES-128-CTR nonce bytes 8..1
     assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('KronosiOS v1.1.0 Step 1 Stability Fix: kMaxUnackedFrames=24 cap, 128-frame ring, compound RTCP CAST/CST2 parser, proactive kickstart, true IDR forcing, 2.4 GHz ABR & paced UDP send queue', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const castMm = files.find((f) => f.path === 'ios/ios_cast_streamer.mm')!.content;
+
+  // 1. Version stays pinned at 1.1.0
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
+
+  // 2. Hard in-flight unacked window cap (<= 32, exact 24) + 128-frame ring buffer preventing 8-bit frameId wrap / AES desync
+  assert.match(castMm, /static constexpr size_t\s+kCastRingCapacity\s*=\s*128u;/);
+  assert.match(castMm, /static constexpr uint32_t\s+kMaxUnackedFrames\s*=\s*24u;/);
+  assert.match(castMm, /if \(CastCurrentInFlightFrames\(\) >= kMaxUnackedFrames\)/);
+  // frameId only incremented inside PacketizeAndSendEncodedFrame right after encryption succeeds
+  assert.match(castMm, /g_nextFrameId = frameId \+ 1u;\s*g_nextFrameIdAtomic\.store\(g_nextFrameId, std::memory_order_release\);/);
+
+  // 3. Event-driven & drained UDP compound RTCP CAST parser + 40ms per-packet cooldown + proactive lastAck+1 kickstart + 4s OFFER reset
+  assert.match(castMm, /ssize_t n = recvfrom\(fd, rxBuf, sizeof\(rxBuf\), 0,/);
+  assert.match(castMm, /static constexpr uint64_t\s+kCastRetxCooldownMs\s*=\s*40ULL;/);
+  assert.match(castMm, /const uint8_t fwdDelta = static_cast<uint8_t>\(ackLow - static_cast<uint8_t>\(g_lastAckedFrameId & 0xFFu\)\);/);
+  assert.match(castMm, /if \(basePktId == 0xFFFFu\)/);
+  assert.match(castMm, /fci\[extPos\] == 'C' && fci\[extPos \+ 1u\] == 'S' &&[\s\S]*?fci\[extPos \+ 2u\] == 'T' && fci\[extPos \+ 3u\] == '2'/);
+  assert.match(castMm, /const uint32_t nextNeededFrame = g_hasReceivedAck \? \(g_lastAckedFrameId \+ 1u\) : 0u;/);
+  assert.match(castMm, /if \(stallMs >= 4000ULL\)/);
+  assert.match(castMm, /ResetCastStreamWithFreshOfferOnQueue\(\);/);
+
+  // 4. Real IDR forcing every 60 frames + NAL type-5 slice verification + SPS/PPS prepending
+  assert.match(castMm, /const uint8_t nalType = raw\[offset\] & 0x1Fu;\s*if \(nalType == 5u\) \{/);
+  assert.match(castMm, /\(sinceIdr >= 60u\)/);
+
+  // 5. 2.4 GHz Wi-Fi ABR (3.5 Mbps init, 1.5..6.0 Mbps bounds, 240ms delay, CS4 IP_TOS=0x80, 256KB SO_SNDBUF) + dedicated paced UDP send queue + STATS telemetry
+  assert.match(castMm, /static constexpr int32_t\s+kCastInitBitrateBps\s*=\s*3500000;/);
+  assert.match(castMm, /static constexpr int32_t\s+kCastMinBitrateBps\s*=\s*1500000;/);
+  assert.match(castMm, /static constexpr int32_t\s+kCastMaxBitrateBps\s*=\s*6000000;/);
+  assert.match(castMm, /NSArray \*limits = @\[ @\(550000\), @\(1\.0\) \];/);
+  assert.match(castMm, /int sndBuf = 256 \* 1024;/);
+  assert.match(castMm, /int tos = 0x80;\s*setsockopt\(fd, IPPROTO_IP, IP_TOS, &tos, sizeof\(tos\)\);/);
+  assert.match(castMm, /GetCastSendQueue\(\)/);
+  assert.match(castMm, /usleep\(350\);/);
+  assert.match(castMm, /STATS fps=%.1f encMs=%.2f kbps=%d targetKbps=%d inFlight=%d\/%d acks=%u nacks=%u retx=%u idr=%u droppedCap=%u lastFrame=%u lastAck=%u/);
+
+  // 6. Zero ObjC++ trailing-return-type blocks, zero forbidden trademarks & 100% byte-for-byte parity on all 27 files
+  assert.doesNotMatch(castMm, /\^\([^)]*\)\s*->\s*(bool|BOOL|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 
 
 
