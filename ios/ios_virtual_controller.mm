@@ -6812,7 +6812,25 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
         NSString *toastMsg = [NSString stringWithFormat:@"TV Cast: %@", self.wirelessCastDeviceName];
         [self showToast:toastMsg duration:2.8];
-        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode ENABLED — iPhone switched to TV controller/OLED UX");
+        // Switch game swapchain atomically to native 16:9 (1280x720) for zero-black-bar fullscreen on TV
+        {
+            UIView *metalView = FindGameMetalView(self);
+            CAMetalLayer *ml = (metalView && [metalView.layer isKindOfClass:[CAMetalLayer class]])
+                ? (CAMetalLayer *)metalView.layer : nil;
+            if (ml) {
+                MarathonIOS_VideoParkForDisplaySwap(true);
+                @try {
+                    const CGFloat nativeScale = (ml.contentsScale > 0.0) ? ml.contentsScale : [UIScreen mainScreen].nativeScale;
+                    MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), 1280u, 720u);
+                    MarathonIOS_RequestSwapChainResync();
+                } @finally {
+                    MarathonIOS_VideoParkForDisplaySwap(false);
+                }
+            } else {
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode ENABLED — switched swapchain to native 16:9 (1280x720) + TV controller/OLED UX");
     } else {
         if (!self.wirelessCastTVMode) {
             return;
@@ -6840,7 +6858,31 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
         [self layoutIfNeeded];
-        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode DISABLED — restored normal iPhone display");
+        // Restore iPhone's native aspect ratio & drawableSize cleanly on Wireless TV Cast disconnect
+        {
+            UIView *metalView = FindGameMetalView(self);
+            CAMetalLayer *ml = (metalView && [metalView.layer isKindOfClass:[CAMetalLayer class]])
+                ? (CAMetalLayer *)metalView.layer : nil;
+            if (ml) {
+                MarathonIOS_VideoParkForDisplaySwap(true);
+                @try {
+                    const CGFloat nativeScale = (ml.contentsScale > 0.0) ? ml.contentsScale : [UIScreen mainScreen].nativeScale;
+                    const double effScale = MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale));
+                    const CGSize b = metalView.bounds.size;
+                    const uint32_t restW = static_cast<uint32_t>(std::lround(static_cast<double>(b.width) * effScale));
+                    const uint32_t restH = static_cast<uint32_t>(std::lround(static_cast<double>(b.height) * effScale));
+                    if (restW > 0u && restH > 0u) {
+                        MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), restW, restH);
+                    }
+                    MarathonIOS_RequestSwapChainResync();
+                } @finally {
+                    MarathonIOS_VideoParkForDisplaySwap(false);
+                }
+            } else {
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode DISABLED — restored native iPhone swapchain & display");
     }
 }
 

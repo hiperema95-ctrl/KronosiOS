@@ -8773,6 +8773,7 @@ if aud_main_p.exists():
             '// MARATHON_IOS_AUDIO_OPT\\n'
             '#include <pthread/qos.h>\\n'
             '#include <ios_virtual_controller.h>\\n'
+            '#include <ios_cast_streamer.h>\\n'
             '#endif',
             1
         )
@@ -8926,6 +8927,11 @@ if aud_main_p.exists():
             {
                 if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, audioFrames.data()))
                 {
+                    if (KronosCastIsAudioStreaming())
+                    {
+                        KronosCastSubmitAudioPCM(audioFrames.data(), XAUDIO_NUM_SAMPLES, 48000u);
+                        audioFrames.fill(0.0f);
+                    }
                     g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
                     handledByIosAudio = true;
                 }
@@ -8951,6 +8957,13 @@ if aud_main_p.exists():
                 audioFrames[i * 2 + 1] = isnan(samp1) ? 0.0f : samp1;
             }
 
+#if defined(MARATHON_IOS_PORT)
+            if (KronosCastIsAudioStreaming())
+            {
+                KronosCastSubmitAudioPCM(audioFrames.data(), XAUDIO_NUM_SAMPLES, 48000u);
+                audioFrames.fill(0.0f);
+            }
+#endif
             g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
         }'''
         assert old_submit_2ch in amsrc, "Failed to locate 2ch XAudioSubmitRenderDriverFrame block in apu/audio.cpp"
@@ -8992,10 +9005,17 @@ if aud_main_p.exists():
                 if (MarathonIOS_ProcessXAudioFrame(planar6.data(), XAUDIO_NUM_SAMPLES, stereoOut.data()))
                 {
                     audioFrames.fill(0.0f);
-                    for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                    if (KronosCastIsAudioStreaming())
                     {
-                        audioFrames[i * XAUDIO_NUM_CHANNELS + 0] = stereoOut[i * 2 + 0];
-                        audioFrames[i * XAUDIO_NUM_CHANNELS + 1] = stereoOut[i * 2 + 1];
+                        KronosCastSubmitAudioPCM(stereoOut.data(), XAUDIO_NUM_SAMPLES, 48000u);
+                    }
+                    else
+                    {
+                        for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                        {
+                            audioFrames[i * XAUDIO_NUM_CHANNELS + 0] = stereoOut[i * 2 + 0];
+                            audioFrames[i * XAUDIO_NUM_CHANNELS + 1] = stereoOut[i * 2 + 1];
+                        }
                     }
                     g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
                     handledByIosAudio = true;
@@ -9015,6 +9035,24 @@ if aud_main_p.exists():
                 }
             }
 
+#if defined(MARATHON_IOS_PORT)
+            if (KronosCastIsAudioStreaming())
+            {
+                std::array<float, 2 * XAUDIO_NUM_SAMPLES> castStereo{};
+                for (size_t i = 0; i < XAUDIO_NUM_SAMPLES; i++)
+                {
+                    const float ch0 = audioFrames[i * XAUDIO_NUM_CHANNELS + 0];
+                    const float ch1 = audioFrames[i * XAUDIO_NUM_CHANNELS + 1];
+                    const float ch2 = audioFrames[i * XAUDIO_NUM_CHANNELS + 2];
+                    const float ch4 = audioFrames[i * XAUDIO_NUM_CHANNELS + 4];
+                    const float ch5 = audioFrames[i * XAUDIO_NUM_CHANNELS + 5];
+                    castStereo[i * 2 + 0] = ch0 + ch2 * 0.75f + ch4;
+                    castStereo[i * 2 + 1] = ch1 + ch2 * 0.75f + ch5;
+                }
+                KronosCastSubmitAudioPCM(castStereo.data(), XAUDIO_NUM_SAMPLES, 48000u);
+                audioFrames.fill(0.0f);
+            }
+#endif
             g_driver->Put(audioFrames.data(), XAUDIO_NUM_SAMPLES);
         }'''
         if old_submit_6ch in amsrc:
@@ -9379,6 +9417,7 @@ extern "C" bool MarathonIOS_IsTVModeActive(void);
 extern "C" bool MarathonIOS_IsFoldableDevice(void);
 extern "C" bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr);
 extern "C" bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH);
+extern "C" bool KronosCastIsStreaming(void) __attribute__((weak));
 
 namespace plume {
 
@@ -9459,6 +9498,7 @@ static std::atomic<uint32_t> g_iosMetalCachedH{0};
 static std::atomic<bool> g_iosMetalSyncPending{false};
 static std::atomic<double> g_iosMetalLastSyncSec{0.0};
 static std::atomic<float> g_iosLastSyncedOutScale{0.0f};
+static std::atomic<bool> g_iosLastSyncedWirelessCast{false};
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) {
     g_iosMetalCachedW.store(0, std::memory_order_release);
@@ -9553,8 +9593,9 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         metalLayer.opaque = YES;
     }
 
-    double rawW = (double)bounds.size.width * (double)drawScale;
-    double rawH = (double)bounds.size.height * (double)drawScale;
+    const bool isWirelessCast16x9 = (!isTVExternal && KronosCastIsStreaming != nullptr && KronosCastIsStreaming());
+    double rawW = isWirelessCast16x9 ? 1280.0 : ((double)bounds.size.width * (double)drawScale);
+    double rawH = isWirelessCast16x9 ? 720.0 : ((double)bounds.size.height * (double)drawScale);
     if (isTVExternal && rawW > 1920.0) {
         // 1080p cap on external 4K TVs -> prevents Jetsam OOM & preserves locked 60 FPS!
         const double factor = 1920.0 / rawW;
@@ -9571,9 +9612,9 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
             // Keep CAMetalLayer.contentsScale strictly at nativeScale while scaling ONLY drawableSize!
             const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)nativeScale, w, h);
             if (sizeChanged) {
-                char msg[192];
-                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (tv=%d bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
-                              w, h, isTVExternal ? 1 : 0, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
+                char msg[224];
+                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (tv=%d cast16x9=%d bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
+                              w, h, isTVExternal ? 1 : 0, isWirelessCast16x9 ? 1 : 0, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
                               (double)MarathonIOS_GetOutputResolutionScale(),
                               (unsigned long)metalLayer.maximumDrawableCount,
                               bridged ? 1 : 0);
@@ -9584,6 +9625,7 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
         g_iosMetalCachedH.store(h, std::memory_order_release);
     }
     g_iosLastSyncedOutScale.store(MarathonIOS_GetOutputResolutionScale(), std::memory_order_release);
+    g_iosLastSyncedWirelessCast.store(isWirelessCast16x9, std::memory_order_release);
 }
 
 void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeight) {
@@ -9604,10 +9646,12 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
         const bool hasLandscapeCache = (cw > 0 && ch > 0 && cw >= ch);
         const float curOutScale = MarathonIOS_GetOutputResolutionScale();
         const bool scaleChanged = (std::fabs(curOutScale - g_iosLastSyncedOutScale.load(std::memory_order_acquire)) > 0.005f);
+        const bool curWirelessCast = (KronosCastIsStreaming != nullptr && KronosCastIsStreaming());
+        const bool castChanged = (curWirelessCast != g_iosLastSyncedWirelessCast.load(std::memory_order_acquire));
         const double nowSec = CFAbsoluteTimeGetCurrent();
         const double lastSec = g_iosMetalLastSyncSec.load(std::memory_order_relaxed);
         const double intervalSec = hasLandscapeCache ? 2.0 : 0.25;
-        if (cw == 0 || ch == 0 || scaleChanged || (nowSec - lastSec) >= intervalSec) {
+        if (cw == 0 || ch == 0 || scaleChanged || castChanged || (nowSec - lastSec) >= intervalSec) {
             bool expected = false;
             if (g_iosMetalSyncPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                 g_iosMetalLastSyncSec.store(nowSec, std::memory_order_relaxed);
@@ -16473,7 +16517,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\n#include <stdbool.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\\nextern bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));',
+            '#import "SDL_uikitvideo.h"\\n#import "SDL_uikitwindow.h"\\n#include <math.h>\\n#include <stdbool.h>\\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\\nextern bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));\\nextern bool KronosCastIsStreaming(void) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -16529,11 +16573,17 @@ if sdl_metalview.exists():
     const BOOL isTVExt = (MarathonIOS_IsTVModeActive != NULL && MarathonIOS_IsTVModeActive() &&
                           self.window != nil &&
                           (isTVExtRole || (self.window.screen != nil && self.window.screen != [UIScreen mainScreen])));
-    if (!isTVExt && MarathonIOS_GetEffectiveContentScale != NULL) {
-        drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
+    const BOOL isWirelessCast16x9 = (!isTVExt && KronosCastIsStreaming != NULL && KronosCastIsStreaming());
+    if (isWirelessCast16x9) {
+        size.width = 1280.0;
+        size.height = 720.0;
+    } else {
+        if (!isTVExt && MarathonIOS_GetEffectiveContentScale != NULL) {
+            drawScale = (CGFloat)MarathonIOS_GetEffectiveContentScale((double)drawScale);
+        }
+        size.width = round(size.width * drawScale);
+        size.height = round(size.height * drawScale);
     }
-    size.width = round(size.width * drawScale);
-    size.height = round(size.height * drawScale);
     if (isTVExt && size.width > 1920.0) {
         CGFloat factor = 1920.0 / size.width;
         size.width = 1920.0;

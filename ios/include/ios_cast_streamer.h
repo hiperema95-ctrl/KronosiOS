@@ -68,6 +68,10 @@ void KronosCastCaptureMetalFrame(void* commandBufferMtl,
                                  void* uiOverlayTexMtl,
                                  float gamma);
 
+// Lock-free real-time PCM audio tap & local speaker mute query (100% no-op when !KronosCastIsAudioStreaming())
+bool KronosCastIsAudioStreaming(void);
+void KronosCastSubmitAudioPCM(const float* interleavedStereo, size_t numFrames, uint32_t sampleRate);
+
 #ifdef __cplusplus
 }
 #endif

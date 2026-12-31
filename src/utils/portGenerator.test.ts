@@ -6526,6 +6526,68 @@ test('KronosiOS v1.1.0 Step 1 Stability Fix: kMaxUnackedFrames=24 cap, 128-frame
   }
 });
 
+test('KronosiOS v1.1.0 Step 2: True 16:9 fullscreen (zero black bars) + hardware AudioToolbox AAC-LC (ADTS) audio streaming + local speaker auto-mute + mediaSsrc RTCP demux & shared NTP lip-sync', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const castH = files.find((f) => f.path === 'ios/include/ios_cast_streamer.h')!.content;
+  const castMm = files.find((f) => f.path === 'ios/ios_cast_streamer.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+  const iosCmake = files.find((f) => f.path === 'cmake/MarathonRecompIOS.cmake')!.content;
+
+  // 1. Version stays pinned at 1.1.0 and AudioToolbox framework is linked
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
+  assert.match(iosCmake, /"-framework AudioToolbox"/);
+
+  // 2. Native 16:9 (1280x720) swapchain override during Wireless TV Cast (isolated from AirPlay isTVExternal) + clean disconnect restore
+  assert.match(applySh, /const bool isWirelessCast16x9 = \(!isTVExternal && KronosCastIsStreaming != nullptr && KronosCastIsStreaming\(\)\);/);
+  assert.match(applySh, /double rawW = isWirelessCast16x9 \? 1280\.0 : \(\(double\)bounds\.size\.width \* \(double\)drawScale\);/);
+  assert.match(applySh, /double rawH = isWirelessCast16x9 \? 720\.0 : \(\(double\)bounds\.size\.height \* \(double\)drawScale\);/);
+  assert.match(applySh, /const BOOL isWirelessCast16x9 = \(!isTVExt && KronosCastIsStreaming != NULL && KronosCastIsStreaming\(\)\);/);
+  assert.match(vcMm, /MarathonIOS_MetalFXResizeLayerAtomically\(\(__bridge void \*\)ml, static_cast<double>\(nativeScale\), 1280u, 720u\);/);
+  assert.match(vcMm, /Wireless TV Cast Mode DISABLED — restored native iPhone swapchain & display/);
+  assert.match(castMm, /CaptureProbe frame=%u nonZero=%d\/16 avgLuma=%u firstBytes=%02X%02X%02X%02X%02X topRowNZ=%d\/4 botRowNZ=%d\/4 src=%ux%u/);
+
+  // 3. Public C audio tap & auto-mute API + lock-free real-time PCM hook in apu/audio.cpp
+  assert.match(castH, /bool KronosCastIsAudioStreaming\(void\);/);
+  assert.match(castH, /void KronosCastSubmitAudioPCM\(const float\* interleavedStereo, size_t numFrames, uint32_t sampleRate\);/);
+  assert.match(applySh, /#include <ios_cast_streamer\.h>/);
+  assert.match(applySh, /if \(KronosCastIsAudioStreaming\(\)\)[\s\S]*?KronosCastSubmitAudioPCM\([\s\S]*?audioFrames\.fill\(0\.0f\);/);
+
+  // 4. Dual-stream 0F5096E8 OFFER (index 0 audio_source AAC PT=127 48kHz stereo 128kbps + index 1 video_source H.264 PT=96) & ANSWER index->ssrc mapping
+  assert.match(castMm, /"\\"index\\":0,"[\s\S]*?"\\"type\\":\\"audio_source\\","[\s\S]*?"\\"codecName\\":\\"aac\\","[\s\S]*?"\\"rtpProfile\\":\\"cast\\","/);
+  assert.match(castMm, /"\\"timeBase\\":\\"1\/48000\\","/);
+  assert.match(castMm, /"\\"index\\":1,"[\s\S]*?"\\"type\\":\\"video_source\\","[\s\S]*?"\\"codecName\\":\\"h264\\","/);
+  assert.match(castMm, /ANSWER ok: udpPort=%u audioAccepted=%d\(rxSsrc=%u\) videoAccepted=%d\(rxSsrc=%u\)/);
+
+  // 5. Lock-free SPSC ring (16384 frames) + AudioToolbox AAC-LC encoder + 7-byte ADTS header + OpenScreen AES-128-CTR (CTR_BE, iv[8..11])
+  assert.match(castMm, /#import <AudioToolbox\/AudioToolbox\.h>/);
+  assert.match(castMm, /static constexpr uint32_t kAudioSpscCapacityFrames\s*=\s*16384u;/);
+  assert.match(castMm, /static constexpr uint32_t kMaxUnackedAudioFrames\s*=\s*40u;/);
+  assert.match(castMm, /AudioConverterNew\(&inDesc, &outDesc, &g_audioConverter\)/);
+  assert.match(castMm, /AudioConverterFillComplexBuffer\(/);
+  assert.match(castMm, /adtsFrame\[0\] = 0xFFu;\s*adtsFrame\[1\] = 0xF1u;\s*adtsFrame\[2\] = 0x4Cu;/);
+  assert.match(castMm, /WriteBE32\(iv \+ 8, audioFrameId\);\s*for \(size_t i = 0; i < 16u; \+\+i\) \{\s*iv\[i\] \^= g_audioAesIvMask\[i\];\s*\}/);
+  assert.match(castMm, /AudioToolbox AAC-LC encoder ready \(48000Hz, 2ch, 128kbps, ADTS\)/);
+  assert.match(castMm, /First AAC audio frame sent: frameId=0 bytes=%u adts=%02X%02X%02X/);
+
+  // 6. Strict RTCP PSFB mediaSsrc demuxing + shared NTP wall-clock A/V SR + ASTATS telemetry
+  assert.match(castMm, /const uint32_t mediaSsrc\s*=\s*ReadBE32\(buf \+ pos \+ 8u\);/);
+  assert.match(castMm, /const bool isAudioFeedback =/);
+  assert.match(castMm, /SendSharedAvRtcpSenderReportsLocked\(\);/);
+  assert.match(castMm, /ASTATS fps=%.1f kbps=%d inFlight=%d\/%d acks=%u nacks=%u retx=%u lastFrame=%u lastAck=%u mutedLocal=%d/);
+
+  // 7. Zero ObjC++ trailing-return-type blocks, zero forbidden trademarks & 100% byte-for-byte parity on all 27 files
+  assert.doesNotMatch(castMm, /\^\([^)]*\)\s*->\s*(bool|BOOL|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
+
 
 
 

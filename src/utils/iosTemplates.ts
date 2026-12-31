@@ -10942,7 +10942,25 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
         NSString *toastMsg = [NSString stringWithFormat:@"TV Cast: %@", self.wirelessCastDeviceName];
         [self showToast:toastMsg duration:2.8];
-        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode ENABLED — iPhone switched to TV controller/OLED UX");
+        // Switch game swapchain atomically to native 16:9 (1280x720) for zero-black-bar fullscreen on TV
+        {
+            UIView *metalView = FindGameMetalView(self);
+            CAMetalLayer *ml = (metalView && [metalView.layer isKindOfClass:[CAMetalLayer class]])
+                ? (CAMetalLayer *)metalView.layer : nil;
+            if (ml) {
+                MarathonIOS_VideoParkForDisplaySwap(true);
+                @try {
+                    const CGFloat nativeScale = (ml.contentsScale > 0.0) ? ml.contentsScale : [UIScreen mainScreen].nativeScale;
+                    MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), 1280u, 720u);
+                    MarathonIOS_RequestSwapChainResync();
+                } @finally {
+                    MarathonIOS_VideoParkForDisplaySwap(false);
+                }
+            } else {
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode ENABLED — switched swapchain to native 16:9 (1280x720) + TV controller/OLED UX");
     } else {
         if (!self.wirelessCastTVMode) {
             return;
@@ -10970,7 +10988,31 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         [self refreshQuickBarLabels];
         [self setNeedsLayout];
         [self layoutIfNeeded];
-        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode DISABLED — restored normal iPhone display");
+        // Restore iPhone's native aspect ratio & drawableSize cleanly on Wireless TV Cast disconnect
+        {
+            UIView *metalView = FindGameMetalView(self);
+            CAMetalLayer *ml = (metalView && [metalView.layer isKindOfClass:[CAMetalLayer class]])
+                ? (CAMetalLayer *)metalView.layer : nil;
+            if (ml) {
+                MarathonIOS_VideoParkForDisplaySwap(true);
+                @try {
+                    const CGFloat nativeScale = (ml.contentsScale > 0.0) ? ml.contentsScale : [UIScreen mainScreen].nativeScale;
+                    const double effScale = MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale));
+                    const CGSize b = metalView.bounds.size;
+                    const uint32_t restW = static_cast<uint32_t>(std::lround(static_cast<double>(b.width) * effScale));
+                    const uint32_t restH = static_cast<uint32_t>(std::lround(static_cast<double>(b.height) * effScale));
+                    if (restW > 0u && restH > 0u) {
+                        MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), restW, restH);
+                    }
+                    MarathonIOS_RequestSwapChainResync();
+                } @finally {
+                    MarathonIOS_VideoParkForDisplaySwap(false);
+                }
+            } else {
+                MarathonIOS_RequestSwapChainResync();
+            }
+        }
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode DISABLED — restored native iPhone swapchain & display");
     }
 }
 
@@ -29932,6 +29974,10 @@ void KronosCastCaptureMetalFrame(void* commandBufferMtl,
                                  void* uiOverlayTexMtl,
                                  float gamma);
 
+// Lock-free real-time PCM audio tap & local speaker mute query (100% no-op when !KronosCastIsAudioStreaming())
+bool KronosCastIsAudioStreaming(void);
+void KronosCastSubmitAudioPCM(const float* interleavedStereo, size_t numFrames, uint32_t sampleRate);
+
 #ifdef __cplusplus
 }
 #endif
@@ -29939,18 +29985,19 @@ void KronosCastCaptureMetalFrame(void* commandBufferMtl,
 }
 
 export function generateCastStreamerMm(): string {
-  return `// Clean-room Native Wireless TV Cast Engine for KronosiOS v1.1.0 (Step 1: Free Chromecast Ultra via 0F5096E8)
+  return `// Clean-room Native Wireless TV Cast Engine for KronosiOS v1.1.0 (Step 2: 16:9 Fullscreen + AAC Audio Chromecast Ultra via 0F5096E8)
 // ZERO third-party SDKs, ZERO paid Developer ID, ZERO external servers.
 // Uses exclusively Apple system frameworks:
-//   Network.framework, VideoToolbox, CoreVideo, CoreMedia, CommonCrypto, Security, Metal, Foundation.
+//   Network.framework, VideoToolbox, AudioToolbox, CoreVideo, CoreMedia, CommonCrypto, Security, Metal, Foundation.
 //
 // Architecture:
 //   1. Dedicated Documents/MarathonRecomp/Logs/ios_cast.log (2 MiB cap, overwritten on launch)
 //   2. On-demand mDNS discovery (_googlecast._tcp) ONLY while picker modal is open
 //   3. Self-contained ~80-line Cast v2 Protobuf wire codec + TLS (port 8009) session manager
-//   4. Built-in Chrome Mirroring receiver launch (0F5096E8) + urn:x-cast:com.google.cast.webrtc OFFER/ANSWER
+//   4. Built-in Chrome Mirroring receiver launch (0F5096E8) + urn:x-cast:com.google.cast.webrtc dual-stream OFFER/ANSWER
 //   5. Zero-copy Metal -> 3-surface CVPixelBufferPool (1280x720 BGRA) -> hardware VideoToolbox H.264 60fps
-//   6. Full-frame AES-128-CTR (CommonCrypto) + Cast Streaming RTP + RTCP ACK/NACK/PLI/SR over UDP
+//   6. Lock-free SPSC PCM tap -> hardware AudioToolbox AAC-LC (48kHz stereo 128kbps ADTS) + local speaker auto-mute
+//   7. Full-frame AES-128-CTR (CommonCrypto CTR_BE, iv[8..11]) + Cast Streaming RTP + mediaSsrc-demuxed RTCP ACK/NACK/PLI/SR
 
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
@@ -29958,6 +30005,7 @@ export function generateCastStreamerMm(): string {
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Security/Security.h>
 #import <CommonCrypto/CommonCryptor.h>
 
@@ -30199,18 +30247,25 @@ static constexpr const char* kNsHeartbeat        = "urn:x-cast:com.google.cast.t
 static constexpr const char* kNsReceiver         = "urn:x-cast:com.google.cast.receiver";
 static constexpr const char* kNsWebRtc           = "urn:x-cast:com.google.cast.webrtc";
 
-static constexpr uint32_t kCastWidth             = 1280u;
-static constexpr uint32_t kCastHeight            = 720u;
-static constexpr uint32_t kCastPoolSlots         = 3u;
-static constexpr uint32_t kCastRtpPayloadType    = 96u;
-static constexpr size_t   kCastMaxPayloadBytes   = 1200u;
-static constexpr size_t   kCastRingCapacity      = 128u;
-static constexpr uint32_t kMaxUnackedFrames      = 24u;
-static constexpr uint16_t kCastTargetDelayMs     = 240u;
-static constexpr int32_t  kCastInitBitrateBps    = 3500000;
-static constexpr int32_t  kCastMinBitrateBps     = 1500000;
-static constexpr int32_t  kCastMaxBitrateBps     = 6000000;
-static constexpr uint64_t kCastRetxCooldownMs    = 40ULL;
+static constexpr uint32_t kCastWidth                = 1280u;
+static constexpr uint32_t kCastHeight               = 720u;
+static constexpr uint32_t kCastPoolSlots            = 3u;
+static constexpr uint32_t kCastRtpPayloadType       = 96u;
+static constexpr uint32_t kCastAudioRtpPayloadType  = 127u;
+static constexpr uint32_t kCastAudioSampleRate      = 48000u;
+static constexpr uint32_t kCastAudioChannels        = 2u;
+static constexpr uint32_t kCastAudioFrameSamples    = 1024u;
+static constexpr uint32_t kCastAudioBitrateBps      = 128000u;
+static constexpr size_t   kCastMaxPayloadBytes      = 1200u;
+static constexpr size_t   kCastRingCapacity         = 128u;
+static constexpr uint32_t kMaxUnackedFrames         = 24u;
+static constexpr uint32_t kMaxUnackedAudioFrames    = 40u;
+static constexpr uint32_t kAudioSpscCapacityFrames  = 16384u;
+static constexpr uint16_t kCastTargetDelayMs        = 240u;
+static constexpr int32_t  kCastInitBitrateBps       = 3500000;
+static constexpr int32_t  kCastMinBitrateBps        = 1500000;
+static constexpr int32_t  kCastMaxBitrateBps        = 6000000;
+static constexpr uint64_t kCastRetxCooldownMs       = 40ULL;
 
 static dispatch_queue_t GetCastSessionQueue() {
     static dispatch_queue_t q = nil;
@@ -30228,6 +30283,16 @@ static dispatch_queue_t GetCastEncodeQueue() {
     dispatch_once(&onceToken, ^{
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         q = dispatch_queue_create("com.kronos.cast.encode", attr);
+    });
+    return q;
+}
+
+static dispatch_queue_t GetCastAudioQueue() {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        q = dispatch_queue_create("com.kronos.cast.audio", attr);
     });
     return q;
 }
@@ -30259,6 +30324,7 @@ static std::string g_activeDeviceIp;
 static uint16_t g_activeDevicePort = 8009u;
 static std::string g_lastError;
 static std::atomic<bool> g_castStreaming{false};
+static std::atomic<bool> g_castAudioStreaming{false};
 static std::atomic<KronosCastStateCallback> g_stateCallback{nullptr};
 static std::atomic<uint64_t> g_sessionGeneration{0};
 
@@ -30275,11 +30341,16 @@ static bool g_offerSent = false;
 static bool g_answerReceived = false;
 static uint64_t g_lastPongMs = 0;
 
-// Cast Streaming crypto & RTP/UDP state
+// Cast Streaming crypto & RTP/UDP state (independent keys/SSRCs for video & audio)
 static uint8_t g_aesKey[16] = {};
 static uint8_t g_aesIvMask[16] = {};
 static uint32_t g_videoSsrc = 0;
 static uint32_t g_receiverFeedbackSsrc = 0;
+static uint8_t g_audioAesKey[16] = {};
+static uint8_t g_audioAesIvMask[16] = {};
+static uint32_t g_audioSsrc = 0;
+static uint32_t g_audioReceiverFeedbackSsrc = 0;
+static bool g_audioAccepted = false;
 static uint16_t g_udpPort = 0;
 static int g_udpFd = -1;
 static struct sockaddr_in g_udpDestAddr{};
@@ -30294,6 +30365,14 @@ struct CastStoredFrame {
     std::vector<std::vector<uint8_t>> packets;
     std::vector<uint64_t> lastRetxMs;
 };
+
+// Lock-free SPSC ring buffer for real-time 48kHz stereo Float32 PCM capture (zero locks on audio thread!)
+struct CastAudioSpscRing {
+    float samples[kAudioSpscCapacityFrames * kCastAudioChannels] = {};
+    std::atomic<uint32_t> writePos{0};
+    std::atomic<uint32_t> readPos{0};
+};
+static CastAudioSpscRing g_audioSpscRing;
 
 static std::mutex g_udpSendMutex;
 static std::mutex g_rtpMutex;
@@ -30325,6 +30404,34 @@ static std::atomic<int32_t> g_targetBitrateBps{kCastInitBitrateBps};
 static std::atomic<bool> g_abrBackpressureInSec{false};
 static std::atomic<uint32_t> g_submittedSinceIdr{0};
 
+// Audio Cast RTP/RTCP ring & counters (protected by g_rtpMutex; independent of video state!)
+static CastStoredFrame g_audioFrameRing[kCastRingCapacity];
+static uint32_t g_audioNextFrameId = 0;
+static uint16_t g_audioNextRtpSeq = 1;
+static uint32_t g_audioLastSentFrameId = 0;
+static uint32_t g_audioLastAckedFrameId = 0;
+static bool g_audioHasReceivedAck = false;
+static uint64_t g_audioLastAckMs = 0;
+static uint64_t g_audioLastAckAdvanceMs = 0;
+static uint64_t g_audioLastProactiveRetxMs = 0;
+static uint32_t g_audioLastRtpTimestamp = 0;
+static uint32_t g_audioTotalPacketsSent = 0;
+static uint32_t g_audioTotalOctetsSent = 0;
+static bool g_firstAudioLogged = false;
+static uint32_t g_audioStatsFramesEncoded = 0;
+static uint64_t g_audioStatsPayloadBytes = 0;
+static uint32_t g_audioStatsAckCount = 0;
+static uint32_t g_audioStatsNackCount = 0;
+static uint32_t g_audioStatsRetxCount = 0;
+
+// AudioToolbox AAC-LC encoder state (accessed on GetCastAudioQueue() / protected by g_audioCodecMutex)
+static std::mutex g_audioCodecMutex;
+static AudioConverterRef g_audioConverter = nullptr;
+static dispatch_source_t g_audioDrainTimer = nil;
+static bool g_audioClockInitialized = false;
+static uint32_t g_audioClockBaseRtpTs = 0;
+static uint64_t g_audioClockChunkSteps = 0;
+
 // 5-second stats telemetry & 1-second ABR state (protected by g_rtpMutex)
 static uint64_t g_statsWindowStartMs = 0;
 static uint32_t g_statsFramesEncoded = 0;
@@ -30354,6 +30461,10 @@ struct CastCaptureProbeResult {
     bool valid = false;
     int nonZero = 0;
     uint32_t avgLuma = 0;
+    int topRowNZ = 0;
+    int botRowNZ = 0;
+    uint32_t srcW = 0;
+    uint32_t srcH = 0;
 };
 
 struct CastEncodeFrameMeta {
@@ -30413,6 +30524,9 @@ static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, co
 static void SendCastJsonOnQueue(const std::string& dstId, const std::string& ns, const std::string& jsonPayload);
 static void ResetCastStreamWithFreshOfferOnQueue();
 static void ApplyVideoToolboxBitrate(int32_t avgBitrateBps);
+static bool InitAudioToolboxAacEncoder();
+static void StartAudioDrainTimerOnQueue();
+static void ReleaseAudioEncoderResources();
 
 static void NotifyStateCallback(KronosCastState newState, const std::string& deviceName) {
     KronosCastStateCallback cb = g_stateCallback.load(std::memory_order_acquire);
@@ -30504,6 +30618,41 @@ static bool EncryptCastFramePayload(uint32_t frameId,
     return (st == kCCSuccess && moved == len);
 }
 
+static bool EncryptCastAudioPayload(uint32_t audioFrameId,
+                                    const uint8_t* plain,
+                                    size_t len,
+                                    std::vector<uint8_t>& outCipher) {
+    if (!plain || len == 0) return false;
+    uint8_t iv[16] = {};
+    WriteBE32(iv + 8, audioFrameId);
+    for (size_t i = 0; i < 16u; ++i) {
+        iv[i] ^= g_audioAesIvMask[i];
+    }
+
+    CCCryptorRef cryptor = nullptr;
+    CCCryptorStatus st = CCCryptorCreateWithMode(
+        kCCEncrypt,
+        kCCModeCTR,
+        kCCAlgorithmAES,
+        ccNoPadding,
+        iv,
+        g_audioAesKey,
+        16,
+        nullptr,
+        0,
+        0,
+        kCCModeOptionCTR_BE,
+        &cryptor);
+    if (st != kCCSuccess || !cryptor) {
+        return false;
+    }
+    outCipher.resize(len);
+    size_t moved = 0;
+    st = CCCryptorUpdate(cryptor, plain, len, outCipher.data(), outCipher.size(), &moved);
+    CCCryptorRelease(cryptor);
+    return (st == kCCSuccess && moved == len);
+}
+
 static inline uint32_t CastCurrentInFlightFrames() {
     const uint32_t nextId = g_nextFrameIdAtomic.load(std::memory_order_acquire);
     if (!g_hasReceivedAckAtomic.load(std::memory_order_acquire)) {
@@ -30543,11 +30692,13 @@ static void DispatchPacketBatchPaced(std::vector<std::vector<uint8_t>> batch, ui
     });
 }
 
-static void SendRtcpSenderReportLocked(uint32_t rtpTimestamp) {
-    if (g_udpFd < 0) return;
+static void SendRtcpSenderReportWithWallTimeLocked(uint32_t ssrc,
+                                                   const struct timeval& tv,
+                                                   uint32_t rtpTimestamp,
+                                                   uint32_t packetsSent,
+                                                   uint32_t octetsSent) {
+    if (g_udpFd < 0 || ssrc == 0u) return;
     uint8_t sr[28] = {};
-    struct timeval tv{};
-    gettimeofday(&tv, nullptr);
     // NTP epoch starts 1900-01-01 (2208988800 seconds before Unix epoch 1970-01-01)
     const uint32_t ntpSec = static_cast<uint32_t>(tv.tv_sec) + 2208988800u;
     const uint32_t ntpFrac = static_cast<uint32_t>((static_cast<uint64_t>(tv.tv_usec) << 32) / 1000000ULL);
@@ -30555,27 +30706,42 @@ static void SendRtcpSenderReportLocked(uint32_t rtpTimestamp) {
     sr[0] = 0x80u; // V=2, P=0, RC=0
     sr[1] = 200u;  // PT = SR (200)
     WriteBE16(sr + 2, 6u); // length in 32-bit words minus 1 = (28/4) - 1 = 6
-    WriteBE32(sr + 4, g_videoSsrc);
+    WriteBE32(sr + 4, ssrc);
     WriteBE32(sr + 8, ntpSec);
     WriteBE32(sr + 12, ntpFrac);
     WriteBE32(sr + 16, rtpTimestamp);
-    WriteBE32(sr + 20, g_totalPacketsSent);
-    WriteBE32(sr + 24, g_totalOctetsSent);
+    WriteBE32(sr + 20, packetsSent);
+    WriteBE32(sr + 24, octetsSent);
     SendUdpRawLocked(sr, sizeof(sr));
+}
+
+static void SendRtcpSenderReportLocked(uint32_t rtpTimestamp) {
+    if (g_udpFd < 0) return;
+    struct timeval tv{};
+    gettimeofday(&tv, nullptr);
+    SendRtcpSenderReportWithWallTimeLocked(g_videoSsrc, tv, rtpTimestamp, g_totalPacketsSent, g_totalOctetsSent);
     g_srSentCount++;
     g_lastSrSentMs = CastMonotonicMs();
 }
 
-static void SendRtcpSenderReport() {
-    if (!g_castStreaming.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lock(g_rtpMutex);
+static void SendSharedAvRtcpSenderReportsLocked() {
     if (g_udpFd < 0) return;
+    struct timeval tv{};
+    gettimeofday(&tv, nullptr);
     const uint64_t startUs = g_streamStartUs.load(std::memory_order_acquire);
     const uint64_t nowUs = CastMonotonicUs();
-    const uint32_t liveRtpTs = (startUs > 0ULL && nowUs >= startUs)
+    const uint32_t liveVideoRtpTs = (startUs > 0ULL && nowUs >= startUs)
         ? static_cast<uint32_t>(((nowUs - startUs) * 90ULL) / 1000ULL)
         : g_lastRtpTimestamp;
-    SendRtcpSenderReportLocked(liveRtpTs);
+    SendRtcpSenderReportWithWallTimeLocked(g_videoSsrc, tv, liveVideoRtpTs, g_totalPacketsSent, g_totalOctetsSent);
+    g_srSentCount++;
+    if (g_castAudioStreaming.load(std::memory_order_acquire) && g_audioSsrc != 0u) {
+        const uint32_t liveAudioRtpTs = (startUs > 0ULL && nowUs >= startUs)
+            ? static_cast<uint32_t>(((nowUs - startUs) * 48ULL) / 1000ULL)
+            : g_audioLastRtpTimestamp;
+        SendRtcpSenderReportWithWallTimeLocked(g_audioSsrc, tv, liveAudioRtpTs, g_audioTotalPacketsSent, g_audioTotalOctetsSent);
+    }
+    g_lastSrSentMs = CastMonotonicMs();
 }
 
 static void MaybeLogStatsLocked(uint64_t nowMs) {
@@ -30602,6 +30768,20 @@ static void MaybeLogStatsLocked(uint64_t nowMs) {
             g_statsAckCount, g_statsNackCount, g_statsRetxCount, g_statsIdrCount, droppedCap,
             g_lastSentFrameId, g_lastAckedFrameId);
 
+    if (g_audioAccepted || g_audioStatsFramesEncoded > 0u) {
+        const double audioFps = static_cast<double>(g_audioStatsFramesEncoded) / secs;
+        const int audioKbps = static_cast<int>((static_cast<double>(g_audioStatsPayloadBytes) * 8.0) / (secs * 1000.0));
+        const int audioInFlight = static_cast<int>(
+            g_audioHasReceivedAck
+                ? ((g_audioNextFrameId > g_audioLastAckedFrameId + 1u) ? (g_audioNextFrameId - g_audioLastAckedFrameId - 1u) : 0u)
+                : g_audioNextFrameId);
+        CastLog("ASTATS fps=%.1f kbps=%d inFlight=%d/%d acks=%u nacks=%u retx=%u lastFrame=%u lastAck=%u mutedLocal=%d",
+                audioFps, audioKbps, audioInFlight, static_cast<int>(kMaxUnackedAudioFrames),
+                g_audioStatsAckCount, g_audioStatsNackCount, g_audioStatsRetxCount,
+                g_audioLastSentFrameId, g_audioLastAckedFrameId,
+                g_castAudioStreaming.load(std::memory_order_relaxed) ? 1 : 0);
+    }
+
     g_statsWindowStartMs = nowMs;
     g_statsFramesEncoded = 0;
     g_statsEncodeMsSum = 0.0;
@@ -30611,6 +30791,11 @@ static void MaybeLogStatsLocked(uint64_t nowMs) {
     g_statsRetxCount = 0;
     g_statsIdrCount = 0;
     g_statsPliCount = 0;
+    g_audioStatsFramesEncoded = 0;
+    g_audioStatsPayloadBytes = 0;
+    g_audioStatsAckCount = 0;
+    g_audioStatsNackCount = 0;
+    g_audioStatsRetxCount = 0;
 }
 
 static void PacketizeAndSendEncodedFrame(const std::vector<uint8_t>& annexB,
@@ -30723,11 +30908,15 @@ static void PacketizeAndSendEncodedFrame(const std::vector<uint8_t>& annexB,
             const uint8_t b2 = annexB.size() > 2u ? annexB[2] : 0u;
             const uint8_t b3 = annexB.size() > 3u ? annexB[3] : 0u;
             const uint8_t b4 = annexB.size() > 4u ? annexB[4] : 0u;
-            CastLog("CaptureProbe frame=%u nonZero=%d/16 avgLuma=%u firstBytes=%02X%02X%02X%02X%02X",
+            CastLog("CaptureProbe frame=%u nonZero=%d/16 avgLuma=%u firstBytes=%02X%02X%02X%02X%02X topRowNZ=%d/4 botRowNZ=%d/4 src=%ux%u",
                     frameId,
                     probe.valid ? probe.nonZero : -1,
                     probe.valid ? probe.avgLuma : 0u,
-                    b0, b1, b2, b3, b4);
+                    b0, b1, b2, b3, b4,
+                    probe.valid ? probe.topRowNZ : -1,
+                    probe.valid ? probe.botRowNZ : -1,
+                    probe.srcW,
+                    probe.srcH);
         }
 
         const uint64_t nowMs = CastMonotonicMs();
@@ -30743,6 +30932,101 @@ static void PacketizeAndSendEncodedFrame(const std::vector<uint8_t>& annexB,
     DispatchPacketBatchPaced(std::move(txBatch), gen);
 }
 
+static void PacketizeAndSendAudioFrame(const uint8_t* adtsData, size_t adtsLen, uint32_t audioRtpTs) {
+    if (!adtsData || adtsLen == 0u || !g_castAudioStreaming.load(std::memory_order_acquire)) return;
+
+    std::vector<uint8_t> pktToSend;
+    {
+        std::lock_guard<std::mutex> lock(g_rtpMutex);
+        if (g_udpFd < 0 || !g_audioAccepted || g_audioSsrc == 0u) return;
+
+        // Hard audio unacked cap (40 << 127): prevents 8-bit frameId wrap & AES desync with ZERO frameId gaps!
+        const uint32_t audioInFlight = g_audioHasReceivedAck
+            ? ((g_audioNextFrameId > g_audioLastAckedFrameId + 1u) ? (g_audioNextFrameId - g_audioLastAckedFrameId - 1u) : 0u)
+            : g_audioNextFrameId;
+        if (audioInFlight >= kMaxUnackedAudioFrames) {
+            return;
+        }
+
+        const uint32_t audioFrameId = g_audioNextFrameId;
+        std::vector<uint8_t> encrypted;
+        if (!EncryptCastAudioPayload(audioFrameId, adtsData, adtsLen, encrypted)) {
+            return;
+        }
+        if (encrypted.size() > kCastMaxPayloadBytes) {
+            return;
+        }
+
+        if (audioInFlight == 0u) {
+            g_audioLastAckAdvanceMs = CastMonotonicMs();
+        }
+        g_audioNextFrameId = audioFrameId + 1u;
+
+        // Attach 4-byte OpenScreen kPlayoutDelay extension on frame 0 and every 50th audio frame (~1.07s)
+        const bool attachPlayoutExt = (audioFrameId == 0u || (audioFrameId % 50u) == 0u);
+        const uint8_t extCount = attachPlayoutExt ? 1u : 0u;
+        const size_t castHdrLen = 7u + (attachPlayoutExt ? 4u : 0u);
+
+        pktToSend.resize(12u + castHdrLen + encrypted.size());
+        // 12-byte RTP header: V=2, M=1, PT=127
+        pktToSend[0] = 0x80u;
+        pktToSend[1] = static_cast<uint8_t>(0x80u | (kCastAudioRtpPayloadType & 0x7Fu));
+        WriteBE16(pktToSend.data() + 2, g_audioNextRtpSeq++);
+        WriteBE32(pktToSend.data() + 4, audioRtpTs);
+        WriteBE32(pktToSend.data() + 8, g_audioSsrc);
+
+        // 7-byte Cast audio header: is_key_frame=1 (0x80) | has_ref_frame_id=1 (0x40) | extCount
+        pktToSend[12] = static_cast<uint8_t>(0xC0u | (extCount & 0x3Fu));
+        pktToSend[13] = static_cast<uint8_t>(audioFrameId & 0xFFu);
+        WriteBE16(pktToSend.data() + 14, 0u); // packetId = 0
+        WriteBE16(pktToSend.data() + 16, 0u); // maxPacketId = 0
+        pktToSend[18] = static_cast<uint8_t>(audioFrameId & 0xFFu); // self-referencing AAC frame
+
+        if (attachPlayoutExt) {
+            pktToSend[19] = 0x04u;
+            pktToSend[20] = 0x02u;
+            pktToSend[21] = static_cast<uint8_t>((kCastTargetDelayMs >> 8) & 0xFFu);
+            pktToSend[22] = static_cast<uint8_t>(kCastTargetDelayMs & 0xFFu);
+        }
+
+        std::memcpy(pktToSend.data() + 12u + castHdrLen, encrypted.data(), encrypted.size());
+
+        CastStoredFrame& slot = g_audioFrameRing[audioFrameId % kCastRingCapacity];
+        slot.valid = true;
+        slot.frameId = audioFrameId;
+        slot.rtpTimestamp = audioRtpTs;
+        slot.isKeyframe = true;
+        slot.packets.clear();
+        slot.packets.push_back(pktToSend);
+        slot.lastRetxMs.assign(1u, 0ULL);
+
+        g_audioLastSentFrameId = audioFrameId;
+        g_audioLastRtpTimestamp = audioRtpTs;
+        g_audioTotalPacketsSent++;
+        g_audioTotalOctetsSent += static_cast<uint32_t>(castHdrLen + encrypted.size());
+        g_audioStatsFramesEncoded++;
+        g_audioStatsPayloadBytes += encrypted.size();
+
+        if (audioFrameId == 0u) {
+            struct timeval tv{};
+            gettimeofday(&tv, nullptr);
+            SendRtcpSenderReportWithWallTimeLocked(g_audioSsrc, tv, audioRtpTs, g_audioTotalPacketsSent, g_audioTotalOctetsSent);
+            if (!g_firstAudioLogged) {
+                g_firstAudioLogged = true;
+                CastLog("First AAC audio frame sent: frameId=0 bytes=%u adts=%02X%02X%02X",
+                        static_cast<unsigned>(adtsLen),
+                        adtsLen > 0u ? adtsData[0] : 0u,
+                        adtsLen > 1u ? adtsData[1] : 0u,
+                        adtsLen > 2u ? adtsData[2] : 0u);
+            }
+        }
+    }
+
+    if (!pktToSend.empty()) {
+        SendUdpRawLocked(pktToSend.data(), pktToSend.size());
+    }
+}
+
 static uint32_t ExpandCastLow8RelativeToAck(uint8_t low8, uint32_t baseAckId) {
     const uint8_t delta = static_cast<uint8_t>(low8 - static_cast<uint8_t>(baseAckId & 0xFFu));
     if (delta <= 127u) {
@@ -30756,6 +31040,7 @@ static void HandleIncomingRtcpPacket(const uint8_t* buf, size_t len) {
     const uint64_t nowMs = CastMonotonicMs();
     const uint64_t gen = g_sessionGeneration.load(std::memory_order_acquire);
     std::vector<std::vector<uint8_t>> retxBatch;
+    std::vector<std::vector<uint8_t>> audioRetxBatch;
 
     size_t pos = 0;
     while (pos + 4u <= len) {
@@ -30766,15 +31051,23 @@ static void HandleIncomingRtcpPacket(const uint8_t* buf, size_t len) {
         const size_t pktLen = (static_cast<size_t>(ReadBE16(buf + pos + 2)) + 1u) * 4u;
         if (pktLen < 4u || pos + pktLen > len) break;
 
-        if (pt == 206u) { // PSFB
+        if (pt == 206u && pktLen >= 12u) { // PSFB
+            const uint32_t senderSsrc = ReadBE32(buf + pos + 4u);
+            const uint32_t mediaSsrc  = ReadBE32(buf + pos + 8u);
+            const bool isAudioFeedback =
+                (g_audioSsrc != 0u && mediaSsrc == g_audioSsrc) ||
+                (mediaSsrc == 0u && g_audioReceiverFeedbackSsrc != 0u && senderSsrc == g_audioReceiverFeedbackSsrc);
+
             if (fmt == 1u) {
-                // Standard RTCP PLI (Picture Loss Indication) -> immediately force IDR
-                g_forceNextKeyframe.store(true, std::memory_order_release);
-                std::lock_guard<std::mutex> lock(g_rtpMutex);
-                g_statsPliCount++;
-                CastLog("RTCP PLI received — forcing next IDR keyframe");
+                if (!isAudioFeedback) {
+                    // Standard RTCP PLI (Picture Loss Indication) -> immediately force video IDR
+                    g_forceNextKeyframe.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(g_rtpMutex);
+                    g_statsPliCount++;
+                    CastLog("RTCP PLI received — forcing next IDR keyframe");
+                }
             } else if (fmt == 15u && pktLen >= 16u) {
-                // Cast Application Feedback (PSFB FMT=15, magic "CAST")
+                // Cast Application Feedback (PSFB FMT=15, magic "CAST") strictly demuxed by mediaSsrc
                 const uint8_t* fci = buf + pos + 12u;
                 const size_t fciLen = pktLen - 12u;
                 if (fciLen >= 8u &&
@@ -30782,102 +31075,147 @@ static void HandleIncomingRtcpPacket(const uint8_t* buf, size_t len) {
                     const uint8_t ackLow = fci[4];
                     const uint8_t lossCount = fci[5];
                     std::lock_guard<std::mutex> lock(g_rtpMutex);
-                    g_lastAckMs = nowMs;
-                    g_statsAckCount++;
 
-                    // Monotonic 8-bit -> 32-bit checkpoint_frame_id expansion (relative to lastAckedFrameId)
-                    if (!g_hasReceivedAck) {
-                        if (g_nextFrameId > 0u && ackLow <= 127u && ackLow <= g_lastSentFrameId) {
-                            g_lastAckedFrameId = static_cast<uint32_t>(ackLow);
-                            g_hasReceivedAck = true;
-                            g_lastAckedFrameIdAtomic.store(g_lastAckedFrameId, std::memory_order_release);
-                            g_hasReceivedAckAtomic.store(true, std::memory_order_release);
-                            g_lastAckAdvanceMs = nowMs;
-                            g_stallLoggedForAck = false;
+                    if (isAudioFeedback) {
+                        // ---- Independent Audio RTCP CAST ACK/NACK path ----
+                        g_audioLastAckMs = nowMs;
+                        g_audioStatsAckCount++;
+
+                        if (!g_audioHasReceivedAck) {
+                            if (g_audioNextFrameId > 0u && ackLow <= 127u && ackLow <= g_audioLastSentFrameId) {
+                                g_audioLastAckedFrameId = static_cast<uint32_t>(ackLow);
+                                g_audioHasReceivedAck = true;
+                                g_audioLastAckAdvanceMs = nowMs;
+                            }
+                        } else {
+                            const uint8_t fwdDelta = static_cast<uint8_t>(ackLow - static_cast<uint8_t>(g_audioLastAckedFrameId & 0xFFu));
+                            if (fwdDelta > 0u && fwdDelta <= 127u) {
+                                const uint32_t candidate = g_audioLastAckedFrameId + static_cast<uint32_t>(fwdDelta);
+                                if (candidate <= g_audioLastSentFrameId) {
+                                    g_audioLastAckedFrameId = candidate;
+                                    g_audioLastAckAdvanceMs = nowMs;
+                                }
+                            }
+                        }
+
+                        const uint32_t baseAckRef = g_audioHasReceivedAck ? g_audioLastAckedFrameId : 0u;
+                        size_t lpos = 8u;
+                        for (uint8_t i = 0; i < lossCount && (lpos + 4u) <= fciLen; ++i, lpos += 4u) {
+                            const uint8_t missLow = fci[lpos];
+                            const uint16_t basePktId = ReadBE16(fci + lpos + 1u);
+                            const uint32_t missFrameId = ExpandCastLow8RelativeToAck(missLow, baseAckRef);
+
+                            g_audioStatsNackCount++;
+                            CastStoredFrame& slot = g_audioFrameRing[missFrameId % kCastRingCapacity];
+                            if (!slot.valid || slot.frameId != missFrameId || slot.packets.empty()) continue;
+
+                            if (basePktId == 0xFFFFu || basePktId == 0u) {
+                                if (slot.lastRetxMs.empty() || (nowMs - slot.lastRetxMs[0]) >= kCastRetxCooldownMs) {
+                                    if (!slot.lastRetxMs.empty()) slot.lastRetxMs[0] = nowMs;
+                                    audioRetxBatch.push_back(slot.packets[0]);
+                                    g_audioStatsRetxCount++;
+                                }
+                            }
                         }
                     } else {
-                        const uint8_t fwdDelta = static_cast<uint8_t>(ackLow - static_cast<uint8_t>(g_lastAckedFrameId & 0xFFu));
-                        if (fwdDelta > 0u && fwdDelta <= 127u) {
-                            const uint32_t candidate = g_lastAckedFrameId + static_cast<uint32_t>(fwdDelta);
-                            if (candidate <= g_lastSentFrameId) {
-                                g_lastAckedFrameId = candidate;
+                        // ---- Verified Step 1 Video RTCP CAST ACK/NACK/PLI path ----
+                        g_lastAckMs = nowMs;
+                        g_statsAckCount++;
+
+                        // Monotonic 8-bit -> 32-bit checkpoint_frame_id expansion (relative to lastAckedFrameId)
+                        if (!g_hasReceivedAck) {
+                            if (g_nextFrameId > 0u && ackLow <= 127u && ackLow <= g_lastSentFrameId) {
+                                g_lastAckedFrameId = static_cast<uint32_t>(ackLow);
+                                g_hasReceivedAck = true;
                                 g_lastAckedFrameIdAtomic.store(g_lastAckedFrameId, std::memory_order_release);
+                                g_hasReceivedAckAtomic.store(true, std::memory_order_release);
                                 g_lastAckAdvanceMs = nowMs;
                                 g_stallLoggedForAck = false;
                             }
-                        }
-                    }
-
-                    // Process 4-byte NACK loss records starting at fci + 8
-                    const uint32_t baseAckRef = g_hasReceivedAck ? g_lastAckedFrameId : 0u;
-                    size_t lpos = 8u;
-                    for (uint8_t i = 0; i < lossCount && (lpos + 4u) <= fciLen; ++i, lpos += 4u) {
-                        const uint8_t missLow = fci[lpos];
-                        const uint16_t basePktId = ReadBE16(fci + lpos + 1u);
-                        const uint8_t mask = fci[lpos + 3u];
-                        const uint32_t missFrameId = ExpandCastLow8RelativeToAck(missLow, baseAckRef);
-
-                        g_statsNackCount++;
-                        g_abrNacksInSec++;
-
-                        CastStoredFrame& slot = g_frameRing[missFrameId % kCastRingCapacity];
-                        if (!slot.valid || slot.frameId != missFrameId) continue;
-
-                        if (basePktId == 0xFFFFu) {
-                            // Whole frame lost — retransmit all packets past 40 ms rate-limit
-                            for (size_t pid = 0; pid < slot.packets.size(); ++pid) {
-                                if (pid < slot.lastRetxMs.size() &&
-                                    (nowMs - slot.lastRetxMs[pid]) < kCastRetxCooldownMs) {
-                                    continue;
-                                }
-                                if (pid < slot.lastRetxMs.size()) slot.lastRetxMs[pid] = nowMs;
-                                retxBatch.push_back(slot.packets[pid]);
-                                g_statsRetxCount++;
-                            }
                         } else {
-                            if (basePktId < slot.packets.size()) {
-                                if (basePktId >= slot.lastRetxMs.size() ||
-                                    (nowMs - slot.lastRetxMs[basePktId]) >= kCastRetxCooldownMs) {
-                                    if (basePktId < slot.lastRetxMs.size()) slot.lastRetxMs[basePktId] = nowMs;
-                                    retxBatch.push_back(slot.packets[basePktId]);
+                            const uint8_t fwdDelta = static_cast<uint8_t>(ackLow - static_cast<uint8_t>(g_lastAckedFrameId & 0xFFu));
+                            if (fwdDelta > 0u && fwdDelta <= 127u) {
+                                const uint32_t candidate = g_lastAckedFrameId + static_cast<uint32_t>(fwdDelta);
+                                if (candidate <= g_lastSentFrameId) {
+                                    g_lastAckedFrameId = candidate;
+                                    g_lastAckedFrameIdAtomic.store(g_lastAckedFrameId, std::memory_order_release);
+                                    g_lastAckAdvanceMs = nowMs;
+                                    g_stallLoggedForAck = false;
+                                }
+                            }
+                        }
+
+                        // Process 4-byte NACK loss records starting at fci + 8
+                        const uint32_t baseAckRef = g_hasReceivedAck ? g_lastAckedFrameId : 0u;
+                        size_t lpos = 8u;
+                        for (uint8_t i = 0; i < lossCount && (lpos + 4u) <= fciLen; ++i, lpos += 4u) {
+                            const uint8_t missLow = fci[lpos];
+                            const uint16_t basePktId = ReadBE16(fci + lpos + 1u);
+                            const uint8_t mask = fci[lpos + 3u];
+                            const uint32_t missFrameId = ExpandCastLow8RelativeToAck(missLow, baseAckRef);
+
+                            g_statsNackCount++;
+                            g_abrNacksInSec++;
+
+                            CastStoredFrame& slot = g_frameRing[missFrameId % kCastRingCapacity];
+                            if (!slot.valid || slot.frameId != missFrameId) continue;
+
+                            if (basePktId == 0xFFFFu) {
+                                // Whole frame lost — retransmit all packets past 40 ms rate-limit
+                                for (size_t pid = 0; pid < slot.packets.size(); ++pid) {
+                                    if (pid < slot.lastRetxMs.size() &&
+                                        (nowMs - slot.lastRetxMs[pid]) < kCastRetxCooldownMs) {
+                                        continue;
+                                    }
+                                    if (pid < slot.lastRetxMs.size()) slot.lastRetxMs[pid] = nowMs;
+                                    retxBatch.push_back(slot.packets[pid]);
                                     g_statsRetxCount++;
                                 }
-                            }
-                            for (uint16_t bit = 0; bit < 8u; ++bit) {
-                                if ((mask & (1u << bit)) != 0u) {
-                                    const uint16_t pid = static_cast<uint16_t>(basePktId + 1u + bit);
-                                    if (pid < slot.packets.size()) {
-                                        if (pid >= slot.lastRetxMs.size() ||
-                                            (nowMs - slot.lastRetxMs[pid]) >= kCastRetxCooldownMs) {
-                                            if (pid < slot.lastRetxMs.size()) slot.lastRetxMs[pid] = nowMs;
-                                            retxBatch.push_back(slot.packets[pid]);
-                                            g_statsRetxCount++;
+                            } else {
+                                if (basePktId < slot.packets.size()) {
+                                    if (basePktId >= slot.lastRetxMs.size() ||
+                                        (nowMs - slot.lastRetxMs[basePktId]) >= kCastRetxCooldownMs) {
+                                        if (basePktId < slot.lastRetxMs.size()) slot.lastRetxMs[basePktId] = nowMs;
+                                        retxBatch.push_back(slot.packets[basePktId]);
+                                        g_statsRetxCount++;
+                                    }
+                                }
+                                for (uint16_t bit = 0; bit < 8u; ++bit) {
+                                    if ((mask & (1u << bit)) != 0u) {
+                                        const uint16_t pid = static_cast<uint16_t>(basePktId + 1u + bit);
+                                        if (pid < slot.packets.size()) {
+                                            if (pid >= slot.lastRetxMs.size() ||
+                                                (nowMs - slot.lastRetxMs[pid]) >= kCastRetxCooldownMs) {
+                                                if (pid < slot.lastRetxMs.size()) slot.lastRetxMs[pid] = nowMs;
+                                                retxBatch.push_back(slot.packets[pid]);
+                                                g_statsRetxCount++;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Scan optional trailing CST2 / Cast receiver PLI extensions
-                    size_t extPos = lpos;
-                    while (extPos + 4u <= fciLen) {
-                        if (fci[extPos] == 'P' && fci[extPos + 1u] == 'L' && fci[extPos + 2u] == 'I') {
-                            g_forceNextKeyframe.store(true, std::memory_order_release);
-                            g_statsPliCount++;
-                            CastLog("RTCP CAST/CST2 PLI received — forcing next IDR keyframe");
-                            break;
+                        // Scan optional trailing CST2 / Cast receiver PLI extensions (video only)
+                        size_t extPos = lpos;
+                        while (extPos + 4u <= fciLen) {
+                            if (fci[extPos] == 'P' && fci[extPos + 1u] == 'L' && fci[extPos + 2u] == 'I') {
+                                g_forceNextKeyframe.store(true, std::memory_order_release);
+                                g_statsPliCount++;
+                                CastLog("RTCP CAST/CST2 PLI received — forcing next IDR keyframe");
+                                break;
+                            }
+                            if (fci[extPos] == 'C' && fci[extPos + 1u] == 'S' &&
+                                fci[extPos + 2u] == 'T' && fci[extPos + 3u] == '2' &&
+                                extPos + 6u <= fciLen) {
+                                const size_t numAcks = static_cast<size_t>(fci[extPos + 5u]);
+                                const size_t rawBlock = 6u + numAcks;
+                                const size_t alignedBlock = (rawBlock + 3u) & ~static_cast<size_t>(3u);
+                                extPos += alignedBlock;
+                                continue;
+                            }
+                            extPos += 4u;
                         }
-                        if (fci[extPos] == 'C' && fci[extPos + 1u] == 'S' &&
-                            fci[extPos + 2u] == 'T' && fci[extPos + 3u] == '2' &&
-                            extPos + 6u <= fciLen) {
-                            const size_t numAcks = static_cast<size_t>(fci[extPos + 5u]);
-                            const size_t rawBlock = 6u + numAcks;
-                            const size_t alignedBlock = (rawBlock + 3u) & ~static_cast<size_t>(3u);
-                            extPos += alignedBlock;
-                            continue;
-                        }
-                        extPos += 4u;
                     }
                 }
             }
@@ -30885,6 +31223,9 @@ static void HandleIncomingRtcpPacket(const uint8_t* buf, size_t len) {
         pos += pktLen;
     }
 
+    for (const auto& apkt : audioRetxBatch) {
+        SendUdpRawLocked(apkt.data(), apkt.size());
+    }
     if (!retxBatch.empty()) {
         DispatchPacketBatchPaced(std::move(retxBatch), gen);
     }
@@ -30920,6 +31261,7 @@ static void RunCastTransportMaintenanceOnQueue() {
     const uint64_t nowMs = CastMonotonicMs();
     const uint64_t gen = g_sessionGeneration.load(std::memory_order_acquire);
     std::vector<std::vector<uint8_t>> proactiveBatch;
+    std::vector<uint8_t> proactiveAudioPkt;
     bool triggerOfferReset = false;
     uint32_t resetLastAck = 0;
     uint32_t resetLastSent = 0;
@@ -30929,17 +31271,12 @@ static void RunCastTransportMaintenanceOnQueue() {
         std::lock_guard<std::mutex> lock(g_rtpMutex);
         if (g_udpFd < 0) return;
 
-        // 1. Periodic RTCP Sender Report every 500 ms with live 90 kHz clock
+        // 1. Periodic shared-NTP RTCP Sender Reports every 500 ms for both video (90kHz) & audio (48kHz) lip-sync
         if (g_lastSrSentMs == 0ULL || (nowMs - g_lastSrSentMs) >= 500ULL) {
-            const uint64_t startUs = g_streamStartUs.load(std::memory_order_acquire);
-            const uint64_t nowUs = CastMonotonicUs();
-            const uint32_t liveRtpTs = (startUs > 0ULL && nowUs >= startUs)
-                ? static_cast<uint32_t>(((nowUs - startUs) * 90ULL) / 1000ULL)
-                : g_lastRtpTimestamp;
-            SendRtcpSenderReportLocked(liveRtpTs);
+            SendSharedAvRtcpSenderReportsLocked();
         }
 
-        // 2. Proactive stall kickstart on 2.4 GHz packet loss + >4.0s recovery
+        // 2. Proactive video stall kickstart on 2.4 GHz packet loss + >4.0s recovery
         const uint32_t curInFlight = g_hasReceivedAck
             ? ((g_nextFrameId > g_lastAckedFrameId + 1u) ? (g_nextFrameId - g_lastAckedFrameId - 1u) : 0u)
             : g_nextFrameId;
@@ -30965,19 +31302,33 @@ static void RunCastTransportMaintenanceOnQueue() {
                     g_statsRetxCount += static_cast<uint32_t>(slot.packets.size());
                     g_lastProactiveRetxMs = nowMs;
                     g_abrBackpressureInSec.store(true, std::memory_order_relaxed);
-                    // Send fresh RTCP SR alongside proactive retransmit to wake receiver playout clock
-                    const uint64_t startUs = g_streamStartUs.load(std::memory_order_acquire);
-                    const uint64_t nowUs = CastMonotonicUs();
-                    const uint32_t liveRtpTs = (startUs > 0ULL && nowUs >= startUs)
-                        ? static_cast<uint32_t>(((nowUs - startUs) * 90ULL) / 1000ULL)
-                        : g_lastRtpTimestamp;
-                    SendRtcpSenderReportLocked(liveRtpTs);
+                    SendSharedAvRtcpSenderReportsLocked();
                     if (!g_stallLoggedForAck) {
                         g_stallLoggedForAck = true;
                         CastLog("Proactive kickstart: retransmitting frame=%u (%zu pkts, lastAck=%u sent=%u stallMs=%llu)",
                                 nextNeededFrame, slot.packets.size(), g_lastAckedFrameId, g_lastSentFrameId,
                                 static_cast<unsigned long long>(stallMs));
                     }
+                }
+            }
+        }
+
+        // 2b. Proactive audio stall kickstart on 200 ms stall (retransmit audioLastAck + 1 from 128-frame audio ring)
+        if (g_castAudioStreaming.load(std::memory_order_acquire) && g_audioNextFrameId > 0u) {
+            const uint32_t audioInFlight = g_audioHasReceivedAck
+                ? ((g_audioNextFrameId > g_audioLastAckedFrameId + 1u) ? (g_audioNextFrameId - g_audioLastAckedFrameId - 1u) : 0u)
+                : g_audioNextFrameId;
+            if (audioInFlight == 0u) {
+                g_audioLastAckAdvanceMs = nowMs;
+            } else if (g_audioLastAckAdvanceMs > 0ULL && (nowMs - g_audioLastAckAdvanceMs) >= 200ULL &&
+                       (g_audioLastProactiveRetxMs == 0ULL || (nowMs - g_audioLastProactiveRetxMs) >= 250ULL)) {
+                const uint32_t nextAudioFrame = g_audioHasReceivedAck ? (g_audioLastAckedFrameId + 1u) : 0u;
+                CastStoredFrame& aslot = g_audioFrameRing[nextAudioFrame % kCastRingCapacity];
+                if (aslot.valid && aslot.frameId == nextAudioFrame && !aslot.packets.empty()) {
+                    proactiveAudioPkt = aslot.packets[0];
+                    if (!aslot.lastRetxMs.empty()) aslot.lastRetxMs[0] = nowMs;
+                    g_audioStatsRetxCount++;
+                    g_audioLastProactiveRetxMs = nowMs;
                 }
             }
         }
@@ -31017,6 +31368,9 @@ static void RunCastTransportMaintenanceOnQueue() {
     if (newAbrBitrateBps > 0) {
         ApplyVideoToolboxBitrate(newAbrBitrateBps);
     }
+    if (!proactiveAudioPkt.empty()) {
+        SendUdpRawLocked(proactiveAudioPkt.data(), proactiveAudioPkt.size());
+    }
     if (!proactiveBatch.empty()) {
         DispatchPacketBatchPaced(std::move(proactiveBatch), gen);
     }
@@ -31025,6 +31379,201 @@ static void RunCastTransportMaintenanceOnQueue() {
                 resetLastAck, resetLastSent);
         ResetCastStreamWithFreshOfferOnQueue();
     }
+}
+
+// ============================================================================
+// 4b. Hardware AudioToolbox AAC-LC (ADTS) Encoder & SPSC Ring Consumer
+// ============================================================================
+struct CastAudioConverterInputCtx {
+    const float* interleavedStereo;
+    uint32_t numFrames;
+    bool provided;
+};
+
+static OSStatus CastAudioConverterInputProc(AudioConverterRef inAudioConverter,
+                                            UInt32* ioNumberDataPackets,
+                                            AudioBufferList* ioData,
+                                            AudioStreamPacketDescription** outDataPacketDescription,
+                                            void* inUserData) {
+    (void)inAudioConverter;
+    (void)outDataPacketDescription;
+    auto* ctx = static_cast<CastAudioConverterInputCtx*>(inUserData);
+    if (!ctx || ctx->provided || !ctx->interleavedStereo || ctx->numFrames == 0u) {
+        *ioNumberDataPackets = 0u;
+        return noErr;
+    }
+    const UInt32 framesToGive = std::min<UInt32>(*ioNumberDataPackets, ctx->numFrames);
+    ioData->mNumberBuffers = 1u;
+    ioData->mBuffers[0].mNumberChannels = kCastAudioChannels;
+    ioData->mBuffers[0].mData = const_cast<float*>(ctx->interleavedStereo);
+    ioData->mBuffers[0].mDataByteSize = framesToGive * kCastAudioChannels * sizeof(float);
+    *ioNumberDataPackets = framesToGive;
+    ctx->provided = true;
+    return noErr;
+}
+
+static bool InitAudioToolboxAacEncoder() {
+    std::lock_guard<std::mutex> lock(g_audioCodecMutex);
+    if (g_audioConverter) {
+        AudioConverterDispose(g_audioConverter);
+        g_audioConverter = nullptr;
+    }
+
+    AudioStreamBasicDescription inDesc{};
+    inDesc.mSampleRate       = static_cast<Float64>(kCastAudioSampleRate);
+    inDesc.mFormatID         = kAudioFormatLinearPCM;
+    inDesc.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    inDesc.mBytesPerPacket   = kCastAudioChannels * sizeof(float);
+    inDesc.mFramesPerPacket  = 1u;
+    inDesc.mBytesPerFrame    = kCastAudioChannels * sizeof(float);
+    inDesc.mChannelsPerFrame = kCastAudioChannels;
+    inDesc.mBitsPerChannel   = 32u;
+
+    AudioStreamBasicDescription outDesc{};
+    outDesc.mSampleRate       = static_cast<Float64>(kCastAudioSampleRate);
+    outDesc.mFormatID         = kAudioFormatMPEG4AAC;
+    outDesc.mFormatFlags      = kMPEG4Object_AAC_LC;
+    outDesc.mBytesPerPacket   = 0u;
+    outDesc.mFramesPerPacket  = kCastAudioFrameSamples;
+    outDesc.mBytesPerFrame    = 0u;
+    outDesc.mChannelsPerFrame = kCastAudioChannels;
+    outDesc.mBitsPerChannel   = 0u;
+
+    OSStatus st = AudioConverterNew(&inDesc, &outDesc, &g_audioConverter);
+    if (st != noErr || !g_audioConverter) {
+        CastLog("WARN: AudioConverterNew(AAC-LC) failed (OSStatus=%d) — falling back to video-only Cast", static_cast<int>(st));
+        g_audioConverter = nullptr;
+        return false;
+    }
+
+    UInt32 bitrate = kCastAudioBitrateBps;
+    (void)AudioConverterSetProperty(g_audioConverter, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate);
+
+    g_audioSpscRing.readPos.store(0u, std::memory_order_release);
+    g_audioSpscRing.writePos.store(0u, std::memory_order_release);
+    g_audioClockInitialized = false;
+    g_audioClockBaseRtpTs = 0u;
+    g_audioClockChunkSteps = 0ULL;
+
+    CastLog("AudioToolbox AAC-LC encoder ready (48000Hz, 2ch, 128kbps, ADTS)");
+    return true;
+}
+
+static void DrainAndEncodeAudioOnAudioQueue() {
+    if (!g_castAudioStreaming.load(std::memory_order_acquire)) return;
+
+    float pcmChunk[kCastAudioFrameSamples * kCastAudioChannels];
+    uint8_t rawAacBuf[2048];
+    uint8_t adtsFrame[7u + 2048u];
+
+    const uint32_t mask = kAudioSpscCapacityFrames - 1u;
+    for (int iter = 0; iter < 8; ++iter) {
+        const uint32_t w = g_audioSpscRing.writePos.load(std::memory_order_acquire);
+        const uint32_t r = g_audioSpscRing.readPos.load(std::memory_order_relaxed);
+        const uint32_t avail = w - r;
+        if (avail < kCastAudioFrameSamples) {
+            break;
+        }
+
+        for (uint32_t i = 0u; i < kCastAudioFrameSamples; ++i) {
+            const uint32_t srcIdx = ((r + i) & mask) * 2u;
+            pcmChunk[i * 2u + 0u] = g_audioSpscRing.samples[srcIdx + 0u];
+            pcmChunk[i * 2u + 1u] = g_audioSpscRing.samples[srcIdx + 1u];
+        }
+        g_audioSpscRing.readPos.store(r + kCastAudioFrameSamples, std::memory_order_release);
+
+        // Anchor audio RTP timeline to the shared session wall clock on the first 1024-sample frame
+        if (!g_audioClockInitialized) {
+            const uint64_t startUs = g_streamStartUs.load(std::memory_order_acquire);
+            const uint64_t nowUs = CastMonotonicUs();
+            g_audioClockBaseRtpTs = (startUs > 0ULL && nowUs >= startUs)
+                ? static_cast<uint32_t>(((nowUs - startUs) * 48ULL) / 1000ULL)
+                : 0u;
+            g_audioClockChunkSteps = 0ULL;
+            g_audioClockInitialized = true;
+        }
+        const uint32_t audioRtpTs = g_audioClockBaseRtpTs +
+            static_cast<uint32_t>((g_audioClockChunkSteps * static_cast<uint64_t>(kCastAudioFrameSamples)) & 0xFFFFFFFFULL);
+        g_audioClockChunkSteps++;
+
+        uint32_t rawAacLen = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_audioCodecMutex);
+            if (!g_audioConverter) return;
+
+            CastAudioConverterInputCtx inCtx{ pcmChunk, kCastAudioFrameSamples, false };
+            AudioBufferList outBufList{};
+            outBufList.mNumberBuffers = 1u;
+            outBufList.mBuffers[0].mNumberChannels = kCastAudioChannels;
+            outBufList.mBuffers[0].mData = rawAacBuf;
+            outBufList.mBuffers[0].mDataByteSize = static_cast<UInt32>(sizeof(rawAacBuf));
+
+            UInt32 ioPackets = 1u;
+            AudioStreamPacketDescription outPktDesc{};
+            OSStatus st = AudioConverterFillComplexBuffer(
+                g_audioConverter,
+                CastAudioConverterInputProc,
+                &inCtx,
+                &ioPackets,
+                &outBufList,
+                &outPktDesc);
+            if (st == noErr && ioPackets > 0u && outBufList.mBuffers[0].mDataByteSize > 0u &&
+                outBufList.mBuffers[0].mDataByteSize <= sizeof(rawAacBuf)) {
+                rawAacLen = outBufList.mBuffers[0].mDataByteSize;
+            }
+        }
+
+        if (rawAacLen == 0u) continue;
+
+        // Prepend exact 7-byte ISO/IEC 13818-7 ADTS header (MPEG-4 AAC-LC, 48kHz freqIdx=3, stereo chanCfg=2)
+        const uint32_t frameLen = rawAacLen + 7u;
+        adtsFrame[0] = 0xFFu;
+        adtsFrame[1] = 0xF1u;
+        adtsFrame[2] = 0x4Cu;
+        adtsFrame[3] = static_cast<uint8_t>(((2u & 3u) << 6) | ((frameLen >> 11) & 3u));
+        adtsFrame[4] = static_cast<uint8_t>((frameLen >> 3) & 0xFFu);
+        adtsFrame[5] = static_cast<uint8_t>(((frameLen & 7u) << 5) | 0x1Fu);
+        adtsFrame[6] = 0xFCu;
+        std::memcpy(adtsFrame + 7u, rawAacBuf, rawAacLen);
+
+        PacketizeAndSendAudioFrame(adtsFrame, frameLen, audioRtpTs);
+    }
+}
+
+static void StartAudioDrainTimerOnQueue() {
+    if (g_audioDrainTimer) {
+        dispatch_source_cancel(g_audioDrainTimer);
+        g_audioDrainTimer = nil;
+    }
+    g_audioDrainTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, GetCastAudioQueue());
+    dispatch_source_set_timer(g_audioDrainTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.010 * NSEC_PER_SEC)),
+                              static_cast<uint64_t>(0.010 * NSEC_PER_SEC),
+                              static_cast<uint64_t>(0.002 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(g_audioDrainTimer, ^{
+        DrainAndEncodeAudioOnAudioQueue();
+    });
+    dispatch_resume(g_audioDrainTimer);
+}
+
+static void ReleaseAudioEncoderResources() {
+    g_castAudioStreaming.store(false, std::memory_order_release);
+    if (g_audioDrainTimer) {
+        dispatch_source_cancel(g_audioDrainTimer);
+        g_audioDrainTimer = nil;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_audioCodecMutex);
+        if (g_audioConverter) {
+            AudioConverterDispose(g_audioConverter);
+            g_audioConverter = nullptr;
+        }
+        g_audioClockInitialized = false;
+        g_audioClockBaseRtpTs = 0u;
+        g_audioClockChunkSteps = 0ULL;
+    }
+    g_audioSpscRing.readPos.store(0u, std::memory_order_release);
+    g_audioSpscRing.writePos.store(0u, std::memory_order_release);
 }
 
 // ============================================================================
@@ -31399,10 +31948,30 @@ static bool StartUdpTransportOnQueue(const std::string& ip, uint16_t port) {
         g_statsPliCount = 0;
         g_abrNacksInSec = 0;
         g_abrCleanStreakSec = 0;
+        g_audioNextFrameId = 0;
+        g_audioNextRtpSeq = 1;
+        g_audioLastSentFrameId = 0;
+        g_audioLastAckedFrameId = 0;
+        g_audioHasReceivedAck = false;
+        g_audioLastAckMs = nowMs;
+        g_audioLastAckAdvanceMs = nowMs;
+        g_audioLastProactiveRetxMs = 0;
+        g_audioLastRtpTimestamp = 0;
+        g_audioTotalPacketsSent = 0;
+        g_audioTotalOctetsSent = 0;
+        g_firstAudioLogged = false;
+        g_audioStatsFramesEncoded = 0;
+        g_audioStatsPayloadBytes = 0;
+        g_audioStatsAckCount = 0;
+        g_audioStatsNackCount = 0;
+        g_audioStatsRetxCount = 0;
         for (size_t i = 0; i < kCastRingCapacity; ++i) {
             g_frameRing[i].valid = false;
             g_frameRing[i].packets.clear();
             g_frameRing[i].lastRetxMs.clear();
+            g_audioFrameRing[i].valid = false;
+            g_audioFrameRing[i].packets.clear();
+            g_audioFrameRing[i].lastRetxMs.clear();
         }
     }
     g_forceNextKeyframe.store(true, std::memory_order_release);
@@ -31447,20 +32016,33 @@ static void SendWebRtcOfferOnQueue() {
     if (g_offerSent || g_castTransportId.empty()) return;
     g_offerSent = true;
 
-    // Generate cryptographically secure random AES-128 key, IV mask, and SSRC
+    // Generate cryptographically secure random AES-128 keys, IV masks, and distinct SSRCs for audio & video
     if (SecRandomCopyBytes(kSecRandomDefault, 16, g_aesKey) != errSecSuccess) {
         arc4random_buf(g_aesKey, 16);
     }
     if (SecRandomCopyBytes(kSecRandomDefault, 16, g_aesIvMask) != errSecSuccess) {
         arc4random_buf(g_aesIvMask, 16);
     }
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, g_audioAesKey) != errSecSuccess) {
+        arc4random_buf(g_audioAesKey, 16);
+    }
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, g_audioAesIvMask) != errSecSuccess) {
+        arc4random_buf(g_audioAesIvMask, 16);
+    }
     g_videoSsrc = 0x10000000u | (arc4random() & 0x0FFFFFFFu);
     if (g_videoSsrc == 0u) g_videoSsrc = 0x12345678u;
+    g_audioSsrc = 0x20000000u | (arc4random() & 0x0FFFFFFFu);
+    if (g_audioSsrc == 0u || g_audioSsrc == g_videoSsrc) g_audioSsrc = 0x23456789u;
+    g_audioAccepted = false;
+    g_audioReceiverFeedbackSsrc = 0u;
+    g_receiverFeedbackSsrc = 0u;
 
-    const std::string keyHex = BytesToLowerHex(g_aesKey, 16);
-    const std::string ivHex  = BytesToLowerHex(g_aesIvMask, 16);
+    const std::string videoKeyHex = BytesToLowerHex(g_aesKey, 16);
+    const std::string videoIvHex  = BytesToLowerHex(g_aesIvMask, 16);
+    const std::string audioKeyHex = BytesToLowerHex(g_audioAesKey, 16);
+    const std::string audioIvHex  = BytesToLowerHex(g_audioAesIvMask, 16);
 
-    char offerJson[1536];
+    char offerJson[2560];
     std::snprintf(
         offerJson, sizeof(offerJson),
         "{\\"type\\":\\"OFFER\\",\\"seqNum\\":%u,\\"offer\\":{"
@@ -31468,6 +32050,20 @@ static void SendWebRtcOfferOnQueue() {
         "\\"receiverGetStatus\\":true,"
         "\\"supportedStreams\\":[{"
         "\\"index\\":0,"
+        "\\"type\\":\\"audio_source\\","
+        "\\"codecName\\":\\"aac\\","
+        "\\"rtpProfile\\":\\"cast\\","
+        "\\"rtpPayloadType\\":%u,"
+        "\\"ssrc\\":%u,"
+        "\\"bitRate\\":%u,"
+        "\\"channels\\":%u,"
+        "\\"sampleRate\\":%u,"
+        "\\"timeBase\\":\\"1/48000\\","
+        "\\"aesKey\\":\\"%s\\","
+        "\\"aesIvMask\\":\\"%s\\","
+        "\\"targetDelay\\":%u"
+        "},{"
+        "\\"index\\":1,"
         "\\"type\\":\\"video_source\\","
         "\\"codecName\\":\\"h264\\","
         "\\"rtpProfile\\":\\"cast\\","
@@ -31482,17 +32078,25 @@ static void SendWebRtcOfferOnQueue() {
         "\\"targetDelay\\":%u"
         "}]}}",
         g_offerSeqNum++,
+        kCastAudioRtpPayloadType,
+        g_audioSsrc,
+        kCastAudioBitrateBps,
+        kCastAudioChannels,
+        kCastAudioSampleRate,
+        audioKeyHex.c_str(),
+        audioIvHex.c_str(),
+        static_cast<unsigned>(kCastTargetDelayMs),
         kCastRtpPayloadType,
         g_videoSsrc,
         kCastWidth,
         kCastHeight,
-        keyHex.c_str(),
-        ivHex.c_str(),
+        videoKeyHex.c_str(),
+        videoIvHex.c_str(),
         static_cast<unsigned>(kCastTargetDelayMs));
 
     SetCastState(KRONOS_CAST_STATE_NEGOTIATING);
-    CastLog("Sending OFFER on %s to transportId=%s (ssrc=%u 1280x720@60 H.264 targetDelay=%ums)",
-            kNsWebRtc, g_castTransportId.c_str(), g_videoSsrc, static_cast<unsigned>(kCastTargetDelayMs));
+    CastLog("Sending dual-stream OFFER on %s to transportId=%s (audioSsrc=%u AAC 48kHz 128kbps, videoSsrc=%u 1280x720@60 H.264 targetDelay=%ums)",
+            kNsWebRtc, g_castTransportId.c_str(), g_audioSsrc, g_videoSsrc, static_cast<unsigned>(kCastTargetDelayMs));
     SendCastJsonOnQueue(g_castTransportId, kNsWebRtc, offerJson);
 }
 
@@ -31572,20 +32176,30 @@ static void HandleCastV2MessageOnQueue(const CastV2Message& msg) {
             NSArray *ssrcs = [answer[@"ssrcs"] isKindOfClass:[NSArray class]] ? answer[@"ssrcs"] : nil;
 
             const uint16_t udpPort = portNum ? static_cast<uint16_t>(portNum.unsignedIntValue) : 0u;
+            bool audioAccepted = false;
             bool videoAccepted = false;
-            for (id idxObj in sendIndexes) {
-                if ([idxObj isKindOfClass:[NSNumber class]] && [idxObj intValue] == 0) {
+            g_audioReceiverFeedbackSsrc = 0u;
+            g_receiverFeedbackSsrc = 0u;
+            for (NSUInteger k = 0; k < sendIndexes.count; ++k) {
+                id idxObj = sendIndexes[k];
+                if (![idxObj isKindOfClass:[NSNumber class]]) continue;
+                const int idx = [idxObj intValue];
+                const uint32_t rxSsrc = (k < ssrcs.count && [ssrcs[k] isKindOfClass:[NSNumber class]])
+                    ? static_cast<uint32_t>([ssrcs[k] unsignedIntValue])
+                    : 0u;
+                if (idx == 0) {
+                    audioAccepted = true;
+                    g_audioReceiverFeedbackSsrc = rxSsrc;
+                } else if (idx == 1) {
                     videoAccepted = true;
-                    break;
+                    g_receiverFeedbackSsrc = rxSsrc;
                 }
             }
-            if (ssrcs.count > 0 && [ssrcs[0] isKindOfClass:[NSNumber class]]) {
-                g_receiverFeedbackSsrc = static_cast<uint32_t>([ssrcs[0] unsignedIntValue]);
-            }
 
-            CastLog("ANSWER ok: udpPort=%u videoAccepted=%d receiverSsrc=%u sendIndexesCount=%lu",
-                    static_cast<unsigned>(udpPort), videoAccepted ? 1 : 0,
-                    g_receiverFeedbackSsrc, static_cast<unsigned long>(sendIndexes.count));
+            CastLog("ANSWER ok: udpPort=%u audioAccepted=%d(rxSsrc=%u) videoAccepted=%d(rxSsrc=%u)",
+                    static_cast<unsigned>(udpPort),
+                    audioAccepted ? 1 : 0, g_audioReceiverFeedbackSsrc,
+                    videoAccepted ? 1 : 0, g_receiverFeedbackSsrc);
 
             if (udpPort == 0u || !videoAccepted) {
                 TeardownSessionOnQueue(true, KRONOS_CAST_STATE_ERROR, "Receiver did not accept H.264 video stream.");
@@ -31594,6 +32208,7 @@ static void HandleCastV2MessageOnQueue(const CastV2Message& msg) {
 
             g_answerReceived = true;
             g_udpPort = udpPort;
+            g_audioAccepted = audioAccepted;
 
             std::string ipCopy;
             {
@@ -31611,8 +32226,18 @@ static void HandleCastV2MessageOnQueue(const CastV2Message& msg) {
                 return;
             }
 
+            if (audioAccepted && InitAudioToolboxAacEncoder()) {
+                g_castAudioStreaming.store(true, std::memory_order_release);
+                StartAudioDrainTimerOnQueue();
+            } else {
+                g_audioAccepted = false;
+                g_castAudioStreaming.store(false, std::memory_order_release);
+            }
+
             SetCastState(KRONOS_CAST_STATE_STREAMING);
-            CastLog("STREAMING ACTIVE to %s:%u (0F5096E8)", ipCopy.c_str(), static_cast<unsigned>(udpPort));
+            CastLog("STREAMING ACTIVE to %s:%u (0F5096E8, video=16:9_720p60 audio=%s)",
+                    ipCopy.c_str(), static_cast<unsigned>(udpPort),
+                    g_castAudioStreaming.load(std::memory_order_relaxed) ? "AAC_48kHz_128kbps" : "video_only");
         }
     }
 }
@@ -31669,6 +32294,7 @@ static void ScheduleTlsReceiveOnQueue(nw_connection_t conn, uint64_t gen) {
 
 static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, const std::string& errorMsg) {
     g_castStreaming.store(false, std::memory_order_release);
+    g_castAudioStreaming.store(false, std::memory_order_release);
     g_sessionGeneration.fetch_add(1, std::memory_order_acq_rel);
 
     if (g_heartbeatTimer) {
@@ -31684,6 +32310,8 @@ static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, co
         g_udpReadSource = nil;
     }
 
+    ReleaseAudioEncoderResources();
+
     {
         std::lock_guard<std::mutex> lock(g_rtpMutex);
         std::lock_guard<std::mutex> sendLock(g_udpSendMutex);
@@ -31691,10 +32319,14 @@ static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, co
             close(g_udpFd);
             g_udpFd = -1;
         }
+        g_audioAccepted = false;
         for (size_t i = 0; i < kCastRingCapacity; ++i) {
             g_frameRing[i].valid = false;
             g_frameRing[i].packets.clear();
             g_frameRing[i].lastRetxMs.clear();
+            g_audioFrameRing[i].valid = false;
+            g_audioFrameRing[i].packets.clear();
+            g_audioFrameRing[i].lastRetxMs.clear();
         }
     }
 
@@ -31730,6 +32362,7 @@ static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, co
 
 static void ResetCastStreamWithFreshOfferOnQueue() {
     g_castStreaming.store(false, std::memory_order_release);
+    g_castAudioStreaming.store(false, std::memory_order_release);
     if (g_rtcpSrTimer) {
         dispatch_source_cancel(g_rtcpSrTimer);
         g_rtcpSrTimer = nil;
@@ -31738,6 +32371,7 @@ static void ResetCastStreamWithFreshOfferOnQueue() {
         dispatch_source_cancel(g_udpReadSource);
         g_udpReadSource = nil;
     }
+    ReleaseAudioEncoderResources();
     {
         std::lock_guard<std::mutex> lock(g_rtpMutex);
         std::lock_guard<std::mutex> sendLock(g_udpSendMutex);
@@ -31745,10 +32379,14 @@ static void ResetCastStreamWithFreshOfferOnQueue() {
             close(g_udpFd);
             g_udpFd = -1;
         }
+        g_audioAccepted = false;
         for (size_t i = 0; i < kCastRingCapacity; ++i) {
             g_frameRing[i].valid = false;
             g_frameRing[i].packets.clear();
             g_frameRing[i].lastRetxMs.clear();
+            g_audioFrameRing[i].valid = false;
+            g_audioFrameRing[i].packets.clear();
+            g_audioFrameRing[i].lastRetxMs.clear();
         }
     }
     ReleaseCaptureAndEncoderResources();
@@ -32222,6 +32860,38 @@ void KronosCastLogUI(const char* message) {
     CastLog("[CastUI] %s", message);
 }
 
+bool KronosCastIsAudioStreaming(void) {
+    return g_castAudioStreaming.load(std::memory_order_acquire);
+}
+
+void KronosCastSubmitAudioPCM(const float* interleavedStereo, size_t numFrames, uint32_t sampleRate) {
+    // Strictly lock-free, zero heap allocation, zero syscalls — 100% safe on real-time audio thread!
+    if (!g_castAudioStreaming.load(std::memory_order_acquire) || !interleavedStereo || numFrames == 0u) {
+        return;
+    }
+    if (sampleRate != 0u && sampleRate != kCastAudioSampleRate) {
+        return;
+    }
+    const uint32_t r = g_audioSpscRing.readPos.load(std::memory_order_acquire);
+    const uint32_t w = g_audioSpscRing.writePos.load(std::memory_order_relaxed);
+    const uint32_t used = w - r;
+    const uint32_t freeFrames = (used < kAudioSpscCapacityFrames) ? (kAudioSpscCapacityFrames - used) : 0u;
+    const uint32_t toWrite = static_cast<uint32_t>(std::min<size_t>(numFrames, static_cast<size_t>(freeFrames)));
+    if (toWrite == 0u) return;
+
+    const uint32_t mask = kAudioSpscCapacityFrames - 1u;
+    for (uint32_t i = 0u; i < toWrite; ++i) {
+        const uint32_t dstIdx = ((w + i) & mask) * 2u;
+        float l = interleavedStereo[i * 2u + 0u];
+        float rv = interleavedStereo[i * 2u + 1u];
+        if (!std::isfinite(l)) l = 0.0f;
+        if (!std::isfinite(rv)) rv = 0.0f;
+        g_audioSpscRing.samples[dstIdx + 0u] = std::max(-1.0f, std::min(1.0f, l));
+        g_audioSpscRing.samples[dstIdx + 1u] = std::max(-1.0f, std::min(1.0f, rv));
+    }
+    g_audioSpscRing.writePos.store(w + toWrite, std::memory_order_release);
+}
+
 void KronosCastCaptureMetalFrame(void* commandBufferMtl,
                                  void* sceneColorTexMtl,
                                  void* uiOverlayTexMtl,
@@ -32335,6 +33005,8 @@ void KronosCastCaptureMetalFrame(void* commandBufferMtl,
         g_lastCaptureUs.store(nowUs, std::memory_order_relaxed);
         g_inFlightCaptures.fetch_add(1, std::memory_order_acq_rel);
 
+        const uint32_t srcTexW = static_cast<uint32_t>(sceneTex.width);
+        const uint32_t srcTexH = static_cast<uint32_t>(sceneTex.height);
         const uint64_t ptsUs = nowUs - g_streamStartUs.load(std::memory_order_relaxed);
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> completedBuf) {
             const BOOL gpuCompleted = (completedBuf.status == MTLCommandBufferStatusCompleted);
@@ -32355,7 +33027,9 @@ void KronosCastCaptureMetalFrame(void* commandBufferMtl,
                             const uint32_t capIdx = g_captureSeq.fetch_add(1u, std::memory_order_acq_rel);
                             const uint32_t sentFrames = g_sentFrameCountAtomic.load(std::memory_order_relaxed);
                             CastCaptureProbeResult probe{};
-                            // Lightweight 16-point luma verification probe on frame 0 & frame 60 (BGRA8Unorm)
+                            probe.srcW = srcTexW;
+                            probe.srcH = srcTexH;
+                            // Lightweight 16-point luma + top/bottom 4% edge-to-edge 16:9 verification probe on frame 0 & frame 60
                             if (capIdx <= 2u || capIdx == 60u || (sentFrames >= 59u && sentFrames <= 61u)) {
                                 if (CVPixelBufferLockBaseAddress(pixelBuf, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
                                     const uint8_t* base = reinterpret_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixelBuf));
@@ -32379,9 +33053,22 @@ void KronosCastCaptureMetalFrame(void* commandBufferMtl,
                                                             77u * static_cast<uint32_t>(rv)) >> 8;
                                             }
                                         }
+                                        int topRowNZ = 0;
+                                        int botRowNZ = 0;
+                                        const size_t pyTop = std::max<size_t>(1u, (h * 2u) / 100u);
+                                        const size_t pyBot = std::min<size_t>(h - 1u, (h * 98u) / 100u);
+                                        const uint8_t* topRow = base + pyTop * bpr;
+                                        const uint8_t* botRow = base + pyBot * bpr;
+                                        for (size_t c = 0; c < 4u; ++c) {
+                                            const size_t px = (w * (2u * c + 1u)) / 8u;
+                                            if ((topRow[px * 4u + 0u] | topRow[px * 4u + 1u] | topRow[px * 4u + 2u]) != 0u) topRowNZ++;
+                                            if ((botRow[px * 4u + 0u] | botRow[px * 4u + 1u] | botRow[px * 4u + 2u]) != 0u) botRowNZ++;
+                                        }
                                         probe.valid = true;
                                         probe.nonZero = nonZero;
                                         probe.avgLuma = lumaSum / 16u;
+                                        probe.topRowNZ = topRowNZ;
+                                        probe.botRowNZ = botRowNZ;
                                     }
                                     CVPixelBufferUnlockBaseAddress(pixelBuf, kCVPixelBufferLock_ReadOnly);
                                 }
