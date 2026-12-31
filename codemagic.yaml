@@ -1,6 +1,6 @@
 workflows:
   kronos-ios-ipa:
-    name: Build KronosiOS v1.0.1 iOS IPA
+    name: Build KronosiOS v1.1.0 iOS IPA
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
@@ -15,7 +15,7 @@ workflows:
         FFMPEG_VERSION: "7.1"
         APP_DISPLAY_NAME: "KronosiOS"
         APP_BUNDLE_ID: "com.hiperema.kronos06.ios"
-        APP_VERSION: "1.0.1"
+        APP_VERSION: "1.1.0"
         UPSTREAM_REF: "048de7b788f575286277352c7c51b337dc24a68c"
         BUILD_CONFIGURATION: "Release"
         WORK_ROOT: "/Users/builder/kronos-work"
@@ -479,7 +479,7 @@ workflows:
           ldid -S"${WORK_ROOT}/ios-port/ios/Entitlements.plist" "${APP_DIR}/MarathonRecomp"
 
           cd "${OUT_DIR}"
-          zip -qry "KronosiOS-v1.0.1-iOS-arm64.ipa" Payload
-          ls -lh "KronosiOS-v1.0.1-iOS-arm64.ipa"
+          zip -qry "KronosiOS-v1.1.0-iOS-arm64.ipa" Payload
+          ls -lh "KronosiOS-v1.1.0-iOS-arm64.ipa"
     artifacts:
       - dist-ipa/*.ipa

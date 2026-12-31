@@ -1,5 +1,7 @@
 import {
   generateBcDecodeHeader,
+  generateCastStreamerHeader,
+  generateCastStreamerMm,
   generateCloudSaveHeader,
   generateCloudSaveMm,
   generateCMakeFiles,
@@ -95,7 +97,7 @@ export const DEFAULT_BUILD_CONFIG: PortBuildConfig = {
   upstreamRef: '048de7b788f575286277352c7c51b337dc24a68c',
   appName: 'KronosiOS',
   bundleId: 'com.hiperema.kronos06.ios',
-  appVersion: '1.0.1',
+  appVersion: '1.1.0',
   deploymentTarget: '17.0',
   rendererBackend: 'metal3-native',
   secretMode: 'single-archive',
@@ -516,6 +518,24 @@ export function generatePortRepository(config: PortBuildConfig): GeneratedReposi
       description:
         'API C thread-safe per stato sync Google Drive, auto-sync, notifiche scrittura salvataggio e risoluzione conflitti nel menu Opzioni.',
       content: generateCloudSaveHeader(),
+    },
+    {
+      path: 'ios/ios_cast_streamer.mm',
+      title: 'Motore Wireless TV Cast (Chromecast Ultra 0F5096E8)',
+      category: 'ios-native',
+      language: 'objc',
+      description:
+        'Discovery mDNS _googlecast._tcp, Cast v2 TLS (8009), lancio 0F5096E8, OFFER/ANSWER WebRTC, VideoToolbox H.264 720p60 zero-copy Metal e Cast RTP AES-128-CTR/RTCP.',
+      content: generateCastStreamerMm(),
+    },
+    {
+      path: 'ios/include/ios_cast_streamer.h',
+      title: 'Header Wireless TV Cast',
+      category: 'ios-native',
+      language: 'cpp',
+      description:
+        'API C modulare per discovery ricevitori TV (Chromecast attivo, hook Fire TV/Web), stato streaming e cattura frame Metal zero-copy.',
+      content: generateCastStreamerHeader(),
     },
     {
       path: 'ios/ios_mod_manager.mm',

@@ -197,7 +197,12 @@ export function generateInfoPlist(p: MarathonIosTemplateParams): string {
     <key>NSBluetoothPeripheralUsageDescription</key>
     <string>Used to detect and connect wireless Bluetooth game controllers.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Used to host the local Wi-Fi / Hotspot 2-Player browser controller and live game screen stream.</string>
+    <string>Used to discover local TVs and Chromecast receivers for Wireless TV Cast, and to host the local Wi-Fi 2-Player controller.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_googlecast._tcp</string>
+        <string>_kronostv._tcp</string>
+    </array>
     <key>UTImportedTypeDeclarations</key>
     <array>
         <dict>
@@ -2364,7 +2369,7 @@ static void EnsureDiagnosticsInitialized() {
     id cadObj = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CADisableMinimumFrameDurationOnPhone"];
     const BOOL cadPlist = [cadObj respondsToSelector:@selector(boolValue)] ? [cadObj boolValue] : NO;
     NSString *bundleIdStr = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.1.0";
     NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
 
     auto openChannelWithHeader = [](SessionLogChannel& ch, const std::filesystem::path& path, const char* headerBuf) {
@@ -3530,7 +3535,7 @@ bool MarathonIOS_DiagSessionStopAndExport(char* outFilePath, size_t outFilePathS
     size_t hwLen = sizeof(hwModel) - 1;
     sysctlbyname("hw.machine", hwModel, &hwLen, nullptr, 0);
     NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
-    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+    NSString *appVerStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.1.0";
     NSString *buildNumStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"1";
     NSString *sysLang = ([NSLocale preferredLanguages].count > 0) ? [NSLocale preferredLanguages].firstObject : @"en";
 
@@ -4016,6 +4021,8 @@ void MarathonIOS_OpenGenericButtonMapper(void);
 bool MarathonIOS_IsGenericButtonMapperOpen(void);
 bool MarathonIOS_HasCustomGenericButtonMap(void);
 void MarathonIOS_ResetGenericButtonMap(void);
+void MarathonIOS_OpenWirelessCastModal(void);
+bool MarathonIOS_IsWirelessCastModalOpen(void);
 
 // On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);
@@ -4142,6 +4149,7 @@ export function generateVirtualControllerMm(_p: MarathonIosTemplateParams): stri
 #include <ios_virtual_controller.h>
 #include <ios_lossless_scaler.h>
 #include <ios_p2_server.h>
+#include <ios_cast_streamer.h>
 
 #include <algorithm>
 #include <atomic>
@@ -4195,6 +4203,7 @@ static std::atomic<bool> g_lastVirtualVisibleRequested{true};
 static std::atomic<int> g_tvControllerOverride{0}; // 0=normal, 1=TV virtual P1, 2=TV physical P1/P2
 static std::atomic<bool> g_sdlWindowFocused{true};
 static std::atomic<bool> g_genericMapperOpen{false};
+static std::atomic<bool> g_wirelessCastModalOpen{false};
 static std::atomic<bool> g_genericCustomMapActive{false};
 static constexpr int kGenericMapSlotCount = 12;
 static std::atomic<int> g_genericActionToPhys[kGenericMapSlotCount] = {
@@ -8565,6 +8574,8 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 
 // Crash-safe AirPlay / HDMI TV Mode state
 @property (nonatomic, assign) BOOL tvGamepadMode;
+@property (nonatomic, assign) BOOL wirelessCastTVMode;
+@property (nonatomic, copy) NSString *wirelessCastDeviceName;
 @property (nonatomic, assign) BOOL tvPhysicalControllerMode;
 @property (nonatomic, assign) BOOL tvOledBlackoutActive;
 @property (nonatomic, assign) NSInteger tvConnectedControllerCount;
@@ -8634,6 +8645,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent;
 - (void)enableTVMode;
 - (void)disableTVModeWithNotify:(BOOL)notify;
+- (void)setWirelessCastTVModeActive:(BOOL)active deviceName:(NSString *)deviceName;
 - (void)toggleTVMode;
 - (void)toggleDiagLogRecording;
 - (void)finishDiagLogAndPresentShareSheet;
@@ -10488,11 +10500,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
     BOOL hasExt = iosHasExternalDisplay() || (extScene != nil) || (extScreen != nil);
     BOOL prev = self.tvDisplayAvailable;
+    const BOOL airplayTVActive = self.tvGamepadMode && !self.wirelessCastTVMode;
     const BOOL topologyChanged = (hasExt != prev) ||
-                                 (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil));
+                                 (!hasExt && (airplayTVActive || self.tvExternalWindow != nil));
     // Always sync TV Mode button enabled/active state so Control Center / Gear menu opens never display stale state
     self.tvDisplayAvailable = hasExt;
-    self.tvModeButton.available = hasExt;
+    self.tvModeButton.available = hasExt || self.wirelessCastTVMode;
     self.tvModeButton.active = self.tvGamepadMode;
     [self.tvModeButton setNeedsDisplay];
     if (self.tvHasCachedDisplayState && !topologyChanged) {
@@ -10509,7 +10522,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         return;
     }
 
-    if (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil)) {
+    if (!hasExt && (airplayTVActive || self.tvExternalWindow != nil)) {
         [self disableTVModeWithNotify:NO];
         if (!silent) {
             [self showToast:MarathonIOSLocalizedString(@"tv_toast_disconnected") duration:3.5];
@@ -10897,7 +10910,73 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+- (void)setWirelessCastTVModeActive:(BOOL)active deviceName:(NSString *)deviceName {
+    if (active) {
+        // Never disturb an active AirPlay/HDMI external-window TV Mode session
+        if (self.tvGamepadMode && !self.wirelessCastTVMode) {
+            return;
+        }
+        self.wirelessCastDeviceName = deviceName ?: @"TV";
+        if (self.wirelessCastTVMode) {
+            return;
+        }
+        // Keep metalView in place on iPhone so Plume renders at 60Hz to feed VideoToolbox;
+        // engage the exact same TV Mode iPhone UX (virtual controller or 4s OLED blackout).
+        self.wirelessCastTVMode = YES;
+        self.tvGamepadMode = YES;
+        self.tvModeButton.available = YES;
+        self.tvModeButton.active = YES;
+        [self.tvModeButton setNeedsDisplay];
+        MarathonIOS_SetTVModeActive(true);
+        MarathonIOS_P2SetTVModeActive(true);
+        EnableBackgroundControllerMonitoring();
+        MarathonIOS_RefreshConnectedInputHardware();
+        const int physCount = g_physicalControllerCount.load(std::memory_order_acquire);
+        const BOOL usePhys = (physCount > 0);
+        self.tvPhoneWindow = self.window ?: FindActiveAppWindow();
+        [self setTVPhysicalControllerMode:usePhys animated:YES showToast:NO];
+        [self applyInputDeviceVisibility];
+        [self refreshQuickBarLabels];
+        EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
+        NSString *toastMsg = [NSString stringWithFormat:@"TV Cast: %@", self.wirelessCastDeviceName];
+        [self showToast:toastMsg duration:2.8];
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode ENABLED — iPhone switched to TV controller/OLED UX");
+    } else {
+        if (!self.wirelessCastTVMode) {
+            return;
+        }
+        [self cancelTVOledBlackoutTimer];
+        self.wirelessCastTVMode = NO;
+        self.wirelessCastDeviceName = nil;
+        self.tvGamepadMode = NO;
+        self.tvPhysicalControllerMode = NO;
+        self.tvOledBlackoutActive = NO;
+        self.tvConnectedControllerCount = 0;
+        self.tvOledBlackoutView.alpha = 0.0;
+        self.tvOledBlackoutView.hidden = YES;
+        self.tvBackdropView.alpha = 0.0;
+        self.tvBackdropView.hidden = YES;
+        self.controlsContainer.hidden = NO;
+        self.gearButton.hidden = NO;
+        self.gearButton.alpha = 1.0;
+        g_tvControllerOverride.store(0, std::memory_order_release);
+        MarathonIOS_SetTVModeActive(false);
+        MarathonIOS_P2SetTVModeActive(false);
+        MarathonIOS_RefreshConnectedInputHardware();
+        [self applyInputDeviceVisibility];
+        [self refreshExternalDisplayAvailabilitySilent:YES];
+        [self refreshQuickBarLabels];
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode DISABLED — restored normal iPhone display");
+    }
+}
+
 - (void)toggleTVMode {
+    if (self.wirelessCastTVMode) {
+        MarathonIOS_OpenWirelessCastModal();
+        return;
+    }
     if (self.tvGamepadMode) {
         [self disableTVModeWithNotify:YES];
     } else if (self.pendingEnableTVMode) {
@@ -12093,7 +12172,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.twoPlayerEnabled) {
         MarathonIOS_P2SetAppInBackground(true);
     }
-    if (self.tvGamepadMode) {
+    if (self.wirelessCastTVMode || KronosCastIsStreaming()) {
+        KronosCastDisconnect();
+        [self setWirelessCastTVModeActive:NO deviceName:nil];
+        MarathonIOS_LogLine("TVMODE", "Background/lock detected — disconnected Wireless TV Cast cleanly");
+    } else if (self.tvGamepadMode) {
         // CRITICAL: Tear down external TV UIWindow while keeping tvPhoneHostView intact so AirPlay/WindowServer
         // NEVER leaves a dead orphaned CAMetalLayer surface across screen lock or app switch!
         self.tvResumeGeneration += 1;
@@ -12112,7 +12195,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             MarathonIOS_P2SetAppInBackground(false);
             MarathonIOS_P2EnsureAlive();
         }
-        if (self.tvGamepadMode) {
+        if (self.tvGamepadMode && !self.wirelessCastTVMode) {
             KronosSetExternalDisplayAccessoryEnabled(YES);
             self.tvResumeGeneration += 1;
             uint64_t gen = self.tvResumeGeneration;
@@ -14022,6 +14105,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 static MarathonTouchOverlayView *g_overlayView = nil;
 static UIView *g_genericMapperView = nil;
+static UIView *g_wirelessCastModalView = nil;
 static std::atomic<uint64_t> g_lastRumbleMs{0};
 static std::atomic<uint64_t> g_lastPhysRumbleMs[2] = {0, 0};
 static std::atomic<bool> g_edgeDeferralInstalled{false};
@@ -16377,6 +16461,614 @@ static bool ReadGCKeyboardMouseState(MarathonTouchGamepadState *outState) {
 
 @end
 
+// ============================================================================
+// Sonic '06 Styled Unified Wireless TV Cast Picker Modal (v1.1.0)
+// Matches exact Sonic '06 Cloud Save Conflict / MessageWindow frame & palette.
+// Supports Touch taps + Gamepad D-Pad/A/B navigation; mDNS runs ONLY while open.
+// ============================================================================
+static NSString *KronosCastLocalizedString(NSString *key) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject.lowercaseString ?: @"en";
+    if ([lang hasPrefix:@"it"]) {
+        static NSDictionary<NSString *, NSString *> *it = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            it = @{
+                @"title": @"TRASMISSIONE TV WIRELESS",
+                @"subtitle": @"Seleziona la TV o il ricevitore sulla rete Wi-Fi locale.",
+                @"scanning": @"Ricerca sulla rete locale...",
+                @"empty": @"Nessuna TV trovata ancora. Assicurati che iPhone e Chromecast siano sullo stesso Wi-Fi.",
+                @"connecting": @"Connessione in corso...",
+                @"launching": @"Avvio ricevitore...",
+                @"negotiating": @"Negoziazione flusso video...",
+                @"streaming": @"Trasmissione attiva su %@",
+                @"disconnect": @"Disconnetti",
+                @"refresh": @"Aggiorna",
+                @"close": @"Chiudi",
+                @"resolving": @"Risoluzione..."
+            };
+        });
+        return it[key] ?: key;
+    } else if ([lang hasPrefix:@"ja"]) {
+        static NSDictionary<NSString *, NSString *> *ja = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            ja = @{
+                @"title": @"ワイヤレスTVキャスト",
+                @"subtitle": @"同じWi-Fiネットワーク上のTV/レシーバーを選択してください。",
+                @"scanning": @"ローカルネットワークを検索中...",
+                @"empty": @"TVがまだ見つかりません。iPhoneとChromecastが同じWi-Fiに接続されているか確認してください。",
+                @"connecting": @"接続中...",
+                @"launching": @"レシーバーを起動中...",
+                @"negotiating": @"ストリーム接続中...",
+                @"streaming": @"%@ へ配信中",
+                @"disconnect": @"切断",
+                @"refresh": @"再検索",
+                @"close": @"閉じる",
+                @"resolving": @"アドレス取得中..."
+            };
+        });
+        return ja[key] ?: key;
+    } else if ([lang hasPrefix:@"de"]) {
+        static NSDictionary<NSString *, NSString *> *de = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            de = @{
+                @"title": @"DRAHTLOSES TV-CASTING",
+                @"subtitle": @"Wähle deinen Fernseher oder Empfänger im lokalen WLAN.",
+                @"scanning": @"Suche im lokalen Netzwerk...",
+                @"empty": @"Noch kein TV gefunden. Prüfe, ob iPhone und Chromecast im selben WLAN sind.",
+                @"connecting": @"Verbinden...",
+                @"launching": @"Empfänger wird gestartet...",
+                @"negotiating": @"Videostream wird ausgehandelt...",
+                @"streaming": @"Streamt auf %@",
+                @"disconnect": @"Trennen",
+                @"refresh": @"Aktualisieren",
+                @"close": @"Schließen",
+                @"resolving": @"Adresse wird ermittelt..."
+            };
+        });
+        return de[key] ?: key;
+    } else if ([lang hasPrefix:@"fr"]) {
+        static NSDictionary<NSString *, NSString *> *fr = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            fr = @{
+                @"title": @"DIFFUSION TV SANS FIL",
+                @"subtitle": @"Sélectionnez votre TV ou récepteur sur le réseau Wi-Fi local.",
+                @"scanning": @"Recherche sur le réseau local...",
+                @"empty": @"Aucune TV détectée. Vérifiez que l'iPhone et le Chromecast partagent le même Wi-Fi.",
+                @"connecting": @"Connexion...",
+                @"launching": @"Lancement du récepteur...",
+                @"negotiating": @"Négociation du flux...",
+                @"streaming": @"Diffusion vers %@",
+                @"disconnect": @"Déconnecter",
+                @"refresh": @"Actualiser",
+                @"close": @"Fermer",
+                @"resolving": @"Résolution..."
+            };
+        });
+        return fr[key] ?: key;
+    } else if ([lang hasPrefix:@"es"]) {
+        static NSDictionary<NSString *, NSString *> *es = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            es = @{
+                @"title": @"TRANSMISIÓN TV INALÁMBRICA",
+                @"subtitle": @"Selecciona tu TV o receptor en la red Wi-Fi local.",
+                @"scanning": @"Buscando en la red local...",
+                @"empty": @"Aún no se encontraron TVs. Asegúrate de que el iPhone y el Chromecast usen el mismo Wi-Fi.",
+                @"connecting": @"Conectando...",
+                @"launching": @"Iniciando receptor...",
+                @"negotiating": @"Negociando transmisión...",
+                @"streaming": @"Transmitiendo en %@",
+                @"disconnect": @"Desconectar",
+                @"refresh": @"Actualizar",
+                @"close": @"Cerrar",
+                @"resolving": @"Resolviendo..."
+            };
+        });
+        return es[key] ?: key;
+    }
+    static NSDictionary<NSString *, NSString *> *en = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        en = @{
+            @"title": @"WIRELESS TV CAST",
+            @"subtitle": @"Select a TV or receiver on your local Wi-Fi network.",
+            @"scanning": @"Scanning local network...",
+            @"empty": @"No TVs found yet. Ensure your iPhone and Chromecast are on the same Wi-Fi.",
+            @"connecting": @"Connecting...",
+            @"launching": @"Launching Receiver...",
+            @"negotiating": @"Negotiating Stream...",
+            @"streaming": @"Streaming to %@",
+            @"disconnect": @"Disconnect",
+            @"refresh": @"Refresh",
+            @"close": @"Close",
+            @"resolving": @"Resolving..."
+        };
+    });
+    return en[key] ?: key;
+}
+
+static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
+    NSString *nameStr = (deviceName && deviceName[0] != '\\0') ? [NSString stringWithUTF8String:deviceName] : @"TV";
+    if (g_overlayView) {
+        if (state == KRONOS_CAST_STATE_STREAMING) {
+            [g_overlayView setWirelessCastTVModeActive:YES deviceName:nameStr];
+        } else if (state == KRONOS_CAST_STATE_IDLE || state == KRONOS_CAST_STATE_ERROR) {
+            [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
+        }
+    }
+}
+
+@interface Sonic06WirelessCastModalView : UIView {
+    UIView *_outerFrame;
+    UIView *_innerCard;
+    CAGradientLayer *_cardGradient;
+    UIView *_goldAccentBar;
+    UILabel *_titleLabel;
+    UILabel *_betaLabel;
+    UILabel *_subtitleLabel;
+    UIView *_statusBar;
+    UIActivityIndicatorView *_spinner;
+    UIView *_liveDot;
+    UILabel *_statusLabel;
+    UIScrollView *_listScroll;
+    UILabel *_emptyLabel;
+    UIButton *_primaryActionButton;
+    UIButton *_closeButton;
+    NSTimer *_pollTimer;
+    UIImpactFeedbackGenerator *_haptic;
+    NSMutableArray<UIButton *> *_deviceRows;
+    KronosCastDeviceInfo _devices[16];
+    int _deviceCount;
+    int _selectedIndex;
+    int _lastRenderedState;
+    NSString *_lastRenderedDeviceSig;
+    BOOL _prevUp;
+    BOOL _prevDown;
+    BOOL _prevA;
+    BOOL _prevB;
+}
+- (void)closeModal;
+@end
+
+@implementation Sonic06WirelessCastModalView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    _deviceRows = [[NSMutableArray alloc] init];
+    _deviceCount = 0;
+    _selectedIndex = 0;
+    _lastRenderedState = -1;
+    _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [_haptic prepare];
+
+    // Dimmed midnight backdrop matching Sonic '06 MessageWindow / Cloud Save Conflict modal
+    self.backgroundColor = [UIColor colorWithRed:0.01f green:0.03f blue:0.08f alpha:0.84f];
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    // Outer metallic silver-blue Sonic '06 window frame
+    _outerFrame = [[UIView alloc] initWithFrame:CGRectZero];
+    _outerFrame.backgroundColor = [UIColor colorWithRed:0.04f green:0.09f blue:0.20f alpha:0.98f];
+    _outerFrame.layer.cornerRadius = 12.0f;
+    _outerFrame.layer.borderWidth = 2.0f;
+    _outerFrame.layer.borderColor = [UIColor colorWithRed:0.42f green:0.72f blue:1.0f alpha:0.85f].CGColor;
+    _outerFrame.layer.shadowColor = [UIColor colorWithRed:0.0f green:0.35f blue:0.95f alpha:0.55f].CGColor;
+    _outerFrame.layer.shadowRadius = 18.0f;
+    _outerFrame.layer.shadowOpacity = 0.75f;
+    _outerFrame.layer.shadowOffset = CGSizeZero;
+    [self addSubview:_outerFrame];
+
+    // Inner framed Sonic '06 midnight-navy panel with fine cyan inner bevel
+    _innerCard = [[UIView alloc] initWithFrame:CGRectZero];
+    _innerCard.layer.cornerRadius = 9.0f;
+    _innerCard.layer.borderWidth = 1.0f;
+    _innerCard.layer.borderColor = [UIColor colorWithRed:0.20f green:0.55f blue:0.95f alpha:0.45f].CGColor;
+    _innerCard.clipsToBounds = YES;
+    [_outerFrame addSubview:_innerCard];
+
+    _cardGradient = [CAGradientLayer layer];
+    _cardGradient.colors = @[
+        (id)[UIColor colorWithRed:0.05f green:0.12f blue:0.27f alpha:0.98f].CGColor,
+        (id)[UIColor colorWithRed:0.03f green:0.07f blue:0.17f alpha:0.99f].CGColor
+    ];
+    _cardGradient.startPoint = CGPointMake(0.5, 0.0);
+    _cardGradient.endPoint = CGPointMake(0.5, 1.0);
+    [_innerCard.layer insertSublayer:_cardGradient atIndex:0];
+
+    // Iconic Sonic '06 gold-amber header accent strip
+    _goldAccentBar = [[UIView alloc] initWithFrame:CGRectZero];
+    _goldAccentBar.backgroundColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:1.0f];
+    [_innerCard addSubview:_goldAccentBar];
+
+    _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _titleLabel.text = KronosCastLocalizedString(@"title");
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.font = [UIFont systemFontOfSize:16.5f weight:UIFontWeightHeavy];
+    [_innerCard addSubview:_titleLabel];
+
+    _betaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _betaLabel.text = @"BETA";
+    _betaLabel.textColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.24f alpha:1.0f];
+    _betaLabel.font = [UIFont monospacedSystemFontOfSize:10.5f weight:UIFontWeightBold];
+    _betaLabel.textAlignment = NSTextAlignmentCenter;
+    _betaLabel.layer.borderWidth = 1.0f;
+    _betaLabel.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.75f].CGColor;
+    _betaLabel.layer.cornerRadius = 4.0f;
+    [_innerCard addSubview:_betaLabel];
+
+    _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _subtitleLabel.text = KronosCastLocalizedString(@"subtitle");
+    _subtitleLabel.textColor = [UIColor colorWithRed:0.75f green:0.85f blue:0.98f alpha:0.88f];
+    _subtitleLabel.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightMedium];
+    _subtitleLabel.numberOfLines = 1;
+    [_innerCard addSubview:_subtitleLabel];
+
+    _statusBar = [[UIView alloc] initWithFrame:CGRectZero];
+    _statusBar.backgroundColor = [UIColor colorWithRed:0.08f green:0.18f blue:0.38f alpha:0.70f];
+    _statusBar.layer.cornerRadius = 6.0f;
+    _statusBar.layer.borderWidth = 1.0f;
+    _statusBar.layer.borderColor = [UIColor colorWithRed:0.30f green:0.60f blue:1.0f alpha:0.35f].CGColor;
+    [_innerCard addSubview:_statusBar];
+
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    _spinner.color = [UIColor colorWithRed:0.45f green:0.82f blue:1.0f alpha:1.0f];
+    _spinner.transform = CGAffineTransformMakeScale(0.80f, 0.80f);
+    [_statusBar addSubview:_spinner];
+
+    _liveDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 9.0f, 9.0f)];
+    _liveDot.layer.cornerRadius = 4.5f;
+    _liveDot.backgroundColor = [UIColor colorWithRed:0.18f green:0.92f blue:0.55f alpha:1.0f];
+    _liveDot.hidden = YES;
+    [_statusBar addSubview:_liveDot];
+
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _statusLabel.textColor = [UIColor colorWithRed:0.88f green:0.95f blue:1.0f alpha:1.0f];
+    _statusLabel.font = [UIFont systemFontOfSize:12.5f weight:UIFontWeightSemibold];
+    [_statusBar addSubview:_statusLabel];
+
+    _listScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _listScroll.showsVerticalScrollIndicator = YES;
+    [_innerCard addSubview:_listScroll];
+
+    _emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _emptyLabel.text = KronosCastLocalizedString(@"empty");
+    _emptyLabel.textColor = [UIColor colorWithRed:0.66f green:0.78f blue:0.94f alpha:0.78f];
+    _emptyLabel.font = [UIFont systemFontOfSize:12.5f weight:UIFontWeightMedium];
+    _emptyLabel.textAlignment = NSTextAlignmentCenter;
+    _emptyLabel.numberOfLines = 3;
+    [_listScroll addSubview:_emptyLabel];
+
+    _primaryActionButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _primaryActionButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
+    _primaryActionButton.layer.cornerRadius = 7.0f;
+    _primaryActionButton.layer.borderWidth = 1.25f;
+    [_primaryActionButton addTarget:self action:@selector(onTapPrimaryAction) forControlEvents:UIControlEventTouchUpInside];
+    [_innerCard addSubview:_primaryActionButton];
+
+    _closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [_closeButton setTitle:KronosCastLocalizedString(@"close") forState:UIControlStateNormal];
+    [_closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _closeButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
+    _closeButton.backgroundColor = [UIColor colorWithRed:0.12f green:0.32f blue:0.68f alpha:0.95f];
+    _closeButton.layer.cornerRadius = 7.0f;
+    _closeButton.layer.borderWidth = 1.25f;
+    _closeButton.layer.borderColor = [UIColor colorWithRed:0.45f green:0.75f blue:1.0f alpha:0.70f].CGColor;
+    [_closeButton addTarget:self action:@selector(closeModal) forControlEvents:UIControlEventTouchUpInside];
+    [_innerCard addSubview:_closeButton];
+
+    // Start mDNS discovery ONLY when this modal is open
+    KronosCastStartDiscovery();
+    [self refreshStateAndDeviceList];
+
+    __weak typeof(self) weakSelf = self;
+    _pollTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 15.0) repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf onPollTick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_pollTimer forMode:NSRunLoopCommonModes];
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIEdgeInsets safe = self.safeAreaInsets;
+    CGFloat availW = self.bounds.size.width - safe.left - safe.right - 28.0f;
+    CGFloat availH = self.bounds.size.height - safe.top - safe.bottom - 22.0f;
+    CGFloat cardW = fmin(520.0f, fmax(300.0f, availW));
+    CGFloat cardH = fmin(340.0f, fmax(245.0f, availH));
+
+    _outerFrame.frame = CGRectMake(
+        safe.left + (self.bounds.size.width - safe.left - safe.right - cardW) * 0.5f,
+        safe.top + (self.bounds.size.height - safe.top - safe.bottom - cardH) * 0.5f,
+        cardW, cardH);
+    _innerCard.frame = CGRectInset(_outerFrame.bounds, 4.0f, 4.0f);
+    _cardGradient.frame = _innerCard.bounds;
+
+    const CGFloat w = _innerCard.bounds.size.width;
+    const CGFloat h = _innerCard.bounds.size.height;
+    const CGFloat pad = 14.0f;
+
+    _goldAccentBar.frame = CGRectMake(0.0f, 0.0f, w, 3.0f);
+    _titleLabel.frame = CGRectMake(pad, 11.0f, w - pad * 2.0f - 54.0f, 22.0f);
+    _betaLabel.frame = CGRectMake(w - pad - 48.0f, 13.0f, 48.0f, 18.0f);
+    _subtitleLabel.frame = CGRectMake(pad, 34.0f, w - pad * 2.0f, 17.0f);
+
+    _statusBar.frame = CGRectMake(pad, 56.0f, w - pad * 2.0f, 30.0f);
+    _spinner.center = CGPointMake(16.0f, 15.0f);
+    _liveDot.center = CGPointMake(16.0f, 15.0f);
+    _statusLabel.frame = CGRectMake(32.0f, 0.0f, _statusBar.bounds.size.width - 40.0f, 30.0f);
+
+    const CGFloat footerH = 38.0f;
+    const CGFloat footerY = h - footerH - 12.0f;
+    const CGFloat listTop = 94.0f;
+    const CGFloat listH = fmax(70.0f, footerY - listTop - 10.0f);
+    _listScroll.frame = CGRectMake(pad, listTop, w - pad * 2.0f, listH);
+    _emptyLabel.frame = CGRectMake(12.0f, (listH - 54.0f) * 0.5f, _listScroll.bounds.size.width - 24.0f, 54.0f);
+
+    [self layoutDeviceRows];
+
+    const CGFloat btnGap = 12.0f;
+    const CGFloat btnW = (w - pad * 2.0f - btnGap) * 0.5f;
+    _primaryActionButton.frame = CGRectMake(pad, footerY, btnW, footerH);
+    _closeButton.frame = CGRectMake(pad + btnW + btnGap, footerY, btnW, footerH);
+}
+
+- (void)layoutDeviceRows {
+    const CGFloat rowW = _listScroll.bounds.size.width;
+    const CGFloat rowH = 42.0f;
+    const CGFloat gap = 7.0f;
+    for (NSUInteger i = 0; i < _deviceRows.count; ++i) {
+        UIButton *row = _deviceRows[i];
+        row.frame = CGRectMake(0.0f, i * (rowH + gap), rowW, rowH);
+        UILabel *nameLbl = [row viewWithTag:101];
+        UILabel *badgeLbl = [row viewWithTag:102];
+        if (badgeLbl) badgeLbl.frame = CGRectMake(rowW - 64.0f, 10.0f, 54.0f, 22.0f);
+        if (nameLbl) nameLbl.frame = CGRectMake(12.0f, 0.0f, rowW - 84.0f, rowH);
+    }
+    CGFloat contentH = (_deviceRows.count > 0)
+        ? (_deviceRows.count * (rowH + gap) - gap)
+        : _listScroll.bounds.size.height;
+    _listScroll.contentSize = CGSizeMake(rowW, fmax(contentH, _listScroll.bounds.size.height));
+}
+
+- (void)refreshStateAndDeviceList {
+    KronosCastStatusSnapshot snap{};
+    KronosCastGetStatusSnapshot(&snap);
+
+    _deviceCount = KronosCastGetDiscoveredDevices(_devices, 16);
+    if (_deviceCount > 0 && _selectedIndex >= _deviceCount) {
+        _selectedIndex = _deviceCount - 1;
+    }
+
+    // Update live status strip
+    const BOOL isBusy = (snap.state == KRONOS_CAST_STATE_CONNECTING ||
+                         snap.state == KRONOS_CAST_STATE_LAUNCHING ||
+                         snap.state == KRONOS_CAST_STATE_NEGOTIATING);
+    const BOOL isActive = isBusy || (snap.state == KRONOS_CAST_STATE_STREAMING);
+
+    if (snap.state == KRONOS_CAST_STATE_STREAMING) {
+        [_spinner stopAnimating];
+        _spinner.hidden = YES;
+        _liveDot.hidden = NO;
+        _liveDot.backgroundColor = [UIColor colorWithRed:0.18f green:0.94f blue:0.55f alpha:1.0f];
+        NSString *devName = snap.activeDeviceName[0] ? [NSString stringWithUTF8String:snap.activeDeviceName] : @"TV";
+        _statusLabel.text = [NSString stringWithFormat:KronosCastLocalizedString(@"streaming"), devName];
+        _statusLabel.textColor = [UIColor colorWithRed:0.42f green:1.0f blue:0.70f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_CONNECTING) {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"connecting");
+        _statusLabel.textColor = [UIColor colorWithRed:0.98f green:0.84f blue:0.35f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_LAUNCHING) {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"launching");
+        _statusLabel.textColor = [UIColor colorWithRed:0.98f green:0.84f blue:0.35f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_NEGOTIATING) {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"negotiating");
+        _statusLabel.textColor = [UIColor colorWithRed:0.55f green:0.88f blue:1.0f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_ERROR) {
+        [_spinner stopAnimating];
+        _spinner.hidden = YES;
+        _liveDot.hidden = NO;
+        _liveDot.backgroundColor = [UIColor colorWithRed:1.0f green:0.32f blue:0.32f alpha:1.0f];
+        _statusLabel.text = snap.errorMessage[0] ? [NSString stringWithUTF8String:snap.errorMessage] : @"Cast error";
+        _statusLabel.textColor = [UIColor colorWithRed:1.0f green:0.62f blue:0.58f alpha:1.0f];
+    } else {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"scanning");
+        _statusLabel.textColor = [UIColor colorWithRed:0.85f green:0.93f blue:1.0f alpha:1.0f];
+    }
+
+    // Primary button switches cleanly between Disconnect (when active) and Refresh (when idle)
+    if (isActive) {
+        [_primaryActionButton setTitle:KronosCastLocalizedString(@"disconnect") forState:UIControlStateNormal];
+        [_primaryActionButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        _primaryActionButton.backgroundColor = [UIColor colorWithRed:0.74f green:0.14f blue:0.18f alpha:0.96f];
+        _primaryActionButton.layer.borderColor = [UIColor colorWithRed:1.0f green:0.52f blue:0.48f alpha:0.85f].CGColor;
+    } else {
+        [_primaryActionButton setTitle:KronosCastLocalizedString(@"refresh") forState:UIControlStateNormal];
+        [_primaryActionButton setTitleColor:[UIColor colorWithRed:0.98f green:0.82f blue:0.28f alpha:1.0f] forState:UIControlStateNormal];
+        _primaryActionButton.backgroundColor = [UIColor colorWithRed:0.08f green:0.16f blue:0.32f alpha:0.95f];
+        _primaryActionButton.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.65f].CGColor;
+    }
+
+    // Rebuild device rows only when discovered list or highlight/active state actually changes
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%d|%d|%s|", snap.state, _selectedIndex, snap.activeDeviceId];
+    for (int i = 0; i < _deviceCount; ++i) {
+        [sig appendFormat:@"%s:%s:%d;", _devices[i].id, _devices[i].name, _devices[i].resolved ? 1 : 0];
+    }
+    if (_lastRenderedDeviceSig && [_lastRenderedDeviceSig isEqualToString:sig]) {
+        return;
+    }
+    _lastRenderedDeviceSig = [sig copy];
+    _lastRenderedState = snap.state;
+
+    for (UIButton *oldBtn in _deviceRows) {
+        [oldBtn removeFromSuperview];
+    }
+    [_deviceRows removeAllObjects];
+
+    _emptyLabel.hidden = (_deviceCount > 0);
+    for (int i = 0; i < _deviceCount; ++i) {
+        const KronosCastDeviceInfo& d = _devices[i];
+        const BOOL isCurrent = (snap.activeDeviceId[0] != '\\0' && std::strcmp(snap.activeDeviceId, d.id) == 0 && isActive);
+        const BOOL isFocused = (i == _selectedIndex);
+
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
+        row.tag = i;
+        row.layer.cornerRadius = 7.0f;
+        row.layer.borderWidth = isCurrent ? 1.6f : (isFocused ? 1.25f : 1.0f);
+        if (isCurrent) {
+            row.backgroundColor = [UIColor colorWithRed:0.08f green:0.34f blue:0.28f alpha:0.85f];
+            row.layer.borderColor = [UIColor colorWithRed:0.25f green:0.95f blue:0.62f alpha:0.90f].CGColor;
+        } else if (isFocused) {
+            row.backgroundColor = [UIColor colorWithRed:0.12f green:0.28f blue:0.56f alpha:0.92f];
+            row.layer.borderColor = [UIColor colorWithRed:0.96f green:0.75f blue:0.20f alpha:0.90f].CGColor;
+        } else {
+            row.backgroundColor = [UIColor colorWithRed:0.07f green:0.15f blue:0.31f alpha:0.78f];
+            row.layer.borderColor = [UIColor colorWithRed:0.30f green:0.55f blue:0.90f alpha:0.35f].CGColor;
+        }
+        [row addTarget:self action:@selector(onTapDeviceRow:) forControlEvents:UIControlEventTouchUpInside];
+
+        UILabel *nameLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        nameLbl.tag = 101;
+        NSString *nameText = [NSString stringWithUTF8String:d.name];
+        if (!d.resolved) {
+            nameText = [NSString stringWithFormat:@"%@ (%@)", nameText, KronosCastLocalizedString(@"resolving")];
+        }
+        nameLbl.text = nameText;
+        nameLbl.textColor = d.resolved ? [UIColor whiteColor] : [UIColor colorWithWhite:0.75f alpha:0.85f];
+        nameLbl.font = [UIFont systemFontOfSize:14.0f weight:UIFontWeightSemibold];
+        nameLbl.userInteractionEnabled = NO;
+        [row addSubview:nameLbl];
+
+        UILabel *badgeLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        badgeLbl.tag = 102;
+        badgeLbl.text = [NSString stringWithUTF8String:d.badge[0] ? d.badge : "Cast"];
+        badgeLbl.textAlignment = NSTextAlignmentCenter;
+        badgeLbl.font = [UIFont systemFontOfSize:11.0f weight:UIFontWeightBold];
+        badgeLbl.textColor = isCurrent
+            ? [UIColor colorWithRed:0.35f green:1.0f blue:0.70f alpha:1.0f]
+            : [UIColor colorWithRed:0.65f green:0.88f blue:1.0f alpha:0.95f];
+        badgeLbl.backgroundColor = [UIColor colorWithRed:0.04f green:0.10f blue:0.22f alpha:0.85f];
+        badgeLbl.layer.cornerRadius = 5.0f;
+        badgeLbl.layer.borderWidth = 1.0f;
+        badgeLbl.layer.borderColor = [UIColor colorWithRed:0.35f green:0.68f blue:1.0f alpha:0.45f].CGColor;
+        badgeLbl.clipsToBounds = YES;
+        badgeLbl.userInteractionEnabled = NO;
+        [row addSubview:badgeLbl];
+
+        [_listScroll addSubview:row];
+        [_deviceRows addObject:row];
+    }
+    [self layoutDeviceRows];
+}
+
+- (void)onPollTick {
+    [self refreshStateAndDeviceList];
+
+    // Also allow physical controller navigation (D-Pad Up/Down, A = Connect/Disconnect, B = Close)
+    NSArray<GCController *> *pads = GetExtendedGamepads();
+    if (pads.count == 0) {
+        _prevUp = _prevDown = _prevA = _prevB = NO;
+        return;
+    }
+    GCExtendedGamepad *gp = pads.firstObject.extendedGamepad;
+    if (!gp) return;
+    const BOOL up = gp.dpad.up.pressed || gp.leftThumbstick.yAxis.value > 0.55f;
+    const BOOL dn = gp.dpad.down.pressed || gp.leftThumbstick.yAxis.value < -0.55f;
+    const BOOL btnA = gp.buttonA.pressed;
+    const BOOL btnB = gp.buttonB.pressed;
+
+    if (up && !_prevUp && _deviceCount > 0) {
+        _selectedIndex = (_selectedIndex > 0) ? (_selectedIndex - 1) : (_deviceCount - 1);
+        [_haptic impactOccurred];
+        [self refreshStateAndDeviceList];
+    } else if (dn && !_prevDown && _deviceCount > 0) {
+        _selectedIndex = (_selectedIndex + 1) % _deviceCount;
+        [_haptic impactOccurred];
+        [self refreshStateAndDeviceList];
+    } else if (btnA && !_prevA) {
+        KronosCastStatusSnapshot snap{};
+        KronosCastGetStatusSnapshot(&snap);
+        if (snap.state == KRONOS_CAST_STATE_STREAMING) {
+            [self onTapPrimaryAction];
+        } else if (_deviceCount > 0 && _selectedIndex >= 0 && _selectedIndex < _deviceCount) {
+            [_haptic impactOccurred];
+            KronosCastConnectToDevice(_devices[_selectedIndex].id);
+            [self refreshStateAndDeviceList];
+        }
+    } else if (btnB && !_prevB) {
+        [self closeModal];
+    }
+
+    _prevUp = up;
+    _prevDown = dn;
+    _prevA = btnA;
+    _prevB = btnB;
+}
+
+- (void)onTapDeviceRow:(UIButton *)sender {
+    const int idx = static_cast<int>(sender.tag);
+    if (idx < 0 || idx >= _deviceCount) return;
+    _selectedIndex = idx;
+    [_haptic impactOccurred];
+    KronosCastConnectToDevice(_devices[idx].id);
+    [self refreshStateAndDeviceList];
+}
+
+- (void)onTapPrimaryAction {
+    [_haptic impactOccurred];
+    KronosCastStatusSnapshot snap{};
+    KronosCastGetStatusSnapshot(&snap);
+    if (snap.state == KRONOS_CAST_STATE_STREAMING ||
+        snap.state == KRONOS_CAST_STATE_CONNECTING ||
+        snap.state == KRONOS_CAST_STATE_LAUNCHING ||
+        snap.state == KRONOS_CAST_STATE_NEGOTIATING) {
+        KronosCastDisconnect();
+        if (g_overlayView) {
+            [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
+        }
+    } else {
+        KronosCastStopDiscovery();
+        KronosCastStartDiscovery();
+    }
+    [self refreshStateAndDeviceList];
+}
+
+- (void)closeModal {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+    // STRICT: Stop mDNS scanning immediately on modal dismiss
+    KronosCastStopDiscovery();
+    g_wirelessCastModalOpen.store(false, std::memory_order_release);
+    if (g_wirelessCastModalView == self) {
+        g_wirelessCastModalView = nil;
+    }
+    [self removeFromSuperview];
+    if (g_overlayView) {
+        [g_overlayView applyInputDeviceVisibility];
+    }
+}
+
+- (void)dealloc {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+}
+
+@end
+
 // Defer ALL 4 screen edges on SDL's root UIViewController so iOS NEVER delays touches near edges by 150-300ms!
 static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
     (void)self;
@@ -16634,10 +17326,12 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
                 [hostView bringSubviewToFront:g_overlayView];
             }
             if (g_genericMapperView) [hostView bringSubviewToFront:g_genericMapperView];
+            if (g_wirelessCastModalView) [hostView bringSubviewToFront:g_wirelessCastModalView];
             return;
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        KronosCastSetStateCallback(KronosCastGlobalStateChanged);
         [hostView addSubview:g_overlayView];
         [hostView bringSubviewToFront:g_overlayView];
         if ([hostView isKindOfClass:[MarathonIOSRootContainerView class]]) {
@@ -17152,6 +17846,36 @@ void MarathonIOS_OpenGenericButtonMapper(void) {
 
 bool MarathonIOS_IsGenericButtonMapperOpen(void) {
     return g_genericMapperOpen.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_OpenWirelessCastModal(void) {
+    g_wirelessCastModalOpen.store(true, std::memory_order_release);
+    KronosCastSetStateCallback(KronosCastGlobalStateChanged);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlayView) {
+            [g_overlayView resetAllInputs];
+        }
+        if (g_wirelessCastModalView) {
+            [g_wirelessCastModalView.superview bringSubviewToFront:g_wirelessCastModalView];
+            return;
+        }
+        UIWindow *keyWin = FindActiveAppWindow();
+        if (!keyWin) {
+            g_wirelessCastModalOpen.store(false, std::memory_order_release);
+            return;
+        }
+        UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
+        Sonic06WirelessCastModalView *modal = [[Sonic06WirelessCastModalView alloc] initWithFrame:hostView.bounds];
+        g_wirelessCastModalView = modal;
+        [hostView addSubview:modal];
+        [hostView bringSubviewToFront:modal];
+        [modal setNeedsLayout];
+        [modal layoutIfNeeded];
+    });
+}
+
+bool MarathonIOS_IsWirelessCastModalOpen(void) {
+    return g_wirelessCastModalOpen.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_HasCustomGenericButtonMap(void) {
@@ -28911,6 +29635,2058 @@ void MarathonIOS_CloudSaveGetStatusSnapshot(MarathonCloudSaveStatusSnapshot* out
     if (!outSnapshot) return;
     std::lock_guard<std::mutex> lk(g_stateMutex);
     *outSnapshot = g_snapshot;
+}
+
+} // extern "C"
+`;
+}
+
+export function generateCastStreamerHeader(): string {
+  return `// Clean-room Modular Wireless TV Cast Bridge for KronosiOS v1.1.0
+// Step 1: 100% Free Native Chromecast Ultra (built-in 0F5096E8 mirroring receiver)
+//         with modular backend hooks ready for Fire TV / Web Browser in Step 2.
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum KronosCastBackend {
+    KRONOS_CAST_BACKEND_CHROMECAST = 0, // Native mDNS (_googlecast._tcp) + Cast v2 TLS + 0F5096E8 + Cast RTP
+    KRONOS_CAST_BACKEND_FIRETV     = 1, // Reserved extension hook (Step 2)
+    KRONOS_CAST_BACKEND_WEBBROWSER = 2  // Reserved extension hook (Step 2)
+} KronosCastBackend;
+
+typedef enum KronosCastState {
+    KRONOS_CAST_STATE_IDLE        = 0,
+    KRONOS_CAST_STATE_CONNECTING  = 1,
+    KRONOS_CAST_STATE_LAUNCHING   = 2,
+    KRONOS_CAST_STATE_NEGOTIATING = 3,
+    KRONOS_CAST_STATE_STREAMING   = 4,
+    KRONOS_CAST_STATE_ERROR       = 5
+} KronosCastState;
+
+typedef struct KronosCastDeviceInfo {
+    char id[128];       // Stable unique receiver identifier (Bonjour service name / TXT id)
+    char name[128];     // User-facing TV/receiver friendly name (TXT "fn" or service name)
+    char ip[64];        // Resolved IPv4 address string
+    uint16_t port;      // Control port (8009 for Chromecast)
+    int backend;        // KronosCastBackend
+    char badge[24];     // Subtle UI badge label (e.g. "Cast")
+    bool resolved;      // True once IPv4 + port have been resolved
+} KronosCastDeviceInfo;
+
+typedef struct KronosCastStatusSnapshot {
+    int state;                  // KronosCastState
+    int activeBackend;          // KronosCastBackend
+    char activeDeviceId[128];
+    char activeDeviceName[128];
+    char activeDeviceIp[64];
+    char errorMessage[192];
+    bool isScanning;
+    bool isStreaming;
+} KronosCastStatusSnapshot;
+
+typedef void (*KronosCastStateCallback)(int state, const char* deviceName);
+
+// Discovery lifecycle (STRICT: active ONLY while the Wireless TV Cast modal is open)
+void KronosCastStartDiscovery(void);
+void KronosCastStopDiscovery(void);
+int  KronosCastGetDiscoveredDevices(KronosCastDeviceInfo* outDevices, int maxCount);
+
+// Connection & session lifecycle
+bool KronosCastConnectToDevice(const char* deviceId);
+void KronosCastDisconnect(void);
+bool KronosCastIsStreaming(void);
+void KronosCastGetStatusSnapshot(KronosCastStatusSnapshot* outSnap);
+void KronosCastSetStateCallback(KronosCastStateCallback cb);
+
+// Zero-copy Metal present capture hook (100% no-op when !KronosCastIsStreaming())
+void KronosCastCaptureMetalFrame(void* commandBufferMtl,
+                                 void* sceneColorTexMtl,
+                                 void* uiOverlayTexMtl,
+                                 float gamma);
+
+#ifdef __cplusplus
+}
+#endif
+`;
+}
+
+export function generateCastStreamerMm(): string {
+  return `// Clean-room Native Wireless TV Cast Engine for KronosiOS v1.1.0 (Step 1: Free Chromecast Ultra via 0F5096E8)
+// ZERO third-party SDKs, ZERO paid Developer ID, ZERO external servers.
+// Uses exclusively Apple system frameworks:
+//   Network.framework, VideoToolbox, CoreVideo, CoreMedia, CommonCrypto, Security, Metal, Foundation.
+//
+// Architecture:
+//   1. Dedicated Documents/MarathonRecomp/Logs/ios_cast.log (2 MiB cap, overwritten on launch)
+//   2. On-demand mDNS discovery (_googlecast._tcp) ONLY while picker modal is open
+//   3. Self-contained ~80-line Cast v2 Protobuf wire codec + TLS (port 8009) session manager
+//   4. Built-in Chrome Mirroring receiver launch (0F5096E8) + urn:x-cast:com.google.cast.webrtc OFFER/ANSWER
+//   5. Zero-copy Metal -> 3-surface CVPixelBufferPool (1280x720 BGRA) -> hardware VideoToolbox H.264 60fps
+//   6. Full-frame AES-128-CTR (CommonCrypto) + Cast Streaming RTP + RTCP ACK/NACK/PLI/SR over UDP
+
+#import <Foundation/Foundation.h>
+#import <Network/Network.h>
+#import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <Security/Security.h>
+#import <CommonCrypto/CommonCryptor.h>
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <ios_cast_streamer.h>
+
+@class KronosCastBonjourResolver;
+
+namespace {
+
+// ============================================================================
+// 1. Dedicated Cast Session Log (Documents/MarathonRecomp/Logs/ios_cast.log)
+// ============================================================================
+static constexpr size_t kCastLogMaxBytes = 2u * 1024u * 1024u;
+static std::mutex g_castLogMutex;
+static FILE* g_castLogFp = nullptr;
+static size_t g_castLogBytes = 0;
+static bool g_castLogCapped = false;
+static uint64_t g_castLogBootMs = 0;
+
+static uint64_t CastMonotonicMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+static uint64_t CastMonotonicUs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+}
+
+static void EnsureCastLogOpenedLocked() {
+    if (g_castLogFp || g_castLogCapped) return;
+    g_castLogBootMs = CastMonotonicMs();
+    @autoreleasepool {
+        NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *docDir = docs.firstObject;
+        if (!docDir) return;
+        NSString *logsDir = [[docDir stringByAppendingPathComponent:@"MarathonRecomp"] stringByAppendingPathComponent:@"Logs"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:logsDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *logPath = [logsDir stringByAppendingPathComponent:@"ios_cast.log"];
+        g_castLogFp = std::fopen(logPath.UTF8String, "wb");
+        if (g_castLogFp) {
+            NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.1.0";
+            NSString *build = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"0";
+            char hdr[256];
+            int n = std::snprintf(hdr, sizeof(hdr),
+                                  "=== KronosiOS v%s (Build %s) Wireless TV Cast Log ===\\n",
+                                  ver.UTF8String, build.UTF8String);
+            if (n > 0) {
+                std::fwrite(hdr, 1, static_cast<size_t>(n), g_castLogFp);
+                std::fflush(g_castLogFp);
+                g_castLogBytes += static_cast<size_t>(n);
+            }
+        }
+    }
+}
+
+static void CastLog(const char* fmt, ...) {
+    if (!fmt) return;
+    char body[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+
+    std::lock_guard<std::mutex> lock(g_castLogMutex);
+    EnsureCastLogOpenedLocked();
+    if (!g_castLogFp || g_castLogCapped) return;
+
+    const double elapsedSec = static_cast<double>(CastMonotonicMs() - g_castLogBootMs) / 1000.0;
+    char line[1200];
+    int len = std::snprintf(line, sizeof(line), "[+%07.3fs][CAST] %s\\n", elapsedSec, body);
+    if (len <= 0) return;
+    const size_t writeLen = static_cast<size_t>(len);
+    if (g_castLogBytes + writeLen > kCastLogMaxBytes) {
+        static const char kCapMsg[] = "[CAST] Log reached 2 MiB cap — silencing further entries.\\n";
+        std::fwrite(kCapMsg, 1, sizeof(kCapMsg) - 1, g_castLogFp);
+        std::fflush(g_castLogFp);
+        g_castLogCapped = true;
+        return;
+    }
+    std::fwrite(line, 1, writeLen, g_castLogFp);
+    std::fflush(g_castLogFp);
+    g_castLogBytes += writeLen;
+}
+
+// ============================================================================
+// 2. Minimal Self-Contained Cast v2 Protobuf Wire Codec (~80 lines C++)
+//    extensions.api.cast_channel.CastMessage:
+//      1: protocol_version (varint, 0 = CASTV2_1_0)
+//      2: source_id (string)
+//      3: destination_id (string)
+//      4: namespace (string)
+//      5: payload_type (varint, 0 = STRING, 1 = BINARY)
+//      6: payload_utf8 (string)
+//      7: payload_binary (bytes)
+// ============================================================================
+struct CastV2Message {
+    uint32_t protocolVersion = 0;
+    std::string sourceId;
+    std::string destinationId;
+    std::string ns;
+    uint32_t payloadType = 0;
+    std::string payloadUtf8;
+};
+
+static void PbWriteVarint(std::vector<uint8_t>& out, uint64_t v) {
+    while (v >= 0x80u) {
+        out.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
+        v >>= 7;
+    }
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+static void PbWriteStringField(std::vector<uint8_t>& out, uint32_t fieldNum, const std::string& s) {
+    PbWriteVarint(out, (static_cast<uint64_t>(fieldNum) << 3) | 2u);
+    PbWriteVarint(out, s.size());
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+static void PbWriteVarintField(std::vector<uint8_t>& out, uint32_t fieldNum, uint64_t v) {
+    PbWriteVarint(out, (static_cast<uint64_t>(fieldNum) << 3) | 0u);
+    PbWriteVarint(out, v);
+}
+
+static std::vector<uint8_t> EncodeCastV2Frame(const CastV2Message& msg) {
+    std::vector<uint8_t> body;
+    body.reserve(msg.sourceId.size() + msg.destinationId.size() + msg.ns.size() + msg.payloadUtf8.size() + 32u);
+    PbWriteVarintField(body, 1, msg.protocolVersion);
+    PbWriteStringField(body, 2, msg.sourceId);
+    PbWriteStringField(body, 3, msg.destinationId);
+    PbWriteStringField(body, 4, msg.ns);
+    PbWriteVarintField(body, 5, msg.payloadType);
+    if (msg.payloadType == 0) {
+        PbWriteStringField(body, 6, msg.payloadUtf8);
+    }
+
+    const uint32_t len = static_cast<uint32_t>(body.size());
+    std::vector<uint8_t> framed;
+    framed.reserve(4u + body.size());
+    framed.push_back(static_cast<uint8_t>((len >> 24) & 0xFFu));
+    framed.push_back(static_cast<uint8_t>((len >> 16) & 0xFFu));
+    framed.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+    framed.push_back(static_cast<uint8_t>(len & 0xFFu));
+    framed.insert(framed.end(), body.begin(), body.end());
+    return framed;
+}
+
+static bool PbReadVarint(const uint8_t* data, size_t size, size_t& pos, uint64_t& out) {
+    out = 0;
+    unsigned shift = 0;
+    while (pos < size && shift < 64u) {
+        const uint8_t b = data[pos++];
+        out |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0u) return true;
+        shift += 7u;
+    }
+    return false;
+}
+
+static bool DecodeCastV2Body(const uint8_t* data, size_t size, CastV2Message& out) {
+    out = CastV2Message{};
+    size_t pos = 0;
+    while (pos < size) {
+        uint64_t tag = 0;
+        if (!PbReadVarint(data, size, pos, tag)) return false;
+        const uint32_t fieldNum = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wireType = static_cast<uint32_t>(tag & 0x7u);
+        if (wireType == 0u) {
+            uint64_t val = 0;
+            if (!PbReadVarint(data, size, pos, val)) return false;
+            if (fieldNum == 1u) out.protocolVersion = static_cast<uint32_t>(val);
+            else if (fieldNum == 5u) out.payloadType = static_cast<uint32_t>(val);
+        } else if (wireType == 2u) {
+            uint64_t len = 0;
+            if (!PbReadVarint(data, size, pos, len)) return false;
+            if (pos + len > size) return false;
+            const char* ptr = reinterpret_cast<const char*>(data + pos);
+            const size_t slen = static_cast<size_t>(len);
+            if (fieldNum == 2u) out.sourceId.assign(ptr, slen);
+            else if (fieldNum == 3u) out.destinationId.assign(ptr, slen);
+            else if (fieldNum == 4u) out.ns.assign(ptr, slen);
+            else if (fieldNum == 6u) out.payloadUtf8.assign(ptr, slen);
+            pos += slen;
+        } else if (wireType == 1u) {
+            if (pos + 8u > size) return false;
+            pos += 8u;
+        } else if (wireType == 5u) {
+            if (pos + 4u > size) return false;
+            pos += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string BytesToLowerHex(const uint8_t* bytes, size_t len) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2u);
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2u]     = kHex[(bytes[i] >> 4) & 0xFu];
+        out[i * 2u + 1] = kHex[bytes[i] & 0xFu];
+    }
+    return out;
+}
+
+// ============================================================================
+// 3. Global Queues, Discovery & Session State
+// ============================================================================
+static constexpr const char* kCastAppIdMirroring = "0F5096E8";
+static constexpr const char* kCastSenderId       = "sender-0";
+static constexpr const char* kCastReceiverId     = "receiver-0";
+static constexpr const char* kNsConnection       = "urn:x-cast:com.google.cast.tp.connection";
+static constexpr const char* kNsHeartbeat        = "urn:x-cast:com.google.cast.tp.heartbeat";
+static constexpr const char* kNsReceiver         = "urn:x-cast:com.google.cast.receiver";
+static constexpr const char* kNsWebRtc           = "urn:x-cast:com.google.cast.webrtc";
+
+static constexpr uint32_t kCastWidth             = 1280u;
+static constexpr uint32_t kCastHeight            = 720u;
+static constexpr uint32_t kCastPoolSlots         = 3u;
+static constexpr uint32_t kCastRtpPayloadType    = 96u;
+static constexpr size_t   kCastMaxPayloadBytes   = 1200u;
+static constexpr size_t   kCastRingCapacity      = 64u;
+
+static dispatch_queue_t GetCastSessionQueue() {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        q = dispatch_queue_create("com.kronos.cast.session", attr);
+    });
+    return q;
+}
+
+static dispatch_queue_t GetCastEncodeQueue() {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        q = dispatch_queue_create("com.kronos.cast.encode", attr);
+    });
+    return q;
+}
+
+// Discovery state (protected by g_discoveryMutex)
+static std::mutex g_discoveryMutex;
+static nw_browser_t g_bonjourBrowser = nil;
+static std::unordered_map<std::string, KronosCastDeviceInfo> g_discoveredMap;
+static NSMutableDictionary<NSString *, KronosCastBonjourResolver *> *g_resolvers = nil;
+static std::atomic<bool> g_isScanning{false};
+
+// Session status (protected by g_statusMutex)
+static std::mutex g_statusMutex;
+static KronosCastState g_state = KRONOS_CAST_STATE_IDLE;
+static KronosCastBackend g_activeBackend = KRONOS_CAST_BACKEND_CHROMECAST;
+static std::string g_activeDeviceId;
+static std::string g_activeDeviceName;
+static std::string g_activeDeviceIp;
+static uint16_t g_activeDevicePort = 8009u;
+static std::string g_lastError;
+static std::atomic<bool> g_castStreaming{false};
+static std::atomic<KronosCastStateCallback> g_stateCallback{nullptr};
+static std::atomic<uint64_t> g_sessionGeneration{0};
+
+// Cast v2 TLS connection state (accessed strictly on GetCastSessionQueue())
+static nw_connection_t g_tlsConn = nil;
+static dispatch_source_t g_heartbeatTimer = nil;
+static dispatch_source_t g_rtcpSrTimer = nil;
+static std::vector<uint8_t> g_tlsRxBuf;
+static std::string g_castSessionId;
+static std::string g_castTransportId;
+static uint32_t g_castReqId = 1u;
+static uint32_t g_offerSeqNum = 1u;
+static bool g_offerSent = false;
+static bool g_answerReceived = false;
+static uint64_t g_lastPongMs = 0;
+
+// Cast Streaming crypto & RTP/UDP state
+static uint8_t g_aesKey[16] = {};
+static uint8_t g_aesIvMask[16] = {};
+static uint32_t g_videoSsrc = 0;
+static uint32_t g_receiverFeedbackSsrc = 0;
+static uint16_t g_udpPort = 0;
+static int g_udpFd = -1;
+static struct sockaddr_in g_udpDestAddr{};
+static dispatch_source_t g_udpReadSource = nil;
+
+// Frame ring buffer & RTP/RTCP counters (protected by g_rtpMutex)
+struct CastStoredFrame {
+    bool valid = false;
+    uint32_t frameId = 0;
+    uint32_t rtpTimestamp = 0;
+    bool isKeyframe = false;
+    std::vector<std::vector<uint8_t>> packets;
+};
+
+static std::mutex g_rtpMutex;
+static CastStoredFrame g_frameRing[kCastRingCapacity];
+static uint32_t g_nextFrameId = 0;
+static uint16_t g_nextRtpSeq = 1;
+static uint32_t g_lastSentFrameId = 0;
+static uint32_t g_lastAckedFrameId = 0;
+static uint64_t g_lastAckMs = 0;
+static uint32_t g_lastRtpTimestamp = 0;
+static uint32_t g_totalPacketsSent = 0;
+static uint32_t g_totalOctetsSent = 0;
+static bool g_firstIdrLogged = false;
+static std::atomic<bool> g_forceNextKeyframe{true};
+
+// 5-second stats telemetry
+static uint64_t g_statsWindowStartMs = 0;
+static uint32_t g_statsFramesEncoded = 0;
+static double   g_statsEncodeMsSum = 0.0;
+static uint64_t g_statsPayloadBytes = 0;
+static uint32_t g_statsAckCount = 0;
+static uint32_t g_statsNackCount = 0;
+static uint32_t g_statsPliCount = 0;
+
+// Metal zero-copy capture + VideoToolbox state
+static std::mutex g_captureMutex;
+static id<MTLDevice> g_mtlDevice = nil;
+static id<MTLRenderPipelineState> g_mtlPSO = nil;
+static CVPixelBufferPoolRef g_pixelBufferPool = nullptr;
+static CVMetalTextureCacheRef g_metalTexCache = nullptr;
+static VTCompressionSessionRef g_vtSession = nullptr;
+static std::atomic<int> g_inFlightCaptures{0};
+static std::atomic<uint64_t> g_lastCaptureUs{0};
+static std::atomic<uint64_t> g_streamStartUs{0};
+
+static const char* kCastBlitMSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct CastVOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct CastUniforms {
+    float gamma;
+    uint hasUi;
+    float scaleX;
+    float scaleY;
+};
+
+vertex CastVOut cast_blit_vs(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    float2 uv[3]  = { float2(0.0, 1.0),  float2(2.0, 1.0),  float2(0.0, -1.0) };
+    CastVOut o;
+    o.position = float4(pos[vid], 0.0, 1.0);
+    o.uv = uv[vid];
+    return o;
+}
+
+fragment half4 cast_blit_fs(CastVOut in [[stage_in]],
+                            texture2d<half> sceneTex [[texture(0)]],
+                            texture2d<half> uiTex [[texture(1)]],
+                            constant CastUniforms& u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    float2 centered = (in.uv - 0.5) / float2(u.scaleX, u.scaleY) + 0.5;
+    if (centered.x < 0.0 || centered.x > 1.0 || centered.y < 0.0 || centered.y > 1.0) {
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
+    }
+    float3 rgb = max(float3(sceneTex.sample(s, centered).rgb), float3(0.0));
+    rgb = pow(rgb, float3(u.gamma));
+    if (u.hasUi != 0u) {
+        float4 ui = float4(uiTex.sample(s, centered));
+        rgb = mix(rgb, ui.rgb, clamp(ui.a, 0.0, 1.0));
+    }
+    return half4(half3(clamp(rgb, 0.0, 1.0)), 1.0h);
+}
+)";
+
+// Forward declarations
+static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, const std::string& errorMsg);
+static void SendCastJsonOnQueue(const std::string& dstId, const std::string& ns, const std::string& jsonPayload);
+
+static void NotifyStateCallback(KronosCastState newState, const std::string& deviceName) {
+    KronosCastStateCallback cb = g_stateCallback.load(std::memory_order_acquire);
+    if (!cb) return;
+    std::string nameCopy = deviceName;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cb(static_cast<int>(newState), nameCopy.c_str());
+    });
+}
+
+static void SetCastState(KronosCastState newState, const std::string& errMsg = "") {
+    std::string devName;
+    {
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        g_state = newState;
+        g_lastError = errMsg;
+        devName = g_activeDeviceName;
+        if (newState == KRONOS_CAST_STATE_IDLE) {
+            g_activeDeviceId.clear();
+            g_activeDeviceName.clear();
+            g_activeDeviceIp.clear();
+            g_activeDevicePort = 8009u;
+        }
+    }
+    g_castStreaming.store(newState == KRONOS_CAST_STATE_STREAMING, std::memory_order_release);
+    NotifyStateCallback(newState, devName);
+}
+
+// ============================================================================
+// 4. Cast Streaming AES-128-CTR + RTP Packetization + RTCP Feedback
+// ============================================================================
+static inline void WriteBE16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[1] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+static inline void WriteBE32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+static inline uint16_t ReadBE16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+}
+
+static inline uint32_t ReadBE32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+           static_cast<uint32_t>(p[3]);
+}
+
+static bool EncryptCastFramePayload(uint32_t frameId,
+                                    const uint8_t* plain,
+                                    size_t len,
+                                    std::vector<uint8_t>& outCipher) {
+    if (!plain || len == 0) return false;
+    uint8_t iv[16];
+    std::memcpy(iv, g_aesIvMask, 16);
+    // Cast Streaming IV: aesIvMask XOR big-endian 32-bit frameId in bytes 4..7, counter starting at 0 in bytes 12..15
+    iv[4] ^= static_cast<uint8_t>((frameId >> 24) & 0xFFu);
+    iv[5] ^= static_cast<uint8_t>((frameId >> 16) & 0xFFu);
+    iv[6] ^= static_cast<uint8_t>((frameId >> 8)  & 0xFFu);
+    iv[7] ^= static_cast<uint8_t>(frameId & 0xFFu);
+
+    CCCryptorRef cryptor = nullptr;
+    CCCryptorStatus st = CCCryptorCreateWithMode(
+        kCCEncrypt,
+        kCCModeCTR,
+        kCCAlgorithmAES,
+        ccNoPadding,
+        iv,
+        g_aesKey,
+        16,
+        nullptr,
+        0,
+        0,
+        kCCModeOptionCTR_BE,
+        &cryptor);
+    if (st != kCCSuccess || !cryptor) {
+        return false;
+    }
+    outCipher.resize(len);
+    size_t moved = 0;
+    st = CCCryptorUpdate(cryptor, plain, len, outCipher.data(), outCipher.size(), &moved);
+    CCCryptorRelease(cryptor);
+    return (st == kCCSuccess && moved == len);
+}
+
+static void SendUdpPacketLocked(const std::vector<uint8_t>& pkt) {
+    if (g_udpFd < 0 || pkt.empty()) return;
+    (void)sendto(g_udpFd, pkt.data(), pkt.size(), 0,
+                 reinterpret_cast<const struct sockaddr*>(&g_udpDestAddr),
+                 sizeof(g_udpDestAddr));
+}
+
+static void SendRtcpSenderReport() {
+    if (!g_castStreaming.load(std::memory_order_acquire)) return;
+    uint8_t sr[28] = {};
+    struct timeval tv{};
+    gettimeofday(&tv, nullptr);
+    // NTP epoch starts 1900-01-01 (2208988800 seconds before Unix epoch 1970-01-01)
+    const uint32_t ntpSec = static_cast<uint32_t>(tv.tv_sec) + 2208988800u;
+    const uint32_t ntpFrac = static_cast<uint32_t>((static_cast<uint64_t>(tv.tv_usec) << 32) / 1000000ULL);
+
+    std::lock_guard<std::mutex> lock(g_rtpMutex);
+    if (g_udpFd < 0) return;
+    sr[0] = 0x80u; // V=2, P=0, RC=0
+    sr[1] = 200u;  // PT = SR (200)
+    WriteBE16(sr + 2, 6u); // length in 32-bit words minus 1 = (28/4) - 1 = 6
+    WriteBE32(sr + 4, g_videoSsrc);
+    WriteBE32(sr + 8, ntpSec);
+    WriteBE32(sr + 12, ntpFrac);
+    WriteBE32(sr + 16, g_lastRtpTimestamp);
+    WriteBE32(sr + 20, g_totalPacketsSent);
+    WriteBE32(sr + 24, g_totalOctetsSent);
+    (void)sendto(g_udpFd, sr, sizeof(sr), 0,
+                 reinterpret_cast<const struct sockaddr*>(&g_udpDestAddr),
+                 sizeof(g_udpDestAddr));
+}
+
+static void MaybeLogStatsLocked(uint64_t nowMs) {
+    if (g_statsWindowStartMs == 0) {
+        g_statsWindowStartMs = nowMs;
+        return;
+    }
+    const uint64_t dtMs = nowMs - g_statsWindowStartMs;
+    if (dtMs < 5000ULL) return;
+
+    const double secs = static_cast<double>(dtMs) / 1000.0;
+    const double fps = static_cast<double>(g_statsFramesEncoded) / secs;
+    const double encMs = (g_statsFramesEncoded > 0) ? (g_statsEncodeMsSum / static_cast<double>(g_statsFramesEncoded)) : 0.0;
+    const double kbps = (static_cast<double>(g_statsPayloadBytes) * 8.0) / (secs * 1000.0);
+
+    CastLog("STATS fps=%.1f encMs=%.2f kbps=%.0f acks=%u nacks=%u pli=%u lastFrame=%u lastAck=%u",
+            fps, encMs, kbps, g_statsAckCount, g_statsNackCount, g_statsPliCount,
+            g_lastSentFrameId, g_lastAckedFrameId);
+
+    g_statsWindowStartMs = nowMs;
+    g_statsFramesEncoded = 0;
+    g_statsEncodeMsSum = 0.0;
+    g_statsPayloadBytes = 0;
+    g_statsAckCount = 0;
+    g_statsNackCount = 0;
+    g_statsPliCount = 0;
+}
+
+static void PacketizeAndSendEncodedFrame(const std::vector<uint8_t>& annexB,
+                                         bool isKeyframe,
+                                         uint32_t rtpTimestamp,
+                                         double encodeMs) {
+    if (annexB.empty() || !g_castStreaming.load(std::memory_order_acquire)) return;
+
+    std::lock_guard<std::mutex> lock(g_rtpMutex);
+    if (g_udpFd < 0) return;
+
+    const uint32_t frameId = g_nextFrameId++;
+    const uint32_t refFrameId = isKeyframe ? frameId : (frameId > 0 ? frameId - 1u : 0u);
+
+    std::vector<uint8_t> encrypted;
+    if (!EncryptCastFramePayload(frameId, annexB.data(), annexB.size(), encrypted)) {
+        return;
+    }
+
+    const size_t totalBytes = encrypted.size();
+    const size_t numPackets = (totalBytes + kCastMaxPayloadBytes - 1u) / kCastMaxPayloadBytes;
+    if (numPackets == 0 || numPackets > 65534u) return;
+    const uint16_t maxPacketId = static_cast<uint16_t>(numPackets - 1u);
+
+    CastStoredFrame& slot = g_frameRing[frameId % kCastRingCapacity];
+    slot.valid = true;
+    slot.frameId = frameId;
+    slot.rtpTimestamp = rtpTimestamp;
+    slot.isKeyframe = isKeyframe;
+    slot.packets.clear();
+    slot.packets.reserve(numPackets);
+
+    size_t offset = 0;
+    for (uint16_t packetId = 0; packetId <= maxPacketId; ++packetId) {
+        const size_t chunkLen = std::min(kCastMaxPayloadBytes, totalBytes - offset);
+        const bool isLast = (packetId == maxPacketId);
+
+        std::vector<uint8_t> pkt(12u + 7u + chunkLen);
+        // 12-byte RTP header
+        pkt[0] = 0x80u; // V=2
+        pkt[1] = static_cast<uint8_t>((isLast ? 0x80u : 0x00u) | (kCastRtpPayloadType & 0x7Fu));
+        WriteBE16(pkt.data() + 2, g_nextRtpSeq++);
+        WriteBE32(pkt.data() + 4, rtpTimestamp);
+        WriteBE32(pkt.data() + 8, g_videoSsrc);
+
+        // 7-byte Cast header (keyframe bit 0x80 | hasRefFrameId bit 0x40)
+        pkt[12] = static_cast<uint8_t>((isKeyframe ? 0x80u : 0x00u) | 0x40u);
+        pkt[13] = static_cast<uint8_t>(frameId & 0xFFu);
+        WriteBE16(pkt.data() + 14, packetId);
+        WriteBE16(pkt.data() + 16, maxPacketId);
+        pkt[18] = static_cast<uint8_t>(refFrameId & 0xFFu);
+
+        std::memcpy(pkt.data() + 19, encrypted.data() + offset, chunkLen);
+        SendUdpPacketLocked(pkt);
+        slot.packets.push_back(std::move(pkt));
+        offset += chunkLen;
+
+        g_totalPacketsSent++;
+        g_totalOctetsSent += static_cast<uint32_t>(7u + chunkLen);
+    }
+
+    g_lastSentFrameId = frameId;
+    g_lastRtpTimestamp = rtpTimestamp;
+    g_statsFramesEncoded++;
+    g_statsEncodeMsSum += encodeMs;
+    g_statsPayloadBytes += totalBytes;
+
+    const uint64_t nowMs = CastMonotonicMs();
+    if (isKeyframe && !g_firstIdrLogged) {
+        g_firstIdrLogged = true;
+        CastLog("First IDR keyframe sent: frameId=%u bytes=%zu packets=%zu ts=%u",
+                frameId, totalBytes, numPackets, rtpTimestamp);
+    }
+
+    // Prolonged un-ACKed stall recovery: force fresh IDR if receiver lags >24 frames or >1.8s without ACK
+    if (g_lastAckMs > 0 && (nowMs - g_lastAckMs) > 1800ULL &&
+        frameId > g_lastAckedFrameId + 12u) {
+        g_forceNextKeyframe.store(true, std::memory_order_release);
+        g_lastAckMs = nowMs; // Debounce forced IDR to at most once every 1.8s
+        CastLog("Stall recovery: forcing IDR keyframe (sent=%u ack=%u)", frameId, g_lastAckedFrameId);
+    }
+
+    MaybeLogStatsLocked(nowMs);
+}
+
+static uint32_t ReconstructFrameIdFromLow8(uint8_t low8, uint32_t referenceId) {
+    // Reconstruct closest 32-bit frameId modulo 256 relative to referenceId
+    uint32_t candidate = (referenceId & 0xFFFFFF00u) | static_cast<uint32_t>(low8);
+    if (candidate > referenceId + 128u && candidate >= 256u) {
+        candidate -= 256u;
+    } else if (referenceId > candidate + 128u) {
+        candidate += 256u;
+    }
+    return candidate;
+}
+
+static void HandleIncomingRtcpPacket(const uint8_t* buf, size_t len) {
+    size_t pos = 0;
+    while (pos + 4u <= len) {
+        const uint8_t vFlags = buf[pos];
+        if ((vFlags >> 6) != 2u) break;
+        const uint8_t fmt = vFlags & 0x1Fu;
+        const uint8_t pt = buf[pos + 1];
+        const size_t pktLen = (static_cast<size_t>(ReadBE16(buf + pos + 2)) + 1u) * 4u;
+        if (pktLen < 4u || pos + pktLen > len) break;
+
+        if (pt == 206u) { // PSFB
+            if (fmt == 1u) {
+                // PLI (Picture Loss Indication) -> immediately request IDR
+                g_forceNextKeyframe.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(g_rtpMutex);
+                g_statsPliCount++;
+                CastLog("RTCP PLI received — forcing next IDR keyframe");
+            } else if (fmt == 15u && pktLen >= 16u) {
+                // Cast Application Feedback (PSFB FMT=15, magic "CAST")
+                const uint8_t* fci = buf + pos + 12u;
+                const size_t fciLen = pktLen - 12u;
+                if (fciLen >= 8u &&
+                    fci[0] == 'C' && fci[1] == 'A' && fci[2] == 'S' && fci[3] == 'T') {
+                    const uint8_t ackLow = fci[4];
+                    const uint8_t lossCount = fci[5];
+                    std::lock_guard<std::mutex> lock(g_rtpMutex);
+                    const uint32_t ackId = ReconstructFrameIdFromLow8(ackLow, g_lastSentFrameId);
+                    if (ackId >= g_lastAckedFrameId || g_lastAckedFrameId == 0) {
+                        g_lastAckedFrameId = ackId;
+                    }
+                    g_lastAckMs = CastMonotonicMs();
+                    g_statsAckCount++;
+
+                    // Process NACK loss entries (4 bytes each starting at fci + 8)
+                    size_t lpos = 8u;
+                    for (uint8_t i = 0; i < lossCount && (lpos + 4u) <= fciLen; ++i, lpos += 4u) {
+                        const uint8_t missLow = fci[lpos];
+                        const uint16_t basePktId = ReadBE16(fci + lpos + 1u);
+                        const uint8_t mask = fci[lpos + 3u];
+                        const uint32_t missFrameId = ReconstructFrameIdFromLow8(missLow, g_lastSentFrameId);
+                        const CastStoredFrame& slot = g_frameRing[missFrameId % kCastRingCapacity];
+                        if (!slot.valid || slot.frameId != missFrameId) continue;
+
+                        if (basePktId == 0xFFFFu) {
+                            // Whole frame lost — retransmit all packets
+                            for (const auto& pkt : slot.packets) {
+                                SendUdpPacketLocked(pkt);
+                                g_statsNackCount++;
+                            }
+                        } else {
+                            if (basePktId < slot.packets.size()) {
+                                SendUdpPacketLocked(slot.packets[basePktId]);
+                                g_statsNackCount++;
+                            }
+                            for (uint16_t bit = 0; bit < 8u; ++bit) {
+                                if ((mask & (1u << bit)) != 0u) {
+                                    const uint16_t pid = static_cast<uint16_t>(basePktId + 1u + bit);
+                                    if (pid < slot.packets.size()) {
+                                        SendUdpPacketLocked(slot.packets[pid]);
+                                        g_statsNackCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += pktLen;
+    }
+}
+
+// ============================================================================
+// 5. VideoToolbox H.264 720p60 Hardware Encoder (AVCC -> Annex-B + SPS/PPS)
+// ============================================================================
+static void CastVTOutputCallback(void* outputCallbackRefCon,
+                                 void* sourceFrameRefCon,
+                                 OSStatus status,
+                                 VTEncodeInfoFlags infoFlags,
+                                 CMSampleBufferRef sampleBuffer) {
+    (void)outputCallbackRefCon;
+    (void)infoFlags;
+    const uint64_t submitUs = reinterpret_cast<uint64_t>(sourceFrameRefCon);
+    if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+    if (!g_castStreaming.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const double encodeMs = (submitUs > 0)
+        ? (static_cast<double>(CastMonotonicUs() - submitUs) / 1000.0)
+        : 0.0;
+
+    bool isKeyframe = false;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFDictionaryRef dict = reinterpret_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
+        if (dict) {
+            CFBooleanRef notSync = reinterpret_cast<CFBooleanRef>(CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync));
+            isKeyframe = (notSync == nullptr || !CFBooleanGetValue(notSync));
+        }
+    }
+
+    static const uint8_t kStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
+    std::vector<uint8_t> annexB;
+    annexB.reserve(65536);
+
+    // Prepend SPS + PPS parameter sets before every IDR keyframe (required by Cast Streaming H.264 decoder)
+    if (isKeyframe) {
+        CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
+        if (fmtDesc) {
+            size_t paramSetCount = 0;
+            int nalHeaderLen = 4;
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmtDesc, 0, nullptr, nullptr, &paramSetCount, &nalHeaderLen) == noErr) {
+                for (size_t i = 0; i < paramSetCount; ++i) {
+                    const uint8_t* psPtr = nullptr;
+                    size_t psLen = 0;
+                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmtDesc, i, &psPtr, &psLen, nullptr, nullptr) == noErr &&
+                        psPtr && psLen > 0) {
+                        annexB.insert(annexB.end(), kStartCode, kStartCode + 4);
+                        annexB.insert(annexB.end(), psPtr, psPtr + psLen);
+                    }
+                }
+            }
+        }
+    }
+
+    CMBlockBufferRef dataBuf = CMSampleBufferGetDataBuffer(sampleBuffer);
+    if (!dataBuf) return;
+    char* dataPtr = nullptr;
+    size_t totalLen = 0;
+    if (CMBlockBufferGetDataPointer(dataBuf, 0, nullptr, &totalLen, &dataPtr) != kCMBlockBufferNoErr || !dataPtr || totalLen < 4u) {
+        return;
+    }
+
+    // Convert 4-byte big-endian AVCC NALUs to Annex-B (00 00 00 01)
+    size_t offset = 0;
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(dataPtr);
+    while (offset + 4u <= totalLen) {
+        const uint32_t naluLen = ReadBE32(raw + offset);
+        offset += 4u;
+        if (naluLen == 0 || offset + naluLen > totalLen) break;
+        annexB.insert(annexB.end(), kStartCode, kStartCode + 4);
+        annexB.insert(annexB.end(), raw + offset, raw + offset + naluLen);
+        offset += naluLen;
+    }
+
+    if (annexB.empty()) return;
+
+    const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    uint32_t rtpTs = 0;
+    if (CMTIME_IS_NUMERIC(pts) && pts.timescale > 0) {
+        const int64_t ts90 = (pts.timescale == 90000)
+            ? pts.value
+            : CMTimeConvertScale(pts, 90000, kCMTimeRoundingMethod_Default).value;
+        rtpTs = static_cast<uint32_t>(ts90 & 0xFFFFFFFFLL);
+    }
+
+    PacketizeAndSendEncodedFrame(annexB, isKeyframe, rtpTs, encodeMs);
+}
+
+static bool InitVideoToolboxLocked() {
+    if (g_vtSession) return true;
+    OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault,
+        static_cast<int32_t>(kCastWidth),
+        static_cast<int32_t>(kCastHeight),
+        kCMVideoCodecType_H264,
+        nullptr,
+        nullptr,
+        nullptr,
+        CastVTOutputCallback,
+        nullptr,
+        &g_vtSession);
+    if (st != noErr || !g_vtSession) {
+        CastLog("ERROR: VTCompressionSessionCreate failed (OSStatus=%d)", static_cast<int>(st));
+        return false;
+    }
+
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+
+    int32_t maxKeyInterval = 120;
+    CFNumberRef maxKeyNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &maxKeyInterval);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, maxKeyNum);
+    CFRelease(maxKeyNum);
+
+    double maxKeyDur = 2.0;
+    CFNumberRef maxKeyDurNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &maxKeyDur);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, maxKeyDurNum);
+    CFRelease(maxKeyDurNum);
+
+    int32_t avgBitrate = 8000000;
+    CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &avgBitrate);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_AverageBitRate, brNum);
+    CFRelease(brNum);
+
+    // Peak cap 10 Mbps (1,250,000 bytes/sec)
+    NSArray *limits = @[ @(1250000), @(1.0) ];
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+
+    int32_t fps = 60;
+    CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
+    CFRelease(fpsNum);
+
+    int32_t maxDelay = 1;
+    CFNumberRef delayNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &maxDelay);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_MaxFrameDelayCount, delayNum);
+    CFRelease(delayNum);
+
+    VTCompressionSessionPrepareToEncodeFrames(g_vtSession);
+    CastLog("VideoToolbox H.264 encoder ready (1280x720@60fps, 8Mbps avg / 10Mbps max, Main, RealTime)");
+    return true;
+}
+
+static bool EnsureCaptureResourcesLocked(id<MTLDevice> device) {
+    if (!device) return false;
+    if (g_mtlDevice == device && g_mtlPSO && g_pixelBufferPool && g_metalTexCache) {
+        return true;
+    }
+
+    if (g_mtlDevice != device || !g_mtlPSO) {
+        NSError *err = nil;
+        NSString *src = [NSString stringWithUTF8String:kCastBlitMSL];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {
+            CastLog("ERROR: Cast Metal library compile failed: %s", err.localizedDescription.UTF8String ?: "unknown");
+            return false;
+        }
+        id<MTLFunction> vs = [lib newFunctionWithName:@"cast_blit_vs"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"cast_blit_fs"];
+        if (!vs || !fs) return false;
+
+        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs;
+        desc.fragmentFunction = fs;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!pso) {
+            CastLog("ERROR: Cast Metal PSO failed: %s", err.localizedDescription.UTF8String ?: "unknown");
+            return false;
+        }
+        g_mtlDevice = device;
+        g_mtlPSO = pso;
+    }
+
+    if (!g_metalTexCache) {
+        CVReturn cvr = CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &g_metalTexCache);
+        if (cvr != kCVReturnSuccess || !g_metalTexCache) {
+            CastLog("ERROR: CVMetalTextureCacheCreate failed (%d)", static_cast<int>(cvr));
+            return false;
+        }
+    }
+
+    if (!g_pixelBufferPool) {
+        NSDictionary *poolAttrs = @{
+            (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @(kCastPoolSlots)
+        };
+        NSDictionary *bufAttrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (__bridge NSString *)kCVPixelBufferWidthKey: @(kCastWidth),
+            (__bridge NSString *)kCVPixelBufferHeightKey: @(kCastHeight),
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        CVReturn cvr = CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                               (__bridge CFDictionaryRef)poolAttrs,
+                                               (__bridge CFDictionaryRef)bufAttrs,
+                                               &g_pixelBufferPool);
+        if (cvr != kCVReturnSuccess || !g_pixelBufferPool) {
+            CastLog("ERROR: CVPixelBufferPoolCreate failed (%d)", static_cast<int>(cvr));
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ReleaseCaptureAndEncoderResources() {
+    VTCompressionSessionRef vtToKill = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_captureMutex);
+        vtToKill = g_vtSession;
+        g_vtSession = nullptr;
+        if (g_metalTexCache) {
+            CVMetalTextureCacheFlush(g_metalTexCache, 0);
+            CFRelease(g_metalTexCache);
+            g_metalTexCache = nullptr;
+        }
+        if (g_pixelBufferPool) {
+            CVPixelBufferPoolFlush(g_pixelBufferPool, kCVPixelBufferPoolFlushExcessBuffers);
+            CFRelease(g_pixelBufferPool);
+            g_pixelBufferPool = nullptr;
+        }
+        g_mtlPSO = nil;
+        g_mtlDevice = nil;
+    }
+    if (vtToKill) {
+        VTCompressionSessionInvalidate(vtToKill);
+        CFRelease(vtToKill);
+    }
+    g_inFlightCaptures.store(0, std::memory_order_release);
+}
+
+// ============================================================================
+// 6. Cast v2 TLS Session & 0F5096E8 WebRTC OFFER/ANSWER State Machine
+// ============================================================================
+static void SendCastJsonOnQueue(const std::string& dstId, const std::string& ns, const std::string& jsonPayload) {
+    if (!g_tlsConn) return;
+    CastV2Message msg;
+    msg.protocolVersion = 0;
+    msg.sourceId = kCastSenderId;
+    msg.destinationId = dstId;
+    msg.ns = ns;
+    msg.payloadType = 0;
+    msg.payloadUtf8 = jsonPayload;
+
+    std::vector<uint8_t> framed = EncodeCastV2Frame(msg);
+    dispatch_data_t data = dispatch_data_create(framed.data(), framed.size(), GetCastSessionQueue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    nw_connection_send(g_tlsConn, data, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t sendErr) {
+        if (sendErr) {
+            CastLog("TLS send error on ns=%s: code=%d", ns.c_str(), nw_error_get_error_code(sendErr));
+        }
+    });
+}
+
+static bool StartUdpTransportOnQueue(const std::string& ip, uint16_t port) {
+    if (g_udpReadSource) {
+        dispatch_source_cancel(g_udpReadSource);
+        g_udpReadSource = nil;
+    }
+    if (g_udpFd >= 0) {
+        close(g_udpFd);
+        g_udpFd = -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        CastLog("ERROR: UDP socket() failed (errno=%d)", errno);
+        return false;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int sndBuf = 2 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+    int rcvBuf = 256 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+
+    struct sockaddr_in localAddr{};
+    localAddr.sin_family = AF_INET;
+    localAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    localAddr.sin_port = htons(0);
+    (void)bind(fd, reinterpret_cast<struct sockaddr*>(&localAddr), sizeof(localAddr));
+
+    std::memset(&g_udpDestAddr, 0, sizeof(g_udpDestAddr));
+    g_udpDestAddr.sin_family = AF_INET;
+    g_udpDestAddr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip.c_str(), &g_udpDestAddr.sin_addr) != 1) {
+        CastLog("ERROR: Invalid IPv4 address for UDP transport: %s", ip.c_str());
+        close(fd);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_rtpMutex);
+        g_udpFd = fd;
+        g_nextFrameId = 0;
+        g_nextRtpSeq = 1;
+        g_lastSentFrameId = 0;
+        g_lastAckedFrameId = 0;
+        g_lastAckMs = CastMonotonicMs();
+        g_lastRtpTimestamp = 0;
+        g_totalPacketsSent = 0;
+        g_totalOctetsSent = 0;
+        g_firstIdrLogged = false;
+        g_statsWindowStartMs = CastMonotonicMs();
+        g_statsFramesEncoded = 0;
+        g_statsEncodeMsSum = 0.0;
+        g_statsPayloadBytes = 0;
+        g_statsAckCount = 0;
+        g_statsNackCount = 0;
+        g_statsPliCount = 0;
+        for (size_t i = 0; i < kCastRingCapacity; ++i) {
+            g_frameRing[i].valid = false;
+            g_frameRing[i].packets.clear();
+        }
+    }
+    g_forceNextKeyframe.store(true, std::memory_order_release);
+    g_streamStartUs.store(CastMonotonicUs(), std::memory_order_release);
+
+    // Non-blocking UDP RTCP feedback listener
+    g_udpReadSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, static_cast<uintptr_t>(fd), 0, GetCastSessionQueue());
+    dispatch_source_set_event_handler(g_udpReadSource, ^{
+        uint8_t rxBuf[2048];
+        for (;;) {
+            ssize_t n = recv(fd, rxBuf, sizeof(rxBuf), 0);
+            if (n <= 0) break;
+            HandleIncomingRtcpPacket(rxBuf, static_cast<size_t>(n));
+        }
+    });
+    dispatch_resume(g_udpReadSource);
+
+    // RTCP Sender Report timer every 500 ms
+    if (g_rtcpSrTimer) {
+        dispatch_source_cancel(g_rtcpSrTimer);
+        g_rtcpSrTimer = nil;
+    }
+    g_rtcpSrTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, GetCastSessionQueue());
+    dispatch_source_set_timer(g_rtcpSrTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.5 * NSEC_PER_SEC)),
+                              static_cast<uint64_t>(0.5 * NSEC_PER_SEC),
+                              static_cast<uint64_t>(0.05 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(g_rtcpSrTimer, ^{
+        SendRtcpSenderReport();
+    });
+    dispatch_resume(g_rtcpSrTimer);
+
+    CastLog("UDP Cast RTP/RTCP transport ready -> %s:%u", ip.c_str(), static_cast<unsigned>(port));
+    return true;
+}
+
+static void SendWebRtcOfferOnQueue() {
+    if (g_offerSent || g_castTransportId.empty()) return;
+    g_offerSent = true;
+
+    // Generate cryptographically secure random AES-128 key, IV mask, and SSRC
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, g_aesKey) != errSecSuccess) {
+        arc4random_buf(g_aesKey, 16);
+    }
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, g_aesIvMask) != errSecSuccess) {
+        arc4random_buf(g_aesIvMask, 16);
+    }
+    g_videoSsrc = 0x10000000u | (arc4random() & 0x0FFFFFFFu);
+    if (g_videoSsrc == 0u) g_videoSsrc = 0x12345678u;
+
+    const std::string keyHex = BytesToLowerHex(g_aesKey, 16);
+    const std::string ivHex  = BytesToLowerHex(g_aesIvMask, 16);
+
+    char offerJson[1536];
+    std::snprintf(
+        offerJson, sizeof(offerJson),
+        "{\\"type\\":\\"OFFER\\",\\"seqNum\\":%u,\\"offer\\":{"
+        "\\"castMode\\":\\"mirroring\\","
+        "\\"receiverGetStatus\\":true,"
+        "\\"supportedStreams\\":[{"
+        "\\"index\\":0,"
+        "\\"type\\":\\"video_source\\","
+        "\\"codecName\\":\\"h264\\","
+        "\\"rtpProfile\\":\\"cast\\","
+        "\\"rtpPayloadType\\":%u,"
+        "\\"ssrc\\":%u,"
+        "\\"maxFrameRate\\":\\"60000/1000\\","
+        "\\"timeBase\\":\\"1/90000\\","
+        "\\"maxBitRate\\":10000000,"
+        "\\"resolutions\\":[{\\"width\\":%u,\\"height\\":%u}],"
+        "\\"aesKey\\":\\"%s\\","
+        "\\"aesIvMask\\":\\"%s\\","
+        "\\"targetDelay\\":180"
+        "}]}}",
+        g_offerSeqNum++,
+        kCastRtpPayloadType,
+        g_videoSsrc,
+        kCastWidth,
+        kCastHeight,
+        keyHex.c_str(),
+        ivHex.c_str());
+
+    SetCastState(KRONOS_CAST_STATE_NEGOTIATING);
+    CastLog("Sending OFFER on %s to transportId=%s (ssrc=%u 1280x720@60 H.264)",
+            kNsWebRtc, g_castTransportId.c_str(), g_videoSsrc);
+    SendCastJsonOnQueue(g_castTransportId, kNsWebRtc, offerJson);
+}
+
+static void HandleCastV2MessageOnQueue(const CastV2Message& msg) {
+    if (msg.ns == kNsHeartbeat) {
+        if (msg.payloadUtf8.find("\\"PING\\"") != std::string::npos) {
+            SendCastJsonOnQueue(msg.sourceId.empty() ? kCastReceiverId : msg.sourceId,
+                                kNsHeartbeat, "{\\"type\\":\\"PONG\\"}");
+        } else if (msg.payloadUtf8.find("\\"PONG\\"") != std::string::npos) {
+            g_lastPongMs = CastMonotonicMs();
+        }
+        return;
+    }
+
+    if (msg.ns == kNsConnection) {
+        if (msg.payloadUtf8.find("\\"CLOSE\\"") != std::string::npos) {
+            CastLog("Receiver sent CLOSE (src=%s)", msg.sourceId.c_str());
+            TeardownSessionOnQueue(false, KRONOS_CAST_STATE_IDLE, "");
+        }
+        return;
+    }
+
+    @autoreleasepool {
+        NSData *jsonData = [NSData dataWithBytes:msg.payloadUtf8.data() length:msg.payloadUtf8.size()];
+        NSError *jErr = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&jErr];
+        if (![parsed isKindOfClass:[NSDictionary class]]) {
+            return;
+        }
+        NSDictionary *dict = (NSDictionary *)parsed;
+        NSString *type = [dict[@"type"] isKindOfClass:[NSString class]] ? dict[@"type"] : @"";
+
+        if (msg.ns == kNsReceiver) {
+            if ([type isEqualToString:@"RECEIVER_STATUS"]) {
+                NSDictionary *status = [dict[@"status"] isKindOfClass:[NSDictionary class]] ? dict[@"status"] : nil;
+                NSArray *apps = [status[@"applications"] isKindOfClass:[NSArray class]] ? status[@"applications"] : nil;
+                for (id appObj in apps) {
+                    if (![appObj isKindOfClass:[NSDictionary class]]) continue;
+                    NSDictionary *app = (NSDictionary *)appObj;
+                    NSString *appId = [app[@"appId"] isKindOfClass:[NSString class]] ? app[@"appId"] : @"";
+                    if ([appId isEqualToString:@(kCastAppIdMirroring)]) {
+                        NSString *sid = [app[@"sessionId"] isKindOfClass:[NSString class]] ? app[@"sessionId"] : @"";
+                        NSString *tid = [app[@"transportId"] isKindOfClass:[NSString class]] ? app[@"transportId"] : @"";
+                        if (sid.length > 0 && tid.length > 0 && !g_offerSent) {
+                            g_castSessionId = sid.UTF8String;
+                            g_castTransportId = tid.UTF8String;
+                            CastLog("RECEIVER_STATUS 0F5096E8 ready: sessionId=%s transportId=%s",
+                                    g_castSessionId.c_str(), g_castTransportId.c_str());
+                            SendCastJsonOnQueue(g_castTransportId, kNsConnection,
+                                                "{\\"type\\":\\"CONNECT\\",\\"origin\\":{}}");
+                            SendWebRtcOfferOnQueue();
+                        }
+                        break;
+                    }
+                }
+            } else if ([type isEqualToString:@"LAUNCH_ERROR"]) {
+                NSString *reason = [dict[@"reason"] isKindOfClass:[NSString class]] ? dict[@"reason"] : @"LAUNCH_ERROR";
+                CastLog("ERROR: LAUNCH_ERROR reason=%s", reason.UTF8String);
+                TeardownSessionOnQueue(false, KRONOS_CAST_STATE_ERROR,
+                                       std::string("Receiver launch failed: ") + reason.UTF8String);
+            }
+            return;
+        }
+
+        if (msg.ns == kNsWebRtc && [type isEqualToString:@"ANSWER"] && !g_answerReceived) {
+            NSString *result = [dict[@"result"] isKindOfClass:[NSString class]] ? dict[@"result"] : @"";
+            if (![result isEqualToString:@"ok"]) {
+                NSString *errDesc = [dict[@"error"] description] ?: result;
+                CastLog("ERROR: ANSWER rejected (result=%s err=%s)",
+                        result.UTF8String, errDesc.UTF8String);
+                TeardownSessionOnQueue(true, KRONOS_CAST_STATE_ERROR, "Receiver rejected mirroring stream.");
+                return;
+            }
+            NSDictionary *answer = [dict[@"answer"] isKindOfClass:[NSDictionary class]] ? dict[@"answer"] : nil;
+            NSNumber *portNum = [answer[@"udpPort"] isKindOfClass:[NSNumber class]] ? answer[@"udpPort"] : nil;
+            NSArray *sendIndexes = [answer[@"sendIndexes"] isKindOfClass:[NSArray class]] ? answer[@"sendIndexes"] : nil;
+            NSArray *ssrcs = [answer[@"ssrcs"] isKindOfClass:[NSArray class]] ? answer[@"ssrcs"] : nil;
+
+            const uint16_t udpPort = portNum ? static_cast<uint16_t>(portNum.unsignedIntValue) : 0u;
+            bool videoAccepted = false;
+            for (id idxObj in sendIndexes) {
+                if ([idxObj isKindOfClass:[NSNumber class]] && [idxObj intValue] == 0) {
+                    videoAccepted = true;
+                    break;
+                }
+            }
+            if (ssrcs.count > 0 && [ssrcs[0] isKindOfClass:[NSNumber class]]) {
+                g_receiverFeedbackSsrc = static_cast<uint32_t>([ssrcs[0] unsignedIntValue]);
+            }
+
+            CastLog("ANSWER ok: udpPort=%u videoAccepted=%d receiverSsrc=%u sendIndexesCount=%lu",
+                    static_cast<unsigned>(udpPort), videoAccepted ? 1 : 0,
+                    g_receiverFeedbackSsrc, static_cast<unsigned long>(sendIndexes.count));
+
+            if (udpPort == 0u || !videoAccepted) {
+                TeardownSessionOnQueue(true, KRONOS_CAST_STATE_ERROR, "Receiver did not accept H.264 video stream.");
+                return;
+            }
+
+            g_answerReceived = true;
+            g_udpPort = udpPort;
+
+            std::string ipCopy;
+            {
+                std::lock_guard<std::mutex> lock(g_statusMutex);
+                ipCopy = g_activeDeviceIp;
+            }
+
+            bool encoderOk = false;
+            {
+                std::lock_guard<std::mutex> lock(g_captureMutex);
+                encoderOk = InitVideoToolboxLocked();
+            }
+            if (!encoderOk || !StartUdpTransportOnQueue(ipCopy, udpPort)) {
+                TeardownSessionOnQueue(true, KRONOS_CAST_STATE_ERROR, "Failed to start H.264/UDP video transport.");
+                return;
+            }
+
+            SetCastState(KRONOS_CAST_STATE_STREAMING);
+            CastLog("STREAMING ACTIVE to %s:%u (0F5096E8)", ipCopy.c_str(), static_cast<unsigned>(udpPort));
+        }
+    }
+}
+
+static void ScheduleTlsReceiveOnQueue(nw_connection_t conn, uint64_t gen) {
+    if (!conn) return;
+    nw_connection_receive(conn, 1, 65536, ^(dispatch_data_t content,
+                                            nw_content_context_t context,
+                                            bool is_complete,
+                                            nw_error_t error) {
+        (void)context;
+        if (g_sessionGeneration.load(std::memory_order_acquire) != gen || conn != g_tlsConn) {
+            return;
+        }
+        if (content) {
+            dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void* buffer, size_t size) {
+                (void)region; (void)offset;
+                if (buffer && size > 0) {
+                    const uint8_t* p = static_cast<const uint8_t*>(buffer);
+                    g_tlsRxBuf.insert(g_tlsRxBuf.end(), p, p + size);
+                }
+                return true;
+            });
+
+            // Drain all complete 4-byte length-prefixed Cast v2 protobuf frames
+            while (g_tlsRxBuf.size() >= 4u) {
+                const uint32_t frameLen = ReadBE32(g_tlsRxBuf.data());
+                if (frameLen == 0u || frameLen > 512u * 1024u) {
+                    CastLog("ERROR: Invalid Cast v2 frame length (%u) — resetting session", frameLen);
+                    TeardownSessionOnQueue(false, KRONOS_CAST_STATE_ERROR, "Cast protocol framing error.");
+                    return;
+                }
+                if (g_tlsRxBuf.size() < 4u + frameLen) break;
+
+                CastV2Message msg;
+                const bool decoded = DecodeCastV2Body(g_tlsRxBuf.data() + 4u, frameLen, msg);
+                g_tlsRxBuf.erase(g_tlsRxBuf.begin(), g_tlsRxBuf.begin() + 4u + frameLen);
+                if (decoded) {
+                    HandleCastV2MessageOnQueue(msg);
+                }
+                if (g_sessionGeneration.load(std::memory_order_acquire) != gen) return;
+            }
+        }
+
+        if (error || is_complete) {
+            CastLog("TLS stream closed (complete=%d err=%d)", is_complete ? 1 : 0,
+                    error ? nw_error_get_error_code(error) : 0);
+            TeardownSessionOnQueue(false, KRONOS_CAST_STATE_IDLE, "");
+            return;
+        }
+        ScheduleTlsReceiveOnQueue(conn, gen);
+    });
+}
+
+static void TeardownSessionOnQueue(bool sendStop, KronosCastState finalState, const std::string& errorMsg) {
+    g_castStreaming.store(false, std::memory_order_release);
+    g_sessionGeneration.fetch_add(1, std::memory_order_acq_rel);
+
+    if (g_heartbeatTimer) {
+        dispatch_source_cancel(g_heartbeatTimer);
+        g_heartbeatTimer = nil;
+    }
+    if (g_rtcpSrTimer) {
+        dispatch_source_cancel(g_rtcpSrTimer);
+        g_rtcpSrTimer = nil;
+    }
+    if (g_udpReadSource) {
+        dispatch_source_cancel(g_udpReadSource);
+        g_udpReadSource = nil;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_rtpMutex);
+        if (g_udpFd >= 0) {
+            close(g_udpFd);
+            g_udpFd = -1;
+        }
+        for (size_t i = 0; i < kCastRingCapacity; ++i) {
+            g_frameRing[i].valid = false;
+            g_frameRing[i].packets.clear();
+        }
+    }
+
+    if (g_tlsConn) {
+        if (sendStop && !g_castSessionId.empty()) {
+            char stopJson[256];
+            std::snprintf(stopJson, sizeof(stopJson),
+                          "{\\"type\\":\\"STOP\\",\\"requestId\\":%u,\\"sessionId\\":\\"%s\\"}",
+                          g_castReqId++, g_castSessionId.c_str());
+            SendCastJsonOnQueue(kCastReceiverId, kNsReceiver, stopJson);
+            CastLog("Sent STOP for sessionId=%s", g_castSessionId.c_str());
+        }
+        nw_connection_t connToCancel = g_tlsConn;
+        g_tlsConn = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.08 * NSEC_PER_SEC)),
+                       GetCastSessionQueue(), ^{
+            nw_connection_cancel(connToCancel);
+        });
+    }
+
+    g_tlsRxBuf.clear();
+    g_castSessionId.clear();
+    g_castTransportId.clear();
+    g_offerSent = false;
+    g_answerReceived = false;
+    g_udpPort = 0;
+
+    ReleaseCaptureAndEncoderResources();
+    SetCastState(finalState, errorMsg);
+    CastLog("Session torn down (finalState=%d err='%s')",
+            static_cast<int>(finalState), errorMsg.c_str());
+}
+
+static void StartChromecastSessionOnQueue(const KronosCastDeviceInfo& dev) {
+    TeardownSessionOnQueue(false, KRONOS_CAST_STATE_CONNECTING, "");
+    const uint64_t gen = g_sessionGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    {
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        g_activeBackend = static_cast<KronosCastBackend>(dev.backend);
+        g_activeDeviceId = dev.id;
+        g_activeDeviceName = dev.name;
+        g_activeDeviceIp = dev.ip;
+        g_activeDevicePort = dev.port ? dev.port : 8009u;
+        g_state = KRONOS_CAST_STATE_CONNECTING;
+        g_lastError.clear();
+    }
+    NotifyStateCallback(KRONOS_CAST_STATE_CONNECTING, dev.name);
+
+    const uint16_t port = dev.port ? dev.port : 8009u;
+    const std::string devIpStr(dev.ip);
+    const std::string devNameStr(dev.name);
+    const std::string portCopy = std::to_string(static_cast<unsigned>(port));
+
+    CastLog("Connecting TLS to Chromecast '%s' (%s:%s)", devNameStr.c_str(), devIpStr.c_str(), portCopy.c_str());
+
+    nw_endpoint_t endpoint = nw_endpoint_create_host(devIpStr.c_str(), portCopy.c_str());
+    if (!endpoint) {
+        TeardownSessionOnQueue(false, KRONOS_CAST_STATE_ERROR, "Invalid receiver address.");
+        return;
+    }
+
+    // TLS parameters accepting Chromecast's self-signed device certificate
+    nw_parameters_configure_protocol_block_t tlsConfig = ^(nw_protocol_options_t tls_options) {
+        sec_protocol_options_t secOpts = nw_tls_copy_sec_protocol_options(tls_options);
+        sec_protocol_options_set_verify_block(
+            secOpts,
+            ^(sec_protocol_metadata_t metadata, sec_trust_t trust_ref, sec_protocol_verify_complete_t complete) {
+                (void)metadata;
+                (void)trust_ref;
+                complete(true);
+            },
+            GetCastSessionQueue());
+    };
+    nw_parameters_t params = nw_parameters_create_secure_tcp(tlsConfig, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    nw_connection_t conn = nw_connection_create(endpoint, params);
+    g_tlsConn = conn;
+    g_tlsRxBuf.clear();
+    g_castSessionId.clear();
+    g_castTransportId.clear();
+    g_offerSent = false;
+    g_answerReceived = false;
+    g_castReqId = 1u;
+    g_offerSeqNum = 1u;
+    g_lastPongMs = CastMonotonicMs();
+
+    nw_connection_set_queue(conn, GetCastSessionQueue());
+    nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
+        if (g_sessionGeneration.load(std::memory_order_acquire) != gen || conn != g_tlsConn) {
+            return;
+        }
+        if (state == nw_connection_state_ready) {
+            CastLog("TLS connected to %s:%s — sending CONNECT & LAUNCH 0F5096E8", devIpStr.c_str(), portCopy.c_str());
+            g_lastPongMs = CastMonotonicMs();
+
+            SendCastJsonOnQueue(kCastReceiverId, kNsConnection, "{\\"type\\":\\"CONNECT\\",\\"origin\\":{}}");
+            SetCastState(KRONOS_CAST_STATE_LAUNCHING);
+            char launchJson[192];
+            std::snprintf(launchJson, sizeof(launchJson),
+                          "{\\"type\\":\\"LAUNCH\\",\\"requestId\\":%u,\\"appId\\":\\"%s\\"}",
+                          g_castReqId++, kCastAppIdMirroring);
+            SendCastJsonOnQueue(kCastReceiverId, kNsReceiver, launchJson);
+
+            // Start 5-second PING/PONG heartbeat timer
+            if (g_heartbeatTimer) {
+                dispatch_source_cancel(g_heartbeatTimer);
+                g_heartbeatTimer = nil;
+            }
+            g_heartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, GetCastSessionQueue());
+            dispatch_source_set_timer(g_heartbeatTimer,
+                                      dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(5.0 * NSEC_PER_SEC)),
+                                      static_cast<uint64_t>(5.0 * NSEC_PER_SEC),
+                                      static_cast<uint64_t>(0.5 * NSEC_PER_SEC));
+            dispatch_source_set_event_handler(g_heartbeatTimer, ^{
+                if (g_sessionGeneration.load(std::memory_order_acquire) != gen) return;
+                const uint64_t nowMs = CastMonotonicMs();
+                if (g_lastPongMs > 0 && (nowMs - g_lastPongMs) > 16000ULL) {
+                    CastLog("ERROR: Cast heartbeat timeout (>16s without PONG) — disconnecting");
+                    TeardownSessionOnQueue(false, KRONOS_CAST_STATE_ERROR, "Connection lost (heartbeat timeout).");
+                    return;
+                }
+                SendCastJsonOnQueue(kCastReceiverId, kNsHeartbeat, "{\\"type\\":\\"PING\\"}");
+            });
+            dispatch_resume(g_heartbeatTimer);
+
+            ScheduleTlsReceiveOnQueue(conn, gen);
+        } else if (state == nw_connection_state_failed) {
+            const int errCode = error ? nw_error_get_error_code(error) : -1;
+            CastLog("ERROR: TLS connection failed (code=%d)", errCode);
+            TeardownSessionOnQueue(false, KRONOS_CAST_STATE_ERROR, "Unable to connect to Chromecast.");
+        } else if (state == nw_connection_state_waiting) {
+            CastLog("TLS connection waiting for local network path...");
+        }
+    });
+
+    nw_connection_start(conn);
+}
+
+static void UpsertDiscoveredDevice(const std::string& key,
+                                   const std::string& friendlyName,
+                                   const std::string& ip,
+                                   uint16_t port,
+                                   KronosCastBackend backend,
+                                   bool resolved) {
+    bool isNewOrUpdated = false;
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        auto it = g_discoveredMap.find(key);
+        if (it == g_discoveredMap.end()) {
+            KronosCastDeviceInfo info{};
+            std::snprintf(info.id, sizeof(info.id), "%s", key.c_str());
+            std::snprintf(info.name, sizeof(info.name), "%s", friendlyName.c_str());
+            std::snprintf(info.ip, sizeof(info.ip), "%s", ip.c_str());
+            info.port = port ? port : 8009u;
+            info.backend = static_cast<int>(backend);
+            std::snprintf(info.badge, sizeof(info.badge), "%s",
+                          backend == KRONOS_CAST_BACKEND_CHROMECAST ? "Cast" :
+                          (backend == KRONOS_CAST_BACKEND_FIRETV ? "Fire TV" : "Web"));
+            info.resolved = resolved;
+            g_discoveredMap[key] = info;
+            isNewOrUpdated = true;
+        } else {
+            KronosCastDeviceInfo& info = it->second;
+            if (!friendlyName.empty() && std::strcmp(info.name, friendlyName.c_str()) != 0) {
+                std::snprintf(info.name, sizeof(info.name), "%s", friendlyName.c_str());
+                isNewOrUpdated = true;
+            }
+            if (!ip.empty() && std::strcmp(info.ip, ip.c_str()) != 0) {
+                std::snprintf(info.ip, sizeof(info.ip), "%s", ip.c_str());
+                isNewOrUpdated = true;
+            }
+            if (port != 0u && info.port != port) {
+                info.port = port;
+                isNewOrUpdated = true;
+            }
+            if (resolved && !info.resolved) {
+                info.resolved = true;
+                isNewOrUpdated = true;
+            }
+        }
+    }
+    if (isNewOrUpdated && resolved) {
+        CastLog("mDNS discovered Chromecast: name='%s' ip=%s port=%u id='%s'",
+                friendlyName.c_str(), ip.c_str(), static_cast<unsigned>(port), key.c_str());
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// 7. ARC-Safe NSNetService Resolver for mDNS IPv4 + Port + TXT ("fn")
+// ============================================================================
+@interface KronosCastBonjourResolver : NSObject <NSNetServiceDelegate>
+@property (nonatomic, strong) NSNetService *service;
+@property (nonatomic, copy) NSString *serviceKey;
+@property (nonatomic, copy) NSString *fallbackName;
+- (instancetype)initWithServiceName:(NSString *)name domain:(NSString *)domain fallbackFriendly:(NSString *)friendly;
+- (void)start;
+- (void)stop;
+@end
+
+@implementation KronosCastBonjourResolver
+- (instancetype)initWithServiceName:(NSString *)name domain:(NSString *)domain fallbackFriendly:(NSString *)friendly {
+    self = [super init];
+    if (!self) return nil;
+    _serviceKey = [name copy];
+    _fallbackName = [friendly copy];
+    _service = [[NSNetService alloc] initWithDomain:(domain.length > 0 ? domain : @"local.")
+                                               type:@"_googlecast._tcp."
+                                               name:name];
+    _service.delegate = self;
+    return self;
+}
+
+- (void)start {
+    [_service scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [_service resolveWithTimeout:6.0];
+}
+
+- (void)stop {
+    _service.delegate = nil;
+    [_service stop];
+}
+
+- (void)netServiceDidResolveAddress:(NSNetService *)sender {
+    NSString *friendly = self.fallbackName.length > 0 ? self.fallbackName : sender.name;
+    NSData *txtData = sender.TXTRecordData;
+    if (txtData.length > 0) {
+        NSDictionary<NSString *, NSData *> *txt = [NSNetService dictionaryFromTXTRecordData:txtData];
+        NSData *fnData = txt[@"fn"];
+        if (fnData.length > 0) {
+            NSString *fnStr = [[NSString alloc] initWithData:fnData encoding:NSUTF8StringEncoding];
+            if (fnStr.length > 0) friendly = fnStr;
+        }
+    }
+
+    char ipBuf[INET_ADDRSTRLEN] = {};
+    uint16_t port = (sender.port > 0) ? static_cast<uint16_t>(sender.port) : 8009u;
+    for (NSData *addrData in sender.addresses) {
+        if (addrData.length < sizeof(struct sockaddr_in)) continue;
+        const struct sockaddr *sa = static_cast<const struct sockaddr *>(addrData.bytes);
+        if (sa->sa_family == AF_INET) {
+            const struct sockaddr_in *sin = reinterpret_cast<const struct sockaddr_in *>(sa);
+            if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+                if (ntohs(sin->sin_port) > 0) port = ntohs(sin->sin_port);
+                break;
+            }
+        }
+    }
+
+    if (ipBuf[0] != '\\0') {
+        UpsertDiscoveredDevice(self.serviceKey.UTF8String ?: "",
+                               friendly.UTF8String ?: "",
+                               ipBuf,
+                               port,
+                               KRONOS_CAST_BACKEND_CHROMECAST,
+                               true);
+    }
+}
+
+- (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary<NSString *, NSNumber *> *)errorDict {
+    (void)sender;
+    CastLog("mDNS resolve skipped/failed for '%s': %s",
+            self.serviceKey.UTF8String ?: "",
+            errorDict.description.UTF8String ?: "");
+}
+@end
+
+// ============================================================================
+// 8. Public C Bridge API
+// ============================================================================
+extern "C" {
+
+void KronosCastStartDiscovery(void) {
+    if (g_isScanning.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    CastLog("Starting mDNS discovery for _googlecast._tcp");
+
+    dispatch_async(GetCastSessionQueue(), ^{
+        if (!g_isScanning.load(std::memory_order_acquire)) return;
+
+        if (g_bonjourBrowser) {
+            nw_browser_cancel(g_bonjourBrowser);
+            g_bonjourBrowser = nil;
+        }
+
+        nw_browse_descriptor_t desc = nw_browse_descriptor_create_bonjour_service("_googlecast._tcp", "local.");
+        nw_browse_descriptor_set_include_txt_record(desc, true);
+        nw_parameters_t params = nw_parameters_create();
+        nw_parameters_set_include_peer_to_peer(params, false);
+
+        nw_browser_t browser = nw_browser_create(desc, params);
+        g_bonjourBrowser = browser;
+        nw_browser_set_queue(browser, GetCastSessionQueue());
+
+        nw_browser_set_browse_results_changed_handler(browser, ^(nw_browse_result_t old_result,
+                                                                 nw_browse_result_t new_result,
+                                                                 bool batch_complete) {
+            (void)batch_complete;
+            const nw_browse_result_change_t change = nw_browse_result_get_changes(old_result, new_result);
+            if ((change & nw_browse_result_change_result_removed) && old_result && !new_result) {
+                nw_endpoint_t ep = nw_browse_result_copy_endpoint(old_result);
+                if (ep && nw_endpoint_get_type(ep) == nw_endpoint_type_bonjour_service) {
+                    const char* sname = nw_endpoint_get_bonjour_service_name(ep);
+                    if (sname) {
+                        std::string key(sname);
+                        {
+                            std::lock_guard<std::mutex> lock(g_discoveryMutex);
+                            g_discoveredMap.erase(key);
+                        }
+                        NSString *nsKey = [NSString stringWithUTF8String:sname];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            KronosCastBonjourResolver *r = g_resolvers[nsKey];
+                            if (r) {
+                                [r stop];
+                                [g_resolvers removeObjectForKey:nsKey];
+                            }
+                        });
+                    }
+                }
+                return;
+            }
+
+            if (!new_result) return;
+            nw_endpoint_t ep = nw_browse_result_copy_endpoint(new_result);
+            if (!ep || nw_endpoint_get_type(ep) != nw_endpoint_type_bonjour_service) return;
+
+            const char* sname = nw_endpoint_get_bonjour_service_name(ep);
+            const char* sdom  = nw_endpoint_get_bonjour_service_domain(ep);
+            if (!sname || sname[0] == '\\0') return;
+
+            std::string key(sname);
+            std::string friendly(sname);
+
+            nw_txt_record_t txt = nw_browse_result_copy_txt_record_object(new_result);
+            if (txt) {
+                std::string *friendlyPtr = &friendly;
+                nw_txt_record_access_key(txt, "fn", ^bool(const char* txtKey,
+                                                          nw_txt_record_find_key_t found,
+                                                          const uint8_t* val,
+                                                          size_t valLen) {
+                    (void)txtKey;
+                    if (found == nw_txt_record_find_key_non_empty_value && val && valLen > 0) {
+                        friendlyPtr->assign(reinterpret_cast<const char*>(val), valLen);
+                    }
+                    return true;
+                });
+            }
+
+            UpsertDiscoveredDevice(key, friendly, "", 8009u, KRONOS_CAST_BACKEND_CHROMECAST, false);
+
+            NSString *nsName = [NSString stringWithUTF8String:sname];
+            NSString *nsDom  = sdom ? [NSString stringWithUTF8String:sdom] : @"local.";
+            NSString *nsFriendly = [NSString stringWithUTF8String:friendly.c_str()];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!g_isScanning.load(std::memory_order_acquire)) return;
+                if (!g_resolvers) {
+                    g_resolvers = [[NSMutableDictionary alloc] init];
+                }
+                KronosCastBonjourResolver *existing = g_resolvers[nsName];
+                if (existing) {
+                    [existing stop];
+                }
+                KronosCastBonjourResolver *resolver =
+                    [[KronosCastBonjourResolver alloc] initWithServiceName:nsName
+                                                                    domain:nsDom
+                                                          fallbackFriendly:nsFriendly];
+                g_resolvers[nsName] = resolver;
+                [resolver start];
+            });
+        });
+
+        nw_browser_start(browser);
+    });
+}
+
+void KronosCastStopDiscovery(void) {
+    if (!g_isScanning.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    CastLog("Stopping mDNS discovery");
+
+    dispatch_async(GetCastSessionQueue(), ^{
+        if (g_bonjourBrowser) {
+            nw_browser_cancel(g_bonjourBrowser);
+            g_bonjourBrowser = nil;
+        }
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_resolvers) {
+            for (KronosCastBonjourResolver *r in g_resolvers.allValues) {
+                [r stop];
+            }
+            [g_resolvers removeAllObjects];
+        }
+    });
+}
+
+int KronosCastGetDiscoveredDevices(KronosCastDeviceInfo* outDevices, int maxCount) {
+    if (!outDevices || maxCount <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_discoveryMutex);
+    std::vector<KronosCastDeviceInfo> list;
+    list.reserve(g_discoveredMap.size());
+    for (const auto& kv : g_discoveredMap) {
+        list.push_back(kv.second);
+    }
+    std::sort(list.begin(), list.end(), [](const KronosCastDeviceInfo& a, const KronosCastDeviceInfo& b) {
+        if (a.resolved != b.resolved) return a.resolved > b.resolved;
+        return std::strcmp(a.name, b.name) < 0;
+    });
+    const int n = std::min<int>(static_cast<int>(list.size()), maxCount);
+    for (int i = 0; i < n; ++i) {
+        outDevices[i] = list[static_cast<size_t>(i)];
+    }
+    return n;
+}
+
+bool KronosCastConnectToDevice(const char* deviceId) {
+    if (!deviceId || deviceId[0] == '\\0') return false;
+    KronosCastDeviceInfo target{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        auto it = g_discoveredMap.find(deviceId);
+        if (it != g_discoveredMap.end()) {
+            target = it->second;
+            found = true;
+        }
+    }
+    if (!found) {
+        CastLog("ERROR: Connect requested for unknown deviceId='%s'", deviceId);
+        return false;
+    }
+    if (!target.resolved || target.ip[0] == '\\0') {
+        SetCastState(KRONOS_CAST_STATE_ERROR, "Resolving TV address... please tap again.");
+        return false;
+    }
+    if (target.backend != KRONOS_CAST_BACKEND_CHROMECAST) {
+        SetCastState(KRONOS_CAST_STATE_ERROR, "Receiver protocol not yet enabled.");
+        return false;
+    }
+
+    dispatch_async(GetCastSessionQueue(), ^{
+        StartChromecastSessionOnQueue(target);
+    });
+    return true;
+}
+
+void KronosCastDisconnect(void) {
+    const bool wasActive = g_castStreaming.load(std::memory_order_acquire);
+    KronosCastState curState = KRONOS_CAST_STATE_IDLE;
+    {
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        curState = g_state;
+    }
+    if (!wasActive && curState == KRONOS_CAST_STATE_IDLE) {
+        return;
+    }
+    CastLog("Disconnect requested by user/lifecycle");
+    dispatch_async(GetCastSessionQueue(), ^{
+        TeardownSessionOnQueue(true, KRONOS_CAST_STATE_IDLE, "");
+    });
+}
+
+bool KronosCastIsStreaming(void) {
+    return g_castStreaming.load(std::memory_order_acquire);
+}
+
+void KronosCastGetStatusSnapshot(KronosCastStatusSnapshot* outSnap) {
+    if (!outSnap) return;
+    std::memset(outSnap, 0, sizeof(*outSnap));
+    std::lock_guard<std::mutex> lock(g_statusMutex);
+    outSnap->state = static_cast<int>(g_state);
+    outSnap->activeBackend = static_cast<int>(g_activeBackend);
+    std::snprintf(outSnap->activeDeviceId, sizeof(outSnap->activeDeviceId), "%s", g_activeDeviceId.c_str());
+    std::snprintf(outSnap->activeDeviceName, sizeof(outSnap->activeDeviceName), "%s", g_activeDeviceName.c_str());
+    std::snprintf(outSnap->activeDeviceIp, sizeof(outSnap->activeDeviceIp), "%s", g_activeDeviceIp.c_str());
+    std::snprintf(outSnap->errorMessage, sizeof(outSnap->errorMessage), "%s", g_lastError.c_str());
+    outSnap->isScanning = g_isScanning.load(std::memory_order_acquire);
+    outSnap->isStreaming = g_castStreaming.load(std::memory_order_acquire);
+}
+
+void KronosCastSetStateCallback(KronosCastStateCallback cb) {
+    g_stateCallback.store(cb, std::memory_order_release);
+}
+
+void KronosCastCaptureMetalFrame(void* commandBufferMtl,
+                                 void* sceneColorTexMtl,
+                                 void* uiOverlayTexMtl,
+                                 float gamma) {
+    // ZERO idle overhead: immediate single atomic load when not streaming!
+    if (!g_castStreaming.load(std::memory_order_acquire)) return;
+    if (!commandBufferMtl || !sceneColorTexMtl) return;
+
+    // Pace capture cleanly to 60 Hz (~15.2ms floor to avoid 120Hz FrameGen doubling)
+    const uint64_t nowUs = CastMonotonicUs();
+    const uint64_t prevUs = g_lastCaptureUs.load(std::memory_order_relaxed);
+    if (prevUs != 0ULL && (nowUs - prevUs) < 15200ULL) return;
+
+    // Non-blocking 3-surface pool guard: NEVER stall Plume render thread!
+    if (g_inFlightCaptures.load(std::memory_order_acquire) >= static_cast<int>(kCastPoolSlots)) {
+        return;
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)commandBufferMtl;
+        id<MTLTexture> sceneTex = (__bridge id<MTLTexture>)sceneColorTexMtl;
+        id<MTLTexture> uiTex = uiOverlayTexMtl ? (__bridge id<MTLTexture>)uiOverlayTexMtl : nil;
+        id<MTLDevice> dev = cmdBuf.device;
+        if (!dev) return;
+
+        CVPixelBufferRef pixelBuf = nullptr;
+        CVMetalTextureRef cvMtlTex = nullptr;
+        id<MTLRenderPipelineState> pso = nil;
+        {
+            std::lock_guard<std::mutex> lock(g_captureMutex);
+            if (!EnsureCaptureResourcesLocked(dev)) return;
+            if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, g_pixelBufferPool, &pixelBuf) != kCVReturnSuccess || !pixelBuf) {
+                return;
+            }
+            CVReturn cvr = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                g_metalTexCache,
+                pixelBuf,
+                nullptr,
+                MTLPixelFormatBGRA8Unorm,
+                kCastWidth,
+                kCastHeight,
+                0,
+                &cvMtlTex);
+            if (cvr != kCVReturnSuccess || !cvMtlTex) {
+                CVPixelBufferRelease(pixelBuf);
+                return;
+            }
+            pso = g_mtlPSO;
+        }
+
+        id<MTLTexture> dstTex = CVMetalTextureGetTexture(cvMtlTex);
+        if (!dstTex || !pso) {
+            CFRelease(cvMtlTex);
+            CVPixelBufferRelease(pixelBuf);
+            return;
+        }
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = dstTex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) {
+            CFRelease(cvMtlTex);
+            CVPixelBufferRelease(pixelBuf);
+            return;
+        }
+
+        struct CastUniforms {
+            float gamma;
+            uint32_t hasUi;
+            float scaleX;
+            float scaleY;
+        } u{};
+        u.gamma = (gamma > 0.05f && gamma < 6.0f) ? gamma : 1.0f;
+        u.hasUi = (uiTex != nil) ? 1u : 0u;
+        // Preserve aspect ratio cleanly inside 1280x720 16:9 frame
+        const float srcAspect = (sceneTex.height > 0)
+            ? (static_cast<float>(sceneTex.width) / static_cast<float>(sceneTex.height))
+            : (16.0f / 9.0f);
+        const float dstAspect = static_cast<float>(kCastWidth) / static_cast<float>(kCastHeight);
+        if (srcAspect > dstAspect * 1.02f) {
+            u.scaleX = 1.0f;
+            u.scaleY = dstAspect / srcAspect;
+        } else if (srcAspect < dstAspect * 0.98f) {
+            u.scaleX = srcAspect / dstAspect;
+            u.scaleY = 1.0f;
+        } else {
+            u.scaleX = 1.0f;
+            u.scaleY = 1.0f;
+        }
+
+        [enc setRenderPipelineState:pso];
+        [enc setViewport:(MTLViewport){ 0.0, 0.0, static_cast<double>(kCastWidth), static_cast<double>(kCastHeight), 0.0, 1.0 }];
+        [enc setFragmentTexture:sceneTex atIndex:0];
+        [enc setFragmentTexture:(uiTex ? uiTex : sceneTex) atIndex:1];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+
+        g_lastCaptureUs.store(nowUs, std::memory_order_relaxed);
+        g_inFlightCaptures.fetch_add(1, std::memory_order_acq_rel);
+
+        const uint64_t ptsUs = nowUs - g_streamStartUs.load(std::memory_order_relaxed);
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> completedBuf) {
+            (void)completedBuf;
+            dispatch_async(GetCastEncodeQueue(), ^{
+                if (g_castStreaming.load(std::memory_order_acquire)) {
+                    VTCompressionSessionRef vt = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(g_captureMutex);
+                        vt = g_vtSession;
+                        if (vt) CFRetain(vt);
+                    }
+                    if (vt) {
+                        const int64_t pts90k = static_cast<int64_t>((ptsUs * 90ULL) / 1000ULL);
+                        const CMTime pts = CMTimeMake(pts90k, 90000);
+                        const CMTime dur = CMTimeMake(1500, 90000); // 1/60s
+
+                        CFDictionaryRef frameProps = nullptr;
+                        if (g_forceNextKeyframe.exchange(false, std::memory_order_acq_rel)) {
+                            const void* keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+                            const void* vals[1] = { kCFBooleanTrue };
+                            frameProps = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                                            &kCFTypeDictionaryKeyCallBacks,
+                                                            &kCFTypeDictionaryValueCallBacks);
+                        }
+                        const uint64_t submitUs = CastMonotonicUs();
+                        VTCompressionSessionEncodeFrame(
+                            vt,
+                            pixelBuf,
+                            pts,
+                            dur,
+                            frameProps,
+                            reinterpret_cast<void*>(submitUs),
+                            nullptr);
+                        if (frameProps) CFRelease(frameProps);
+                        CFRelease(vt);
+                    }
+                }
+                CFRelease(cvMtlTex);
+                CVPixelBufferRelease(pixelBuf);
+                g_inFlightCaptures.fetch_sub(1, std::memory_order_acq_rel);
+            });
+        }];
+    }
 }
 
 } // extern "C"

@@ -111,6 +111,8 @@ void MarathonIOS_OpenGenericButtonMapper(void);
 bool MarathonIOS_IsGenericButtonMapperOpen(void);
 bool MarathonIOS_HasCustomGenericButtonMap(void);
 void MarathonIOS_ResetGenericButtonMap(void);
+void MarathonIOS_OpenWirelessCastModal(void);
+bool MarathonIOS_IsWirelessCastModalOpen(void);
 
 // On-device diagnostics, lifecycle pause/resume, ProMotion 120Hz LTPO driver, Thermal Guardian, 3D Audio & hardware auto-config (ios/os/ios_platform.mm)
 void MarathonIOS_LogLine(const char* tag, const char* msg);

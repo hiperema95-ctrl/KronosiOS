@@ -1054,6 +1054,7 @@ cp "\${PORT_DIR}/ios/ios_mod_manager.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios
 cp "\${PORT_DIR}/ios/ios_lossless_scaler.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_lossless_scaler.mm"
 cp "\${PORT_DIR}/ios/ios_p2_server.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_p2_server.mm"
 cp "\${PORT_DIR}/ios/ios_cloud_save.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_cloud_save.mm"
+cp "\${PORT_DIR}/ios/ios_cast_streamer.mm" "\${UPSTREAM_DIR}/MarathonRecomp/os/ios/ios_cast_streamer.mm"
 
 cp "\${PORT_DIR}/ios/include/nfd.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/nfd.h"
 cp "\${PORT_DIR}/ios/include/curl/curl.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/curl/curl.h"
@@ -1062,6 +1063,7 @@ cp "\${PORT_DIR}/ios/include/ios_mod_manager.h" "\${UPSTREAM_DIR}/MarathonRecomp
 cp "\${PORT_DIR}/ios/include/ios_lossless_scaler.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_lossless_scaler.h"
 cp "\${PORT_DIR}/ios/include/ios_p2_server.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_p2_server.h"
 cp "\${PORT_DIR}/ios/include/ios_cloud_save.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_cloud_save.h"
+cp "\${PORT_DIR}/ios/include/ios_cast_streamer.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_cast_streamer.h"
 cp "\${PORT_DIR}/ios/include/ios_bc_decode.h" "\${UPSTREAM_DIR}/MarathonRecomp/ios_compat/include/ios_bc_decode.h"
 if [ -d "\${UPSTREAM_DIR}/thirdparty/plume" ]; then
     cp "\${PORT_DIR}/ios/include/ios_bc_decode.h" "\${UPSTREAM_DIR}/thirdparty/plume/ios_bc_decode.h"
@@ -1977,9 +1979,9 @@ if hid_c.exists():
             return foundGamepad;
         };
 
-        // While the native Generic Controller Button Remapper modal is open, keep game input neutral
-        // so pressing controller buttons to assign actions never activates game menus behind the modal.
-        if (MarathonIOS_IsGenericButtonMapperOpen())
+        // While a native iOS modal (Generic Button Remapper or Wireless TV Cast) is open, keep game input neutral
+        // so pressing controller buttons never activates game menus behind the modal.
+        if (MarathonIOS_IsGenericButtonMapperOpen() || MarathonIOS_IsWirelessCastModalOpen())
         {
             hasUser = (in_userIndex == 0);
         }
@@ -3119,6 +3121,7 @@ if opt_c.exists():
             '#include <ios_lossless_scaler.h>\\n'
             '#include <ios_p2_server.h>\\n'
             '#include <ios_cloud_save.h>\\n'
+            '#include <ios_cast_streamer.h>\\n'
             'extern "C" void MarathonIOS_RequestCloudSaveModal(int modalKind);\\n'
             '#endif',
             1
@@ -3257,6 +3260,7 @@ if opt_c.exists():
         {
 #if defined(MARATHON_IOS_PORT)
             DrawOption(rowCount++, &Config::PerformanceMode, !MarathonIOS_P2IsConnected(), cmnReason);
+            DrawOption(rowCount++, &Config::WirelessTVCast, true);
             DrawOption(rowCount++, &Config::ShowFPS, true);
             if (Config::PerformanceMode == EPerformanceMode::Advanced)
             {
@@ -3391,7 +3395,8 @@ if opt_c.exists():
                 static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveAutoSync) ||
                 static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveSyncNow) ||
                 static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveUpload) ||
-                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload);
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveDownload) ||
+                static_cast<const void*>(config) == static_cast<const void*>(&Config::WirelessTVCast);
             g_optionCanReset = !isIOSCloudSaveOption && isAccessible && config->GetName().find("Language") == std::string::npos && (void*)config != (void*)&Config::WindowSize;
 #else
             g_optionCanReset = isAccessible && config->GetName().find("Language") == std::string::npos && (void*)config != (void*)&Config::WindowSize;
@@ -3493,6 +3498,14 @@ if opt_c.exists():
                     MarathonIOS_OpenGenericButtonMapper();
                     isSelected = false;
                 }
+                else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::WirelessTVCast))
+                {
+                    g_isAccepted = false;
+                    g_isDeclined = false;
+                    g_isReset = false;
+                    MarathonIOS_OpenWirelessCastModal();
+                    isSelected = false;
+                }
                 else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::CloudSaveAccount))
                 {
                     MarathonCloudSaveStatusSnapshot snap{};
@@ -3572,6 +3585,42 @@ if opt_c.exists():
                 case ELanguage::Spanish:  valueText = hasCustom ? "Personalizado" : "Estándar (Xbox)"; break;
                 case ELanguage::Italian:  valueText = hasCustom ? "Personalizzata" : "Predefinita (Xbox)"; break;
                 default:                  valueText = hasCustom ? "Custom" : "Default (Xbox)"; break;
+            }
+            isValueCentred = true;
+        }
+        else if (static_cast<const void*>(config) == static_cast<const void*>(&Config::WirelessTVCast))
+        {
+            KronosCastStatusSnapshot castSnap{};
+            KronosCastGetStatusSnapshot(&castSnap);
+            if (castSnap.state == KRONOS_CAST_STATE_STREAMING && castSnap.activeDeviceName[0] != '\\\\0')
+            {
+                valueText = castSnap.activeDeviceName;
+            }
+            else if (castSnap.state == KRONOS_CAST_STATE_CONNECTING ||
+                     castSnap.state == KRONOS_CAST_STATE_LAUNCHING ||
+                     castSnap.state == KRONOS_CAST_STATE_NEGOTIATING)
+            {
+                switch (Config::Language.Value)
+                {
+                    case ELanguage::Japanese: valueText = "接続中..."; break;
+                    case ELanguage::German:   valueText = "Verbinden..."; break;
+                    case ELanguage::French:   valueText = "Connexion..."; break;
+                    case ELanguage::Spanish:  valueText = "Conectando..."; break;
+                    case ELanguage::Italian:  valueText = "Connessione..."; break;
+                    default:                  valueText = "Connecting..."; break;
+                }
+            }
+            else
+            {
+                switch (Config::Language.Value)
+                {
+                    case ELanguage::Japanese: valueText = "オフ"; break;
+                    case ELanguage::German:   valueText = "Aus"; break;
+                    case ELanguage::French:   valueText = "Désactivé"; break;
+                    case ELanguage::Spanish:  valueText = "Desactivado"; break;
+                    case ELanguage::Italian:  valueText = "Spento"; break;
+                    default:                  valueText = "Off"; break;
+                }
             }
             isValueCentred = true;
         }
@@ -3919,6 +3968,7 @@ if cfg_def_h.exists():
     old_showfps_def = 'CONFIG_DEFINE("Video", bool, ShowFPS, false, false);'
     new_showfps_def = (
         'CONFIG_DEFINE_ENUM_LOCALISED("Video", EPerformanceMode, PerformanceMode, EPerformanceMode::Normal, false);\\n'
+        'CONFIG_DEFINE_LOCALISED("Video", bool, WirelessTVCast, false, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ShowFPS, false, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, ThermalScaling, true, false);\\n'
         'CONFIG_DEFINE_LOCALISED("Video", bool, UnrestrictedThermal, false, false);\\n'
@@ -4473,6 +4523,16 @@ CONFIG_DEFINE_LOCALE(GenericButtonMap)
     { ELanguage::French,   { "Configuration Boutons Générique", "Ouvre le configurateur pour assigner les boutons de votre manette générique (Xbox par défaut)." } },
     { ELanguage::Spanish,  { "Mapeo de Botones Genérico", "Abre el asignador interactivo para configurar los botones de tu mando genérico (Xbox por defecto)." } },
     { ELanguage::Italian,  { "Mappatura Bottoni Generico", "Apri il configuratore per mappare i pulsanti del tuo controller generico (default: mappatura Xbox classica)." } }
+};
+
+CONFIG_DEFINE_LOCALE(WirelessTVCast)
+{
+    { ELanguage::English,  { "Wireless TV Cast (Beta)", "Stream live 720p60 gameplay over local Wi-Fi directly to a Chromecast receiver without cables." } },
+    { ELanguage::Japanese, { "ワイヤレスTVキャスト (ベータ)", "ケーブル不要でローカルWi-Fi経由のChromecastへ720p60ゲーム画面を直接配信します。" } },
+    { ELanguage::German,   { "Drahtloses TV-Casting (Beta)", "Streame 720p60-Gameplay kabellos über dein lokales WLAN direkt auf einen Chromecast-Empfänger." } },
+    { ELanguage::French,   { "Diffusion TV sans fil (Bêta)", "Diffusez le jeu en 720p60 via le Wi-Fi local directement vers un récepteur Chromecast sans câble." } },
+    { ELanguage::Spanish,  { "Transmisión TV inalámbrica (Beta)", "Transmite el juego en 720p60 por Wi-Fi local directamente a un receptor Chromecast sin cables." } },
+    { ELanguage::Italian,  { "Trasmissione TV Wireless (Beta)", "Trasmetti il gioco in 720p60 tramite Wi-Fi locale direttamente su un ricevitore Chromecast senza cavi." } }
 };
 
 CONFIG_DEFINE_LOCALE(Vibration)
@@ -12824,6 +12884,7 @@ if vid_cpp.exists():
             "#include <ios_mod_manager.h>\\n"
             "#include <ios_p2_server.h>\\n"
             "#include <ios_cloud_save.h>\\n"
+            "#include <ios_cast_streamer.h>\\n"
             "#include <ctime>\\n"
             "#include <locale/locale.h>\\n"
             "static std::atomic<uint64_t> g_iosPerfLastEncodeUs{0};\\n"
@@ -15109,14 +15170,23 @@ static void BeginCommandList()
                 commandList->drawInstanced(3, 1, 0, 0);
             }
 #if defined(MARATHON_IOS_PORT)
-            if (g_backend == Backend::METAL && MarathonIOS_P2NeedsVideoCapture() && g_intermediaryBackBufferTexture != nullptr)
+            if (g_backend == Backend::METAL && g_intermediaryBackBufferTexture != nullptr &&
+                (MarathonIOS_P2NeedsVideoCapture() || KronosCastIsStreaming()))
             {
                 plume::flushIOSMetalCommandListEncoders(commandList.get());
-                MarathonIOS_P2CaptureMetalFrame(
-                    plume::getIOSMetalCommandBufferPtr(commandList.get()),
-                    plume::getIOSMetalTexturePtr(g_intermediaryBackBufferTexture.get()),
-                    (g_iosUiOverlayHasContent && g_iosUiOverlayTexture) ? plume::getIOSMetalTexturePtr(g_iosUiOverlayTexture.get()) : nullptr,
-                    constants.gamma);
+                void* iosCmdBuf = plume::getIOSMetalCommandBufferPtr(commandList.get());
+                void* iosSceneTex = plume::getIOSMetalTexturePtr(g_intermediaryBackBufferTexture.get());
+                void* iosUiTex = (g_iosUiOverlayHasContent && g_iosUiOverlayTexture)
+                    ? plume::getIOSMetalTexturePtr(g_iosUiOverlayTexture.get())
+                    : nullptr;
+                if (MarathonIOS_P2NeedsVideoCapture())
+                {
+                    MarathonIOS_P2CaptureMetalFrame(iosCmdBuf, iosSceneTex, iosUiTex, constants.gamma);
+                }
+                if (KronosCastIsStreaming())
+                {
+                    KronosCastCaptureMetalFrame(iosCmdBuf, iosSceneTex, iosUiTex, constants.gamma);
+                }
             }
 #endif
             commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));'''
@@ -16876,6 +16946,7 @@ if "os/ios/ios_platform.mm" not in asrc:
         '        "os/ios/ios_lossless_scaler.mm"\\n'
         '        "os/ios/ios_p2_server.mm"\\n'
         '        "os/ios/ios_cloud_save.mm"\\n'
+        '        "os/ios/ios_cast_streamer.mm"\\n'
         '    )\\n'
         '    set_source_files_properties(\${MARATHON_RECOMP_OS_CXX_SOURCES} PROPERTIES\\n'
         '        SKIP_PRECOMPILE_HEADERS ON\\n'

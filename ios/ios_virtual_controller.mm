@@ -19,6 +19,7 @@
 #include <ios_virtual_controller.h>
 #include <ios_lossless_scaler.h>
 #include <ios_p2_server.h>
+#include <ios_cast_streamer.h>
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +73,7 @@ static std::atomic<bool> g_lastVirtualVisibleRequested{true};
 static std::atomic<int> g_tvControllerOverride{0}; // 0=normal, 1=TV virtual P1, 2=TV physical P1/P2
 static std::atomic<bool> g_sdlWindowFocused{true};
 static std::atomic<bool> g_genericMapperOpen{false};
+static std::atomic<bool> g_wirelessCastModalOpen{false};
 static std::atomic<bool> g_genericCustomMapActive{false};
 static constexpr int kGenericMapSlotCount = 12;
 static std::atomic<int> g_genericActionToPhys[kGenericMapSlotCount] = {
@@ -4442,6 +4444,8 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 
 // Crash-safe AirPlay / HDMI TV Mode state
 @property (nonatomic, assign) BOOL tvGamepadMode;
+@property (nonatomic, assign) BOOL wirelessCastTVMode;
+@property (nonatomic, copy) NSString *wirelessCastDeviceName;
 @property (nonatomic, assign) BOOL tvPhysicalControllerMode;
 @property (nonatomic, assign) BOOL tvOledBlackoutActive;
 @property (nonatomic, assign) NSInteger tvConnectedControllerCount;
@@ -4511,6 +4515,7 @@ static BOOL QueryDuoFoldDivisionRectInView(UIView *rootView, CGRect *outRect) {
 - (void)refreshExternalDisplayAvailabilitySilent:(BOOL)silent;
 - (void)enableTVMode;
 - (void)disableTVModeWithNotify:(BOOL)notify;
+- (void)setWirelessCastTVModeActive:(BOOL)active deviceName:(NSString *)deviceName;
 - (void)toggleTVMode;
 - (void)toggleDiagLogRecording;
 - (void)finishDiagLogAndPresentShareSheet;
@@ -6365,11 +6370,12 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     UIScreen *extScreen = extScene ? extScene.screen : FindExternalScreen();
     BOOL hasExt = iosHasExternalDisplay() || (extScene != nil) || (extScreen != nil);
     BOOL prev = self.tvDisplayAvailable;
+    const BOOL airplayTVActive = self.tvGamepadMode && !self.wirelessCastTVMode;
     const BOOL topologyChanged = (hasExt != prev) ||
-                                 (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil));
+                                 (!hasExt && (airplayTVActive || self.tvExternalWindow != nil));
     // Always sync TV Mode button enabled/active state so Control Center / Gear menu opens never display stale state
     self.tvDisplayAvailable = hasExt;
-    self.tvModeButton.available = hasExt;
+    self.tvModeButton.available = hasExt || self.wirelessCastTVMode;
     self.tvModeButton.active = self.tvGamepadMode;
     [self.tvModeButton setNeedsDisplay];
     if (self.tvHasCachedDisplayState && !topologyChanged) {
@@ -6386,7 +6392,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         return;
     }
 
-    if (!hasExt && (self.tvGamepadMode || self.tvExternalWindow != nil)) {
+    if (!hasExt && (airplayTVActive || self.tvExternalWindow != nil)) {
         [self disableTVModeWithNotify:NO];
         if (!silent) {
             [self showToast:MarathonIOSLocalizedString(@"tv_toast_disconnected") duration:3.5];
@@ -6774,7 +6780,73 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     }
 }
 
+- (void)setWirelessCastTVModeActive:(BOOL)active deviceName:(NSString *)deviceName {
+    if (active) {
+        // Never disturb an active AirPlay/HDMI external-window TV Mode session
+        if (self.tvGamepadMode && !self.wirelessCastTVMode) {
+            return;
+        }
+        self.wirelessCastDeviceName = deviceName ?: @"TV";
+        if (self.wirelessCastTVMode) {
+            return;
+        }
+        // Keep metalView in place on iPhone so Plume renders at 60Hz to feed VideoToolbox;
+        // engage the exact same TV Mode iPhone UX (virtual controller or 4s OLED blackout).
+        self.wirelessCastTVMode = YES;
+        self.tvGamepadMode = YES;
+        self.tvModeButton.available = YES;
+        self.tvModeButton.active = YES;
+        [self.tvModeButton setNeedsDisplay];
+        MarathonIOS_SetTVModeActive(true);
+        MarathonIOS_P2SetTVModeActive(true);
+        EnableBackgroundControllerMonitoring();
+        MarathonIOS_RefreshConnectedInputHardware();
+        const int physCount = g_physicalControllerCount.load(std::memory_order_acquire);
+        const BOOL usePhys = (physCount > 0);
+        self.tvPhoneWindow = self.window ?: FindActiveAppWindow();
+        [self setTVPhysicalControllerMode:usePhys animated:YES showToast:NO];
+        [self applyInputDeviceVisibility];
+        [self refreshQuickBarLabels];
+        EnsurePrimaryApplicationWindowIsKey(self.tvPhoneWindow);
+        NSString *toastMsg = [NSString stringWithFormat:@"TV Cast: %@", self.wirelessCastDeviceName];
+        [self showToast:toastMsg duration:2.8];
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode ENABLED — iPhone switched to TV controller/OLED UX");
+    } else {
+        if (!self.wirelessCastTVMode) {
+            return;
+        }
+        [self cancelTVOledBlackoutTimer];
+        self.wirelessCastTVMode = NO;
+        self.wirelessCastDeviceName = nil;
+        self.tvGamepadMode = NO;
+        self.tvPhysicalControllerMode = NO;
+        self.tvOledBlackoutActive = NO;
+        self.tvConnectedControllerCount = 0;
+        self.tvOledBlackoutView.alpha = 0.0;
+        self.tvOledBlackoutView.hidden = YES;
+        self.tvBackdropView.alpha = 0.0;
+        self.tvBackdropView.hidden = YES;
+        self.controlsContainer.hidden = NO;
+        self.gearButton.hidden = NO;
+        self.gearButton.alpha = 1.0;
+        g_tvControllerOverride.store(0, std::memory_order_release);
+        MarathonIOS_SetTVModeActive(false);
+        MarathonIOS_P2SetTVModeActive(false);
+        MarathonIOS_RefreshConnectedInputHardware();
+        [self applyInputDeviceVisibility];
+        [self refreshExternalDisplayAvailabilitySilent:YES];
+        [self refreshQuickBarLabels];
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+        MarathonIOS_LogLine("TVMODE", "Wireless TV Cast Mode DISABLED — restored normal iPhone display");
+    }
+}
+
 - (void)toggleTVMode {
+    if (self.wirelessCastTVMode) {
+        MarathonIOS_OpenWirelessCastModal();
+        return;
+    }
     if (self.tvGamepadMode) {
         [self disableTVModeWithNotify:YES];
     } else if (self.pendingEnableTVMode) {
@@ -7970,7 +8042,11 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
     if (self.twoPlayerEnabled) {
         MarathonIOS_P2SetAppInBackground(true);
     }
-    if (self.tvGamepadMode) {
+    if (self.wirelessCastTVMode || KronosCastIsStreaming()) {
+        KronosCastDisconnect();
+        [self setWirelessCastTVModeActive:NO deviceName:nil];
+        MarathonIOS_LogLine("TVMODE", "Background/lock detected — disconnected Wireless TV Cast cleanly");
+    } else if (self.tvGamepadMode) {
         // CRITICAL: Tear down external TV UIWindow while keeping tvPhoneHostView intact so AirPlay/WindowServer
         // NEVER leaves a dead orphaned CAMetalLayer surface across screen lock or app switch!
         self.tvResumeGeneration += 1;
@@ -7989,7 +8065,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             MarathonIOS_P2SetAppInBackground(false);
             MarathonIOS_P2EnsureAlive();
         }
-        if (self.tvGamepadMode) {
+        if (self.tvGamepadMode && !self.wirelessCastTVMode) {
             KronosSetExternalDisplayAccessoryEnabled(YES);
             self.tvResumeGeneration += 1;
             uint64_t gen = self.tvResumeGeneration;
@@ -9899,6 +9975,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
 static MarathonTouchOverlayView *g_overlayView = nil;
 static UIView *g_genericMapperView = nil;
+static UIView *g_wirelessCastModalView = nil;
 static std::atomic<uint64_t> g_lastRumbleMs{0};
 static std::atomic<uint64_t> g_lastPhysRumbleMs[2] = {0, 0};
 static std::atomic<bool> g_edgeDeferralInstalled{false};
@@ -12254,6 +12331,614 @@ static bool ReadGCKeyboardMouseState(MarathonTouchGamepadState *outState) {
 
 @end
 
+// ============================================================================
+// Sonic '06 Styled Unified Wireless TV Cast Picker Modal (v1.1.0)
+// Matches exact Sonic '06 Cloud Save Conflict / MessageWindow frame & palette.
+// Supports Touch taps + Gamepad D-Pad/A/B navigation; mDNS runs ONLY while open.
+// ============================================================================
+static NSString *KronosCastLocalizedString(NSString *key) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject.lowercaseString ?: @"en";
+    if ([lang hasPrefix:@"it"]) {
+        static NSDictionary<NSString *, NSString *> *it = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            it = @{
+                @"title": @"TRASMISSIONE TV WIRELESS",
+                @"subtitle": @"Seleziona la TV o il ricevitore sulla rete Wi-Fi locale.",
+                @"scanning": @"Ricerca sulla rete locale...",
+                @"empty": @"Nessuna TV trovata ancora. Assicurati che iPhone e Chromecast siano sullo stesso Wi-Fi.",
+                @"connecting": @"Connessione in corso...",
+                @"launching": @"Avvio ricevitore...",
+                @"negotiating": @"Negoziazione flusso video...",
+                @"streaming": @"Trasmissione attiva su %@",
+                @"disconnect": @"Disconnetti",
+                @"refresh": @"Aggiorna",
+                @"close": @"Chiudi",
+                @"resolving": @"Risoluzione..."
+            };
+        });
+        return it[key] ?: key;
+    } else if ([lang hasPrefix:@"ja"]) {
+        static NSDictionary<NSString *, NSString *> *ja = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            ja = @{
+                @"title": @"ワイヤレスTVキャスト",
+                @"subtitle": @"同じWi-Fiネットワーク上のTV/レシーバーを選択してください。",
+                @"scanning": @"ローカルネットワークを検索中...",
+                @"empty": @"TVがまだ見つかりません。iPhoneとChromecastが同じWi-Fiに接続されているか確認してください。",
+                @"connecting": @"接続中...",
+                @"launching": @"レシーバーを起動中...",
+                @"negotiating": @"ストリーム接続中...",
+                @"streaming": @"%@ へ配信中",
+                @"disconnect": @"切断",
+                @"refresh": @"再検索",
+                @"close": @"閉じる",
+                @"resolving": @"アドレス取得中..."
+            };
+        });
+        return ja[key] ?: key;
+    } else if ([lang hasPrefix:@"de"]) {
+        static NSDictionary<NSString *, NSString *> *de = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            de = @{
+                @"title": @"DRAHTLOSES TV-CASTING",
+                @"subtitle": @"Wähle deinen Fernseher oder Empfänger im lokalen WLAN.",
+                @"scanning": @"Suche im lokalen Netzwerk...",
+                @"empty": @"Noch kein TV gefunden. Prüfe, ob iPhone und Chromecast im selben WLAN sind.",
+                @"connecting": @"Verbinden...",
+                @"launching": @"Empfänger wird gestartet...",
+                @"negotiating": @"Videostream wird ausgehandelt...",
+                @"streaming": @"Streamt auf %@",
+                @"disconnect": @"Trennen",
+                @"refresh": @"Aktualisieren",
+                @"close": @"Schließen",
+                @"resolving": @"Adresse wird ermittelt..."
+            };
+        });
+        return de[key] ?: key;
+    } else if ([lang hasPrefix:@"fr"]) {
+        static NSDictionary<NSString *, NSString *> *fr = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            fr = @{
+                @"title": @"DIFFUSION TV SANS FIL",
+                @"subtitle": @"Sélectionnez votre TV ou récepteur sur le réseau Wi-Fi local.",
+                @"scanning": @"Recherche sur le réseau local...",
+                @"empty": @"Aucune TV détectée. Vérifiez que l'iPhone et le Chromecast partagent le même Wi-Fi.",
+                @"connecting": @"Connexion...",
+                @"launching": @"Lancement du récepteur...",
+                @"negotiating": @"Négociation du flux...",
+                @"streaming": @"Diffusion vers %@",
+                @"disconnect": @"Déconnecter",
+                @"refresh": @"Actualiser",
+                @"close": @"Fermer",
+                @"resolving": @"Résolution..."
+            };
+        });
+        return fr[key] ?: key;
+    } else if ([lang hasPrefix:@"es"]) {
+        static NSDictionary<NSString *, NSString *> *es = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            es = @{
+                @"title": @"TRANSMISIÓN TV INALÁMBRICA",
+                @"subtitle": @"Selecciona tu TV o receptor en la red Wi-Fi local.",
+                @"scanning": @"Buscando en la red local...",
+                @"empty": @"Aún no se encontraron TVs. Asegúrate de que el iPhone y el Chromecast usen el mismo Wi-Fi.",
+                @"connecting": @"Conectando...",
+                @"launching": @"Iniciando receptor...",
+                @"negotiating": @"Negociando transmisión...",
+                @"streaming": @"Transmitiendo en %@",
+                @"disconnect": @"Desconectar",
+                @"refresh": @"Actualizar",
+                @"close": @"Cerrar",
+                @"resolving": @"Resolviendo..."
+            };
+        });
+        return es[key] ?: key;
+    }
+    static NSDictionary<NSString *, NSString *> *en = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        en = @{
+            @"title": @"WIRELESS TV CAST",
+            @"subtitle": @"Select a TV or receiver on your local Wi-Fi network.",
+            @"scanning": @"Scanning local network...",
+            @"empty": @"No TVs found yet. Ensure your iPhone and Chromecast are on the same Wi-Fi.",
+            @"connecting": @"Connecting...",
+            @"launching": @"Launching Receiver...",
+            @"negotiating": @"Negotiating Stream...",
+            @"streaming": @"Streaming to %@",
+            @"disconnect": @"Disconnect",
+            @"refresh": @"Refresh",
+            @"close": @"Close",
+            @"resolving": @"Resolving..."
+        };
+    });
+    return en[key] ?: key;
+}
+
+static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
+    NSString *nameStr = (deviceName && deviceName[0] != '\0') ? [NSString stringWithUTF8String:deviceName] : @"TV";
+    if (g_overlayView) {
+        if (state == KRONOS_CAST_STATE_STREAMING) {
+            [g_overlayView setWirelessCastTVModeActive:YES deviceName:nameStr];
+        } else if (state == KRONOS_CAST_STATE_IDLE || state == KRONOS_CAST_STATE_ERROR) {
+            [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
+        }
+    }
+}
+
+@interface Sonic06WirelessCastModalView : UIView {
+    UIView *_outerFrame;
+    UIView *_innerCard;
+    CAGradientLayer *_cardGradient;
+    UIView *_goldAccentBar;
+    UILabel *_titleLabel;
+    UILabel *_betaLabel;
+    UILabel *_subtitleLabel;
+    UIView *_statusBar;
+    UIActivityIndicatorView *_spinner;
+    UIView *_liveDot;
+    UILabel *_statusLabel;
+    UIScrollView *_listScroll;
+    UILabel *_emptyLabel;
+    UIButton *_primaryActionButton;
+    UIButton *_closeButton;
+    NSTimer *_pollTimer;
+    UIImpactFeedbackGenerator *_haptic;
+    NSMutableArray<UIButton *> *_deviceRows;
+    KronosCastDeviceInfo _devices[16];
+    int _deviceCount;
+    int _selectedIndex;
+    int _lastRenderedState;
+    NSString *_lastRenderedDeviceSig;
+    BOOL _prevUp;
+    BOOL _prevDown;
+    BOOL _prevA;
+    BOOL _prevB;
+}
+- (void)closeModal;
+@end
+
+@implementation Sonic06WirelessCastModalView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    _deviceRows = [[NSMutableArray alloc] init];
+    _deviceCount = 0;
+    _selectedIndex = 0;
+    _lastRenderedState = -1;
+    _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [_haptic prepare];
+
+    // Dimmed midnight backdrop matching Sonic '06 MessageWindow / Cloud Save Conflict modal
+    self.backgroundColor = [UIColor colorWithRed:0.01f green:0.03f blue:0.08f alpha:0.84f];
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    // Outer metallic silver-blue Sonic '06 window frame
+    _outerFrame = [[UIView alloc] initWithFrame:CGRectZero];
+    _outerFrame.backgroundColor = [UIColor colorWithRed:0.04f green:0.09f blue:0.20f alpha:0.98f];
+    _outerFrame.layer.cornerRadius = 12.0f;
+    _outerFrame.layer.borderWidth = 2.0f;
+    _outerFrame.layer.borderColor = [UIColor colorWithRed:0.42f green:0.72f blue:1.0f alpha:0.85f].CGColor;
+    _outerFrame.layer.shadowColor = [UIColor colorWithRed:0.0f green:0.35f blue:0.95f alpha:0.55f].CGColor;
+    _outerFrame.layer.shadowRadius = 18.0f;
+    _outerFrame.layer.shadowOpacity = 0.75f;
+    _outerFrame.layer.shadowOffset = CGSizeZero;
+    [self addSubview:_outerFrame];
+
+    // Inner framed Sonic '06 midnight-navy panel with fine cyan inner bevel
+    _innerCard = [[UIView alloc] initWithFrame:CGRectZero];
+    _innerCard.layer.cornerRadius = 9.0f;
+    _innerCard.layer.borderWidth = 1.0f;
+    _innerCard.layer.borderColor = [UIColor colorWithRed:0.20f green:0.55f blue:0.95f alpha:0.45f].CGColor;
+    _innerCard.clipsToBounds = YES;
+    [_outerFrame addSubview:_innerCard];
+
+    _cardGradient = [CAGradientLayer layer];
+    _cardGradient.colors = @[
+        (id)[UIColor colorWithRed:0.05f green:0.12f blue:0.27f alpha:0.98f].CGColor,
+        (id)[UIColor colorWithRed:0.03f green:0.07f blue:0.17f alpha:0.99f].CGColor
+    ];
+    _cardGradient.startPoint = CGPointMake(0.5, 0.0);
+    _cardGradient.endPoint = CGPointMake(0.5, 1.0);
+    [_innerCard.layer insertSublayer:_cardGradient atIndex:0];
+
+    // Iconic Sonic '06 gold-amber header accent strip
+    _goldAccentBar = [[UIView alloc] initWithFrame:CGRectZero];
+    _goldAccentBar.backgroundColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:1.0f];
+    [_innerCard addSubview:_goldAccentBar];
+
+    _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _titleLabel.text = KronosCastLocalizedString(@"title");
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.font = [UIFont systemFontOfSize:16.5f weight:UIFontWeightHeavy];
+    [_innerCard addSubview:_titleLabel];
+
+    _betaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _betaLabel.text = @"BETA";
+    _betaLabel.textColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.24f alpha:1.0f];
+    _betaLabel.font = [UIFont monospacedSystemFontOfSize:10.5f weight:UIFontWeightBold];
+    _betaLabel.textAlignment = NSTextAlignmentCenter;
+    _betaLabel.layer.borderWidth = 1.0f;
+    _betaLabel.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.75f].CGColor;
+    _betaLabel.layer.cornerRadius = 4.0f;
+    [_innerCard addSubview:_betaLabel];
+
+    _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _subtitleLabel.text = KronosCastLocalizedString(@"subtitle");
+    _subtitleLabel.textColor = [UIColor colorWithRed:0.75f green:0.85f blue:0.98f alpha:0.88f];
+    _subtitleLabel.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightMedium];
+    _subtitleLabel.numberOfLines = 1;
+    [_innerCard addSubview:_subtitleLabel];
+
+    _statusBar = [[UIView alloc] initWithFrame:CGRectZero];
+    _statusBar.backgroundColor = [UIColor colorWithRed:0.08f green:0.18f blue:0.38f alpha:0.70f];
+    _statusBar.layer.cornerRadius = 6.0f;
+    _statusBar.layer.borderWidth = 1.0f;
+    _statusBar.layer.borderColor = [UIColor colorWithRed:0.30f green:0.60f blue:1.0f alpha:0.35f].CGColor;
+    [_innerCard addSubview:_statusBar];
+
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    _spinner.color = [UIColor colorWithRed:0.45f green:0.82f blue:1.0f alpha:1.0f];
+    _spinner.transform = CGAffineTransformMakeScale(0.80f, 0.80f);
+    [_statusBar addSubview:_spinner];
+
+    _liveDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 9.0f, 9.0f)];
+    _liveDot.layer.cornerRadius = 4.5f;
+    _liveDot.backgroundColor = [UIColor colorWithRed:0.18f green:0.92f blue:0.55f alpha:1.0f];
+    _liveDot.hidden = YES;
+    [_statusBar addSubview:_liveDot];
+
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _statusLabel.textColor = [UIColor colorWithRed:0.88f green:0.95f blue:1.0f alpha:1.0f];
+    _statusLabel.font = [UIFont systemFontOfSize:12.5f weight:UIFontWeightSemibold];
+    [_statusBar addSubview:_statusLabel];
+
+    _listScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _listScroll.showsVerticalScrollIndicator = YES;
+    [_innerCard addSubview:_listScroll];
+
+    _emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _emptyLabel.text = KronosCastLocalizedString(@"empty");
+    _emptyLabel.textColor = [UIColor colorWithRed:0.66f green:0.78f blue:0.94f alpha:0.78f];
+    _emptyLabel.font = [UIFont systemFontOfSize:12.5f weight:UIFontWeightMedium];
+    _emptyLabel.textAlignment = NSTextAlignmentCenter;
+    _emptyLabel.numberOfLines = 3;
+    [_listScroll addSubview:_emptyLabel];
+
+    _primaryActionButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _primaryActionButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
+    _primaryActionButton.layer.cornerRadius = 7.0f;
+    _primaryActionButton.layer.borderWidth = 1.25f;
+    [_primaryActionButton addTarget:self action:@selector(onTapPrimaryAction) forControlEvents:UIControlEventTouchUpInside];
+    [_innerCard addSubview:_primaryActionButton];
+
+    _closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [_closeButton setTitle:KronosCastLocalizedString(@"close") forState:UIControlStateNormal];
+    [_closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _closeButton.titleLabel.font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightBold];
+    _closeButton.backgroundColor = [UIColor colorWithRed:0.12f green:0.32f blue:0.68f alpha:0.95f];
+    _closeButton.layer.cornerRadius = 7.0f;
+    _closeButton.layer.borderWidth = 1.25f;
+    _closeButton.layer.borderColor = [UIColor colorWithRed:0.45f green:0.75f blue:1.0f alpha:0.70f].CGColor;
+    [_closeButton addTarget:self action:@selector(closeModal) forControlEvents:UIControlEventTouchUpInside];
+    [_innerCard addSubview:_closeButton];
+
+    // Start mDNS discovery ONLY when this modal is open
+    KronosCastStartDiscovery();
+    [self refreshStateAndDeviceList];
+
+    __weak typeof(self) weakSelf = self;
+    _pollTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 15.0) repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf onPollTick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_pollTimer forMode:NSRunLoopCommonModes];
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIEdgeInsets safe = self.safeAreaInsets;
+    CGFloat availW = self.bounds.size.width - safe.left - safe.right - 28.0f;
+    CGFloat availH = self.bounds.size.height - safe.top - safe.bottom - 22.0f;
+    CGFloat cardW = fmin(520.0f, fmax(300.0f, availW));
+    CGFloat cardH = fmin(340.0f, fmax(245.0f, availH));
+
+    _outerFrame.frame = CGRectMake(
+        safe.left + (self.bounds.size.width - safe.left - safe.right - cardW) * 0.5f,
+        safe.top + (self.bounds.size.height - safe.top - safe.bottom - cardH) * 0.5f,
+        cardW, cardH);
+    _innerCard.frame = CGRectInset(_outerFrame.bounds, 4.0f, 4.0f);
+    _cardGradient.frame = _innerCard.bounds;
+
+    const CGFloat w = _innerCard.bounds.size.width;
+    const CGFloat h = _innerCard.bounds.size.height;
+    const CGFloat pad = 14.0f;
+
+    _goldAccentBar.frame = CGRectMake(0.0f, 0.0f, w, 3.0f);
+    _titleLabel.frame = CGRectMake(pad, 11.0f, w - pad * 2.0f - 54.0f, 22.0f);
+    _betaLabel.frame = CGRectMake(w - pad - 48.0f, 13.0f, 48.0f, 18.0f);
+    _subtitleLabel.frame = CGRectMake(pad, 34.0f, w - pad * 2.0f, 17.0f);
+
+    _statusBar.frame = CGRectMake(pad, 56.0f, w - pad * 2.0f, 30.0f);
+    _spinner.center = CGPointMake(16.0f, 15.0f);
+    _liveDot.center = CGPointMake(16.0f, 15.0f);
+    _statusLabel.frame = CGRectMake(32.0f, 0.0f, _statusBar.bounds.size.width - 40.0f, 30.0f);
+
+    const CGFloat footerH = 38.0f;
+    const CGFloat footerY = h - footerH - 12.0f;
+    const CGFloat listTop = 94.0f;
+    const CGFloat listH = fmax(70.0f, footerY - listTop - 10.0f);
+    _listScroll.frame = CGRectMake(pad, listTop, w - pad * 2.0f, listH);
+    _emptyLabel.frame = CGRectMake(12.0f, (listH - 54.0f) * 0.5f, _listScroll.bounds.size.width - 24.0f, 54.0f);
+
+    [self layoutDeviceRows];
+
+    const CGFloat btnGap = 12.0f;
+    const CGFloat btnW = (w - pad * 2.0f - btnGap) * 0.5f;
+    _primaryActionButton.frame = CGRectMake(pad, footerY, btnW, footerH);
+    _closeButton.frame = CGRectMake(pad + btnW + btnGap, footerY, btnW, footerH);
+}
+
+- (void)layoutDeviceRows {
+    const CGFloat rowW = _listScroll.bounds.size.width;
+    const CGFloat rowH = 42.0f;
+    const CGFloat gap = 7.0f;
+    for (NSUInteger i = 0; i < _deviceRows.count; ++i) {
+        UIButton *row = _deviceRows[i];
+        row.frame = CGRectMake(0.0f, i * (rowH + gap), rowW, rowH);
+        UILabel *nameLbl = [row viewWithTag:101];
+        UILabel *badgeLbl = [row viewWithTag:102];
+        if (badgeLbl) badgeLbl.frame = CGRectMake(rowW - 64.0f, 10.0f, 54.0f, 22.0f);
+        if (nameLbl) nameLbl.frame = CGRectMake(12.0f, 0.0f, rowW - 84.0f, rowH);
+    }
+    CGFloat contentH = (_deviceRows.count > 0)
+        ? (_deviceRows.count * (rowH + gap) - gap)
+        : _listScroll.bounds.size.height;
+    _listScroll.contentSize = CGSizeMake(rowW, fmax(contentH, _listScroll.bounds.size.height));
+}
+
+- (void)refreshStateAndDeviceList {
+    KronosCastStatusSnapshot snap{};
+    KronosCastGetStatusSnapshot(&snap);
+
+    _deviceCount = KronosCastGetDiscoveredDevices(_devices, 16);
+    if (_deviceCount > 0 && _selectedIndex >= _deviceCount) {
+        _selectedIndex = _deviceCount - 1;
+    }
+
+    // Update live status strip
+    const BOOL isBusy = (snap.state == KRONOS_CAST_STATE_CONNECTING ||
+                         snap.state == KRONOS_CAST_STATE_LAUNCHING ||
+                         snap.state == KRONOS_CAST_STATE_NEGOTIATING);
+    const BOOL isActive = isBusy || (snap.state == KRONOS_CAST_STATE_STREAMING);
+
+    if (snap.state == KRONOS_CAST_STATE_STREAMING) {
+        [_spinner stopAnimating];
+        _spinner.hidden = YES;
+        _liveDot.hidden = NO;
+        _liveDot.backgroundColor = [UIColor colorWithRed:0.18f green:0.94f blue:0.55f alpha:1.0f];
+        NSString *devName = snap.activeDeviceName[0] ? [NSString stringWithUTF8String:snap.activeDeviceName] : @"TV";
+        _statusLabel.text = [NSString stringWithFormat:KronosCastLocalizedString(@"streaming"), devName];
+        _statusLabel.textColor = [UIColor colorWithRed:0.42f green:1.0f blue:0.70f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_CONNECTING) {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"connecting");
+        _statusLabel.textColor = [UIColor colorWithRed:0.98f green:0.84f blue:0.35f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_LAUNCHING) {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"launching");
+        _statusLabel.textColor = [UIColor colorWithRed:0.98f green:0.84f blue:0.35f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_NEGOTIATING) {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"negotiating");
+        _statusLabel.textColor = [UIColor colorWithRed:0.55f green:0.88f blue:1.0f alpha:1.0f];
+    } else if (snap.state == KRONOS_CAST_STATE_ERROR) {
+        [_spinner stopAnimating];
+        _spinner.hidden = YES;
+        _liveDot.hidden = NO;
+        _liveDot.backgroundColor = [UIColor colorWithRed:1.0f green:0.32f blue:0.32f alpha:1.0f];
+        _statusLabel.text = snap.errorMessage[0] ? [NSString stringWithUTF8String:snap.errorMessage] : @"Cast error";
+        _statusLabel.textColor = [UIColor colorWithRed:1.0f green:0.62f blue:0.58f alpha:1.0f];
+    } else {
+        _liveDot.hidden = YES;
+        _spinner.hidden = NO;
+        [_spinner startAnimating];
+        _statusLabel.text = KronosCastLocalizedString(@"scanning");
+        _statusLabel.textColor = [UIColor colorWithRed:0.85f green:0.93f blue:1.0f alpha:1.0f];
+    }
+
+    // Primary button switches cleanly between Disconnect (when active) and Refresh (when idle)
+    if (isActive) {
+        [_primaryActionButton setTitle:KronosCastLocalizedString(@"disconnect") forState:UIControlStateNormal];
+        [_primaryActionButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        _primaryActionButton.backgroundColor = [UIColor colorWithRed:0.74f green:0.14f blue:0.18f alpha:0.96f];
+        _primaryActionButton.layer.borderColor = [UIColor colorWithRed:1.0f green:0.52f blue:0.48f alpha:0.85f].CGColor;
+    } else {
+        [_primaryActionButton setTitle:KronosCastLocalizedString(@"refresh") forState:UIControlStateNormal];
+        [_primaryActionButton setTitleColor:[UIColor colorWithRed:0.98f green:0.82f blue:0.28f alpha:1.0f] forState:UIControlStateNormal];
+        _primaryActionButton.backgroundColor = [UIColor colorWithRed:0.08f green:0.16f blue:0.32f alpha:0.95f];
+        _primaryActionButton.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.65f].CGColor;
+    }
+
+    // Rebuild device rows only when discovered list or highlight/active state actually changes
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%d|%d|%s|", snap.state, _selectedIndex, snap.activeDeviceId];
+    for (int i = 0; i < _deviceCount; ++i) {
+        [sig appendFormat:@"%s:%s:%d;", _devices[i].id, _devices[i].name, _devices[i].resolved ? 1 : 0];
+    }
+    if (_lastRenderedDeviceSig && [_lastRenderedDeviceSig isEqualToString:sig]) {
+        return;
+    }
+    _lastRenderedDeviceSig = [sig copy];
+    _lastRenderedState = snap.state;
+
+    for (UIButton *oldBtn in _deviceRows) {
+        [oldBtn removeFromSuperview];
+    }
+    [_deviceRows removeAllObjects];
+
+    _emptyLabel.hidden = (_deviceCount > 0);
+    for (int i = 0; i < _deviceCount; ++i) {
+        const KronosCastDeviceInfo& d = _devices[i];
+        const BOOL isCurrent = (snap.activeDeviceId[0] != '\0' && std::strcmp(snap.activeDeviceId, d.id) == 0 && isActive);
+        const BOOL isFocused = (i == _selectedIndex);
+
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
+        row.tag = i;
+        row.layer.cornerRadius = 7.0f;
+        row.layer.borderWidth = isCurrent ? 1.6f : (isFocused ? 1.25f : 1.0f);
+        if (isCurrent) {
+            row.backgroundColor = [UIColor colorWithRed:0.08f green:0.34f blue:0.28f alpha:0.85f];
+            row.layer.borderColor = [UIColor colorWithRed:0.25f green:0.95f blue:0.62f alpha:0.90f].CGColor;
+        } else if (isFocused) {
+            row.backgroundColor = [UIColor colorWithRed:0.12f green:0.28f blue:0.56f alpha:0.92f];
+            row.layer.borderColor = [UIColor colorWithRed:0.96f green:0.75f blue:0.20f alpha:0.90f].CGColor;
+        } else {
+            row.backgroundColor = [UIColor colorWithRed:0.07f green:0.15f blue:0.31f alpha:0.78f];
+            row.layer.borderColor = [UIColor colorWithRed:0.30f green:0.55f blue:0.90f alpha:0.35f].CGColor;
+        }
+        [row addTarget:self action:@selector(onTapDeviceRow:) forControlEvents:UIControlEventTouchUpInside];
+
+        UILabel *nameLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        nameLbl.tag = 101;
+        NSString *nameText = [NSString stringWithUTF8String:d.name];
+        if (!d.resolved) {
+            nameText = [NSString stringWithFormat:@"%@ (%@)", nameText, KronosCastLocalizedString(@"resolving")];
+        }
+        nameLbl.text = nameText;
+        nameLbl.textColor = d.resolved ? [UIColor whiteColor] : [UIColor colorWithWhite:0.75f alpha:0.85f];
+        nameLbl.font = [UIFont systemFontOfSize:14.0f weight:UIFontWeightSemibold];
+        nameLbl.userInteractionEnabled = NO;
+        [row addSubview:nameLbl];
+
+        UILabel *badgeLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        badgeLbl.tag = 102;
+        badgeLbl.text = [NSString stringWithUTF8String:d.badge[0] ? d.badge : "Cast"];
+        badgeLbl.textAlignment = NSTextAlignmentCenter;
+        badgeLbl.font = [UIFont systemFontOfSize:11.0f weight:UIFontWeightBold];
+        badgeLbl.textColor = isCurrent
+            ? [UIColor colorWithRed:0.35f green:1.0f blue:0.70f alpha:1.0f]
+            : [UIColor colorWithRed:0.65f green:0.88f blue:1.0f alpha:0.95f];
+        badgeLbl.backgroundColor = [UIColor colorWithRed:0.04f green:0.10f blue:0.22f alpha:0.85f];
+        badgeLbl.layer.cornerRadius = 5.0f;
+        badgeLbl.layer.borderWidth = 1.0f;
+        badgeLbl.layer.borderColor = [UIColor colorWithRed:0.35f green:0.68f blue:1.0f alpha:0.45f].CGColor;
+        badgeLbl.clipsToBounds = YES;
+        badgeLbl.userInteractionEnabled = NO;
+        [row addSubview:badgeLbl];
+
+        [_listScroll addSubview:row];
+        [_deviceRows addObject:row];
+    }
+    [self layoutDeviceRows];
+}
+
+- (void)onPollTick {
+    [self refreshStateAndDeviceList];
+
+    // Also allow physical controller navigation (D-Pad Up/Down, A = Connect/Disconnect, B = Close)
+    NSArray<GCController *> *pads = GetExtendedGamepads();
+    if (pads.count == 0) {
+        _prevUp = _prevDown = _prevA = _prevB = NO;
+        return;
+    }
+    GCExtendedGamepad *gp = pads.firstObject.extendedGamepad;
+    if (!gp) return;
+    const BOOL up = gp.dpad.up.pressed || gp.leftThumbstick.yAxis.value > 0.55f;
+    const BOOL dn = gp.dpad.down.pressed || gp.leftThumbstick.yAxis.value < -0.55f;
+    const BOOL btnA = gp.buttonA.pressed;
+    const BOOL btnB = gp.buttonB.pressed;
+
+    if (up && !_prevUp && _deviceCount > 0) {
+        _selectedIndex = (_selectedIndex > 0) ? (_selectedIndex - 1) : (_deviceCount - 1);
+        [_haptic impactOccurred];
+        [self refreshStateAndDeviceList];
+    } else if (dn && !_prevDown && _deviceCount > 0) {
+        _selectedIndex = (_selectedIndex + 1) % _deviceCount;
+        [_haptic impactOccurred];
+        [self refreshStateAndDeviceList];
+    } else if (btnA && !_prevA) {
+        KronosCastStatusSnapshot snap{};
+        KronosCastGetStatusSnapshot(&snap);
+        if (snap.state == KRONOS_CAST_STATE_STREAMING) {
+            [self onTapPrimaryAction];
+        } else if (_deviceCount > 0 && _selectedIndex >= 0 && _selectedIndex < _deviceCount) {
+            [_haptic impactOccurred];
+            KronosCastConnectToDevice(_devices[_selectedIndex].id);
+            [self refreshStateAndDeviceList];
+        }
+    } else if (btnB && !_prevB) {
+        [self closeModal];
+    }
+
+    _prevUp = up;
+    _prevDown = dn;
+    _prevA = btnA;
+    _prevB = btnB;
+}
+
+- (void)onTapDeviceRow:(UIButton *)sender {
+    const int idx = static_cast<int>(sender.tag);
+    if (idx < 0 || idx >= _deviceCount) return;
+    _selectedIndex = idx;
+    [_haptic impactOccurred];
+    KronosCastConnectToDevice(_devices[idx].id);
+    [self refreshStateAndDeviceList];
+}
+
+- (void)onTapPrimaryAction {
+    [_haptic impactOccurred];
+    KronosCastStatusSnapshot snap{};
+    KronosCastGetStatusSnapshot(&snap);
+    if (snap.state == KRONOS_CAST_STATE_STREAMING ||
+        snap.state == KRONOS_CAST_STATE_CONNECTING ||
+        snap.state == KRONOS_CAST_STATE_LAUNCHING ||
+        snap.state == KRONOS_CAST_STATE_NEGOTIATING) {
+        KronosCastDisconnect();
+        if (g_overlayView) {
+            [g_overlayView setWirelessCastTVModeActive:NO deviceName:nil];
+        }
+    } else {
+        KronosCastStopDiscovery();
+        KronosCastStartDiscovery();
+    }
+    [self refreshStateAndDeviceList];
+}
+
+- (void)closeModal {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+    // STRICT: Stop mDNS scanning immediately on modal dismiss
+    KronosCastStopDiscovery();
+    g_wirelessCastModalOpen.store(false, std::memory_order_release);
+    if (g_wirelessCastModalView == self) {
+        g_wirelessCastModalView = nil;
+    }
+    [self removeFromSuperview];
+    if (g_overlayView) {
+        [g_overlayView applyInputDeviceVisibility];
+    }
+}
+
+- (void)dealloc {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+}
+
+@end
+
 // Defer ALL 4 screen edges on SDL's root UIViewController so iOS NEVER delays touches near edges by 150-300ms!
 static UIRectEdge MarathonIOSDeferAllEdgesIMP(id self, SEL _cmd) {
     (void)self;
@@ -12511,10 +13196,12 @@ static void AttachVirtualControllerAttempt(int remainingAttempts) {
                 [hostView bringSubviewToFront:g_overlayView];
             }
             if (g_genericMapperView) [hostView bringSubviewToFront:g_genericMapperView];
+            if (g_wirelessCastModalView) [hostView bringSubviewToFront:g_wirelessCastModalView];
             return;
         }
         g_overlayView = [[MarathonTouchOverlayView alloc] initWithFrame:hostView.bounds];
         g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        KronosCastSetStateCallback(KronosCastGlobalStateChanged);
         [hostView addSubview:g_overlayView];
         [hostView bringSubviewToFront:g_overlayView];
         if ([hostView isKindOfClass:[MarathonIOSRootContainerView class]]) {
@@ -13029,6 +13716,36 @@ void MarathonIOS_OpenGenericButtonMapper(void) {
 
 bool MarathonIOS_IsGenericButtonMapperOpen(void) {
     return g_genericMapperOpen.load(std::memory_order_acquire);
+}
+
+void MarathonIOS_OpenWirelessCastModal(void) {
+    g_wirelessCastModalOpen.store(true, std::memory_order_release);
+    KronosCastSetStateCallback(KronosCastGlobalStateChanged);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlayView) {
+            [g_overlayView resetAllInputs];
+        }
+        if (g_wirelessCastModalView) {
+            [g_wirelessCastModalView.superview bringSubviewToFront:g_wirelessCastModalView];
+            return;
+        }
+        UIWindow *keyWin = FindActiveAppWindow();
+        if (!keyWin) {
+            g_wirelessCastModalOpen.store(false, std::memory_order_release);
+            return;
+        }
+        UIView *hostView = keyWin.rootViewController ? keyWin.rootViewController.view : keyWin;
+        Sonic06WirelessCastModalView *modal = [[Sonic06WirelessCastModalView alloc] initWithFrame:hostView.bounds];
+        g_wirelessCastModalView = modal;
+        [hostView addSubview:modal];
+        [hostView bringSubviewToFront:modal];
+        [modal setNeedsLayout];
+        [modal layoutIfNeeded];
+    });
+}
+
+bool MarathonIOS_IsWirelessCastModalOpen(void) {
+    return g_wirelessCastModalOpen.load(std::memory_order_acquire);
 }
 
 bool MarathonIOS_HasCustomGenericButtonMap(void) {
