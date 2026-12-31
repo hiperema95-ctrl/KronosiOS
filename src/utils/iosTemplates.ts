@@ -937,6 +937,8 @@ export function generateIosPlatformMm(): string {
 #include <os/user.h>
 #include <os/version.h>
 
+extern "C" bool KronosCastIsStreaming(void) __attribute__((weak));
+
 // Lightweight CADisplayLink driver that explicitly declares CAFrameRateRange to iOS ProMotion LTPO
 // and feeds exact hardware VSync phase timestamps to the dedicated MetalFX frame pacer thread.
 // NOTE: Never acquires drawables or submits Metal work on the UIKit main thread!
@@ -977,7 +979,9 @@ export function generateIosPlatformMm(): string {
         self.hasAppliedRange = NO;
         self.lastPaused = NO;
     }
-    const BOOL wantPaused = (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) ? YES : NO;
+    const BOOL isExternalTv60Hz = (MarathonIOS_IsTVModeActive() ||
+                                   (KronosCastIsStreaming != nullptr && KronosCastIsStreaming())) ? YES : NO;
+    const BOOL wantPaused = (suspended || isExternalTv60Hz || (MarathonIOS_IsModRuntimeActive() && fps < 100)) ? YES : NO;
     if (wantPaused) {
         if (!self.lastPaused || !self.displayLink.paused) {
             self.displayLink.paused = YES;
@@ -1877,6 +1881,10 @@ static void WriteRawDebugLogLocked(const char* tag, const char* msg) {
 static int ComputeEffectiveTargetFps(int userFps, int thermal) {
     (void)userFps;
     (void)thermal;
+    // 60Hz external TV (AirPlay/HDMI/Chromecast): always stay cleanly aligned to 60Hz!
+    if (MarathonIOS_IsTVModeActive() || (KronosCastIsStreaming != nullptr && KronosCastIsStreaming())) {
+        return 60;
+    }
     // When 2x Frame Generation is active, ProMotion display cadence pins 120Hz while guest simulation stays at 60Hz (true 1x speed).
     const int fgOut = MarathonIOS_GetFrameGenOutputFPS();
     if (fgOut >= 100) {
@@ -2741,6 +2749,7 @@ void MarathonIOS_SetTVModeActive(bool active) {
     const bool prev = g_tvModeActive.exchange(active, std::memory_order_acq_rel);
     if (prev != active) {
         RefreshSpatialAudioRouteProfile(true);
+        MarathonIOS_NotifyFrameGenChanged();
     }
 }
 
@@ -3217,8 +3226,10 @@ void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds) {
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {
     const BOOL suspended = IsRenderingPaused() ? YES : NO;
     const BOOL modActive = MarathonIOS_IsModRuntimeActive() ? YES : NO;
+    const BOOL tvActive = (MarathonIOS_IsTVModeActive() ||
+                           (KronosCastIsStreaming != nullptr && KronosCastIsStreaming())) ? YES : NO;
     static std::atomic<int> s_lastAppliedKey{-1};
-    const int key = (targetFps << 2) | (suspended ? 2 : 0) | (modActive ? 1 : 0);
+    const int key = (targetFps << 3) | (tvActive ? 4 : 0) | (suspended ? 2 : 0) | (modActive ? 1 : 0);
     if (s_lastAppliedKey.exchange(key, std::memory_order_acq_rel) == key) return;
 
     auto updateBlock = ^{
@@ -19305,6 +19316,7 @@ bool MarathonIOS_MetalFXOwnsPresentation(void);
 bool MarathonIOS_IsFrameGenSupported(void);
 bool MarathonIOS_IsFrameGenRuntimeActive(void);
 const char* MarathonIOS_GetActiveBackendTag(void);
+const char* MarathonIOS_GetActivePresentPathName(void);
 
 // Reactive <60 baseFPS Backend=NATIVE fallback (unified for Vanilla & Mods; strictly inactive while holding 60 FPS)
 bool MarathonIOS_IsReactiveNativeActive(void);
@@ -19483,6 +19495,13 @@ export function generateLosslessScalerMm(): string {
 #include <ios_mod_manager.h>
 #include <ios_virtual_controller.h>
 #include <ios_p2_server.h>
+
+extern "C" bool KronosCastIsStreaming(void) __attribute__((weak));
+
+static inline bool IsExternal60HzTVOutput() {
+    return MarathonIOS_IsTVModeActive() ||
+           (KronosCastIsStreaming != nullptr && KronosCastIsStreaming());
+}
 
 #if !MARATHON_HAS_METALFX_FI_HEADERS
 @protocol MarathonMTLFXFrameInterpolatorProto <NSObject>
@@ -20065,6 +20084,7 @@ static std::atomic<bool> g_fgAutoPaused{false};
 static std::atomic<int> g_fgOverloadSec{0};
 static std::atomic<int> g_fgHeadroomSec{0};
 static std::atomic<bool> g_mfxSuspended{false};
+static std::atomic<int> g_activePresentPathCode{0}; // 0=PlumeDirect, 1=SingleOwnerDeferredFIFO, 2=LateAcquireDirect
 
 // Unified reactive <60 baseFPS Backend=NATIVE fallback (strictly inactive while holding 60 FPS!)
 static std::atomic<bool> g_reactiveNativeActive{false};
@@ -20305,6 +20325,7 @@ static void Mul4x4(const float a[16], const float b[16], float out[16]) {
 static void ComputeEffectiveFGSchedule(int fgMode, int baseLimit, int thermal, int& outBaseFps, int& outDisplayFps, int& outMult) {
     (void)baseLimit;
     if (fgMode == MARATHON_IOS_FG_OFF ||
+        IsExternal60HzTVOutput() ||
         (MarathonIOS_IsModRuntimeActive() && GetEffectiveModFgMode() == 2) ||
         g_fgAutoPaused.load(std::memory_order_acquire) ||
         g_reactiveNativeActive.load(std::memory_order_acquire) ||
@@ -20431,6 +20452,10 @@ struct MetalFXPipelineState {
     bool hasHistory = false;
     bool forceResetNext = true;
     bool loggedActiveMode = false;
+    bool lastLoggedDeferredPresent = false;
+    bool lastLoggedFgEnabled = false;
+    bool lastLoggedFgAutoPaused = false;
+    bool lastLoggedTv60Hz = false;
 
     // Dedicated single-owner frame pacer thread FIFO queue (eliminates 1-slot overwrite half-rate drops!)
     std::mutex pacerMutex;
@@ -21144,9 +21169,10 @@ static bool NeedsMetalFXResourceRebuildLocked(uint32_t reqInW, uint32_t reqInH, 
     const uint32_t minInH = std::max<uint32_t>(64, (reqOutH + 2) / 3);
     const uint32_t inW = std::clamp(reqInW, minInW, reqOutW);
     const uint32_t inH = std::clamp(reqInH, minInH, reqOutH);
-    const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive() && !isLoading &&
+    const bool shouldReleaseUnusedPool =
         !needRingResources && !needTemporalResources &&
-        (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady);
+        (g_mfx.ringResourcesReady || g_mfx.temporalResourcesReady) &&
+        (MarathonIOS_IsModRuntimeActive() || g_fgAutoPaused.load(std::memory_order_acquire) || IsExternal60HzTVOutput() || !isLoading);
     // Lean direct Spatial/Native path holds ZERO size-dependent textures (compositePSO samples sceneTex directly
     // at any internal resolution) -> internal resolution shifts (e.g. ModPerf 600p <-> 540p <-> 480p) require
     // ZERO pool teardown, ZERO DrainPacerInFlight stalls, and ZERO swapchain resyncs!
@@ -21156,7 +21182,7 @@ static bool NeedsMetalFXResourceRebuildLocked(uint32_t reqInW, uint32_t reqInH, 
     if (leanDirectInPlace) {
         return false;
     }
-    if (!modShouldReleaseUnusedPool &&
+    if (!shouldReleaseUnusedPool &&
         g_mfx.inW == inW && g_mfx.inH == inH && g_mfx.outW == reqOutW && g_mfx.outH == reqOutH &&
         (!needRingResources || (g_mfx.ringResourcesReady && g_mfx.upscaledRing[0] != nil)) &&
         (!needTemporalResources || g_mfx.temporalResourcesReady)) {
@@ -22000,9 +22026,25 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
         }
     }
 
-    // 2. Multi-FPS Smart FG2x Guardrail + Seamless 6s Headroom Auto-Recovery (respects Custom ModFgOverride!)
+    // 2. Multi-FPS Smart FG2x Guardrail + Seamless 3s Headroom Auto-Recovery (respects Custom ModFgOverride & 60Hz TV!)
     if (fgWantedNow != MARATHON_IOS_FG_OFF) {
-        if (modFgMode == 2) {
+        const bool isExternalTv60Hz = IsExternal60HzTVOutput();
+        if (isExternalTv60Hz) {
+            // 60Hz external TV (AirPlay/HDMI/Chromecast): keep FG2x cleanly bypassed on zero-overhead PlumeDirect!
+            g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+            g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+            if (g_fgRuntimeActive.exchange(false, std::memory_order_acq_rel)) {
+                {
+                    std::lock_guard<std::mutex> lk(g_mfx.pacerMutex);
+                    FlushPacerQueueLocked();
+                }
+                g_mfx.pacerCv.notify_all();
+                os_unfair_lock_lock(&g_mfx.lock);
+                g_mfx.loggedActiveMode = false;
+                os_unfair_lock_unlock(&g_mfx.lock);
+                MarathonIOS_NotifyFrameGenChanged();
+            }
+        } else if (modFgMode == 2) {
             const bool wasPaused = g_fgAutoPaused.exchange(true, std::memory_order_acq_rel);
             g_fgRuntimeActive.store(false, std::memory_order_release);
             g_modFgOverloadSec.store(0, std::memory_order_relaxed);
@@ -22013,6 +22055,9 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                     FlushPacerQueueLocked();
                 }
                 g_mfx.pacerCv.notify_all();
+                os_unfair_lock_lock(&g_mfx.lock);
+                g_mfx.loggedActiveMode = false;
+                os_unfair_lock_unlock(&g_mfx.lock);
                 MarathonIOS_NotifyFrameGenChanged();
             }
         } else if (modFgMode == 1) {
@@ -22047,6 +22092,9 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                                 FlushPacerQueueLocked();
                             }
                             g_mfx.pacerCv.notify_all();
+                            os_unfair_lock_lock(&g_mfx.lock);
+                            g_mfx.loggedActiveMode = false;
+                            os_unfair_lock_unlock(&g_mfx.lock);
                             MarathonIOS_NotifyFrameGenChanged();
                             char msg[208];
                             std::snprintf(msg, sizeof(msg),
@@ -22062,14 +22110,24 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                     g_modFgOverloadSec.store(0, std::memory_order_relaxed);
                 }
             } else {
-                // Seamless 6s headroom auto-recovery whenever GPU+2ms and realCpu fit comfortably inside 78% of frameBudgetMs
-                const bool fgRecoverable = (avgPlumeGpuMs + 2.0 < frameBudgetMs * 0.78) && (estCpuMs < frameBudgetMs * 0.78) && (thermal <= 1);
+                // Clean 3-second FG2x auto-resume on 120Hz ProMotion iPhone once ModPerf stabilizes
+                // baseFPS >= 56 and gpu <= 13.0ms at Thermal <= Fair (never resumes on 60Hz external TV).
+                static int s_modFgCan120Hz = -1;
+                if (s_modFgCan120Hz < 0) {
+                    MarathonIOSHardwareProfile hp{};
+                    MarathonIOS_GetHardwareProfile(&hp);
+                    s_modFgCan120Hz = hp.supports120Hz ? 1 : 0;
+                }
+                const bool fgRecoverable = (s_modFgCan120Hz > 0) &&
+                                           (baseFps >= 56.0) &&
+                                           (avgPlumeGpuMs <= 13.0) &&
+                                           (thermal <= 1);
                 const bool fgHeadroom = validSample && fgRecoverable &&
                                         !g_reactiveNativeActive.load(std::memory_order_acquire) &&
                                         !MarathonIOS_IsLowPowerModeEnabled();
                 if (fgHeadroom) {
                     const int fgOkSec = g_modFgHeadroomSec.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (fgOkSec >= 6) {
+                    if (fgOkSec >= 3) {
                         g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
                         g_modFgOverloadSec.store(0, std::memory_order_relaxed);
                         g_reactiveDirectProMotionSynced.store(false, std::memory_order_release);
@@ -22083,8 +22141,8 @@ static void UpdateModRuntimePerfController(int thermal, double nowSec, double av
                         MarathonIOS_NotifyFrameGenChanged();
                         char msg[224];
                         std::snprintf(msg, sizeof(msg),
-                                      "ModPerf: auto-resumed FG2x (6s headroom, gpu=%.1fms realCpu=%.1fms baseFPS=%.1f tier=%d)",
-                                      avgPlumeGpuMs, estCpuMs, baseFps, curTier);
+                                      "ModPerf: resumed FG2x (gpu=%.1fms baseFPS=%.1f tier=%d)",
+                                      avgPlumeGpuMs, baseFps, curTier);
                         MarathonIOS_LogLine("THERMAL", msg);
                         MarathonIOS_PerfLogEvent("AUTOFG", msg);
                     }
@@ -22249,7 +22307,7 @@ static void UpdateReactiveNativeFallback(int thermal, double avgPlumeGpuMs, doub
                 g_reactiveNativeOverloadSec.store(0, std::memory_order_relaxed);
                 g_reactiveNativeActive.store(false, std::memory_order_release);
                 g_reactiveDirectProMotionSynced.store(false, std::memory_order_release);
-                if (fgWantedNow != MARATHON_IOS_FG_OFF && !MarathonIOS_IsLowPowerModeEnabled() && GetEffectiveModFgMode() != 2) {
+                if (fgWantedNow != MARATHON_IOS_FG_OFF && !IsExternal60HzTVOutput() && !MarathonIOS_IsLowPowerModeEnabled() && GetEffectiveModFgMode() != 2) {
                     g_fgAutoPaused.store(false, std::memory_order_release);
                     g_fgRuntimeActive.store(true, std::memory_order_release);
                 }
@@ -22672,29 +22730,52 @@ void MarathonIOS_SetPerformanceMode(int mode) {
         mode = MARATHON_IOS_PERF_NORMAL;
     }
     const int prev = g_perfMode.exchange(mode, std::memory_order_acq_rel);
-    // Reset adaptive thermal cap, reactive NATIVE & AutoFG state cleanly whenever switching modes
+    const int curModTier = g_modPerfTier.load(std::memory_order_acquire);
+    const bool preserveActiveModPerf =
+        MarathonIOS_IsModRuntimeActive() &&
+        MarathonIOS_IsModActiveGameplay() &&
+        (curModTier > 0) &&
+        (GetEffectiveModThermalTierMode() != 1);
+
+    // Reset adaptive thermal cap & reactive NATIVE cleanly; preserve active ModPerf/ModFar protection
+    // across mid-stage PerformanceMode switches so switching Normal <-> Boost/Ultra NEVER slams back to Tier 0!
     g_thermalScaleCap.store(1.00f, std::memory_order_release);
     g_thermalHighLoadSec.store(0, std::memory_order_relaxed);
     g_thermalCoolSinceSec.store(0.0, std::memory_order_relaxed);
-    g_fgAutoPaused.store(false, std::memory_order_release);
     g_fgOverloadSec.store(0, std::memory_order_relaxed);
     g_fgHeadroomSec.store(0, std::memory_order_relaxed);
     g_reactiveNativeActive.store(false, std::memory_order_release);
     g_reactiveNativeOverloadSec.store(0, std::memory_order_relaxed);
     g_reactiveNativeHeadroomSec.store(0, std::memory_order_relaxed);
     g_reactiveDirectProMotionSynced.store(false, std::memory_order_release);
-    g_modPerfTier.store(0, std::memory_order_release);
-    g_modOutScaleCap.store(1.00f, std::memory_order_release);
-    g_modRenderScaleCap.store(1.00f, std::memory_order_release);
-    g_modRenderScaleFloor.store(0.50f, std::memory_order_release);
-    g_modOverloadSec.store(0, std::memory_order_relaxed);
-    g_modHeadroomSec.store(0, std::memory_order_relaxed);
-    g_modFgOverloadSec.store(0, std::memory_order_relaxed);
-    g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
-    g_modLastTierChangeSec.store(0.0, std::memory_order_relaxed);
-    g_modGpuFreeMode.store(false, std::memory_order_release);
-    g_modGpuFreeSec.store(0, std::memory_order_relaxed);
-    g_modGpuBusySec.store(0, std::memory_order_relaxed);
+
+    if (!preserveActiveModPerf) {
+        g_fgAutoPaused.store(false, std::memory_order_release);
+        g_modPerfTier.store(0, std::memory_order_release);
+        g_modOutScaleCap.store(1.00f, std::memory_order_release);
+        g_modRenderScaleCap.store(1.00f, std::memory_order_release);
+        g_modRenderScaleFloor.store(0.50f, std::memory_order_release);
+        g_modOverloadSec.store(0, std::memory_order_relaxed);
+        g_modAntiCookSec.store(0, std::memory_order_relaxed);
+        g_modHeadroomSec.store(0, std::memory_order_relaxed);
+        g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+        g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+        g_modLastTierChangeSec.store(0.0, std::memory_order_relaxed);
+        g_modGpuFreeMode.store(false, std::memory_order_release);
+        g_modGpuFreeSec.store(0, std::memory_order_relaxed);
+        g_modGpuBusySec.store(0, std::memory_order_relaxed);
+    } else {
+        // Keep active ModPerf tier, scale caps, and ModFar intact; reset overload/headroom counters so
+        // settle logic runs smoothly on the newly chosen mode without a Tier-0 spike.
+        g_modOverloadSec.store(0, std::memory_order_relaxed);
+        g_modAntiCookSec.store(0, std::memory_order_relaxed);
+        g_modHeadroomSec.store(0, std::memory_order_relaxed);
+        g_modFgOverloadSec.store(0, std::memory_order_relaxed);
+        g_modFgHeadroomSec.store(0, std::memory_order_relaxed);
+        if (IsExternal60HzTVOutput()) {
+            g_fgRuntimeActive.store(false, std::memory_order_release);
+        }
+    }
     if (prev != mode) {
         os_unfair_lock_lock(&g_mfx.lock);
         g_mfx.forceResetNext = true;
@@ -22707,10 +22788,17 @@ void MarathonIOS_SetPerformanceMode(int mode) {
         }
         g_mfx.pacerCv.notify_all();
         static const char* kModeNames[5] = { "Normal", "Eco", "Boost", "Ultra", "Advanced" };
-        char buf[128];
+        char buf[192];
         std::snprintf(buf, sizeof(buf), "PerformanceMode=%s (%d)", kModeNames[mode], mode);
         MarathonIOS_LogLine("METAL_INFO", buf);
         MarathonIOS_PerfLogEvent("CONFIG", buf);
+        if (preserveActiveModPerf) {
+            std::snprintf(buf, sizeof(buf),
+                          "ModPerf: preserved active Tier %d & farCap=%.0f across mid-stage PerformanceMode=%s",
+                          curModTier, g_modDynamicFarCap.load(std::memory_order_acquire), kModeNames[mode]);
+            MarathonIOS_LogLine("THERMAL", buf);
+            MarathonIOS_PerfLogEvent("MODPERF", buf);
+        }
     }
 }
 
@@ -22785,7 +22873,9 @@ bool MarathonIOS_NeedsSeparateUiOverlay(void) {
     // Skip separate UI overlay pass when Mod-only reactive Backend=NATIVE direct blit is active.
     if (MarathonIOS_IsReactiveNativeActive()) return false;
     // Separate premultiplied UI render pass is ONLY needed when Temporal upscaling or active 2x FrameGen runs.
+    // Strictly disabled on 60Hz external TV / Chromecast or when FG2x is AutoPaused!
     const bool fgNeedsUi = (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
+                           !IsExternal60HzTVOutput() &&
                            !MarathonIOS_IsLowPowerModeEnabled() &&
                            !g_fgAutoPaused.load(std::memory_order_acquire);
     const bool temporalNeedsUi = (g_upscaleMode.load(std::memory_order_acquire) == MARATHON_IOS_MFX_TEMPORAL);
@@ -22803,9 +22893,11 @@ bool MarathonIOS_ShouldUseCpuBasePacer(bool vsyncEnabled) {
 bool MarathonIOS_MetalFXOwnsPresentation(void) {
     if (g_mfxSuspended.load(std::memory_order_acquire)) return false;
     // Single-owner deferred presentation is ONLY used when 2x Frame Generation is actively running
-    // (so RunMetalFXPacerThread exclusively owns the 3-drawable pool). When FG=Off, LPM=1, or Mod reactive NATIVE,
-    // use clean PlumeDirect + Apple-recommended addScheduledHandler([drawable present])!
+    // on a 120Hz on-device display (so RunMetalFXPacerThread exclusively owns the 3-drawable pool).
+    // When FG=Off, FG=AutoPaused, 60Hz external TV/Chromecast, LPM=1, or Mod reactive NATIVE,
+    // use clean zero-overhead PlumeDirect + Apple-recommended addScheduledHandler([drawable present])!
     return (g_frameGenMode.load(std::memory_order_acquire) != MARATHON_IOS_FG_OFF) &&
+           !IsExternal60HzTVOutput() &&
            !g_fgAutoPaused.load(std::memory_order_acquire) &&
            !MarathonIOS_IsReactiveNativeActive() &&
            !MarathonIOS_IsLowPowerModeEnabled();
@@ -22829,6 +22921,14 @@ const char* MarathonIOS_GetActiveBackendTag(void) {
         case 6: return "MFX-S+FG2x";
         case 7: return "FG2x";
         default: return "NATIVE";
+    }
+}
+
+const char* MarathonIOS_GetActivePresentPathName(void) {
+    switch (g_activePresentPathCode.load(std::memory_order_relaxed)) {
+        case 1: return "SingleOwnerDeferredFIFO";
+        case 2: return "LateAcquireDirect";
+        default: return "PlumeDirect";
     }
 }
 
@@ -23203,7 +23303,9 @@ void MarathonIOS_PerfLogTick1Hz(void) {
         MarathonIOS_GetHardwareProfile(&hp);
         s_perfMaxHz = (hp.maxRefreshHz > 0) ? hp.maxRefreshHz : 60;
     }
-    const double vsyncHz = (vsyncPeriod > 0.001) ? (1.0 / vsyncPeriod) : static_cast<double>(s_perfMaxHz);
+    const double vsyncHz = IsExternal60HzTVOutput()
+        ? 60.0
+        : ((vsyncPeriod > 0.001) ? (1.0 / vsyncPeriod) : static_cast<double>(s_perfMaxHz));
     const int lpm = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? 1 : 0;
 
     const double avgFrameMs = (baseF > 0) ? (static_cast<double>(frSum) / (baseF * 1000.0)) : 0.0;
@@ -23561,7 +23663,9 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     }
 
     const bool needTemporalResources = (upscaleMode == MARATHON_IOS_MFX_TEMPORAL);
+    const bool isTv60Hz = IsExternal60HzTVOutput();
     const bool fgAutoPausedEarly = g_fgAutoPaused.load(std::memory_order_acquire) ||
+                                   isTv60Hz ||
                                    MarathonIOS_IsReactiveNativeActive() ||
                                    MarathonIOS_IsLowPowerModeEnabled();
     const bool fgActiveEarly = (fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPausedEarly && (layer != nil);
@@ -23621,9 +23725,10 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
                             cp.vpScaleY = 1.0f;
                         }
                         EncodeCompositeToDrawable(cmdBuf, lateDrawable.texture, compPSO, sceneTex, uiTex, cp);
-                        [cmdBuf presentDrawable:lateDrawable];
+                        id<CAMetalDrawable> heldFallbackDrawable = lateDrawable;
                         [cmdBuf addScheduledHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
                             (void)cb;
+                            [heldFallbackDrawable present];
                             MarathonIOS_PerfRecordPlumePresent();
                         }];
                         g_activeBackendCode.store(0, std::memory_order_relaxed);
@@ -23671,7 +23776,9 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
 #endif
         modSpatialOutTex = g_mfx.modSpatialOutputTex;
     }
-    const bool fgAutoPaused = g_fgAutoPaused.load(std::memory_order_acquire) ||
+    const bool fgAutoPausedRaw = g_fgAutoPaused.load(std::memory_order_acquire);
+    const bool fgAutoPaused = fgAutoPausedRaw ||
+                              isTv60Hz ||
                               MarathonIOS_IsReactiveNativeActive() ||
                               MarathonIOS_IsLowPowerModeEnabled();
     const bool fgEnabled = (fgWanted != MARATHON_IOS_FG_OFF) && !fgAutoPaused && (layer != nil);
@@ -23721,14 +23828,30 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
     const uint32_t l4W = g_mfx.luma4W, l4H = g_mfx.luma4H;
     const uint32_t l8W = g_mfx.luma8W, l8H = g_mfx.luma8H;
 
-    if (!g_mfx.loggedActiveMode) {
+    g_activePresentPathCode.store(deferredPresent ? (fgEnabled ? 1 : 2) : 0, std::memory_order_relaxed);
+    const bool presentOrFgModeChanged =
+        !g_mfx.loggedActiveMode ||
+        (g_mfx.lastLoggedDeferredPresent != deferredPresent) ||
+        (g_mfx.lastLoggedFgEnabled != fgEnabled) ||
+        (g_mfx.lastLoggedFgAutoPaused != fgAutoPausedRaw) ||
+        (g_mfx.lastLoggedTv60Hz != isTv60Hz);
+    if (presentOrFgModeChanged) {
         g_mfx.loggedActiveMode = true;
+        g_mfx.lastLoggedDeferredPresent = deferredPresent;
+        g_mfx.lastLoggedFgEnabled = fgEnabled;
+        g_mfx.lastLoggedFgAutoPaused = fgAutoPausedRaw;
+        g_mfx.lastLoggedTv60Hz = isTv60Hz;
+        const char* fgStatusLabel = tryAppleFI
+            ? "AppleMTLFXFrameInterpolator(2x)"
+            : (fgEnabled ? "FusedMetal3BidirFG(2x-ZeroWrite)"
+                         : (isTv60Hz ? "Off(TV60Hz)"
+                                     : (fgAutoPaused ? "AutoPaused" : "Off")));
         char buf[224];
         std::snprintf(buf, sizeof(buf),
                       "MetalFX active: %s | out=%ux%u (in=%ux%u) | FrameGen=%s | Present=%s",
                       useTemporal ? "MTLFXTemporalScaler" : (useSpatial ? "Spatial+CAS(BGRA8)" : "Native(BGRA8)"),
                       outW, outH, inW, inH,
-                      tryAppleFI ? "AppleMTLFXFrameInterpolator(2x)" : (fgEnabled ? "FusedMetal3BidirFG(2x-ZeroWrite)" : (fgAutoPaused ? "AutoPaused" : "Off")),
+                      fgStatusLabel,
                       deferredPresent ? (fgEnabled ? "SingleOwnerDeferredFIFO" : "LateAcquireDirect") : "PlumeDirect");
         MarathonIOS_LogLine("METAL_INFO", buf);
     }
@@ -23895,9 +24018,11 @@ bool MarathonIOS_MetalFXEncodeFrame(const MarathonIOSMetalFXFrameInput* in) {
             }
 
             EncodeCompositeToDrawable(cmdBuf, lateDrawable.texture, compositePSO, outScene, outUi, localCp);
-            [cmdBuf presentDrawable:lateDrawable];
+            // Match PlumeDirect's Apple-recommended scheduled-handler [drawable present] so even a
+            // 1-frame ownership handoff NEVER stalls CAImageQueue or inflates cmdBuf GPU/fence time!
             [cmdBuf addScheduledHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
                 (void)cb;
+                [lateDrawable present];
                 MarathonIOS_PerfRecordPlumePresent();
             }];
             return true;

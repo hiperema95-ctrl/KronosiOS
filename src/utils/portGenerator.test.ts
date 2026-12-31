@@ -2412,7 +2412,7 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
   assert.match(lsMm, /const double gpuOverloadRatio = avgPlumeGpuMs \/ \(13\.2 \* budgetScale\);/);
   assert.match(lsMm, /ModPerf: auto-paused FG2x to protect/);
   assert.match(lsMm, /ModPerf: single-jump Tier %d->%d/);
-  assert.match(lsMm, /const bool modShouldReleaseUnusedPool = MarathonIOS_IsModRuntimeActive\(\)/);
+  assert.match(lsMm, /const bool shouldReleaseUnusedPool =/);
   assert.match(lsMm, /Apply the loading-screen-only 0\.65 swapchain outScale cap in Mod Dynamic/);
   assert.match(lsMm, /if \(MarathonIOS_IsReactiveNativeActive\(\)\) return false;/);
 
@@ -2538,7 +2538,7 @@ test('Phase 3.5: Active-gameplay atomic, 3D mipmap lodMinClamp, per-encoder stat
   assert.match(modMgrH, /void MarathonIOS_SetModActiveGameplay\(bool inGameplay\);/);
   assert.match(modMgrH, /bool MarathonIOS_IsModActiveGameplay\(void\);/);
   assert.match(modMgrMm, /static std::atomic<bool> g_modActiveGameplay\{false\};/);
-  assert.match(patcher, /MarathonIOS_SetModActiveGameplay\(iosInGameplay\);/);
+  assert.match(patcher, /MarathonIOS_SetModActiveGameplay\(iosInModStage\);/);
 
   // 2. Mod-path 3D mipmap lodMinClamp (Tier 2: 1.0, Tier 3: 2.0, maxAniso=1; 2D NotMipmapped untouched) + per-encoder state dedup
   assert.match(patcher, /const uint32_t maxAniso = \(tier >= 2\) \? 1u : 2u;/);
@@ -2675,7 +2675,7 @@ test('Step B: Mod Tier 4 zero-shadow + 480p floor, -O3 MarathonRecompLib + Mod 6
 
   // B2: CPU P-Core Relief — explicit -O3 on MarathonRecompLib iOS Release + CADisplayLink paused in Mod 60Hz mode
   assert.match(patcher, /target_compile_options\(MarathonRecompLib PRIVATE -fvisibility=hidden \$<\$<CONFIG:Release>:-O3>\)/);
-  assert.match(platformMm, /const BOOL wantPaused = \(suspended \|\| \(MarathonIOS_IsModRuntimeActive\(\) && fps < 100\)\) \? YES : NO;/);
+  assert.match(platformMm, /const BOOL wantPaused = \(suspended \|\| isExternalTv60Hz \|\| \(MarathonIOS_IsModRuntimeActive\(\) && fps < 100\)\) \? YES : NO;/);
   assert.match(platformMm, /const BOOL modActive = MarathonIOS_IsModRuntimeActive\(\) \? YES : NO;/);
   assert.match(lsMm, /if \(!g_reactiveDirectProMotionSynced\.exchange\(true, std::memory_order_acq_rel\)\) \{\s*MarathonIOS_NotifyFrameGenChanged\(\);\s*\}/);
 
@@ -3445,9 +3445,9 @@ test('Build 2: Tight IB AABB ModCull, zero-flash MTLFXSpatialScaler DRS + loadin
   // Pillar 3: Multi-FPS dynamic budgets + seamless FG2x 6s headroom auto-recovery + stage-exit fgPause reset
   assert.match(lsMm, /const double baseCapFps = std::max\(30\.0, static_cast<double>\(std::max\(30, g_baseFpsLimit\.load\(std::memory_order_acquire\)\)\)\);/);
   assert.match(lsMm, /const double frameBudgetMs = 1000\.0 \/ baseCapFps;/);
-  assert.match(lsMm, /const bool fgRecoverable = \(avgPlumeGpuMs \+ 2\.0 < frameBudgetMs \* 0\.78\) && \(estCpuMs < frameBudgetMs \* 0\.78\) && \(thermal <= 1\);/);
-  assert.match(lsMm, /if \(fgOkSec >= 6\)/);
-  assert.match(lsMm, /ModPerf: auto-resumed FG2x \(6s headroom/);
+  assert.match(lsMm, /const bool fgHeadroom =/);
+  assert.match(lsMm, /if \(fgOkSec >= 3\)/);
+  assert.match(lsMm, /ModPerf: resumed FG2x \(gpu=%.1fms baseFPS=%.1f tier=%d\)/);
   assert.match(lsMm, /const bool wasFgPaused = g_fgAutoPaused\.exchange\(fgExplicitOff, std::memory_order_acq_rel\);/);
 
   // Pillar 4: Advanced Graphics "Ottimizzazione Mod" (Dinamica / Personalizzata + 6 controls + 6-lang locale + config.toml + runtime wiring)
@@ -6587,7 +6587,51 @@ test('KronosiOS v1.1.0 Step 2: True 16:9 fullscreen (zero black bars) + hardware
   }
 });
 
+test('KronosiOS v1.1.0 Performance Fix: Eliminate GPU doubling on Boost/Ultra with heavy mods, enforce PlumeDirect on FG=AutoPaused & 60 Hz TV/Cast, preserve ModPerf/ModFar across Pause/mode switch, and enable 3s FG2x auto-resume', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
 
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const lsH = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
+  // 1. Version stays pinned at 1.1.0
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
 
+  // 2. PlumeDirect present-path telemetry & zero [cmdBuf presentDrawable:] stalls on Plume's main render command buffer
+  assert.match(lsH, /const char\* MarathonIOS_GetActivePresentPathName\(void\);/);
+  assert.match(lsMm, /const char\* MarathonIOS_GetActivePresentPathName\(void\)/);
+  assert.doesNotMatch(lsMm, /\[cmdBuf presentDrawable:/);
+  assert.match(lsMm, /\[heldFallbackDrawable present\];/);
+  assert.match(lsMm, /\[lateDrawable present\]|\[heldDrawable present\]/);
 
+  // 3. External 60 Hz TV Mode & Chromecast strictly bypass 120 Hz FG2x / Pacer / ring pool / separate UI overlay / 120 Hz CADisplayLink
+  assert.match(lsMm, /static inline bool IsExternal60HzTVOutput\(\)/);
+  assert.match(lsMm, /const double vsyncHz = IsExternal60HzTVOutput\(\)/);
+  assert.match(platformMm, /extern "C" bool KronosCastIsStreaming\(void\) __attribute__\(\(weak\)\);/);
+  assert.match(platformMm, /if \(MarathonIOS_IsTVModeActive\(\) \|\| \(KronosCastIsStreaming != nullptr && KronosCastIsStreaming\(\)\)\)/);
+  assert.match(applySh, /else if \(!iosWantSeparateUi && \(g_iosUiOverlayTexture \|\| g_iosUiOverlayFramebuffer\)\)/);
+
+  // 4. Mid-stage PerformanceMode switch preserves active ModPerf Tier & immediately clamps Ultra presets (AA, TransparencyAA, RadialBlur, shadow, reflection, aniso, resScale)
+  assert.match(lsMm, /ModPerf: preserved active Tier %d & farCap=%.0f across mid-stage PerformanceMode=%s/);
+  assert.match(applySh, /const bool configDrifted = g_iosModVideoOverrideActive && \(/);
+  assert.match(applySh, /RAM internal video caps applied: tier=%d res=%.2f shadow=x512 refl=Eighth aniso=%u aa=%d blur=%d present=%s \(zero swapchain resync\)/);
+  assert.match(applySh, /if \(MarathonIOS_IsModRuntimeActive\(\)\)[\s\S]{0,160}MarathonIOS_SyncModRuntimeVideoOverrides\(\);/);
+
+  // 5. Pause / Options menu no longer resets ModFar or drops ModPerf Tier mid-stage (only true stage exit / loading resets)
+  assert.match(applySh, /const bool iosInModStage = \(pIOSGame != nullptr\) && !App::s_isLoading && \(pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage\);/);
+  assert.match(applySh, /MarathonIOS_SetModActiveGameplay\(iosInModStage\);/);
+
+  // 6. Clean 3-second FG2x auto-resume on 120 Hz ProMotion iPhone when stable
+  assert.match(lsMm, /ModPerf: resumed FG2x \(gpu=%.1fms baseFPS=%.1f tier=%d\)/);
+
+  // 7. Zero ObjC++ trailing-return-type blocks, zero forbidden trademarks & 100% byte-for-byte parity on all 27 files
+  assert.doesNotMatch(lsMm, /\^\([^)]*\)\s*->\s*(bool|BOOL|void|int|float)/);
+  assert.doesNotMatch(platformMm, /\^\([^)]*\)\s*->\s*(bool|BOOL|void|int|float)/);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

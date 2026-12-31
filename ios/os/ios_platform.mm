@@ -57,6 +57,8 @@
 #include <os/user.h>
 #include <os/version.h>
 
+extern "C" bool KronosCastIsStreaming(void) __attribute__((weak));
+
 // Lightweight CADisplayLink driver that explicitly declares CAFrameRateRange to iOS ProMotion LTPO
 // and feeds exact hardware VSync phase timestamps to the dedicated MetalFX frame pacer thread.
 // NOTE: Never acquires drawables or submits Metal work on the UIKit main thread!
@@ -97,7 +99,9 @@
         self.hasAppliedRange = NO;
         self.lastPaused = NO;
     }
-    const BOOL wantPaused = (suspended || (MarathonIOS_IsModRuntimeActive() && fps < 100)) ? YES : NO;
+    const BOOL isExternalTv60Hz = (MarathonIOS_IsTVModeActive() ||
+                                   (KronosCastIsStreaming != nullptr && KronosCastIsStreaming())) ? YES : NO;
+    const BOOL wantPaused = (suspended || isExternalTv60Hz || (MarathonIOS_IsModRuntimeActive() && fps < 100)) ? YES : NO;
     if (wantPaused) {
         if (!self.lastPaused || !self.displayLink.paused) {
             self.displayLink.paused = YES;
@@ -997,6 +1001,10 @@ static void WriteRawDebugLogLocked(const char* tag, const char* msg) {
 static int ComputeEffectiveTargetFps(int userFps, int thermal) {
     (void)userFps;
     (void)thermal;
+    // 60Hz external TV (AirPlay/HDMI/Chromecast): always stay cleanly aligned to 60Hz!
+    if (MarathonIOS_IsTVModeActive() || (KronosCastIsStreaming != nullptr && KronosCastIsStreaming())) {
+        return 60;
+    }
     // When 2x Frame Generation is active, ProMotion display cadence pins 120Hz while guest simulation stays at 60Hz (true 1x speed).
     const int fgOut = MarathonIOS_GetFrameGenOutputFPS();
     if (fgOut >= 100) {
@@ -1861,6 +1869,7 @@ void MarathonIOS_SetTVModeActive(bool active) {
     const bool prev = g_tvModeActive.exchange(active, std::memory_order_acq_rel);
     if (prev != active) {
         RefreshSpatialAudioRouteProfile(true);
+        MarathonIOS_NotifyFrameGenChanged();
     }
 }
 
@@ -2337,8 +2346,10 @@ void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds) {
 void MarathonIOS_ApplyProMotionRefreshRate(int targetFps) {
     const BOOL suspended = IsRenderingPaused() ? YES : NO;
     const BOOL modActive = MarathonIOS_IsModRuntimeActive() ? YES : NO;
+    const BOOL tvActive = (MarathonIOS_IsTVModeActive() ||
+                           (KronosCastIsStreaming != nullptr && KronosCastIsStreaming())) ? YES : NO;
     static std::atomic<int> s_lastAppliedKey{-1};
-    const int key = (targetFps << 2) | (suspended ? 2 : 0) | (modActive ? 1 : 0);
+    const int key = (targetFps << 3) | (tvActive ? 4 : 0) | (suspended ? 2 : 0) | (modActive ? 1 : 0);
     if (s_lastAppliedKey.exchange(key, std::memory_order_acq_rel) == key) return;
 
     auto updateBlock = ^{

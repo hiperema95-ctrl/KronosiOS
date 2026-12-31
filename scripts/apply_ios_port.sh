@@ -4940,10 +4940,16 @@ if cfg_p.exists():
             'static EShadowResolution g_iosModSavedShadow = EShadowResolution::x512;\n'
             'static EReflectionResolution g_iosModSavedRefl = EReflectionResolution::Quarter;\n'
             'static uint32_t g_iosModSavedAniso = 4u;\n'
+            'static EAntiAliasing g_iosModSavedAA = EAntiAliasing::Off;\n'
+            'static bool g_iosModSavedTransAA = false;\n'
+            'static ERadialBlur g_iosModSavedBlur = ERadialBlur::Off;\n'
             'static float g_iosModAppliedResScale = 0.75f;\n'
             'static EShadowResolution g_iosModAppliedShadow = EShadowResolution::x512;\n'
             'static EReflectionResolution g_iosModAppliedRefl = EReflectionResolution::Quarter;\n'
             'static uint32_t g_iosModAppliedAniso = 4u;\n'
+            'static EAntiAliasing g_iosModAppliedAA = EAntiAliasing::Off;\n'
+            'static bool g_iosModAppliedTransAA = false;\n'
+            'static ERadialBlur g_iosModAppliedBlur = ERadialBlur::Off;\n'
             'struct IOSModConfigSaveScope\n'
             '{\n'
             '    bool active = false;\n'
@@ -4965,10 +4971,19 @@ if cfg_p.exists():
             '            g_iosModSavedRefl = Config::ReflectionResolution.Value;\n'
             '        if (Config::AnisotropicFiltering.Value != g_iosModAppliedAniso)\n'
             '            g_iosModSavedAniso = Config::AnisotropicFiltering.Value;\n'
+            '        if (Config::AntiAliasing.Value != g_iosModAppliedAA)\n'
+            '            g_iosModSavedAA = Config::AntiAliasing.Value;\n'
+            '        if (Config::TransparencyAntiAliasing.Value != g_iosModAppliedTransAA)\n'
+            '            g_iosModSavedTransAA = Config::TransparencyAntiAliasing.Value;\n'
+            '        if (Config::RadialBlur.Value != g_iosModAppliedBlur)\n'
+            '            g_iosModSavedBlur = Config::RadialBlur.Value;\n'
             '        Config::ResolutionScale.Value = g_iosModSavedResScale;\n'
             '        Config::ShadowResolution.Value = g_iosModSavedShadow;\n'
             '        Config::ReflectionResolution.Value = g_iosModSavedRefl;\n'
             '        Config::AnisotropicFiltering.Value = g_iosModSavedAniso;\n'
+            '        Config::AntiAliasing.Value = g_iosModSavedAA;\n'
+            '        Config::TransparencyAntiAliasing.Value = g_iosModSavedTransAA;\n'
+            '        Config::RadialBlur.Value = g_iosModSavedBlur;\n'
             '    }\n'
             '    ~IOSModConfigSaveScope()\n'
             '    {\n'
@@ -4980,10 +4995,16 @@ if cfg_p.exists():
             '        Config::ShadowResolution.Value = EShadowResolution::x512;\n'
             '        Config::ReflectionResolution.Value = EReflectionResolution::Eighth;\n'
             '        Config::AnisotropicFiltering.Value = targetAniso;\n'
+            '        Config::AntiAliasing.Value = EAntiAliasing::Off;\n'
+            '        Config::TransparencyAntiAliasing.Value = false;\n'
+            '        Config::RadialBlur.Value = ERadialBlur::Off;\n'
             '        g_iosModAppliedResScale = targetRes;\n'
             '        g_iosModAppliedShadow = EShadowResolution::x512;\n'
             '        g_iosModAppliedRefl = EReflectionResolution::Eighth;\n'
             '        g_iosModAppliedAniso = targetAniso;\n'
+            '        g_iosModAppliedAA = EAntiAliasing::Off;\n'
+            '        g_iosModAppliedTransAA = false;\n'
+            '        g_iosModAppliedBlur = ERadialBlur::Off;\n'
             '        MarathonIOS_SetRenderScale(targetRes);\n'
             '    }\n'
             '};\n'
@@ -5027,13 +5048,36 @@ if cfg_p.exists():
             '                if (Config::AnisotropicFiltering.Value != g_iosModSavedAniso) changed = true;\n'
             '                Config::AnisotropicFiltering.Value = g_iosModSavedAniso;\n'
             '            }\n'
+            '            if (Config::AntiAliasing.Value == g_iosModAppliedAA)\n'
+            '            {\n'
+            '                if (Config::AntiAliasing.Value != g_iosModSavedAA) changed = true;\n'
+            '                Config::AntiAliasing.Value = g_iosModSavedAA;\n'
+            '            }\n'
+            '            if (Config::TransparencyAntiAliasing.Value == g_iosModAppliedTransAA)\n'
+            '            {\n'
+            '                if (Config::TransparencyAntiAliasing.Value != g_iosModSavedTransAA) changed = true;\n'
+            '                Config::TransparencyAntiAliasing.Value = g_iosModSavedTransAA;\n'
+            '            }\n'
+            '            if (Config::RadialBlur.Value == g_iosModAppliedBlur)\n'
+            '            {\n'
+            '                if (Config::RadialBlur.Value != g_iosModSavedBlur) changed = true;\n'
+            '                Config::RadialBlur.Value = g_iosModSavedBlur;\n'
+            '            }\n'
             '        }\n'
             '        g_iosModAppliedTier = 0;\n'
             '        g_iosModAppliedResCap = resCap;\n'
             '        g_iosModAppliedResFloor = resFloor;\n'
             '        return changed;\n'
             '    }\n'
-            '    if (g_iosModVideoOverrideActive && tier == g_iosModAppliedTier && !resCapChanged)\n'
+            '    const bool configDrifted = g_iosModVideoOverrideActive && (\n'
+            '        std::fabs(Config::ResolutionScale.Value - g_iosModAppliedResScale) > 0.001f ||\n'
+            '        Config::ShadowResolution.Value != g_iosModAppliedShadow ||\n'
+            '        Config::ReflectionResolution.Value != g_iosModAppliedRefl ||\n'
+            '        Config::AnisotropicFiltering.Value != g_iosModAppliedAniso ||\n'
+            '        Config::AntiAliasing.Value != g_iosModAppliedAA ||\n'
+            '        Config::TransparencyAntiAliasing.Value != g_iosModAppliedTransAA ||\n'
+            '        Config::RadialBlur.Value != g_iosModAppliedBlur);\n'
+            '    if (g_iosModVideoOverrideActive && tier == g_iosModAppliedTier && !resCapChanged && !configDrifted)\n'
             '        return false;\n'
             '    if (!g_iosModVideoOverrideActive)\n'
             '    {\n'
@@ -5042,6 +5086,9 @@ if cfg_p.exists():
             '        g_iosModSavedShadow = Config::ShadowResolution.Value;\n'
             '        g_iosModSavedRefl = Config::ReflectionResolution.Value;\n'
             '        g_iosModSavedAniso = Config::AnisotropicFiltering.Value;\n'
+            '        g_iosModSavedAA = Config::AntiAliasing.Value;\n'
+            '        g_iosModSavedTransAA = Config::TransparencyAntiAliasing.Value;\n'
+            '        g_iosModSavedBlur = Config::RadialBlur.Value;\n'
             '    }\n'
             '    else\n'
             '    {\n'
@@ -5053,12 +5100,21 @@ if cfg_p.exists():
             '            g_iosModSavedRefl = Config::ReflectionResolution.Value;\n'
             '        if (Config::AnisotropicFiltering.Value != g_iosModAppliedAniso)\n'
             '            g_iosModSavedAniso = Config::AnisotropicFiltering.Value;\n'
+            '        if (Config::AntiAliasing.Value != g_iosModAppliedAA)\n'
+            '            g_iosModSavedAA = Config::AntiAliasing.Value;\n'
+            '        if (Config::TransparencyAntiAliasing.Value != g_iosModAppliedTransAA)\n'
+            '            g_iosModSavedTransAA = Config::TransparencyAntiAliasing.Value;\n'
+            '        if (Config::RadialBlur.Value != g_iosModAppliedBlur)\n'
+            '            g_iosModSavedBlur = Config::RadialBlur.Value;\n'
             '    }\n'
             '    const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.45f, 1.00f);\n'
             '    const EShadowResolution targetShadow = EShadowResolution::x512;\n'
             '    const EReflectionResolution targetRefl = EReflectionResolution::Eighth;\n'
             '    const uint32_t maxAniso = (tier >= 2) ? 1u : 2u;\n'
             '    const uint32_t targetAniso = std::min(g_iosModSavedAniso, maxAniso);\n'
+            '    const EAntiAliasing targetAA = EAntiAliasing::Off;\n'
+            '    const bool targetTransAA = false;\n'
+            '    const ERadialBlur targetBlur = ERadialBlur::Off;\n'
             '    bool changed = false;\n'
             '    if (std::fabs(Config::ResolutionScale.Value - targetRes) > 0.001f)\n'
             '    {\n'
@@ -5081,6 +5137,21 @@ if cfg_p.exists():
             '        Config::AnisotropicFiltering.Value = targetAniso;\n'
             '        changed = true;\n'
             '    }\n'
+            '    if (Config::AntiAliasing.Value != targetAA)\n'
+            '    {\n'
+            '        Config::AntiAliasing.Value = targetAA;\n'
+            '        changed = true;\n'
+            '    }\n'
+            '    if (Config::TransparencyAntiAliasing.Value != targetTransAA)\n'
+            '    {\n'
+            '        Config::TransparencyAntiAliasing.Value = targetTransAA;\n'
+            '        changed = true;\n'
+            '    }\n'
+            '    if (Config::RadialBlur.Value != targetBlur)\n'
+            '    {\n'
+            '        Config::RadialBlur.Value = targetBlur;\n'
+            '        changed = true;\n'
+            '    }\n'
             '    g_iosModAppliedTier = tier;\n'
             '    g_iosModAppliedResCap = resCap;\n'
             '    g_iosModAppliedResFloor = resFloor;\n'
@@ -5088,11 +5159,14 @@ if cfg_p.exists():
             '    g_iosModAppliedShadow = targetShadow;\n'
             '    g_iosModAppliedRefl = targetRefl;\n'
             '    g_iosModAppliedAniso = targetAniso;\n'
+            '    g_iosModAppliedAA = targetAA;\n'
+            '    g_iosModAppliedTransAA = targetTransAA;\n'
+            '    g_iosModAppliedBlur = targetBlur;\n'
             '    if (changed)\n'
             '    {\n'
-            '        char msg[160];\n'
-            '        std::snprintf(msg, sizeof(msg), "RAM internal video caps applied: tier=%d res=%.2f shadow=x512 refl=Eighth aniso=%u (zero swapchain resync)",\n'
-            '                      tier, targetRes, targetAniso);\n'
+            '        char msg[224];\n'
+            '        std::snprintf(msg, sizeof(msg), "RAM internal video caps applied: tier=%d res=%.2f shadow=x512 refl=Eighth aniso=%u aa=%d blur=%d present=%s (zero swapchain resync)",\n'
+            '                      tier, targetRes, targetAniso, static_cast<int>(targetAA), static_cast<int>(targetBlur), MarathonIOS_GetActivePresentPathName());\n'
             '        MarathonIOS_PerfLogEvent("MODPERF", msg);\n'
             '    }\n'
             '    return changed;\n'
@@ -5285,6 +5359,11 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EModThermalTierOverride)
             ApplyIOSPerformanceModePreset(def->Value, true);
         }
         SyncIOSMetalFXFromConfig();
+        if (MarathonIOS_IsModRuntimeActive())
+        {
+            // Immediately re-apply active ModPerf RAM caps before a single uncapped Boost/Ultra frame renders!
+            MarathonIOS_SyncModRuntimeVideoOverrides();
+        }
     };
     Config::MultiplayerSplitScreen.Callback = [](ConfigDef<bool>* def)
     {
@@ -6959,11 +7038,13 @@ PPC_FUNC_IMPL(__imp__sub_825EA610);'''
         const auto pIOSGameMode = pDoc->GetDocMode<Sonicteam::GameMode>("GameMode");
         const auto pIOSGame = pIOSGameMode ? pIOSGameMode->GetGame() : nullptr;
         const bool iosPausedOrMenu = App::s_isLoading || App::s_isPaused || OptionsMenu::s_isVisible || (pIOSGame == nullptr);
+        // Preserve active ModPerf/ModFar across in-stage Pause Menu & Options Menu (ONLY reset on true stage exit or loading!)
+        const bool iosInModStage = (pIOSGame != nullptr) && !App::s_isLoading && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage);
         const bool iosInMessage = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Message);
         const bool iosInGameplay = (pIOSGame != nullptr) && !iosPausedOrMenu && (pIOSGame->m_State == Sonicteam::GameImp::GameState_Stage);
         const bool iosInCutscene = (pIOSGame != nullptr) && !iosPausedOrMenu && !iosInGameplay && !iosInMessage;
         MarathonIOS_SetGameplayHapticsContext(iosInGameplay, iosInCutscene, iosPausedOrMenu);
-        MarathonIOS_SetModActiveGameplay(iosInGameplay);
+        MarathonIOS_SetModActiveGameplay(iosInModStage);
         if (!iosInGameplay)
         {
             MarathonIOSPlayerHapticsSnapshot idleSnap{};
@@ -14008,6 +14089,13 @@ static void BeginCommandList()
             g_iosUiOverlayWidth = g_intermediaryBackBufferTextureWidth;
             g_iosUiOverlayHeight = g_intermediaryBackBufferTextureHeight;
         }
+    }
+    else if (!iosWantSeparateUi && (g_iosUiOverlayTexture || g_iosUiOverlayFramebuffer))
+    {
+        // Immediately retire separate UI overlay when FG2x pauses or 60Hz TV Mode activates (zero lingering pass/VRAM!)
+        MarathonIOS_RetireUiOverlay();
+        g_iosUiOverlayWidth = 0;
+        g_iosUiOverlayHeight = 0;
     }
     const bool iosSeparateUi =
         iosWantSeparateUi &&

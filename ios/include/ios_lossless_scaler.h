@@ -111,6 +111,7 @@ bool MarathonIOS_MetalFXOwnsPresentation(void);
 bool MarathonIOS_IsFrameGenSupported(void);
 bool MarathonIOS_IsFrameGenRuntimeActive(void);
 const char* MarathonIOS_GetActiveBackendTag(void);
+const char* MarathonIOS_GetActivePresentPathName(void);
 
 // Reactive <60 baseFPS Backend=NATIVE fallback (unified for Vanilla & Mods; strictly inactive while holding 60 FPS)
 bool MarathonIOS_IsReactiveNativeActive(void);
