@@ -180,9 +180,15 @@ static std::atomic<const char*> g_lastRenderPhase{"idle"};
 static std::atomic<uint64_t> g_hbFrameCount{0};
 static std::atomic<int> g_stallDumpStage{0};
 
-// App foreground/background & AirPlay TV display-swap lifecycle state (prevents kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted & orphaned CAMetalLayer crashes)
-static std::atomic<bool> g_appSuspended{false};
-static std::atomic<bool> g_displaySwapParked{false};
+// Unified atomic Metal park reason bitmask & foreground/background lifecycle state
+// (eliminates split g_appSuspended/g_displaySwapParked orphans across overlays, rapid resign/active bounces, TV handoff & Duo transitions)
+static constexpr uint32_t kParkLifecycle     = MARATHON_PARK_LIFECYCLE;
+static constexpr uint32_t kParkTVHandoff     = MARATHON_PARK_TV_HANDOFF;
+static constexpr uint32_t kParkDuoTransition = MARATHON_PARK_DUO_TRANSITION;
+static std::atomic<uint32_t> g_metalParkReasons{0u};
+static std::atomic<bool> g_appInBackground{false};
+static std::atomic<bool> g_uiAppStateActive{true};
+static std::atomic<bool> g_tvHandoffInFlight{false};
 static std::atomic<bool> g_renderThreadInFlight{false};
 static std::atomic<bool> g_swapChainForceResync{false};
 static std::atomic<bool> g_tvModeActive{false};
@@ -191,6 +197,10 @@ static std::mutex g_suspendMutex;
 static std::condition_variable g_suspendCv;
 static std::mutex g_renderIdleMutex;
 static std::condition_variable g_renderIdleCv;
+
+static inline bool IsLifecycleParked() {
+    return (g_metalParkReasons.load(std::memory_order_acquire) & kParkLifecycle) != 0u;
+}
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) __attribute__((weak));
 extern "C" void MarathonIOS_DrainPlumeInFlightGPU(void) __attribute__((weak));
@@ -838,7 +848,7 @@ static void ScheduleIOSAudioRecovery(const char* reason, bool forceReopen, int a
     if (gen != g_audioRecoveryGen.load(std::memory_order_acquire)) {
         return;
     }
-    if (g_appSuspended.load(std::memory_order_acquire)) {
+    if (IsLifecycleParked()) {
         return;
     }
 
@@ -923,7 +933,7 @@ static void TriggerIOSAudioRecovery(const char* reason, bool forceReopen) {
 static void CheckIOSAudioHealthOnForeground(const char* reason) {
     const char* safeReason = reason ? reason : "DidBecomeActive";
     dispatch_async(GetIOSAudioRecoveryQueue(), ^{
-        if (g_appSuspended.load(std::memory_order_acquire)) {
+        if (IsLifecycleParked()) {
             return;
         }
         const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
@@ -1245,25 +1255,36 @@ static void RegisterIOSLifecycleObservers() {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+            // Transient overlays: keep g_appInBackground=false so in-flight CB commits & signals its fence cleanly.
+            g_uiAppStateActive.store(false, std::memory_order_release);
             MarathonIOS_SetAppSuspended(true);
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-            // Idempotent hard GPU/render drain BEFORE DidEnterBackground returns so iOS NEVER
-            // hits gpus_ReturnNotPermittedKillClient even if WillResignActive already set suspended=true!
+            // Drain GPU before returning (no background GPU kill).
+            g_uiAppStateActive.store(false, std::memory_order_release);
             MarathonIOS_SetAppSuspended(true);
+            g_appInBackground.store(true, std::memory_order_release);
             MarathonIOS_LosslessOnSuspendChanged(true);
             WaitForRenderThreadIdle(400);
             if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
                 MarathonIOS_DrainPlumeInFlightGPU();
             }
         }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            g_appInBackground.store(false, std::memory_order_release);
+        }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+            g_appInBackground.store(false, std::memory_order_release);
+            g_uiAppStateActive.store(true, std::memory_order_release);
             MarathonIOS_SetAppSuspended(false);
             CheckIOSAudioHealthOnForeground("DidBecomeActive");
             MarathonIOS_CloudSaveOnAppForeground();
@@ -1332,7 +1353,7 @@ static void RegisterIOSLifecycleObservers() {
                 (reasonVal == AVAudioSessionRouteChangeReasonOverride) ||
                 (reasonVal == AVAudioSessionRouteChangeReasonNewDeviceAvailable) ||
                 (reasonVal == AVAudioSessionRouteChangeReasonRouteConfigurationChange);
-            if (relevantRouteShift && !g_appSuspended.load(std::memory_order_acquire)) {
+            if (relevantRouteShift && !IsLifecycleParked()) {
                 const bool interrupted = g_audioSessionInterrupted.load(std::memory_order_acquire);
                 const bool outputStopped = (MarathonIOS_AudioIsOutputRunning != nullptr) && !MarathonIOS_AudioIsOutputRunning();
                 if (interrupted || outputStopped) {
@@ -1381,11 +1402,11 @@ static void StartFreezeWatchdogThread() {
                 FlushChannelIfDirty(g_inputLog);
                 FlushChannelIfDirty(g_cloudModsLog);
             }
-            if (!g_appSuspended.load(std::memory_order_acquire) && !g_displaySwapParked.load(std::memory_order_acquire)) {
+            if (g_metalParkReasons.load(std::memory_order_acquire) == 0u) {
                 MarathonIOS_PerfLogTick1Hz();
             }
             if (!g_watchdogArmed.load(std::memory_order_acquire)) continue;
-            if (g_appSuspended.load(std::memory_order_acquire) || g_displaySwapParked.load(std::memory_order_acquire)) {
+            if (g_metalParkReasons.load(std::memory_order_acquire) != 0u) {
                 uint64_t nowPaused = MonotonicNowMs();
                 g_lastMainHbMs.store(nowPaused, std::memory_order_release);
                 g_lastRenderHbMs.store(nowPaused, std::memory_order_release);
@@ -1687,13 +1708,47 @@ void MarathonIOS_RenderHeartbeat(const char* phase) {
 }
 
 static inline bool IsRenderingPaused() {
-    return g_appSuspended.load(std::memory_order_acquire) ||
-           g_displaySwapParked.load(std::memory_order_acquire);
+    return g_metalParkReasons.load(std::memory_order_acquire) != 0u;
 }
 
+static void WakeAllRenderWaitersIfUnparked(bool forceSwapResync, bool resumeAudio) {
+    if (forceSwapResync) {
+        g_swapChainForceResync.store(true, std::memory_order_release);
+        if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+            MarathonIOS_ResetMetalLayerCache();
+        }
+    }
+    if (g_metalParkReasons.load(std::memory_order_acquire) != 0u) {
+        return;
+    }
+    const uint64_t now = MonotonicNowMs();
+    g_lastMainHbMs.store(now, std::memory_order_release);
+    g_lastRenderHbMs.store(now, std::memory_order_release);
+    g_stallDumpStage.store(0, std::memory_order_relaxed);
+    MarathonIOS_LosslessOnSuspendChanged(false);
+    {
+        std::lock_guard<std::mutex> lock(g_suspendMutex);
+    }
+    g_suspendCv.notify_all();
+    MarathonIOS_WakeMainRunLoop();
+    RefreshThermalAndProMotion(false);
+    if (resumeAudio) {
+        RefreshSpatialAudioRouteProfile(false);
+        const bool wasPausedByBg = g_audioPausedByBackground.exchange(false, std::memory_order_acq_rel);
+        CheckIOSAudioHealthOnForeground(wasPausedByBg ? "BackgroundResume" : "AppResume");
+    }
+}
 
 bool MarathonIOS_IsAppSuspended(void) {
     return IsRenderingPaused();
+}
+
+bool MarathonIOS_IsAppInBackground(void) {
+    return g_appInBackground.load(std::memory_order_acquire);
+}
+
+uint32_t MarathonIOS_GetMetalParkMask(void) {
+    return g_metalParkReasons.load(std::memory_order_acquire);
 }
 
 void MarathonIOS_RenderThreadEnter(void) {
@@ -1715,39 +1770,73 @@ void MarathonIOS_RenderThreadLeave(void) {
     MarathonIOS_WakeMainRunLoop();
 }
 
-void MarathonIOS_VideoParkForDisplaySwap(bool park) {
+void MarathonIOS_SetMetalParkReason(uint32_t reasonMask, bool parked) {
     EnsureDiagnosticsInitialized();
-    const bool prev = g_displaySwapParked.exchange(park, std::memory_order_acq_rel);
-    if (park) {
-        if (!prev) {
+    const uint32_t validBits = reasonMask & (kParkLifecycle | kParkTVHandoff | kParkDuoTransition);
+    if (validBits == 0u) return;
+
+    if (parked) {
+        if ((validBits & kParkTVHandoff) != 0u) {
+            g_tvHandoffInFlight.store(true, std::memory_order_release);
+        }
+        const uint32_t prevMask = g_metalParkReasons.fetch_or(validBits, std::memory_order_acq_rel);
+        if (prevMask == 0u) {
             MarathonIOS_LosslessOnSuspendChanged(true);
         }
         // Synchronously drain any in-flight Metal command submission on g_renderThread (bounded wait, zero UIKit deadlock)
         WaitForRenderThreadIdle(300);
-        if (!prev) {
+        if ((validBits & kParkTVHandoff) != 0u && (prevMask & kParkTVHandoff) == 0u) {
             MarathonIOS_LogLine("TVMODE", "Metal render pipeline parked safely for external display handoff");
         }
     } else {
+        if ((validBits & kParkTVHandoff) != 0u) {
+            g_tvHandoffInFlight.store(false, std::memory_order_release);
+        }
+        const uint32_t prevMask = g_metalParkReasons.fetch_and(~validBits, std::memory_order_acq_rel);
+        const uint32_t newMask = prevMask & ~validBits;
         g_swapChainForceResync.store(true, std::memory_order_release);
         if (MarathonIOS_ResetMetalLayerCache != nullptr) {
             MarathonIOS_ResetMetalLayerCache();
         }
-        if (!g_appSuspended.load(std::memory_order_acquire)) {
-            uint64_t now = MonotonicNowMs();
-            g_lastMainHbMs.store(now, std::memory_order_release);
-            g_lastRenderHbMs.store(now, std::memory_order_release);
-            g_stallDumpStage.store(0, std::memory_order_relaxed);
-            MarathonIOS_LosslessOnSuspendChanged(false);
-            {
-                std::lock_guard<std::mutex> lock(g_suspendMutex);
-            }
-            g_suspendCv.notify_all();
-            RefreshThermalAndProMotion(false);
-            if (prev) {
+        if (newMask == 0u) {
+            WakeAllRenderWaitersIfUnparked(/*forceSwapResync=*/false, /*resumeAudio=*/false);
+            if ((validBits & kParkTVHandoff) != 0u && (prevMask & kParkTVHandoff) != 0u) {
                 MarathonIOS_LogLine("TVMODE", "Metal render pipeline resumed with forced swapchain resync");
             }
         }
     }
+}
+
+void MarathonIOS_VideoParkForDisplaySwap(bool park) {
+    MarathonIOS_SetMetalParkReason(kParkTVHandoff, park);
+}
+
+bool MarathonIOS_TryRecoverStaleMetalPark(void) {
+    const uint32_t curMask = g_metalParkReasons.load(std::memory_order_acquire);
+    if (curMask == 0u) return false;
+
+    const bool appActive = [NSThread isMainThread]
+        ? ([UIApplication sharedApplication].applicationState == UIApplicationStateActive)
+        : g_uiAppStateActive.load(std::memory_order_acquire);
+    if (!appActive) return false;
+    if (g_tvHandoffInFlight.load(std::memory_order_acquire)) return false;
+
+    uint32_t staleBits = kParkLifecycle | kParkDuoTransition;
+    if (!g_tvModeActive.load(std::memory_order_acquire)) {
+        staleBits |= kParkTVHandoff;
+    }
+    const uint32_t oldMask = g_metalParkReasons.fetch_and(~staleBits, std::memory_order_acq_rel);
+    if ((oldMask & staleBits) == 0u) {
+        return false;
+    }
+    g_appInBackground.store(false, std::memory_order_release);
+    WakeAllRenderWaitersIfUnparked(/*forceSwapResync=*/true, /*resumeAudio=*/true);
+    char recMsg[160];
+    std::snprintf(recMsg, sizeof(recMsg),
+                  "Cleared stale Metal park mask=0x%x during active fence wait",
+                  oldMask);
+    MarathonIOS_LogLine("LIFECYCLE_RECOVER", recMsg);
+    return true;
 }
 
 void MarathonIOS_RequestSwapChainResync(void) {
@@ -2109,7 +2198,7 @@ void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount)
     if (!in6chPlanar || frameCount == 0) return;
     const bool inGameplay = g_audioHapticsInGameplay.load(std::memory_order_acquire);
     const bool inCutscene = g_audioHapticsInCutscene.load(std::memory_order_acquire);
-    if (g_appSuspended.load(std::memory_order_acquire) || (!inGameplay && !inCutscene)) {
+    if (IsLifecycleParked() || (!inGameplay && !inCutscene)) {
         g_audioHapticsAnalyzer.Reset();
         return;
     }
@@ -2118,19 +2207,16 @@ void MarathonIOS_FeedAudioHaptics(const float* in6chPlanar, uint32_t frameCount)
 
 void MarathonIOS_SetAppSuspended(bool suspended) {
     EnsureDiagnosticsInitialized();
-    bool prev = g_appSuspended.exchange(suspended, std::memory_order_acq_rel);
-    if (prev == suspended) {
-        if (suspended) {
+    if (suspended) {
+        const uint32_t prevMask = g_metalParkReasons.fetch_or(kParkLifecycle, std::memory_order_acq_rel);
+        if ((prevMask & kParkLifecycle) != 0u) {
             // Idempotent safety: ensure any late-arriving render/GPU work is drained before backgrounding
             WaitForRenderThreadIdle(400);
             if (MarathonIOS_DrainPlumeInFlightGPU != nullptr) {
                 MarathonIOS_DrainPlumeInFlightGPU();
             }
+            return;
         }
-        return;
-    }
-
-    if (suspended) {
         // 1. Immediately pause MetalFX pacer & drain any in-flight pacer MTLCommandBuffer (NEVER per-frame!)
         MarathonIOS_LosslessOnSuspendChanged(true);
         MarathonIOS_ResetVirtualControllerInputs();
@@ -2151,30 +2237,42 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
         g_lastMainHbMs.store(nowBg, std::memory_order_release);
         g_lastRenderHbMs.store(nowBg, std::memory_order_release);
         g_stallDumpStage.store(0, std::memory_order_relaxed);
-        MarathonIOS_LogLine("LIFECYCLE", "App suspended (lock/background) — drained GPU, paused audio & watchdog cleanly");
+        const uint32_t curMask = g_metalParkReasons.load(std::memory_order_acquire);
+        char suspMsg[160];
+        std::snprintf(suspMsg, sizeof(suspMsg),
+                      "App suspended (lock/background) — drained GPU, paused audio & watchdog cleanly (parkMask=0x%x)",
+                      curMask);
+        MarathonIOS_LogLine("LIFECYCLE", suspMsg);
     } else {
-        g_swapChainForceResync.store(true, std::memory_order_release);
-        if (MarathonIOS_ResetMetalLayerCache != nullptr) {
-            MarathonIOS_ResetMetalLayerCache();
+        g_appInBackground.store(false, std::memory_order_release);
+        uint32_t clearBits = kParkLifecycle;
+        // When TVMode == 0 and no active TV display handoff is running, assert/clear any stale kParkTVHandoff bit!
+        if (!g_tvModeActive.load(std::memory_order_acquire) && !g_tvHandoffInFlight.load(std::memory_order_acquire)) {
+            clearBits |= kParkTVHandoff;
         }
-        // Always reset watchdog timestamps on foreground return so long background sleep never triggers a false stall!
-        uint64_t now = MonotonicNowMs();
-        g_lastMainHbMs.store(now, std::memory_order_release);
-        g_lastRenderHbMs.store(now, std::memory_order_release);
-        g_stallDumpStage.store(0, std::memory_order_relaxed);
-        // Only unpark GPU when display-swap handoff isn't actively holding the park lock (e.g. AirPlay unlock retry!)
-        if (!g_displaySwapParked.load(std::memory_order_acquire)) {
-            MarathonIOS_LosslessOnSuspendChanged(false);
-            {
-                std::lock_guard<std::mutex> lock(g_suspendMutex);
+        const uint32_t prevMask = g_metalParkReasons.fetch_and(~clearBits, std::memory_order_acq_rel);
+        const uint32_t newMask = prevMask & ~clearBits;
+        const bool wasLifecycleParked = (prevMask & kParkLifecycle) != 0u;
+        // Always wake all waiters & verify swapchain whenever unparked — immune to rapid <100ms resign/active bounces!
+        if (newMask == 0u) {
+            WakeAllRenderWaitersIfUnparked(/*forceSwapResync=*/true, /*resumeAudio=*/wasLifecycleParked);
+        } else {
+            g_swapChainForceResync.store(true, std::memory_order_release);
+            if (MarathonIOS_ResetMetalLayerCache != nullptr) {
+                MarathonIOS_ResetMetalLayerCache();
             }
-            g_suspendCv.notify_all();
-            RefreshThermalAndProMotion(false);
-            RefreshSpatialAudioRouteProfile(false);
-            const bool wasPausedByBg = g_audioPausedByBackground.exchange(false, std::memory_order_acq_rel);
-            CheckIOSAudioHealthOnForeground(wasPausedByBg ? "BackgroundResume" : "AppResume");
+            const uint64_t now = MonotonicNowMs();
+            g_lastMainHbMs.store(now, std::memory_order_release);
+            g_lastRenderHbMs.store(now, std::memory_order_release);
+            g_stallDumpStage.store(0, std::memory_order_relaxed);
         }
-        MarathonIOS_LogLine("LIFECYCLE", "App active (foreground/unlocked) — resuming Metal, audio & watchdog cleanly");
+        if (wasLifecycleParked) {
+            char actMsg[160];
+            std::snprintf(actMsg, sizeof(actMsg),
+                          "App active (foreground/unlocked) — resuming Metal, audio & watchdog cleanly (parkMask=0x%x)",
+                          newMask);
+            MarathonIOS_LogLine("LIFECYCLE", actMsg);
+        }
     }
 }
 
@@ -2421,7 +2519,7 @@ static void StartDiagMainThreadStallProbe() {
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         while (g_diagSessionActive.load(std::memory_order_acquire)) {
-            if (!g_appSuspended.load(std::memory_order_acquire)) {
+            if (!IsLifecycleParked()) {
                 bool inFlightExp = false;
                 if (g_diagMainProbeInFlight.compare_exchange_strong(inFlightExp, true, std::memory_order_acq_rel)) {
                     const uint64_t t0 = MonotonicNowUs();

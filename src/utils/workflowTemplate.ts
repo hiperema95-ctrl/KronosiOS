@@ -9753,6 +9753,8 @@ if metal_cpp.exists():
             "#include \\"ios_bc_decode.h\\"\\n"
             'extern "C" void MarathonIOS_LogLine(const char* tag, const char* msg);\\n'
             'extern "C" bool MarathonIOS_IsAppSuspended(void);\\n'
+            'extern "C" bool MarathonIOS_IsAppInBackground(void);\\n'
+            'extern "C" bool MarathonIOS_TryRecoverStaleMetalPark(void);\\n'
             'extern "C" int MarathonIOS_GetTargetFPS(void);\\n'
             'extern "C" int MarathonIOS_GetEffectiveTargetFPS(void);\\n'
             'extern "C" void MarathonIOS_PerfRecordPlumePresent(void);\\n'
@@ -9775,6 +9777,8 @@ if metal_cpp.exists():
             "#endif\\n"
             "namespace plume {\\n"
             "#if !PLUME_MACOS\\n"
+            "    struct MetalCommandFence;\\n"
+            "    static thread_local MetalCommandFence* g_iosPendingSignalFence = nullptr;\\n"
             "    void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeight);\\n"
             "    void presentIOSDrawable(void *drawablePtr, int targetFps);\\n"
             "    void presentIOSDrawableOnCommandBuffer(void *cmdBufPtr, void *drawablePtr);\\n"
@@ -11521,13 +11525,25 @@ if metal_cpp.exists():
         new_cl_commit = '''    void MetalCommandList::commit() {
 #if !PLUME_MACOS
         if (MarathonIOS_IsAppSuspended()) {
-            // PASS 2 (Task 1): NEVER submit GPU work while backgrounded (prevents gpus_ReturnNotPermittedKillClient!)
-            if (mtl != nullptr) {
-                mtl->release();
-                mtl = nullptr;
+            // Only abort GPU submission once truly backgrounded (DidEnterBackground) — allow an already-in-flight
+            // foreground command buffer (during transient Game Bar / Sign-In willResignActive or geometry resize)
+            // to commit & drain cleanly. Whenever a CB IS aborted, immediately signal any pending command fence
+            // so Video::Present:WaitFence can NEVER deadlock forever!
+            if (MarathonIOS_IsAppInBackground()) {
+                if (mtl != nullptr) {
+                    mtl->release();
+                    mtl = nullptr;
+                }
+                if (g_iosPendingSignalFence != nullptr) {
+                    MetalCommandFence *abortedFence = g_iosPendingSignalFence;
+                    g_iosPendingSignalFence = nullptr;
+                    dispatch_semaphore_signal(abortedFence->semaphore);
+                    MarathonIOS_WakeMainRunLoop();
+                }
+                return;
             }
-            return;
         }
+        g_iosPendingSignalFence = nullptr;
         attachIOSDeferredCompletion(mtl);
 #endif
         mtl->commit();
@@ -12224,6 +12240,7 @@ if metal_cpp.exists():
         }'''
         new_exec_done = '''        if (signalFence != nullptr) {
 #if !PLUME_MACOS
+            g_iosPendingSignalFence = static_cast<MetalCommandFence *>(signalFence);
             interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
                 logIOSMetalCmdBufferError("exec", cmdBuffer);
                 MarathonIOS_PerfRecordPlumeGpuMs(getIOSCommandBufferGpuMs(cmdBuffer));
@@ -12256,6 +12273,9 @@ if metal_cpp.exists():
                 const auto now = std::chrono::steady_clock::now();
                 if (now - lastWarn >= std::chrono::seconds(5)) {
                     lastWarn = now;
+                    if (MarathonIOS_TryRecoverStaleMetalPark()) {
+                        continue;
+                    }
                     if (!MarathonIOS_IsAppSuspended()) {
                         MarathonIOS_LogLine("METAL_WARN", "waitForCommandFence stalled >5s waiting for GPU completion");
                     }
@@ -12263,6 +12283,9 @@ if metal_cpp.exists():
             }
         } else {
             while (dispatch_semaphore_wait(metalFence->semaphore, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
+                if (MarathonIOS_TryRecoverStaleMetalPark()) {
+                    continue;
+                }
                 if (!MarathonIOS_IsAppSuspended()) {
                     MarathonIOS_LogLine("METAL_WARN", "waitForCommandFence stalled >5s waiting for GPU completion");
                 }

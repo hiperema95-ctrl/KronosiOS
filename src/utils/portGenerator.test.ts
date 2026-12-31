@@ -6238,8 +6238,56 @@ test('Forensic A/B Fix: AirPlay TV Mode controller input active with mods, rever
   }
 });
 
+test('Surgical Deadlock Fix: unified Metal park mask, zero TVMODE park on TVMode=0, deadlock-free command fence & active stale-park recovery', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 25);
 
+  const vcHeader = files.find((f) => f.path === 'ios/include/ios_virtual_controller.h')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
+  // 1. Unified atomic Metal park reason bitmask & lifecycle helpers exported in header and platform implementation
+  assert.match(vcHeader, /MARATHON_PARK_LIFECYCLE\s*=\s*\(1u << 0\)/);
+  assert.match(vcHeader, /MARATHON_PARK_TV_HANDOFF\s*=\s*\(1u << 1\)/);
+  assert.match(vcHeader, /MARATHON_PARK_DUO_TRANSITION\s*=\s*\(1u << 2\)/);
+  assert.match(vcHeader, /bool MarathonIOS_IsAppInBackground\(void\);/);
+  assert.match(vcHeader, /void MarathonIOS_SetMetalParkReason\(uint32_t reasonMask, bool parked\);/);
+  assert.match(vcHeader, /uint32_t MarathonIOS_GetMetalParkMask\(void\);/);
+  assert.match(vcHeader, /bool MarathonIOS_TryRecoverStaleMetalPark\(void\);/);
 
+  assert.match(platformMm, /static std::atomic<uint32_t> g_metalParkReasons\{0u\};/);
+  assert.match(platformMm, /static std::atomic<bool> g_appInBackground\{false\};/);
+  assert.match(platformMm, /static std::atomic<bool> g_tvHandoffInFlight\{false\};/);
+  assert.doesNotMatch(platformMm, /static std::atomic<bool> g_displaySwapParked/);
 
+  // 2. Transient willResignActive keeps g_appInBackground=false; DidEnterBackground drains and sets g_appInBackground=true;
+  //    DidBecomeActive clears kParkLifecycle (+ stale kParkTVHandoff when TVMode==0) and logs parkMask
+  assert.match(platformMm, /UIApplicationWillResignActiveNotification[\s\S]{0,500}g_uiAppStateActive\.store\(false, std::memory_order_release\);\s*MarathonIOS_SetAppSuspended\(true\);/);
+  assert.match(platformMm, /UIApplicationDidEnterBackgroundNotification[\s\S]{0,560}g_appInBackground\.store\(true, std::memory_order_release\);[\s\S]{0,280}MarathonIOS_DrainPlumeInFlightGPU\(\);/);
+  assert.match(platformMm, /UIApplicationWillEnterForegroundNotification[\s\S]{0,220}g_appInBackground\.store\(false, std::memory_order_release\);/);
+  assert.match(platformMm, /UIApplicationDidBecomeActiveNotification[\s\S]{0,260}g_appInBackground\.store\(false, std::memory_order_release\);\s*g_uiAppStateActive\.store\(true, std::memory_order_release\);\s*MarathonIOS_SetAppSuspended\(false\);/);
+  assert.match(platformMm, /if \(!g_tvModeActive\.load\(std::memory_order_acquire\) && !g_tvHandoffInFlight\.load\(std::memory_order_acquire\)\)\s*\{\s*clearBits \|= kParkTVHandoff;\s*\}/);
+  assert.match(platformMm, /App suspended \(lock\/background\) — drained GPU, paused audio & watchdog cleanly \(parkMask=0x%x\)/);
+  assert.match(platformMm, /App active \(foreground\/unlocked\) — resuming Metal, audio & watchdog cleanly \(parkMask=0x%x\)/);
+  assert.match(platformMm, /Cleared stale Metal park mask=0x%x during active fence wait/);
+  assert.match(platformMm, /MarathonIOS_LogLine\("LIFECYCLE_RECOVER", recMsg\);/);
 
+  // 3. Non-TV geometry/Duo callers use MARATHON_PARK_DUO_TRANSITION (never TVMODE kParkTVHandoff!)
+  assert.match(vcMm, /- \(void\)syncMetalDrawableSizeIfAspectDriftedForReason:\(const char \*\)reason \{[\s\S]{0,6000}MarathonIOS_SetMetalParkReason\(MARATHON_PARK_DUO_TRANSITION, true\);[\s\S]{0,1600}@finally \{\s*MarathonIOS_SetMetalParkReason\(MARATHON_PARK_DUO_TRANSITION, false\);\s*\}/);
+  assert.match(vcMm, /- \(void\)onSceneGeometryChanged:\(NSNotification \*\)note \{[\s\S]{0,4000}MarathonIOS_SetMetalParkReason\(MARATHON_PARK_DUO_TRANSITION, true\);[\s\S]{0,3600}@finally \{\s*MarathonIOS_SetMetalParkReason\(MARATHON_PARK_DUO_TRANSITION, false\);\s*\}/);
+  assert.match(vcMm, /struct DuoSeatedVideoParkGuard[\s\S]{0,360}MarathonIOS_SetMetalParkReason\(MARATHON_PARK_DUO_TRANSITION, true\);[\s\S]{0,220}MarathonIOS_SetMetalParkReason\(MARATHON_PARK_DUO_TRANSITION, false\);/);
+
+  // 4. MetalCommandList::commit only aborts in true background AND signals pending fence semaphore; waitForCommandFence attempts stale-park self-recovery
+  assert.match(patcher, /static thread_local MetalCommandFence\* g_iosPendingSignalFence = nullptr;/);
+  assert.match(patcher, /g_iosPendingSignalFence = static_cast<MetalCommandFence \*>\(signalFence\);/);
+  assert.match(patcher, /void MetalCommandList::commit\(\)[\s\S]{0,520}if \(MarathonIOS_IsAppInBackground\(\)\)[\s\S]{0,420}dispatch_semaphore_signal\(abortedFence->semaphore\);\s*MarathonIOS_WakeMainRunLoop\(\);/);
+  assert.match(patcher, /void MetalCommandQueue::waitForCommandFence[\s\S]{0,900}if \(MarathonIOS_TryRecoverStaleMetalPark\(\)\)\s*\{\s*continue;\s*\}/);
+
+  // 5. Strict 25-file byte-for-byte parity & zero forbidden trademarks
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    const onDisk = fs.readFileSync(file.path, 'utf8');
+    assert.equal(file.content, onDisk, `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});

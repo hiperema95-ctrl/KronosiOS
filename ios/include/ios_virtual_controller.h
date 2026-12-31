@@ -117,13 +117,23 @@ void MarathonIOS_LogLine(const char* tag, const char* msg);
 void MarathonIOS_PerfLogWriteRaw(const char* line);
 void MarathonIOS_Heartbeat(const char* phase);
 void MarathonIOS_RenderHeartbeat(const char* phase);
+typedef enum MarathonIOSMetalParkReason {
+    MARATHON_PARK_LIFECYCLE      = (1u << 0),
+    MARATHON_PARK_TV_HANDOFF     = (1u << 1),
+    MARATHON_PARK_DUO_TRANSITION = (1u << 2)
+} MarathonIOSMetalParkReason;
+
 bool MarathonIOS_IsAppSuspended(void);
+bool MarathonIOS_IsAppInBackground(void);
 void MarathonIOS_SetAppSuspended(bool suspended);
 void MarathonIOS_WaitUntilActive(void);
 bool MarathonIOS_IsMainThread(void);
 void MarathonIOS_PumpMainRunLoopSlice(double maxSeconds);
 void MarathonIOS_WakeMainRunLoop(void);
 void MarathonIOS_OnViewWillTransitionComplete(float widthPt, float heightPt);
+void MarathonIOS_SetMetalParkReason(uint32_t reasonMask, bool parked);
+uint32_t MarathonIOS_GetMetalParkMask(void);
+bool MarathonIOS_TryRecoverStaleMetalPark(void);
 void MarathonIOS_VideoParkForDisplaySwap(bool park);
 void MarathonIOS_RenderThreadEnter(void);
 void MarathonIOS_RenderThreadLeave(void);

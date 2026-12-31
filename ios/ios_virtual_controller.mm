@@ -7116,7 +7116,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 
     if (!frameDrifted && !drawableDrifted) return;
 
-    MarathonIOS_VideoParkForDisplaySwap(true);
+    MarathonIOS_SetMetalParkReason(MARATHON_PARK_DUO_TRANSITION, true);
     @try {
         if (frameDrifted) {
             metalView.frame = expectedMetalFrame;
@@ -7135,7 +7135,7 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             }
         }
     } @finally {
-        MarathonIOS_VideoParkForDisplaySwap(false);
+        MarathonIOS_SetMetalParkReason(MARATHON_PARK_DUO_TRANSITION, false);
     }
 
     char resyncMsg[192];
@@ -7190,54 +7190,57 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
             if (!self.tvGamepadMode && !self.duoSeatedModeActive) {
                 // PASS 2 (Task 2): Serialize Fold <-> Unfold resize against Render Thread so CAMetalLayer,
                 // Plume swapchain, and MetalFX NEVER race an active command buffer or sample stale textures!
-                MarathonIOS_VideoParkForDisplaySwap(true);
-                UIView *metalView = FindGameMetalView(self);
-                if (metalView && metalView.superview && CGAffineTransformIsIdentity(metalView.transform)) {
-                    CGRect target = metalView.superview.bounds;
-                    if (target.size.width >= 64.0 && target.size.height >= 64.0 &&
-                        !CGRectEqualToRect(metalView.frame, target)) {
-                        metalView.frame = target;
-                    }
-                    [metalView setNeedsLayout];
-                    [metalView layoutIfNeeded];
-                    CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
-                    if (ml && metalView.bounds.size.width >= 64.0 && metalView.bounds.size.height >= 64.0) {
-                        UIScreen *scr = (scene && scene.screen) ? scene.screen
-                            : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
-                        CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
-                            : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
-                        CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
-                        if (effScale <= 0.0) effScale = nativeScale;
-                        const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
-                        const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
-                        if (drwW >= 64 && drwH >= 64) {
-                            ml.frame = metalView.bounds;
-                            MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
+                MarathonIOS_SetMetalParkReason(MARATHON_PARK_DUO_TRANSITION, true);
+                @try {
+                    UIView *metalView = FindGameMetalView(self);
+                    if (metalView && metalView.superview && CGAffineTransformIsIdentity(metalView.transform)) {
+                        CGRect target = metalView.superview.bounds;
+                        if (target.size.width >= 64.0 && target.size.height >= 64.0 &&
+                            !CGRectEqualToRect(metalView.frame, target)) {
+                            metalView.frame = target;
+                        }
+                        [metalView setNeedsLayout];
+                        [metalView layoutIfNeeded];
+                        CAMetalLayer *ml = FindCAMetalLayerInView(metalView);
+                        if (ml && metalView.bounds.size.width >= 64.0 && metalView.bounds.size.height >= 64.0) {
+                            UIScreen *scr = (scene && scene.screen) ? scene.screen
+                                : ((win && win.screen) ? win.screen : [UIScreen mainScreen]);
+                            CGFloat nativeScale = (scr && scr.nativeScale > 0.0) ? scr.nativeScale
+                                : ((scr && scr.scale > 0.0) ? scr.scale : 2.0);
+                            CGFloat effScale = static_cast<CGFloat>(MarathonIOS_GetEffectiveContentScale(static_cast<double>(nativeScale)));
+                            if (effScale <= 0.0) effScale = nativeScale;
+                            const uint32_t drwW = static_cast<uint32_t>(std::lround(metalView.bounds.size.width * effScale));
+                            const uint32_t drwH = static_cast<uint32_t>(std::lround(metalView.bounds.size.height * effScale));
+                            if (drwW >= 64 && drwH >= 64) {
+                                ml.frame = metalView.bounds;
+                                MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)ml, static_cast<double>(nativeScale), drwW, drwH);
+                            }
                         }
                     }
+                    if (self.superview && !CGRectEqualToRect(self.frame, self.superview.bounds)) {
+                        self.frame = self.superview.bounds;
+                    }
+                    if (self.superview) {
+                        [self.superview bringSubviewToFront:self];
+                    }
+                    // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo Seated Mode!
+                    self.tvBackdropView.alpha = 0.0;
+                    self.tvBackdropView.hidden = YES;
+                    self.tvOledBlackoutView.alpha = 0.0;
+                    self.tvOledBlackoutView.hidden = YES;
+                    if (!self.hidden && !self.gearOnlyControllerMode) {
+                        self.controlsContainer.hidden = NO;
+                        self.controlsContainer.alpha = self.preferredOpacity;
+                        self.gearButton.hidden = NO;
+                        self.gearButton.alpha = self.preferredOpacity;
+                        [self wakeControlsAnimated:NO];
+                    }
+                    self.pendingLayoutSource = "SCENE_GEOMETRY";
+                    [self setNeedsLayout];
+                    [self layoutIfNeeded];
+                } @finally {
+                    MarathonIOS_SetMetalParkReason(MARATHON_PARK_DUO_TRANSITION, false);
                 }
-                if (self.superview && !CGRectEqualToRect(self.frame, self.superview.bounds)) {
-                    self.frame = self.superview.bounds;
-                }
-                if (self.superview) {
-                    [self.superview bringSubviewToFront:self];
-                }
-                // Guarantee tvBackdropView is ALWAYS hidden outside TV Mode and active Duo Seated Mode!
-                self.tvBackdropView.alpha = 0.0;
-                self.tvBackdropView.hidden = YES;
-                self.tvOledBlackoutView.alpha = 0.0;
-                self.tvOledBlackoutView.hidden = YES;
-                if (!self.hidden && !self.gearOnlyControllerMode) {
-                    self.controlsContainer.hidden = NO;
-                    self.controlsContainer.alpha = self.preferredOpacity;
-                    self.gearButton.hidden = NO;
-                    self.gearButton.alpha = self.preferredOpacity;
-                    [self wakeControlsAnimated:NO];
-                }
-                self.pendingLayoutSource = "SCENE_GEOMETRY";
-                [self setNeedsLayout];
-                [self layoutIfNeeded];
-                MarathonIOS_VideoParkForDisplaySwap(false);
             }
         } else if (!self.tvGamepadMode && !self.duoSeatedModeActive) {
             [self syncMetalDrawableSizeIfAspectDriftedForReason:"SCENE_GEOMETRY"];
@@ -7511,18 +7514,18 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
 }
 
 - (void)applyDuoSeatedModeActive:(BOOL)active {
-    // C++ RAII scope guard + @finally: guarantees MarathonIOS_VideoParkForDisplaySwap(false) ALWAYS runs on any return or exception!
+    // C++ RAII scope guard + @finally: guarantees MARATHON_PARK_DUO_TRANSITION unparks on any return or exception!
     struct DuoSeatedVideoParkGuard {
         bool parked = false;
         void park() {
             if (!parked) {
-                MarathonIOS_VideoParkForDisplaySwap(true);
+                MarathonIOS_SetMetalParkReason(MARATHON_PARK_DUO_TRANSITION, true);
                 parked = true;
             }
         }
         void unpark() {
             if (parked) {
-                MarathonIOS_VideoParkForDisplaySwap(false);
+                MarathonIOS_SetMetalParkReason(MARATHON_PARK_DUO_TRANSITION, false);
                 parked = false;
             }
         }
