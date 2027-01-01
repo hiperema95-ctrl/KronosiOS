@@ -134,6 +134,10 @@ void MarathonIOS_SetModActiveGamePtr(void* pGame);
 void* MarathonIOS_GetModActiveGamePtr(void);
 void MarathonIOS_NotifyModDirectBlit(bool isLoading);
 void MarathonIOS_NotifyModStageTransition(void);
+bool MarathonIOS_IsModTV720pActive(void);
+bool MarathonIOS_ShouldStripModPostProcess(void);
+float MarathonIOS_GetModSamplerLodBias(void);
+void MarathonIOS_NotifyModPerfTransitionGrace(const char* reason);
 
 // Build 2: Advanced "Ottimizzazione Mod" overrides (100% ignored when !MarathonIOS_IsModRuntimeActive())
 //   controlMode:       0 = Dinamica (Auto), 1 = Personalizzata (Custom)
@@ -201,6 +205,7 @@ void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint
                                         uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);
 void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws);
 void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);
+void MarathonIOS_PerfRecordModPostSkip(uint32_t skippedPasses);
 void MarathonIOS_PerfRecordConstCacheStats(uint32_t hits, uint32_t misses, uint32_t uploadKB);
 void MarathonIOS_PerfLogTick1Hz(void);
 

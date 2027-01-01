@@ -975,7 +975,7 @@ test('Top-center clockwork gear button between BACK and START + crash-safe AirPl
   assert.match(vcMm, /teardownTVExternalWindowOnly/);
   assert.match(vcMm, /resumeTVModeAfterForegroundActivationWithAttempt:/);
   assert.match(vcMm, /scheduleTVSwapChainFollowUpNudgesForGeneration:/);
-  assert.match(vcMm, /if \(rawW > 1920\.0 && rawW > 0\.0\)/);
+  assert.match(vcMm, /if \(rawW > tvMaxW && rawW > 0\.0\)/);
   assert.match(vcMm, /tvWin\.hidden = NO;/);
 
   // 4. SDL3 external scene isolation & Plume Metal TV swapchain resync
@@ -2364,7 +2364,7 @@ test('Phase 0: Mod runtime isolation gate, U8 Read-only basename fix, zero-overh
   assert.match(lsMm, /const bool modActiveNow = MarathonIOS_IsModRuntimeActive\(\);\s*if \(!modActiveNow\) \{/);
   assert.match(
     lsMm,
-    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f(?: gpuFree=%d)?(?: rNat=%d)? fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?(?: cullS=%u)?(?: tbdrKeep=%u)?(?: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u)?(?: rSkip=%d)?"/
+    /"MOD1Hz: mods=%u tier=%d modOut=%\.2f modRes=%\.2f(?: gpuFree=%d)?(?: rNat=%d)? fgPause=%d cpu=%\.1f\(e=%\.1f p=%\.1f\) estCpu=%\.1f \| drw\[m=%u z=%u s=%u r=%u p=%u\] pass\[m=%u z=%u s=%u r=%u p=%u\](?: skipS=%u)?(?: cullS=%u)?(?: tbdrKeep=%u)?(?: skipP=%u lod=%\.1f)?(?: farCap=%\.0f camFar=%\.0f\/%\.0f camOver=%u)?(?: rSkip=%d)?"/
   );
   assert.match(platformMm, /kDiagMaxPerfRows\s*=\s*24;/);
   assert.match(platformMm, /kDiagMaxReportBytes\s*=\s*12000;/);
@@ -2404,11 +2404,11 @@ test('Phase 1: Isolated ModRuntimeProfile, Smart FG2x guardrail, Proportional Si
   // 2. Vanilla Untouched Contract: vanilla branch still executes UpdateThermalResolutionGuardian + vanilla AutoFG untouched
   assert.match(lsMm, /static void UpdateThermalResolutionGuardian\(int thermal, double nowSec, double avgPlumeGpuMs, double baseFps\)/);
   assert.match(lsMm, /if \(!modActiveNow\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);/);
-  assert.match(lsMm, /UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF, estCpuMs, avgShdwSkip\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);\s*\}/);
+  assert.match(lsMm, /UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF, estCpuMs, avgShdwSkip\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);/);
 
   // 3. Smart FG2x Guardrail + Zero-Flash Stable Swapchain Mod DRS + Lean Ring-Pool Release + Separate UI Pass Release
   assert.match(lsMm, /static constexpr float kModTierResCaps\[5\] = \{ 1\.00f, 0\.72f, 0\.60f, 0\.52f, 0\.46f \};/);
-  assert.match(lsMm, /outCap = 1\.00f;/);
+  assert.match(lsMm, /outCap = tv720pActive \? 0\.67f : 1\.00f;/);
   assert.match(lsMm, /const double gpuOverloadRatio = avgPlumeGpuMs \/ \(13\.2 \* budgetScale\);/);
   assert.match(lsMm, /ModPerf: auto-paused FG2x to protect/);
   assert.match(lsMm, /ModPerf: single-jump Tier %d->%d/);
@@ -2778,8 +2778,8 @@ test('Step D (retained D2/D3): menu drw>=150 guard and PS/Shared constant dedup 
   const patcher = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
 
   // D2: Guard ReactiveNative (Mod-only), ModPerf auto-paused FG2x, and Mod Tier escalation against drw=6 menu/intro false triggers
-  assert.match(lsMm, /const bool validSample = \(baseF > 0u\) && !isLoading && \(avgDraws >= 150u\) && \(avgPlumeGpuMs > 0\.1\) && \(baseFps > 5\.0\);/);
-  assert.match(lsMm, /if \(baseF > 0u && !isLoading && avgDraws >= 150u\)/);
+  assert.match(lsMm, /const bool validSample = !inTransitionGrace && \(baseF > 0u\) && !isLoading && \(avgDraws >= 150u\) && \(avgPlumeGpuMs > 0\.1\) && \(baseFps > 5\.0\);/);
+  assert.match(lsMm, /if \(!inTransitionGrace && baseF > 0u && !isLoading && avgDraws >= 150u\)/);
   assert.match(lsMm, /ReactiveNative\[MOD\]: sustained <%?\.0f baseFPS \(baseFPS=%\.1f gpu=%\.1fms drw=%u res=%\.2f lpm=%d\)/);
 
   // D3: Keep PS and Shared constant caches always active (allowBypass=false); restrict VS bypass to >= 6000 ops && < 15% hit rate
@@ -2819,7 +2819,7 @@ test('Vanilla Restore & Live MetalFX Crash Hotfix: strict mod=0 ReactiveNative l
   // 1. Strict mod=0 Vanilla isolation for ReactiveNative (never triggers or runs on Vanilla)
   assert.match(lsMm, /bool MarathonIOS_IsReactiveNativeActive\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return false;\s*return g_reactiveNativeActive\.load\(std::memory_order_acquire\);\s*\}/);
   assert.match(lsMm, /static void UpdateReactiveNativeFallback\([\s\S]*?if \(!MarathonIOS_IsModRuntimeActive\(\) \|\| g_mfxSuspended\.load\(std::memory_order_acquire\)\) \{\s*return;\s*\}/);
-  assert.match(lsMm, /const bool modActiveNow = MarathonIOS_IsModRuntimeActive\(\);\s*if \(!modActiveNow\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);[\s\S]*?\} else \{[\s\S]*?UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF, estCpuMs, avgShdwSkip\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);\s*\}/);
+  assert.match(lsMm, /const bool modActiveNow = MarathonIOS_IsModRuntimeActive\(\);\s*if \(!modActiveNow\) \{\s*UpdateThermalResolutionGuardian\(curThermal, now, avgPlumeGpuMs, baseFps\);[\s\S]*?\} else \{[\s\S]*?UpdateModRuntimePerfController\(curThermal, now, avgPlumeGpuMs, avgWfMs, baseFps, avgDraws, baseF, estCpuMs, avgShdwSkip\);\s*\/\/[^\n]*\n\s*UpdateReactiveNativeFallback\(curThermal, avgPlumeGpuMs, baseFps, avgDraws, baseF\);/);
   assert.match(lsMm, /void MarathonIOS_NotifyReactiveDirectBlit\(bool isLoading\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return;/);
   assert.match(patcher, /const bool iosReactiveDirectGammaBlit =\s*iosHasDrawable &&\s*MarathonIOS_IsModRuntimeActive\(\) &&\s*MarathonIOS_IsReactiveNativeActive\(\) &&\s*\(activeP2Split == MARATHON_P2_SPLIT_NONE\) &&\s*!g_iosUiOverlayHasContent;/);
 
@@ -2898,9 +2898,9 @@ test('Step E: Universal Dynamic Mod Draw-Distance Controller (CameraImp::SetFar)
   // E2: Real-Time Dynamic Draw-Distance Budget Controller (strictly Mod-only, 0.0f on Vanilla, extended in Step I3 to 9 rungs ending at 5000.0f)
   assert.match(lsHeader, /float MarathonIOS_GetModDynamicFarDistanceCap\(void\);/);
   assert.match(lsHeader, /void MarathonIOS_ReportModCameraFarState\(float appliedFar, float origFar, uint32_t overwriteCount, uint32_t shadowClampedCount\);/);
-  assert.match(lsMm, /static constexpr float kModDynamicFarLadder\[9\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f\s*\};/);
+  assert.match(lsMm, /static constexpr float kModDynamicFarLadder\[11\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f, 3500\.0f, 2500\.0f\s*\};/);
   assert.match(lsMm, /float MarathonIOS_GetModDynamicFarDistanceCap\(void\) \{\s*if \(!MarathonIOS_IsModRuntimeActive\(\)\) return 0\.0f;/);
-  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(5000\.0f, cap\) : 0\.0f;/);
+  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(2500\.0f, cap\) : 0\.0f;/);
   assert.match(lsMm, /const bool cpuTighten = \(estCpuMs > cpuTightenMs\);/);
   assert.match(lsMm, /const bool thermalTighten = \(thermal >= 2\) && \(\(estCpuMs > 13\.5 \* budgetScale\) \|\| \(avgPlumeGpuMs > 14\.0 \* budgetScale\)\);/);
   assert.match(lsMm, /const int dropSteps = \(\(estCpuMs > 19\.0 \* budgetScale\) \|\| \(avgPlumeGpuMs > 18\.0 \* budgetScale\) \|\| \(totalSceneDraws > 10000u\)\) \? 2 : 1;/);
@@ -2991,7 +2991,7 @@ test('Step F: Shadow camera culling, untruncated MODCAM1Hz telemetry, persisted 
   // F3 (extended in Step I3): 9-rung ladder with 7000.0f normal cap & 3s Tier 4 gated 5000.0f emergency rung + smooth 6s step-up
   assert.match(lsMm, /static constexpr int kNormalMaxFarIdx = 7;/);
   assert.match(lsMm, /static constexpr int kEmergency5kFarIdx = 8;/);
-  assert.match(lsMm, /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(avgPlumeGpuMs > 16\.0 \* budgetScale\);/);
+  assert.match(lsMm, /const bool emergency5kCond = \(curFarIdx == kNormalMaxFarIdx\) &&[\s\S]{0,120}\(\(curTier >= 4\) \|\| IsExternal60HzTVOutput\(\)\) &&[\s\S]{0,120}\(\(avgPlumeGpuMs > 15\.0 \* budgetScale\) \|\| \(baseFps < 55\.0\)\);/);
   assert.match(lsMm, /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5 \* budgetScale\) && \(baseFps >= baseCapFps \* 0\.98\) && \(thermal <= 1\);/);
   assert.match(patcher, /if \(std::fabs\(currentFar - targetFar\) > 50\.0f\)\s*\{\s*pCam->SetFar\(static_cast<double>\(targetFar\)\);/);
 
@@ -3200,16 +3200,16 @@ test('Step I: Prevent 50s GPU clock-down, top-of-video.cpp Mod shadow draw bypas
   assert.match(lsMm, /estCpuMs = std::max\(0\.0, avgFrameMs - avgWfMs - avgAcqMs - avgPaceMs\);/);
   assert.match(
     lsMm,
-    /static constexpr float kModDynamicFarLadder\[9\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f\s*\};/
+    /static constexpr float kModDynamicFarLadder\[11\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f, 3500\.0f, 2500\.0f\s*\};/
   );
   assert.match(lsMm, /static std::atomic<int> g_modFarEmergency5kSec\{0\};/);
-  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(5000\.0f, cap\) : 0\.0f;/);
+  assert.match(lsMm, /return \(cap > 0\.0f\) \? std::max\(2500\.0f, cap\) : 0\.0f;/);
   assert.match(lsMm, /const bool gpuTighten = \(curTier >= 2\) && \(avgPlumeGpuMs > 14\.5 \* budgetScale\) && \(baseFps < baseCapFps \* 0\.958\);/);
   assert.match(
     lsMm,
-    /const bool emergency5kCond = \(curFarIdx >= kNormalMaxFarIdx\) && \(curTier >= 4\) && \(avgPlumeGpuMs > 16\.0 \* budgetScale\);/
+    /const bool emergency5kCond = \(curFarIdx == kNormalMaxFarIdx\) &&[\s\S]{0,120}\(\(curTier >= 4\) \|\| IsExternal60HzTVOutput\(\)\) &&[\s\S]{0,120}\(\(avgPlumeGpuMs > 15\.0 \* budgetScale\) \|\| \(baseFps < 55\.0\)\);/
   );
-  assert.match(lsMm, /const int emSec = g_modFarEmergency5kSec\.fetch_add\(1, std::memory_order_relaxed\) \+ 1;\s*emergency5kReady = \(emSec >= 3\);/);
+  assert.match(lsMm, /const int emSec = g_modFarEmergency5kSec\.fetch_add\(1, std::memory_order_relaxed\) \+ 1;\s*emergency5kReady = \(emSec >= 2\);/);
   assert.match(
     lsMm,
     /const bool canStepUp =\s*\(curFarIdx > 0\) && \(avgPlumeGpuMs < 12\.5 \* budgetScale\) && \(baseFps >= baseCapFps \* 0\.98\) && \(thermal <= 1\);/
@@ -3383,7 +3383,7 @@ test('Build 1: Post-call iOS audio recovery (AVAudioSession + SDL3 CoreAudio reo
   assert.match(patcher, /SDL_ResumeAudioStreamDevice\(stream\)/);
 
   // 2. Zero-flash stable CAMetalLayer.drawableSize + lean in-place scale update + transition retry + ProMotion dedup
-  assert.match(lsMm, /outCap = 1\.00f;/);
+  assert.match(lsMm, /outCap = tv720pActive \? 0\.67f : 1\.00f;/);
   assert.doesNotMatch(lsMm, /if \(MarathonIOS_IsModRuntimeActive\(\)\) \{\s*cap = std::min\(cap, g_modOutScaleCap\.load\(std::memory_order_acquire\)\);\s*\}/);
   assert.match(lsMm, /if \(!needRingResources && !needTemporalResources && !g_mfx\.ringResourcesReady && !g_mfx\.temporalResourcesReady\) \{\s*g_mfx\.inW = inW;\s*g_mfx\.inH = inH;\s*\}/);
   assert.match(lsMm, /if \(!encodeLateDirectPresent\(activeSceneTex, uiTex\)\) \{\s*std::this_thread::sleep_for\(std::chrono::milliseconds\(2\)\);\s*encodeLateDirectPresent\(activeSceneTex, uiTex\);\s*\}/);
@@ -3446,7 +3446,7 @@ test('Build 2: Tight IB AABB ModCull, zero-flash MTLFXSpatialScaler DRS + loadin
   assert.match(lsMm, /const double baseCapFps = std::max\(30\.0, static_cast<double>\(std::max\(30, g_baseFpsLimit\.load\(std::memory_order_acquire\)\)\)\);/);
   assert.match(lsMm, /const double frameBudgetMs = 1000\.0 \/ baseCapFps;/);
   assert.match(lsMm, /const bool fgHeadroom =/);
-  assert.match(lsMm, /if \(fgOkSec >= 3\)/);
+  assert.match(lsMm, /if \(fgOkSec >= 2\)/);
   assert.match(lsMm, /ModPerf: resumed FG2x \(gpu=%.1fms baseFPS=%.1f tier=%d\)/);
   assert.match(lsMm, /const bool wasFgPaused = g_fgAutoPaused\.exchange\(fgExplicitOff, std::memory_order_acq_rel\);/);
 
@@ -6635,3 +6635,84 @@ test('KronosiOS v1.1.0 Performance Fix: Eliminate GPU doubling on Boost/Ultra wi
     assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('KronosiOS v1.1.0 TV Mode & Heavy Mod Downgrade: Dynamic TV 720p output scaling, post-process & reflection stripping, 3-tier world sampler LOD bias, deeper ModFar 3500/2500 & ModCull screen-space pruning, 2.5s transition grace, and 2s FG2x recovery', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const lsH = files.find((f) => f.path === 'ios/include/ios_lossless_scaler.h')!.content;
+  const lsMm = files.find((f) => f.path === 'ios/ios_lossless_scaler.mm')!.content;
+  const platformMm = files.find((f) => f.path === 'ios/os/ios_platform.mm')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Version pinned at 1.1.0 & new C API exports
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
+  for (const sym of [
+    'bool MarathonIOS_IsModTV720pActive(void);',
+    'bool MarathonIOS_ShouldStripModPostProcess(void);',
+    'float MarathonIOS_GetModSamplerLodBias(void);',
+    'void MarathonIOS_NotifyModPerfTransitionGrace(const char* reason);',
+    'void MarathonIOS_PerfRecordModPostSkip(uint32_t skippedPasses);',
+  ]) {
+    assert.ok(lsH.includes(sym), `Missing declaration ${sym} in ios_lossless_scaler.h`);
+  }
+
+  // 2. Pillar 1: Dynamic TV Mode Output Scaling (1920x1080 -> 1280x720, modOut=0.67) + TV Tier 4 0.42f res floor + clean restore
+  assert.match(lsMm, /bool MarathonIOS_IsModTV720pActive\(void\)/);
+  assert.match(lsMm, /const bool tvStruggling = \(avgPlumeGpuMs > 13\.5 \* budgetScale\) \|\| \(baseFps < 54\.0\);/);
+  assert.match(lsMm, /ModPerf: TV Mode heavy-mod load -> scaling output 1920x1080 -> 1280x720 \(modOut=0\.67/);
+  assert.match(lsMm, /ModPerf: TV Mode menu\/loading -> restoring output 1280x720 -> 1920x1080 \(modOut=1\.00\)/);
+  assert.match(lsMm, /const float minBound = \(MarathonIOS_IsTVModeActive\(\) && g_modTvHighGpuResFloor\.load\(std::memory_order_acquire\)\) \? 0\.42f : 0\.50f;/);
+  assert.match(vcMm, /const CGFloat tvMaxW = MarathonIOS_IsModTV720pActive\(\) \? 1280\.0 : 1920\.0;/);
+  assert.match(applySh, /const CGFloat tvMaxW = \(isTVExt && MarathonIOS_IsModTV720pActive != NULL && MarathonIOS_IsModTV720pActive\(\)\) \? 1280\.0 : 1920\.0;/);
+  assert.match(applySh, /static std::atomic<bool> g_iosLastSyncedModTv720p\{false\};/);
+  assert.match(applySh, /const float targetRes = std::clamp\(std::max\(std::min\(g_iosModSavedResScale, resCap\), resFloor\), 0\.42f, 1\.00f\);/);
+
+  // 3. Pillar 2: Aggressive Post-Process & Reflection Stripping (one-shot (0,0,0,0) clear + zero black screens + skipP telemetry)
+  assert.match(lsMm, /bool MarathonIOS_ShouldStripModPostProcess\(void\)/);
+  assert.match(lsMm, /return \(IsExternal60HzTVOutput\(\) && tier >= 2\) \|\| \(tier >= 4\);/);
+  assert.match(lsMm, /ModPerf: post-process & reflection stripping %s/);
+  assert.match(lsMm, /skipP=%u lod=%\.1f/);
+  assert.match(applySh, /void setIOSModPostSkipState\(bool skipPost\);/);
+  assert.match(applySh, /void recordIOSModSkippedPostPass\(\);/);
+  assert.match(applySh, /static inline bool MarathonIOS_ShouldSkipModPostDrawEarly\(\)/);
+  assert.match(applySh, /g_commandLists\[g_frame\]->clearColor\(0, RenderColor\(0\.0f, 0\.0f, 0\.0f, 0\.0f\)\);/);
+  assert.match(applySh, /plume::recordIOSModSkippedPostPass\(\);/);
+  assert.match(applySh, /MarathonIOS_PerfRecordModPostSkip\(g_iosModPostPassesSkipped\);/);
+
+  // 4. Pillar 3: Live Modded Stage Downgrade — World Sampler LOD Bias (+1.0/+1.5/+2.0, UI excluded), Deeper ModFar (3500/2500), Smarter ModCull
+  assert.match(lsMm, /float MarathonIOS_GetModSamplerLodBias\(void\)/);
+  assert.match(lsMm, /if \(curTier >= 4\) lodBias = 2\.0f;\s*else if \(curTier == 3\) lodBias = 1\.5f;\s*else if \(curTier == 2\) lodBias = 1\.0f;/);
+  assert.match(applySh, /static inline int modLodBiasToBucket\(float lodBias\)/);
+  assert.match(applySh, /if \(desc->mipFilter\(\) == MTL::SamplerMipFilterNotMipmapped\) return;/);
+  assert.match(applySh, /desc->setLodMinClamp\(std::max\(origLodMin, 1\.0f\)\);/);
+  assert.match(applySh, /desc->setLodMinClamp\(std::max\(origLodMin, 1\.5f\)\);/);
+  assert.match(applySh, /desc->setLodMinClamp\(std::max\(origLodMin, 2\.0f\)\);/);
+  assert.match(lsMm, /static constexpr float kModDynamicFarLadder\[11\] = \{\s*0\.0f, 45000\.0f, 30000\.0f, 22000\.0f, 16000\.0f, 12000\.0f, 9000\.0f, 7000\.0f, 5000\.0f, 3500\.0f, 2500\.0f\s*\};/);
+  assert.match(lsMm, /const bool ultraFarCond = \(curFarIdx >= kEmergency5kFarIdx\) && \(curFarIdx < kUltra2500FarIdx\) &&/);
+  assert.match(applySh, /const bool enableScreenAreaCull = g_iosModFrameCam\.wIsWorldUnits &&/);
+  assert.match(applySh, /const float safeNearDist = aggressiveCull \? 1200\.0f : 1800\.0f;/);
+  assert.match(applySh, /const float screenAreaFrac = \(clampedW \* clampedH\) \* 0\.25f;/);
+
+  // 5. Pillar 4: 2.5s Transition Grace (TV enter/exit + App Resume) & Clean 2-Second 120 Hz iPhone FG2x Auto-Resume
+  assert.match(lsMm, /void MarathonIOS_NotifyModPerfTransitionGrace\(const char\* reason\)/);
+  assert.match(lsMm, /const bool inTransitionGrace = \(nowSec < g_modTransitionGraceUntilSec\.load\(std::memory_order_acquire\)\);/);
+  assert.match(lsMm, /const bool fgRecoverable = \(s_modFgCan120Hz > 0\) &&\s*\(baseFps >= 55\.0\) &&\s*\(avgPlumeGpuMs <= 12\.5\) &&\s*\(thermal <= 1\);/);
+  assert.match(lsMm, /if \(fgOkSec >= 2\)/);
+  assert.match(platformMm, /MarathonIOS_NotifyModPerfTransitionGrace\(active \? "tv_enter" : "tv_exit"\);/);
+  assert.match(platformMm, /MarathonIOS_NotifyModPerfTransitionGrace\("app_resume"\);/);
+
+  // 6. Zero ObjC++ trailing-return-type blocks, zero forbidden trademarks & 100% byte-for-byte parity on all 27 files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+

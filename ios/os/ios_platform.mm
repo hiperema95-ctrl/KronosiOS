@@ -1868,6 +1868,7 @@ bool MarathonIOS_IsTVModeActive(void) {
 void MarathonIOS_SetTVModeActive(bool active) {
     const bool prev = g_tvModeActive.exchange(active, std::memory_order_acq_rel);
     if (prev != active) {
+        MarathonIOS_NotifyModPerfTransitionGrace(active ? "tv_enter" : "tv_exit");
         RefreshSpatialAudioRouteProfile(true);
         MarathonIOS_NotifyFrameGenChanged();
     }
@@ -2276,6 +2277,7 @@ void MarathonIOS_SetAppSuspended(bool suspended) {
             g_stallDumpStage.store(0, std::memory_order_relaxed);
         }
         if (wasLifecycleParked) {
+            MarathonIOS_NotifyModPerfTransitionGrace("app_resume");
             char actMsg[160];
             std::snprintf(actMsg, sizeof(actMsg),
                           "App active (foreground/unlocked) — resuming Metal, audio & watchdog cleanly (parkMask=0x%x)",

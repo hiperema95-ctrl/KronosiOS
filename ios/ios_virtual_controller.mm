@@ -6186,12 +6186,13 @@ static void OnMarathonP2StateChanged(bool serverRunning, bool p2Connected, const
         CGFloat tvScale = tvScr ? tvScr.scale : 1.0;
         if (tvScale <= 0.0) tvScale = 1.0;
 
-        // Cap TV drawable width to 1920px (1080p) to prevent 4K Jetsam OOM & guarantee locked 60 FPS on TV!
+        // Cap TV drawable width to 1920px (1080p) normally, or 1280px (720p) when heavy-mod TV Mode scaling is active!
         CGFloat rawW = tvBounds.size.width * tvScale;
         CGFloat rawH = tvBounds.size.height * tvScale;
-        if (rawW > 1920.0 && rawW > 0.0) {
-            CGFloat factor = 1920.0 / rawW;
-            rawW = 1920.0;
+        const CGFloat tvMaxW = MarathonIOS_IsModTV720pActive() ? 1280.0 : 1920.0;
+        if (rawW > tvMaxW && rawW > 0.0) {
+            CGFloat factor = tvMaxW / rawW;
+            rawW = tvMaxW;
             rawH = std::round(rawH * factor);
         }
         ml.contentsScale = tvScale;

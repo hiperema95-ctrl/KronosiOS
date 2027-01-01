@@ -5107,7 +5107,7 @@ if cfg_p.exists():
             '        if (Config::RadialBlur.Value != g_iosModAppliedBlur)\n'
             '            g_iosModSavedBlur = Config::RadialBlur.Value;\n'
             '    }\n'
-            '    const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.45f, 1.00f);\n'
+            '    const float targetRes = std::clamp(std::max(std::min(g_iosModSavedResScale, resCap), resFloor), 0.42f, 1.00f);\n'
             '    const EShadowResolution targetShadow = EShadowResolution::x512;\n'
             '    const EReflectionResolution targetRefl = EReflectionResolution::Eighth;\n'
             '    const uint32_t maxAniso = (tier >= 2) ? 1u : 2u;\n'
@@ -8477,6 +8477,7 @@ extern "C" bool MarathonIOS_IsFoldableDevice(void);
 extern "C" bool MarathonIOS_ShouldAllowDuoPortraitForWindow(void* uiWindowPtr);
 extern "C" bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH);
 extern "C" bool KronosCastIsStreaming(void) __attribute__((weak));
+extern "C" bool MarathonIOS_IsModTV720pActive(void) __attribute__((weak));
 
 namespace plume {
 
@@ -8558,6 +8559,7 @@ static std::atomic<bool> g_iosMetalSyncPending{false};
 static std::atomic<double> g_iosMetalLastSyncSec{0.0};
 static std::atomic<float> g_iosLastSyncedOutScale{0.0f};
 static std::atomic<bool> g_iosLastSyncedWirelessCast{false};
+static std::atomic<bool> g_iosLastSyncedModTv720p{false};
 
 extern "C" void MarathonIOS_ResetMetalLayerCache(void) {
     g_iosMetalCachedW.store(0, std::memory_order_release);
@@ -8653,12 +8655,14 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     }
 
     const bool isWirelessCast16x9 = (!isTVExternal && KronosCastIsStreaming != nullptr && KronosCastIsStreaming());
+    const bool isModTv720p = (isTVExternal && MarathonIOS_IsModTV720pActive != nullptr && MarathonIOS_IsModTV720pActive());
     double rawW = isWirelessCast16x9 ? 1280.0 : ((double)bounds.size.width * (double)drawScale);
     double rawH = isWirelessCast16x9 ? 720.0 : ((double)bounds.size.height * (double)drawScale);
-    if (isTVExternal && rawW > 1920.0) {
-        // 1080p cap on external 4K TVs -> prevents Jetsam OOM & preserves locked 60 FPS!
-        const double factor = 1920.0 / rawW;
-        rawW = 1920.0;
+    const double tvMaxW = isModTv720p ? 1280.0 : 1920.0;
+    if (isTVExternal && rawW > tvMaxW) {
+        // 1080p cap normally, or 720p (1280x720) when heavy-mod TV Mode scaling is active!
+        const double factor = tvMaxW / rawW;
+        rawW = tvMaxW;
         rawH = std::round(rawH * factor);
     }
     uint32_t w = (uint32_t)std::lround(rawW);
@@ -8672,8 +8676,8 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
             const bool bridged = MarathonIOS_MetalFXResizeLayerAtomically((__bridge void *)metalLayer, (double)nativeScale, w, h);
             if (sizeChanged) {
                 char msg[224];
-                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (tv=%d cast16x9=%d bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
-                              w, h, isTVExternal ? 1 : 0, isWirelessCast16x9 ? 1 : 0, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
+                std::snprintf(msg, sizeof(msg), "CAMetalLayer drawableSize -> %ux%u (tv=%d tv720p=%d cast16x9=%d bounds=%.0fx%.0fpt native=%.2f drawScale=%.2f outScale=%.2f maxDrw=%lu bridge=%d)",
+                              w, h, isTVExternal ? 1 : 0, isModTv720p ? 1 : 0, isWirelessCast16x9 ? 1 : 0, bounds.size.width, bounds.size.height, (double)nativeScale, (double)drawScale,
                               (double)MarathonIOS_GetOutputResolutionScale(),
                               (unsigned long)metalLayer.maximumDrawableCount,
                               bridged ? 1 : 0);
@@ -8685,6 +8689,7 @@ static void syncIOSMetalViewOnMainThread(CAMetalLayer *metalLayer) {
     }
     g_iosLastSyncedOutScale.store(MarathonIOS_GetOutputResolutionScale(), std::memory_order_release);
     g_iosLastSyncedWirelessCast.store(isWirelessCast16x9, std::memory_order_release);
+    g_iosLastSyncedModTv720p.store(isModTv720p, std::memory_order_release);
 }
 
 void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeight) {
@@ -8707,10 +8712,12 @@ void getIOSMetalLayerSize(void *layerPtr, uint32_t &dstWidth, uint32_t &dstHeigh
         const bool scaleChanged = (std::fabs(curOutScale - g_iosLastSyncedOutScale.load(std::memory_order_acquire)) > 0.005f);
         const bool curWirelessCast = (KronosCastIsStreaming != nullptr && KronosCastIsStreaming());
         const bool castChanged = (curWirelessCast != g_iosLastSyncedWirelessCast.load(std::memory_order_acquire));
+        const bool curModTv720p = (MarathonIOS_IsModTV720pActive != nullptr && MarathonIOS_IsModTV720pActive());
+        const bool tv720pChanged = (curModTv720p != g_iosLastSyncedModTv720p.load(std::memory_order_acquire));
         const double nowSec = CFAbsoluteTimeGetCurrent();
         const double lastSec = g_iosMetalLastSyncSec.load(std::memory_order_relaxed);
         const double intervalSec = hasLandscapeCache ? 2.0 : 0.25;
-        if (cw == 0 || ch == 0 || scaleChanged || castChanged || (nowSec - lastSec) >= intervalSec) {
+        if (cw == 0 || ch == 0 || scaleChanged || castChanged || tv720pChanged || (nowSec - lastSec) >= intervalSec) {
             bool expected = false;
             if (g_iosMetalSyncPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                 g_iosMetalLastSyncSec.store(nowSec, std::memory_order_relaxed);
@@ -8928,9 +8935,12 @@ if metal_cpp.exists():
             'extern "C" void MarathonIOS_PerfRecordModPassStats(uint32_t drwMain, uint32_t drwZPre, uint32_t drwShdw, uint32_t drwRefl, uint32_t drwPost, uint32_t passMain, uint32_t passZPre, uint32_t passShdw, uint32_t passRefl, uint32_t passPost);\n'
             'extern "C" void MarathonIOS_PerfRecordModShadowSkip(uint32_t skippedDraws);\n'
             'extern "C" void MarathonIOS_PerfRecordModShadowCull(uint32_t culledDraws);\n'
+            'extern "C" void MarathonIOS_PerfRecordModPostSkip(uint32_t skippedPasses);\n'
             'extern "C" bool MarathonIOS_IsModRuntimeActive(void);\n'
             'extern "C" int MarathonIOS_GetModPerfTier(void);\n'
             'extern "C" int MarathonIOS_GetEffectiveModShadowOverride(void);\n'
+            'extern "C" bool MarathonIOS_ShouldStripModPostProcess(void);\n'
+            'extern "C" float MarathonIOS_GetModSamplerLodBias(void);\n'
             'extern "C" bool MarathonIOS_MetalFXOwnsPresentation(void);\n'
             'extern "C" bool MarathonIOS_ConsumeSwapChainResync(void);\n'
             'extern "C" bool MarathonIOS_MetalFXResizeLayerAtomically(void* metalLayerPtr, double contentScale, uint32_t width, uint32_t height);\n'
@@ -9340,10 +9350,32 @@ if metal_cpp.exists():
             "    static inline void resetIOSModClearedShadowTex() {\n"
             "        g_iosModClearedShadowTexCount = 0;\n"
             "    }\n"
-            "    // Phase 3.5 Mod 3D Mipmap lodMinClamp (Tier 2: 1.0, Tier 3: 2.0, maxAnisotropy=1; 2D single-mip UI samplers untouched!)\n"
+            "    static bool g_iosModSkipPostPass = false;\n"
+            "    static uint32_t g_iosModPostPassesSkipped = 0;\n"
+            "    static constexpr size_t kIOSModMaxClearedPostTex = 32;\n"
+            "    static const MTL::Texture* g_iosModClearedPostTex[kIOSModMaxClearedPostTex]{};\n"
+            "    static uint32_t g_iosModClearedPostTexCount = 0;\n"
+            "    static inline bool isIOSModPostTexCleared(const MTL::Texture* tex) {\n"
+            "        if (tex == nullptr) return false;\n"
+            "        for (uint32_t i = 0; i < g_iosModClearedPostTexCount; ++i) {\n"
+            "            if (g_iosModClearedPostTex[i] == tex) return true;\n"
+            "        }\n"
+            "        return false;\n"
+            "    }\n"
+            "    static inline void markIOSModPostTexCleared(const MTL::Texture* tex) {\n"
+            "        if (tex == nullptr || isIOSModPostTexCleared(tex)) return;\n"
+            "        if (g_iosModClearedPostTexCount < kIOSModMaxClearedPostTex) {\n"
+            "            g_iosModClearedPostTex[g_iosModClearedPostTexCount++] = tex;\n"
+            "        }\n"
+            "    }\n"
+            "    static inline void resetIOSModClearedPostTex() {\n"
+            "        g_iosModClearedPostTexCount = 0;\n"
+            "    }\n"
+            "    // Phase 3.5 + v1.1.0 Mod 3D Mipmap lodMinClamp (+1.0 / +1.5 / +2.0, maxAnisotropy=1; 2D single-mip UI/HUD/font samplers untouched!)\n"
             "    struct IOSModSamplerVariant {\n"
             "        MTL::SamplerState* base = nullptr;\n"
             "        MTL::SamplerState* tier2 = nullptr;\n"
+            "        MTL::SamplerState* tierMid = nullptr;\n"
             "        MTL::SamplerState* tier3 = nullptr;\n"
             "    };\n"
             "    struct IOSModBoundSamplerSlot {\n"
@@ -9356,6 +9388,12 @@ if metal_cpp.exists():
             "    static std::unordered_map<MTL::SamplerState*, IOSModSamplerVariant> g_iosModSamplerVariants;\n"
             "    static std::vector<IOSModBoundSamplerSlot> g_iosModBoundSamplers;\n"
             "    static int g_iosModAppliedSamplerTier = 0;\n"
+            "    static inline int modLodBiasToBucket(float lodBias) {\n"
+            "        if (lodBias >= 1.85f) return 3;\n"
+            "        if (lodBias >= 1.35f) return 2;\n"
+            "        if (lodBias >= 0.75f) return 1;\n"
+            "        return 0;\n"
+            "    }\n"
             "    static inline void registerIOSModSamplerVariants(MTL::Device* mtlDev, MTL::SamplerState* baseState, MTL::SamplerDescriptor* desc) {\n"
             "        if (!MarathonIOS_IsModRuntimeActive() || mtlDev == nullptr || baseState == nullptr || desc == nullptr) return;\n"
             "        if (desc->mipFilter() == MTL::SamplerMipFilterNotMipmapped) return;\n"
@@ -9364,30 +9402,35 @@ if metal_cpp.exists():
             "        desc->setMaxAnisotropy(1);\n"
             "        desc->setLodMinClamp(std::max(origLodMin, 1.0f));\n"
             "        MTL::SamplerState* t2 = mtlDev->newSamplerState(desc);\n"
+            "        desc->setLodMinClamp(std::max(origLodMin, 1.5f));\n"
+            "        MTL::SamplerState* tMid = mtlDev->newSamplerState(desc);\n"
             "        desc->setLodMinClamp(std::max(origLodMin, 2.0f));\n"
             "        MTL::SamplerState* t3 = mtlDev->newSamplerState(desc);\n"
             "        desc->setLodMinClamp(origLodMin);\n"
             "        desc->setMaxAnisotropy(origMaxAniso);\n"
-            "        if (t2 == nullptr && t3 == nullptr) return;\n"
+            "        if (t2 == nullptr && tMid == nullptr && t3 == nullptr) return;\n"
             "        baseState->retain();\n"
             "        std::lock_guard<std::mutex> lock(g_iosModSamplerMutex);\n"
-            "        g_iosModSamplerVariants[baseState] = IOSModSamplerVariant{baseState, t2, t3};\n"
+            "        g_iosModSamplerVariants[baseState] = IOSModSamplerVariant{baseState, t2, tMid, t3};\n"
             "    }\n"
             "    static inline MTL::SamplerState* iosCreateSamplerState(MTL::Device* mtlDev, MTL::SamplerDescriptor* desc) {\n"
             "        MTL::SamplerState* baseState = mtlDev->newSamplerState(desc);\n"
             "        registerIOSModSamplerVariants(mtlDev, baseState, desc);\n"
             "        return baseState;\n"
             "    }\n"
-            "    static inline MTL::SamplerState* resolveIOSModSamplerStateLocked(MTL::SamplerState* baseState, int tier) {\n"
-            "        if (tier < 2 || baseState == nullptr) return baseState;\n"
+            "    static inline MTL::SamplerState* resolveIOSModSamplerStateLocked(MTL::SamplerState* baseState, int lodBucket) {\n"
+            "        if (lodBucket <= 0 || baseState == nullptr) return baseState;\n"
             "        auto it = g_iosModSamplerVariants.find(baseState);\n"
             "        if (it == g_iosModSamplerVariants.end()) return baseState;\n"
-            "        if (tier >= 3 && it->second.tier3 != nullptr) return it->second.tier3;\n"
+            "        if (lodBucket >= 3 && it->second.tier3 != nullptr) return it->second.tier3;\n"
+            "        if (lodBucket >= 2 && it->second.tierMid != nullptr) return it->second.tierMid;\n"
             "        if (it->second.tier2 != nullptr) return it->second.tier2;\n"
             "        return baseState;\n"
             "    }\n"
             "    static inline MTL::SamplerState* resolveAndTrackIOSModSampler(MetalDescriptorSet* set, MTL::ResourceID* tier2SlotPtr, NS::UInteger argumentIndex, MTL::SamplerState* baseState, int tier) {\n"
             "        if (!MarathonIOS_IsModRuntimeActive() || baseState == nullptr) return baseState;\n"
+            "        (void)tier;\n"
+            "        const int lodBucket = modLodBiasToBucket(MarathonIOS_GetModSamplerLodBias());\n"
             "        std::lock_guard<std::mutex> lock(g_iosModSamplerMutex);\n"
             "        if (g_iosModSamplerVariants.find(baseState) == g_iosModSamplerVariants.end()) return baseState;\n"
             "        bool updated = false;\n"
@@ -9401,7 +9444,7 @@ if metal_cpp.exists():
             "        if (!updated && g_iosModBoundSamplers.size() < 4096u) {\n"
             "            g_iosModBoundSamplers.push_back(IOSModBoundSamplerSlot{set, tier2SlotPtr, argumentIndex, baseState});\n"
             "        }\n"
-            "        return resolveIOSModSamplerStateLocked(baseState, tier);\n"
+            "        return resolveIOSModSamplerStateLocked(baseState, lodBucket);\n"
             "    }\n"
             "    static inline void untrackIOSModDescriptorSetSamplers(MetalDescriptorSet* set) {\n"
             "        if (!MarathonIOS_IsModRuntimeActive() || set == nullptr) return;\n"
@@ -9412,11 +9455,14 @@ if metal_cpp.exists():
             "            g_iosModBoundSamplers.end());\n"
             "    }\n"
             "    static inline void refreshIOSModBoundSamplersForTier(int tier) {\n"
-            "        if (!MarathonIOS_IsModRuntimeActive() || tier == g_iosModAppliedSamplerTier) return;\n"
+            "        (void)tier;\n"
+            "        if (!MarathonIOS_IsModRuntimeActive()) return;\n"
+            "        const int lodBucket = modLodBiasToBucket(MarathonIOS_GetModSamplerLodBias());\n"
+            "        if (lodBucket == g_iosModAppliedSamplerTier) return;\n"
             "        std::lock_guard<std::mutex> lock(g_iosModSamplerMutex);\n"
             "        for (const auto& slot : g_iosModBoundSamplers) {\n"
             "            if (slot.set == nullptr || slot.baseState == nullptr) continue;\n"
-            "            MTL::SamplerState* resolved = resolveIOSModSamplerStateLocked(slot.baseState, tier);\n"
+            "            MTL::SamplerState* resolved = resolveIOSModSamplerStateLocked(slot.baseState, lodBucket);\n"
             "            if (resolved == nullptr) continue;\n"
             "            if (slot.tier2SlotPtr != nullptr) {\n"
             "                *slot.tier2SlotPtr = resolved->gpuResourceID();\n"
@@ -9424,7 +9470,7 @@ if metal_cpp.exists():
             "                slot.set->argumentBuffer.argumentEncoder->setSamplerState(resolved, slot.argumentIndex);\n"
             "            }\n"
             "        }\n"
-            "        g_iosModAppliedSamplerTier = tier;\n"
+            "        g_iosModAppliedSamplerTier = lodBucket;\n"
             "    }\n"
             "    // Phase 3.5 Per-Encoder Metal State Deduplication on Mod Path (vanilla passes straight through untouched)\n"
             "    static MTL::RenderCommandEncoder *g_iosStateEnc = nullptr;\n"
@@ -10656,6 +10702,9 @@ if metal_cpp.exists():
             if (modTier < g_iosModLastShadowClearTier) {
                 resetIOSModClearedShadowTex();
             }
+            if (!MarathonIOS_ShouldStripModPostProcess() && g_iosModClearedPostTexCount > 0) {
+                resetIOSModClearedPostTex();
+            }
             g_iosModLastShadowClearTier = modTier;
             refreshIOSModBoundSamplersForTier(modTier);
             g_iosModActivePassKind = 0;
@@ -10667,8 +10716,11 @@ if metal_cpp.exists():
             g_iosModShadowPassIndex = 0;
             g_iosModCurrentShadowPassDraws = 0;
             g_iosModSkipShadowDraws = false;
-        } else if (g_iosModClearedShadowTexCount > 0 || g_iosModLastShadowClearTier != 0) {
+            g_iosModSkipPostPass = false;
+            g_iosModPostPassesSkipped = 0;
+        } else if (g_iosModClearedShadowTexCount > 0 || g_iosModClearedPostTexCount > 0 || g_iosModLastShadowClearTier != 0) {
             resetIOSModClearedShadowTex();
+            resetIOSModClearedPostTex();
             g_iosModLastShadowClearTier = 0;
         }
         mtl = MarathonIOS_IsModRuntimeActive()
@@ -10732,6 +10784,7 @@ if metal_cpp.exists():
                 g_iosModPrevFrameShadowDraws = g_iosModShadowDrawsAttempted;
                 MarathonIOS_PerfRecordModShadowSkip(g_iosModShadowDrawsSkipped);
                 MarathonIOS_PerfRecordModShadowCull(g_iosModShadowDrawsCulled);
+                MarathonIOS_PerfRecordModPostSkip(g_iosModPostPassesSkipped);
                 MarathonIOS_PerfRecordModPassStats(
                     g_iosModDrawsByPass[0], g_iosModDrawsByPass[1], g_iosModDrawsByPass[2],
                     g_iosModDrawsByPass[3], g_iosModDrawsByPass[4],
@@ -10740,6 +10793,7 @@ if metal_cpp.exists():
             }
         }
         g_iosModSkipShadowDraws = false;
+        g_iosModSkipPostPass = false;
         resetIOSRenderEncoderStateCache();
 #endif
     }'''
@@ -10810,6 +10864,12 @@ if metal_cpp.exists():
                         return;
                     }
                     markIOSModShadowTexCleared(depthMtl);
+                } else if (MarathonIOS_IsModRuntimeActive() && g_iosModActivePassKind == 3u && g_iosModSkipPostPass) {
+                    const MTL::Texture *depthMtl = targetFramebuffer->depthAttachment.getTexture();
+                    if (isIOSModPostTexCleared(depthMtl)) {
+                        return;
+                    }
+                    markIOSModPostTexCleared(depthMtl);
                 }
 #endif
                 const size_t depthIndex = targetFramebuffer->colorAttachments.size();'''
@@ -11815,6 +11875,14 @@ if metal_cpp.exists():
         ++g_iosModCurrentShadowPassDraws;
         ++g_iosModShadowDrawsSkipped;
     }
+
+    void setIOSModPostSkipState(bool skipPost) {
+        g_iosModSkipPostPass = skipPost;
+    }
+
+    void recordIOSModSkippedPostPass() {
+        ++g_iosModPostPassesSkipped;
+    }
 #endif
 }
 #if !PLUME_MACOS
@@ -12009,6 +12077,8 @@ if vid_cpp.exists():
             "    void setIOSModShadowCascadeState(uint32_t passKind, bool isNewShadowPass);\n"
             "    bool isIOSModSkippingShadowPass();\n"
             "    void recordIOSModSkippedShadowDraw();\n"
+            "    void setIOSModPostSkipState(bool skipPost);\n"
+            "    void recordIOSModSkippedPostPass();\n"
             "}\n"
             "#endif\n" + vsrc
         )
@@ -13680,6 +13750,7 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
     const float cy0 = (aabb->minY + aabb->maxY) * 0.5f;
     const float cz0 = (aabb->minZ + aabb->maxZ) * 0.5f;
     float padX = 150.0f, padY = 150.0f, padZ = 150.0f;
+    float maxWorldScale = 1.0f;
     if (hasWMat)
     {
         const float sx = std::sqrt(wMat[0] * wMat[0] + wMat[1] * wMat[1] + wMat[2] * wMat[2]);
@@ -13688,7 +13759,12 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
         padX = 150.0f / std::clamp(sx, 0.1f, 10.0f);
         padY = 150.0f / std::clamp(sy, 0.1f, 10.0f);
         padZ = 150.0f / std::clamp(sz, 0.1f, 10.0f);
+        maxWorldScale = std::clamp(std::max({ sx, sy, sz }), 0.1f, 10.0f);
     }
+    const float rawHx = (aabb->maxX - aabb->minX) * 0.5f;
+    const float rawHy = (aabb->maxY - aabb->minY) * 0.5f;
+    const float rawHz = (aabb->maxZ - aabb->minZ) * 0.5f;
+    const float worldRadius = std::sqrt(rawHx * rawHx + rawHy * rawHy + rawHz * rawHz) * maxWorldScale;
     const float ex = (aabb->maxX - aabb->minX) * 0.54f + padX;
     const float ey = (aabb->maxY - aabb->minY) * 0.54f + padY;
     const float ez = (aabb->maxZ - aabb->minZ) * 0.54f + padZ;
@@ -13697,10 +13773,18 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
     const float ys[2] = { cy0 - ey, cy0 + ey };
     const float zs[2] = { cz0 - ez, cz0 + ez };
 
-    // 6-plane clip-space frustum + behind-camera + farCap distance test across all 8 corners
+    // 6-plane clip-space frustum + behind-camera + farCap + Tier 3/4 tiny distant decorative mesh culling
     const bool useFarCap = g_iosModFrameCam.wIsWorldUnits && (g_iosModFrameCam.farCap > 0.0f);
     const float farLimit = g_iosModFrameCam.farCap + 150.0f;
+    const int modTier = MarathonIOS_GetModPerfTier();
+    const bool isTvOut = MarathonIOS_IsTVModeActive();
+    const bool enableScreenAreaCull = g_iosModFrameCam.wIsWorldUnits &&
+                                      ((modTier >= 3) || (isTvOut && modTier >= 2));
     uint32_t outMask = 0xFFu; // bits: 0=left, 1=right, 2=bottom, 3=top, 4=near, 5=far, 6=behind, 7=farCap
+    float minCw = 1e30f;
+    float minNdcX = 1e30f, maxNdcX = -1e30f;
+    float minNdcY = 1e30f, maxNdcY = -1e30f;
+    bool allCornersInFront = true;
 
     for (int ix = 0; ix < 2; ++ix)
     {
@@ -13725,17 +13809,58 @@ static inline bool MarathonIOS_ShouldCullModMainDraw(const RenderCommands::DrawI
                 if (cy > cw)  cornerOut |= (1u << 3);
                 if (cz < 0.0f) cornerOut |= (1u << 4);
                 if (cz > cw)   cornerOut |= (1u << 5);
-                if (cw <= 0.0f) cornerOut |= (1u << 6);
+                if (cw <= 0.0f)
+                {
+                    cornerOut |= (1u << 6);
+                    allCornersInFront = false;
+                }
+                else
+                {
+                    if (cw < minCw) minCw = cw;
+                    if (enableScreenAreaCull)
+                    {
+                        const float invW = 1.0f / cw;
+                        const float nx = cx * invW;
+                        const float ny = cy * invW;
+                        if (nx < minNdcX) minNdcX = nx;
+                        if (nx > maxNdcX) maxNdcX = nx;
+                        if (ny < minNdcY) minNdcY = ny;
+                        if (ny > maxNdcY) maxNdcY = ny;
+                    }
+                }
                 if (useFarCap && cw > farLimit) cornerOut |= (1u << 7);
 
                 outMask &= cornerOut;
-                if (outMask == 0u)
+                if (outMask == 0u && !enableScreenAreaCull)
                     return false; // At least one corner is inside/straddling every plane -> keep!
             }
         }
     }
 
-    return (outMask != 0u);
+    if (outMask != 0u)
+        return true;
+
+    // Tier 3/4 (and TV Mode Tier 2+): skip tiny far-away decorative static meshes (never dynamic actors/rings/rails,
+    // never nearby terrain, never large structures!) to slash mTri & drw[m] and drop estCpu < 12ms / GPU < 10ms.
+    if (enableScreenAreaCull && allCornersInFront)
+    {
+        const bool aggressiveCull = (modTier >= 4) || (isTvOut && modTier >= 3);
+        const float safeNearDist = aggressiveCull ? 1200.0f : 1800.0f;
+        const float maxDecoRadius = aggressiveCull ? 650.0f : 450.0f;
+        if (minCw > safeNearDist && worldRadius > 0.0f && worldRadius < maxDecoRadius)
+        {
+            const float clampedW = std::max(0.0f, std::min(maxNdcX, 1.0f) - std::max(minNdcX, -1.0f));
+            const float clampedH = std::max(0.0f, std::min(maxNdcY, 1.0f) - std::max(minNdcY, -1.0f));
+            const float screenAreaFrac = (clampedW * clampedH) * 0.25f;
+            const float maxAreaFrac = aggressiveCull ? 0.0045f : 0.0020f;
+            if (screenAreaFrac < maxAreaFrac)
+                return true;
+            if (aggressiveCull && worldRadius < 250.0f && minCw > 2200.0f && screenAreaFrac < 0.0090f)
+                return true;
+        }
+    }
+
+    return false;
 }
 
 static inline void MarathonIOS_ByteSwapCopy32(uint8_t* dst8, const uint8_t* src8, size_t size)
@@ -14044,6 +14169,13 @@ static void BeginCommandList()
         const bool isNewShadowPass = (passKind == 2u) &&
             (settingForClear || g_iosModLastPassKind != 2u || depthStencil != g_iosModLastShadowDepth);
         plume::setIOSModShadowCascadeState(passKind, isNewShadowPass);
+        const bool isSubResPostOrRefl = (renderTarget != nullptr) &&
+            (renderTarget != g_backBuffer) &&
+            (internalSize.Width >= 2 && internalSize.Height >= 2) &&
+            (renderTarget->width <= internalSize.Width / 2) &&
+            (renderTarget->height <= internalSize.Height / 2) &&
+            (passKind == 3u || passKind == 4u);
+        plume::setIOSModPostSkipState(isSubResPostOrRefl && MarathonIOS_ShouldStripModPostProcess() && g_pendingResolves.empty());
         g_iosModLastPassKind = passKind;
         if (passKind == 2u)
         {
@@ -14763,6 +14895,83 @@ static inline bool MarathonIOS_ShouldSkipModShadowDrawEarly()
     plume::recordIOSModSkippedShadowDraw();
     return true;
 }
+
+static constexpr size_t kIOSModMaxStrippedPostRT = 32u;
+static const RenderTexture* g_iosModStrippedPostCleared[kIOSModMaxStrippedPostRT]{};
+static uint32_t g_iosModStrippedPostClearedCount = 0u;
+static const GuestSurface* g_iosModLastSkippedPostRT = nullptr;
+static uint32_t g_iosModStrippedPostEpoch = 0u;
+
+static inline bool MarathonIOS_ShouldSkipModPostDrawEarly()
+{
+    if (!MarathonIOS_ShouldStripModPostProcess())
+    {
+        g_iosModStrippedPostClearedCount = 0u;
+        g_iosModLastSkippedPostRT = nullptr;
+        return false;
+    }
+    const uint32_t curEpoch = MarathonIOS_GetModCullStageEpoch();
+    if (curEpoch != g_iosModStrippedPostEpoch)
+    {
+        g_iosModStrippedPostEpoch = curEpoch;
+        g_iosModStrippedPostClearedCount = 0u;
+        g_iosModLastSkippedPostRT = nullptr;
+    }
+    if (!g_pendingResolves.empty() || g_pipelineState.enableConditionalSurvey)
+    {
+        g_iosModLastSkippedPostRT = nullptr;
+        return false;
+    }
+    auto renderTarget = g_pipelineState.colorWriteEnable ? g_renderTarget : nullptr;
+    if (renderTarget == nullptr || renderTarget == g_backBuffer || renderTarget->texture == nullptr)
+    {
+        g_iosModLastSkippedPostRT = nullptr;
+        return false;
+    }
+    const auto internalSize = RenderResolution::GetInternalSize();
+    if (internalSize.Width < 2 || internalSize.Height < 2)
+    {
+        g_iosModLastSkippedPostRT = nullptr;
+        return false;
+    }
+    // Strictly target sub-resolution offscreen post-process filter FBOs (glare, bloom, DoF, motion blur, oc, afterpp)
+    // and sub-resolution Reflection passes (Reflection0/ReflectionSky); NEVER touch full-res main scene, sky, or 2D HUD (CSD)!
+    if (renderTarget->width > internalSize.Width / 2 || renderTarget->height > internalSize.Height / 2)
+    {
+        g_iosModLastSkippedPostRT = nullptr;
+        return false;
+    }
+
+    const RenderTexture* rtTex = renderTarget->texture;
+    bool alreadyCleared = false;
+    for (uint32_t i = 0u; i < g_iosModStrippedPostClearedCount; ++i)
+    {
+        if (g_iosModStrippedPostCleared[i] == rtTex)
+        {
+            alreadyCleared = true;
+            break;
+        }
+    }
+    if (!alreadyCleared)
+    {
+        // Clear once to transparent black (0,0,0,0) on activation so additive glare/bloom/DoF/reflection samplers
+        // always read valid initialized contents (zero stale ghosting, zero black screens, zero Metal validation errors!).
+        AddBarrier(renderTarget, RenderTextureLayout::COLOR_WRITE);
+        FlushBarriers();
+        SetFramebuffer(renderTarget, nullptr, true);
+        g_commandLists[g_frame]->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+        if (g_iosModStrippedPostClearedCount < kIOSModMaxStrippedPostRT)
+        {
+            g_iosModStrippedPostCleared[g_iosModStrippedPostClearedCount++] = rtTex;
+        }
+    }
+    if (g_iosModLastSkippedPostRT != renderTarget)
+    {
+        g_iosModLastSkippedPostRT = renderTarget;
+        plume::recordIOSModSkippedPostPass();
+    }
+    return true;
+}
 #endif
 
 static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
@@ -14770,6 +14979,9 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 #if defined(MARATHON_IOS_PORT)
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
         return;
+    if (MarathonIOS_ShouldSkipModPostDrawEarly())
+        return;
+    g_iosModLastSkippedPostRT = nullptr;
 #endif
     SetPrimitiveType(args.primitiveType);
 
@@ -14786,6 +14998,9 @@ static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
     {
         if (MarathonIOS_ShouldSkipModShadowDrawEarly())
             return;
+        if (MarathonIOS_ShouldSkipModPostDrawEarly())
+            return;
+        g_iosModLastSkippedPostRT = nullptr;
         uint32_t modMainTris = 0u;
         if (MarathonIOS_ShouldCullModMainDraw(args, modMainTris))
         {
@@ -14808,6 +15023,9 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
 #if defined(MARATHON_IOS_PORT)
     if (MarathonIOS_ShouldSkipModShadowDrawEarly())
         return;
+    if (MarathonIOS_ShouldSkipModPostDrawEarly())
+        return;
+    g_iosModLastSkippedPostRT = nullptr;
 #endif
     SetPrimitiveType(args.primitiveType);
     SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], static_cast<uint8_t>(args.vertexStreamZeroStride));
@@ -15583,7 +15801,7 @@ if sdl_metalview.exists():
         assert '#import "SDL_uikitwindow.h"' in mvsrc, "Failed to locate SDL_uikitwindow.h import in SDL_uikitmetalview.m"
         mvsrc = mvsrc.replace(
             '#import "SDL_uikitwindow.h"',
-            '#import "SDL_uikitvideo.h"\n#import "SDL_uikitwindow.h"\n#include <math.h>\n#include <stdbool.h>\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\nextern bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));\nextern bool KronosCastIsStreaming(void) __attribute__((weak));',
+            '#import "SDL_uikitvideo.h"\n#import "SDL_uikitwindow.h"\n#include <math.h>\n#include <stdbool.h>\nextern double MarathonIOS_GetEffectiveContentScale(double nativeScale) __attribute__((weak));\nextern bool MarathonIOS_IsTVModeActive(void) __attribute__((weak));\nextern bool MarathonIOS_GetDuoSeatedGameViewportRect(float* outX, float* outY, float* outW, float* outH) __attribute__((weak));\nextern bool KronosCastIsStreaming(void) __attribute__((weak));\nextern bool MarathonIOS_IsModTV720pActive(void) __attribute__((weak));',
             1
         )
         old_layout = '''- (void)layoutSubviews
@@ -15650,9 +15868,10 @@ if sdl_metalview.exists():
         size.width = round(size.width * drawScale);
         size.height = round(size.height * drawScale);
     }
-    if (isTVExt && size.width > 1920.0) {
-        CGFloat factor = 1920.0 / size.width;
-        size.width = 1920.0;
+    const CGFloat tvMaxW = (isTVExt && MarathonIOS_IsModTV720pActive != NULL && MarathonIOS_IsModTV720pActive()) ? 1280.0 : 1920.0;
+    if (isTVExt && size.width > tvMaxW) {
+        CGFloat factor = tvMaxW / size.width;
+        size.width = tvMaxW;
         size.height = round(size.height * factor);
     }'''
         assert old_update_drw in mvsrc, "Failed to locate updateDrawableSize scale multiply in SDL_uikitmetalview.m"
