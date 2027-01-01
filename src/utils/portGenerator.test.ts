@@ -6364,8 +6364,8 @@ test('KronosiOS v1.1.0 Step 1: Unified Wireless TV Cast (Sonic 06 modal + free C
   assert.match(patcher, /MarathonIOS_IsWirelessCastModalOpen\(\)/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALISED\("Video", bool, WirelessTVCast, false, false\);/);
   assert.match(patcher, /CONFIG_DEFINE_LOCALE\(WirelessTVCast\)/);
-  assert.match(patcher, /Wireless TV Cast \(Beta\)/);
-  assert.match(patcher, /Trasmissione TV Wireless \(Beta\)/);
+  assert.match(patcher, /\{ ELanguage::English,\s*\{ "TV Cast \(Chromecast\)",/);
+  assert.match(patcher, /\{ ELanguage::Italian,\s*\{ "TV Cast \(Chromecast\)",/);
   assert.match(patcher, /DrawOption\(rowCount\+\+, &Config::WirelessTVCast, true\);/);
   assert.match(patcher, /MarathonIOS_OpenWirelessCastModal\(\);/);
   assert.match(patcher, /if \(KronosCastIsStreaming\(\)\)\s*\{\s*KronosCastCaptureMetalFrame\(/);
@@ -6715,4 +6715,67 @@ test('KronosiOS v1.1.0 TV Mode & Heavy Mod Downgrade: Dynamic TV 720p output sca
     assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
   }
 });
+
+test('KronosiOS v1.1.0 Final UI Polish: TV Cast (Chromecast) row & hiperTVCast descriptions across all 6 languages, BETA badge removed, modal TV CAST (CHROMECAST) header & subtitle, and in-game v1.1.0 watermark', () => {
+  const files = generatePortRepository(DEFAULT_BUILD_CONFIG);
+  assert.equal(files.length, 27);
+
+  const plist = files.find((f) => f.path === 'ios/Info.plist')!.content;
+  const vcMm = files.find((f) => f.path === 'ios/ios_virtual_controller.mm')!.content;
+  const applySh = files.find((f) => f.path === 'scripts/apply_ios_port.sh')!.content;
+
+  // 1. Settings -> Video row title & description across ALL 6 supported languages (zero "(Beta)" / "(Bêta)" / "(ベータ)")
+  const localeBlockMatch = applySh.match(/CONFIG_DEFINE_LOCALE\(WirelessTVCast\)\s*\{[\s\S]*?\};/);
+  assert.ok(localeBlockMatch, 'Missing CONFIG_DEFINE_LOCALE(WirelessTVCast) in apply_ios_port.sh');
+  const localeBlock = localeBlockMatch[0];
+  for (const lang of ['English', 'Japanese', 'German', 'French', 'Spanish', 'Italian']) {
+    assert.match(localeBlock, new RegExp(`ELanguage::${lang},\\s*\\{\\s*"TV Cast \\(Chromecast\\)",`));
+  }
+  assert.doesNotMatch(localeBlock, /Beta|Bêta|ベータ/i);
+  assert.ok(
+    localeBlock.includes('"Trasmetti in 720p60 Fullscreen con audio via Wi-Fi su Chromecast, Google TV, Android TV o hiperTVCast."'),
+    'Missing exact IT Settings -> Video description'
+  );
+  assert.ok(
+    localeBlock.includes('"Stream 720p60 fullscreen video & audio over Wi-Fi to Chromecast, Google TV, Android TV, or hiperTVCast."'),
+    'Missing exact EN Settings -> Video description'
+  );
+  assert.equal((localeBlock.match(/hiperTVCast/g) || []).length, 6, 'hiperTVCast must appear exact & untranslated in all 6 languages');
+
+  // 2. Sonic '06 Cast Receiver Picker Modal: yellow BETA badge completely removed, header = TV CAST (CHROMECAST), subtitle includes hiperTVCast in all 6 languages
+  assert.doesNotMatch(vcMm, /_betaLabel/);
+  assert.doesNotMatch(vcMm, /@"BETA"/);
+  const modalLocaleMatch = vcMm.match(/static NSString \*KronosCastLocalizedString\(NSString \*key\)[\s\S]*?\n\}/);
+  assert.ok(modalLocaleMatch, 'Missing KronosCastLocalizedString in ios_virtual_controller.mm');
+  const modalLocale = modalLocaleMatch[0];
+  assert.equal((modalLocale.match(/@"title": @"TV CAST \(CHROMECAST\)"/g) || []).length, 6, 'All 6 modal languages must use TV CAST (CHROMECAST)');
+  assert.equal((modalLocale.match(/hiperTVCast/g) || []).length, 6, 'All 6 modal subtitles must include exact untranslated hiperTVCast');
+  assert.ok(
+    modalLocale.includes('@"subtitle": @"Seleziona un Chromecast, Google TV, Android TV o hiperTVCast sulla rete Wi-Fi."'),
+    'Missing exact IT modal subtitle'
+  );
+  assert.ok(
+    modalLocale.includes('@"subtitle": @"Select a Chromecast, Google TV, Android TV, or hiperTVCast on your Wi-Fi network."'),
+    'Missing exact EN modal subtitle'
+  );
+  // Header layout aligns _titleLabel directly against _topCloseButton (no _betaLabel gap)
+  assert.match(vcMm, /_titleLabel\.frame = CGRectMake\(pad, 11\.0f, CGRectGetMinX\(_topCloseButton\.frame\) - pad - 8\.0f, 22\.0f\);/);
+
+  // 3. In-game Options menu bottom-right version watermark bumped from upstream v1.0.1 -> v1.1.0 (MarathonRecomp/res/version.txt) + Info.plist consistent at 1.1.0
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>1\.1\.0<\/string>/);
+  assert.match(applySh, /ver_txt = app_cm\.parent \/ "res" \/ "version\.txt"/);
+  assert.match(applySh, /VERSION_MILESTONE=""\\nVERSION_MAJOR=1\\nVERSION_MINOR=1\\nVERSION_REVISION=0\\n/);
+
+  // 4. Zero ObjC++ trailing-return-type blocks, zero forbidden trademarks & 100% byte-for-byte parity on all 27 files
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\b(tempest|ps5|playstation|sony)\b/i, `Forbidden trademark found in ${file.path}`);
+    assert.doesNotMatch(
+      file.content,
+      /\^\([^)]*\)\s*->\s*(?:BOOL|bool|void|int|float)/,
+      `Forbidden ObjC++ block trailing return type in ${file.path}`
+    );
+    assert.equal(file.content, fs.readFileSync(file.path, 'utf8'), `Byte-for-byte parity mismatch on ${file.path}`);
+  }
+});
+
 

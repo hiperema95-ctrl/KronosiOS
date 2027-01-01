@@ -3505,12 +3505,12 @@ CONFIG_DEFINE_LOCALE(GenericButtonMap)
 
 CONFIG_DEFINE_LOCALE(WirelessTVCast)
 {
-    { ELanguage::English,  { "Wireless TV Cast (Beta)", "Stream live 720p60 gameplay over local Wi-Fi directly to a Chromecast receiver without cables." } },
-    { ELanguage::Japanese, { "ワイヤレスTVキャスト (ベータ)", "ケーブル不要でローカルWi-Fi経由のChromecastへ720p60ゲーム画面を直接配信します。" } },
-    { ELanguage::German,   { "Drahtloses TV-Casting (Beta)", "Streame 720p60-Gameplay kabellos über dein lokales WLAN direkt auf einen Chromecast-Empfänger." } },
-    { ELanguage::French,   { "Diffusion TV sans fil (Bêta)", "Diffusez le jeu en 720p60 via le Wi-Fi local directement vers un récepteur Chromecast sans câble." } },
-    { ELanguage::Spanish,  { "Transmisión TV inalámbrica (Beta)", "Transmite el juego en 720p60 por Wi-Fi local directamente a un receptor Chromecast sin cables." } },
-    { ELanguage::Italian,  { "Trasmissione TV Wireless (Beta)", "Trasmetti il gioco in 720p60 tramite Wi-Fi locale direttamente su un ricevitore Chromecast senza cavi." } }
+    { ELanguage::English,  { "TV Cast (Chromecast)", "Stream 720p60 fullscreen video & audio over Wi-Fi to Chromecast, Google TV, Android TV, or hiperTVCast." } },
+    { ELanguage::Japanese, { "TV Cast (Chromecast)", "Wi-Fi経由でChromecast、Google TV、Android TV、またはhiperTVCastに720p60フルスクリーン映像・音声を配信します。" } },
+    { ELanguage::German,   { "TV Cast (Chromecast)", "Streame 720p60-Vollbildvideo & Audio per WLAN auf Chromecast, Google TV, Android TV oder hiperTVCast." } },
+    { ELanguage::French,   { "TV Cast (Chromecast)", "Diffusez vidéo et audio 720p60 plein écran en Wi-Fi sur Chromecast, Google TV, Android TV ou hiperTVCast." } },
+    { ELanguage::Spanish,  { "TV Cast (Chromecast)", "Transmite video y audio 720p60 en pantalla completa por Wi-Fi a Chromecast, Google TV, Android TV o hiperTVCast." } },
+    { ELanguage::Italian,  { "TV Cast (Chromecast)", "Trasmetti in 720p60 Fullscreen con audio via Wi-Fi su Chromecast, Google TV, Android TV o hiperTVCast." } }
 };
 
 CONFIG_DEFINE_LOCALE(Vibration)
@@ -16328,6 +16328,12 @@ if "os/ios/ios_platform.mm" not in asrc:
     asrc += '\nif(COMMAND marathon_configure_ios_target)\n    marathon_configure_ios_target(MarathonRecomp)\nendif()\n'
     app_cm.write_text(asrc, encoding="utf-8")
     print("Patched MarathonRecomp/CMakeLists.txt with iOS OS sources, bundle, CURL stub, and iPhoneOS Metal helper shaders.")
+
+# 3f. Bump in-game Options menu bottom-right version watermark (MarathonRecomp/res/version.txt) from upstream v1.0.1 -> v1.1.0
+ver_txt = app_cm.parent / "res" / "version.txt"
+if ver_txt.exists():
+    ver_txt.write_text('VERSION_MILESTONE=""\nVERSION_MAJOR=1\nVERSION_MINOR=1\nVERSION_REVISION=0\n', encoding="utf-8")
+    print("Patched MarathonRecomp/res/version.txt -> v1.1.0 (in-game Options menu watermark).")
 
 # 4. MarathonRecompLib/CMakeLists.txt: do not call target_compile_definitions on IMPORTED XenosRecomp + hide static PPC symbols on iOS
 lsrc = lib_cm.read_text(encoding="utf-8")

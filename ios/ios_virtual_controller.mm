@@ -12401,8 +12401,8 @@ static NSString *KronosCastLocalizedString(NSString *key) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             it = @{
-                @"title": @"TRASMISSIONE TV WIRELESS",
-                @"subtitle": @"Seleziona la TV o il ricevitore sulla rete Wi-Fi locale.",
+                @"title": @"TV CAST (CHROMECAST)",
+                @"subtitle": @"Seleziona un Chromecast, Google TV, Android TV o hiperTVCast sulla rete Wi-Fi.",
                 @"scanning": @"Ricerca sulla rete locale...",
                 @"empty": @"Nessuna TV trovata ancora. Assicurati che iPhone e Chromecast siano sullo stesso Wi-Fi.",
                 @"connecting": @"Connessione in corso...",
@@ -12421,8 +12421,8 @@ static NSString *KronosCastLocalizedString(NSString *key) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             ja = @{
-                @"title": @"ワイヤレスTVキャスト",
-                @"subtitle": @"同じWi-Fiネットワーク上のTV/レシーバーを選択してください。",
+                @"title": @"TV CAST (CHROMECAST)",
+                @"subtitle": @"Wi-Fi上のChromecast、Google TV、Android TV、またはhiperTVCastを選択してください。",
                 @"scanning": @"ローカルネットワークを検索中...",
                 @"empty": @"TVがまだ見つかりません。iPhoneとChromecastが同じWi-Fiに接続されているか確認してください。",
                 @"connecting": @"接続中...",
@@ -12441,8 +12441,8 @@ static NSString *KronosCastLocalizedString(NSString *key) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             de = @{
-                @"title": @"DRAHTLOSES TV-CASTING",
-                @"subtitle": @"Wähle deinen Fernseher oder Empfänger im lokalen WLAN.",
+                @"title": @"TV CAST (CHROMECAST)",
+                @"subtitle": @"Wähle einen Chromecast, Google TV, Android TV oder hiperTVCast in deinem WLAN.",
                 @"scanning": @"Suche im lokalen Netzwerk...",
                 @"empty": @"Noch kein TV gefunden. Prüfe, ob iPhone und Chromecast im selben WLAN sind.",
                 @"connecting": @"Verbinden...",
@@ -12461,8 +12461,8 @@ static NSString *KronosCastLocalizedString(NSString *key) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             fr = @{
-                @"title": @"DIFFUSION TV SANS FIL",
-                @"subtitle": @"Sélectionnez votre TV ou récepteur sur le réseau Wi-Fi local.",
+                @"title": @"TV CAST (CHROMECAST)",
+                @"subtitle": @"Sélectionnez un Chromecast, Google TV, Android TV ou hiperTVCast sur votre Wi-Fi.",
                 @"scanning": @"Recherche sur le réseau local...",
                 @"empty": @"Aucune TV détectée. Vérifiez que l'iPhone et le Chromecast partagent le même Wi-Fi.",
                 @"connecting": @"Connexion...",
@@ -12481,8 +12481,8 @@ static NSString *KronosCastLocalizedString(NSString *key) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             es = @{
-                @"title": @"TRANSMISIÓN TV INALÁMBRICA",
-                @"subtitle": @"Selecciona tu TV o receptor en la red Wi-Fi local.",
+                @"title": @"TV CAST (CHROMECAST)",
+                @"subtitle": @"Selecciona un Chromecast, Google TV, Android TV o hiperTVCast en tu red Wi-Fi.",
                 @"scanning": @"Buscando en la red local...",
                 @"empty": @"Aún no se encontraron TVs. Asegúrate de que el iPhone y el Chromecast usen el mismo Wi-Fi.",
                 @"connecting": @"Conectando...",
@@ -12501,8 +12501,8 @@ static NSString *KronosCastLocalizedString(NSString *key) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         en = @{
-            @"title": @"WIRELESS TV CAST",
-            @"subtitle": @"Select a TV or receiver on your local Wi-Fi network.",
+            @"title": @"TV CAST (CHROMECAST)",
+            @"subtitle": @"Select a Chromecast, Google TV, Android TV, or hiperTVCast on your Wi-Fi network.",
             @"scanning": @"Scanning local network...",
             @"empty": @"No TVs found yet. Ensure your iPhone and Chromecast are on the same Wi-Fi.",
             @"connecting": @"Connecting...",
@@ -12535,7 +12535,6 @@ static NSString *KronosCastLocalizedString(NSString *key) {
     CAGradientLayer *_cardGradient;
     UIView *_goldAccentBar;
     UILabel *_titleLabel;
-    UILabel *_betaLabel;
     UIButton *_topCloseButton;
     UILabel *_subtitleLabel;
     UIView *_statusBar;
@@ -12649,17 +12648,6 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     _titleLabel.userInteractionEnabled = NO;
     [_innerCard addSubview:_titleLabel];
 
-    _betaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _betaLabel.text = @"BETA";
-    _betaLabel.textColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.24f alpha:1.0f];
-    _betaLabel.font = [UIFont monospacedSystemFontOfSize:10.0f weight:UIFontWeightBold];
-    _betaLabel.textAlignment = NSTextAlignmentCenter;
-    _betaLabel.layer.borderWidth = 1.0f;
-    _betaLabel.layer.borderColor = [UIColor colorWithRed:0.96f green:0.73f blue:0.18f alpha:0.75f].CGColor;
-    _betaLabel.layer.cornerRadius = 4.0f;
-    _betaLabel.userInteractionEnabled = NO;
-    [_innerCard addSubview:_betaLabel];
-
     // Top-right always-enabled ✕ dismiss button
     _topCloseButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [_topCloseButton setTitle:@"✕" forState:UIControlStateNormal];
@@ -12682,6 +12670,8 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
     _subtitleLabel.textColor = [UIColor colorWithRed:0.75f green:0.85f blue:0.98f alpha:0.88f];
     _subtitleLabel.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightMedium];
     _subtitleLabel.numberOfLines = 1;
+    _subtitleLabel.adjustsFontSizeToFitWidth = YES;
+    _subtitleLabel.minimumScaleFactor = 0.78f;
     _subtitleLabel.userInteractionEnabled = NO;
     [_innerCard addSubview:_subtitleLabel];
 
@@ -12788,8 +12778,7 @@ static void KronosCastGlobalStateChanged(int state, const char* deviceName) {
 
     _goldAccentBar.frame = CGRectMake(0.0f, 0.0f, w, 3.0f);
     _topCloseButton.frame = CGRectMake(w - pad - 38.0f, 9.0f, 38.0f, 34.0f);
-    _betaLabel.frame = CGRectMake(CGRectGetMinX(_topCloseButton.frame) - 54.0f, 15.0f, 46.0f, 18.0f);
-    _titleLabel.frame = CGRectMake(pad, 11.0f, CGRectGetMinX(_betaLabel.frame) - pad - 8.0f, 22.0f);
+    _titleLabel.frame = CGRectMake(pad, 11.0f, CGRectGetMinX(_topCloseButton.frame) - pad - 8.0f, 22.0f);
     _subtitleLabel.frame = CGRectMake(pad, 34.0f, CGRectGetMinX(_topCloseButton.frame) - pad - 8.0f, 17.0f);
 
     _statusBar.frame = CGRectMake(pad, 56.0f, w - pad * 2.0f, 30.0f);
